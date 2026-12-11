@@ -167,6 +167,14 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     assert.deepEqual(await wide.run(db.pool, { d: "12.5" }), { d: "12.5000000000" });
     if (exact) assert.deepEqual(await wide.run(db.pool, { d: "1234567890123456789.0123456789" }), { d: "1234567890123456789.0123456789" });
     else await assert.rejects(wide.run(db.pool, { d: "1234567890123456789.0123456789" }), /Parameter "d" is a SQL Server decimal, which tedious would write as 1234567890123456800: Reylo binds its exact text, which tedious writes with the pool's options\.decimalAsString set to true\./);
+    // A day, a time or an offset the calendar lacks is refused, as SQL Server refuses its text, rather than rolled onto another and stored.
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, day: "2026-02-30" }), /Parameter "day" is a SQL Server date, and "2026-02-30" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, at: "24:00:00" }), /Parameter "at" is a SQL Server time, and "24:00:00" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, stamp: "2026-02-30T03:04:05" }), /Parameter "stamp" is a SQL Server datetime2, and "2026-02-30T03:04:05" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, zoned: "2026-02-30T03:04:05Z" }), /Parameter "zoned" is a SQL Server datetimeoffset, and "2026-02-30T03:04:05Z" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, zoned: "2026-01-02T03:04:05+05:60" }), /Parameter "zoned" is a SQL Server datetimeoffset/);
+    const leap = await built(root, "leap", "select cast(:day as date) as day");
+    assert.deepEqual(plain(await leap.run(db.pool, { day: "2024-02-29" })), { day: "2024-02-29" });
     // A text or binary value longer than its column is the server's to meet: no match, or error 2628 on a write
     // (a binary's trailing zeros are cut without one, as a text's trailing spaces are).
     const byLabel = await built(root, "by_label", "select id from t where label = :label");
@@ -191,7 +199,7 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
   }
 });
 
-test("SQL Server: the JSON for json and json_object build is typed as what they write, and .run() returns it parsed", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+test("SQL Server: the JSON for json and json_object build is typed as what they write, and .run() returns it parsed, a decimal as its digits", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_json", SCHEMA, { decimalAsString: true });
   try {
     const root = project(db.url);
@@ -199,11 +207,11 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
     const out = await declarations(root, { "json.sql": sql });
     // A NULL leaves its key out of a for json object, and json_object writes it as null.
     const { row } = types(out["json.sql"]!);
-    assert.match(row, /rows: \{ id: number; label\?: string; flag: boolean; money\?: \{ amount\?: number \} \}\[\] \| null/);
+    assert.match(row, /rows: \{ id: number; label\?: string; flag: boolean; money\?: \{ amount\?: string \} \}\[\] \| null/);
     assert.match(row, /o: \{ id: number; title: string \| null \}/);
     const q = await built(root, "json", sql);
     const rows = plain(await q.run(db.pool, {})) as { rows: { id: number; flag: boolean; label?: string }[]; o: unknown }[];
-    assert.deepEqual(rows[0]!.rows, [{ id: 1, label: "hello", flag: true, money: { amount: 12345678.1234 } }]);
+    assert.deepEqual(rows[0]!.rows, [{ id: 1, label: "hello", flag: true, money: { amount: "12345678.1234" } }]);
     assert.deepEqual([rows[1]!.rows[0]!.id, rows[1]!.rows[0]!.flag, "label" in rows[1]!.rows[0]!], [2, false, false]);
     assert.deepEqual(rows[0]!.o, { id: 1, title: "héllo 😀" });
     assert.deepEqual(rows[1]!.o, { id: 2, title: null });

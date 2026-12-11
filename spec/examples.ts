@@ -4,7 +4,7 @@
  * Those of Postgres, MySQL, SQLite and SQL Server are what Reylo's engine writes: `tests/spec-examples.test.ts` runs each one's setup and statement on its database and compares every field the example shows, all but the server's version. Reylo runs no Oracle or DuckDB, so those are written by hand. `nub run typedefs` copies every example into `examples.json`, which the engine's own tests read.
  */
 
-import type { FloatType, InstantType, IntegerType, StructType, StatementDescriptor, TextType } from "./index.ts";
+import type { FloatType, InstantType, IntegerType, StructType, StatementDescriptor, StringType } from "./index.ts";
 
 /** One example: a statement on one database, the schema it reads, and what introspecting it gives. */
 export interface Example {
@@ -20,7 +20,7 @@ export interface Example {
 
 const int8: IntegerType = { kind: "integer", bits: 64, label: "int8" };
 /** Postgres's text, which holds every character but NUL. */
-const pg_text: TextType = { kind: "text", code_points: [[1, 1114111]], label: "text" };
+const pg_text: StringType = { kind: "string", code_points: [[1, 1114111]], label: "text" };
 
 /** A first example, on Postgres: one user, by id. The statement's leading comment is its `comment`, and `sql` is the statement as the database runs it, with Postgres's own placeholders. */
 export const first_example: Example = {
@@ -39,7 +39,7 @@ export const first_example: Example = {
       cardinality: "at_most_one",
       columns: [
         { name: "id", type: int8 },
-        { name: "email", type: { kind: "text", code_points: [[1, 1114111]], size: { max: 255 }, label: "varchar" } },
+        { name: "email", type: { kind: "string", code_points: [[1, 1114111]], size: { max: 255 }, label: "varchar" } },
         { name: "bio", nullable: true, type: pg_text, comment: "Shown on the profile page" },
       ],
     },
@@ -51,7 +51,7 @@ const int64: IntegerType = { kind: "integer", bits: 64 };
 const float8: FloatType = { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true, nan: true, label: "float8" };
 const timestamptz: InstantType = { kind: "instant", tick: "1/1000000", min: "-4713-11-24T00:00:00Z", max: "+294276-12-31T23:59:59.999999Z", infinity: true, label: "timestamptz" };
 const point: StructType = { kind: "struct", label: "point", fields: [{ name: "x", type: float8 }, { name: "y", type: float8 }] };
-const sqlite_text: TextType = { kind: "text", encoding: "UTF-8", ill_formed: true };
+const sqlite_text: StringType = { kind: "string", encoding: "UTF-8", ill_formed: true };
 
 /** Postgres: the columns the rows are sorted on. `id` follows `at`, and NULLs sort first when descending unless the key says otherwise. */
 export const sorted_rows: Example = {
@@ -109,9 +109,9 @@ export const postgres_columns: Example = {
         { name: "at", nullable: true, type: timestamptz },
         { name: "day", nullable: true, type: { kind: "date", min: "-4713-11-24", max: "+5874897-12-31", infinity: true, label: "date" } },
         { name: "span", nullable: true, type: { kind: "duration", max: "P2147483648M2147483648DT2562047788H54.775808S", tick: "1/1000000", infinity: true, label: "interval" } },
-        { name: "m", nullable: true, type: { kind: "enum", type: { kind: "text" }, values: [{ value: "sad" }, { value: "ok" }, { value: "happy" }], label: "public.mood" } },
-        { name: "e", nullable: true, type: { kind: "text", code_points: [[1, 1114111]], size: { max: 255 }, pattern: "(.|\\n|\\r)*@(.|\\n|\\r)*", label: "varchar" } },
-        { name: "tags", nullable: true, type: { kind: "array", label: "_varchar", element: { nullable: true, type: { kind: "text", code_points: [[1, 1114111]], size: { max: 20 }, label: "varchar" } } } },
+        { name: "m", nullable: true, type: { kind: "enum", type: { kind: "string" }, values: [{ value: "sad" }, { value: "ok" }, { value: "happy" }], label: "public.mood" } },
+        { name: "e", nullable: true, type: { kind: "string", code_points: [[1, 1114111]], size: { max: 255 }, pattern: "(.|\\n|\\r)*@(.|\\n|\\r)*", label: "varchar" } },
+        { name: "tags", nullable: true, type: { kind: "array", label: "_varchar", element: { nullable: true, type: { kind: "string", code_points: [[1, 1114111]], size: { max: 20 }, label: "varchar" } } } },
         { name: "flags", nullable: true, type: { kind: "array", size: { exact: 7 }, label: "bit", element: { type: { kind: "boolean" } } } },
         { name: "body", nullable: true, type: { kind: "json", label: "jsonb" } },
         { name: "during", nullable: true, type: { kind: "range", subtype: timestamptz, label: "tstzrange" } },
@@ -174,9 +174,9 @@ export const literal_columns: Example = {
       cardinality: "many",
       columns: [
         { name: "id", type: int8 },
-        { name: "kind", type: { kind: "enum", type: pg_text, values: [{ value: "user" }] } },
+        { name: "kind", type: { kind: "literal", type: pg_text, value: "user" } },
         { name: "status", type: { kind: "enum", type: pg_text, values: [{ value: "banned" }, { value: "active" }] } },
-        { name: "version", type: { kind: "enum", type: { kind: "integer", bits: 32, label: "int4" }, values: [{ value: "1" }] } },
+        { name: "version", type: { kind: "literal", type: { kind: "integer", bits: 32, label: "int4" }, value: "1" } },
       ],
       unique: [["id"]],
     },
@@ -215,11 +215,11 @@ export const mysql_columns: Example = {
         { name: "id", type: { kind: "integer", bits: 64, unsigned: true, label: "bigint" } },
         { name: "flag", type: { kind: "integer", bits: 8, label: "tinyint(1)" } },
         { name: "at", nullable: true, type: { kind: "instant", tick: "1/1000", min: "1970-01-01T00:00:01Z", max: "2038-01-19T03:14:07.999Z", label: "timestamp" } },
-        { name: "status", type: { kind: "enum", type: { kind: "text" }, values: [{ value: "b" }, { value: "a" }], label: "enum" } },
+        { name: "status", type: { kind: "enum", type: { kind: "string" }, values: [{ value: "b" }, { value: "a" }], label: "enum" } },
         { name: "born", nullable: true, type: { kind: "date", min: "0000-01-01", label: "date" } },
-        { name: "name", nullable: true, type: { kind: "text", size: { max: 100 }, label: "varchar" } },
-        { name: "body", nullable: true, type: { kind: "text", encoding: "UTF-8", size: { unit: "byte", max: 65535 }, label: "text" } },
-        { name: "tags", nullable: true, type: { kind: "array", label: "set", distinct: true, element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } },
+        { name: "name", nullable: true, type: { kind: "string", size: { max: 100 }, label: "varchar" } },
+        { name: "body", nullable: true, type: { kind: "string", encoding: "UTF-8", size: { unit: "byte", max: 65535 }, label: "text" } },
+        { name: "tags", nullable: true, type: { kind: "array", label: "set", distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } },
         { name: "next", nullable: true, type: { kind: "union", members: [{ ...int64, label: "bigint" }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "double" }, { kind: "decimal", label: "decimal" }] } },
       ],
     },
@@ -237,7 +237,7 @@ export const sqlserver_columns: Example = {
       cardinality: "many",
       columns: [
         { name: "at", nullable: true, type: { kind: "zoned_datetime", tick: "1/1000", offset_only: true, label: "datetimeoffset" } },
-        { name: "label", nullable: true, type: { kind: "text", encoding: "UTF-16", ill_formed: true, size: { unit: "code_unit", max: 10 }, label: "nvarchar" } },
+        { name: "label", nullable: true, type: { kind: "string", encoding: "UTF-16", ill_formed: true, size: { unit: "code_unit", max: 10 }, label: "nvarchar" } },
       ],
     },
   },
@@ -306,12 +306,12 @@ export const oracle_column: Example = {
             kind: "union",
             label: "R.SHAPE_T",
             members: [
-              { kind: "struct", label: "R.SHAPE_T", fields: [{ name: "NAME", nullable: true, type: { kind: "text", size: { min: 1, max: 20 }, label: "VARCHAR2" } }] },
+              { kind: "struct", label: "R.SHAPE_T", fields: [{ name: "NAME", nullable: true, type: { kind: "string", size: { min: 1, max: 20 }, label: "VARCHAR2" } }] },
               {
                 kind: "struct",
                 label: "R.CIRCLE_T",
                 fields: [
-                  { name: "NAME", nullable: true, type: { kind: "text", size: { min: 1, max: 20 }, label: "VARCHAR2" } },
+                  { name: "NAME", nullable: true, type: { kind: "string", size: { min: 1, max: 20 }, label: "VARCHAR2" } },
                   { name: "RADIUS", nullable: true, type: { kind: "decimal", precision: 40, exclusive_min: "-1e126", exclusive_max: "1e126", label: "NUMBER" } },
                 ],
               },
@@ -340,7 +340,7 @@ export const duckdb_column: Example = {
             label: "union",
             alternatives: [
               { tag: "num", nullable: true, type: { kind: "integer", bits: 32, label: "integer" } },
-              { tag: "str", nullable: true, type: { kind: "text", label: "varchar" } },
+              { tag: "str", nullable: true, type: { kind: "string", label: "varchar" } },
             ],
           },
         },
@@ -364,7 +364,7 @@ export const duckdb_tuple: Example = {
             kind: "tuple",
             elements: [
               { nullable: true, type: { kind: "integer", bits: 32, label: "integer" } },
-              { nullable: true, type: { kind: "text", label: "varchar" } },
+              { nullable: true, type: { kind: "string", label: "varchar" } },
             ],
           },
         },
@@ -388,7 +388,7 @@ export const structured_param: Example = {
             type: {
               kind: "struct",
               fields: [
-                { name: "kind", type: { kind: "text", code_points: [[1, 1114111]], size: { max: 32 }, label: "varchar" } },
+                { name: "kind", type: { kind: "string", code_points: [[1, 1114111]], size: { max: 32 }, label: "varchar" } },
                 { name: "at", nullable: true, optional: true, type: timestamptz },
               ],
             },

@@ -35,6 +35,7 @@ on:
       - .github/scripts/build-binary.sh
       - .github/scripts/install-check.ts
       - .github/scripts/with-node.sh
+      - .github/scripts/docker-pull.sh
       - .github/scripts/pack-binaries.sh
       - .github/scripts/channels*.sh
       - .github/workflows/binaries.yml
@@ -72,6 +73,7 @@ on:
       - .github/scripts/build-binary.sh
       - .github/scripts/install-check.ts
       - .github/scripts/with-node.sh
+      - .github/scripts/docker-pull.sh
       - .github/scripts/pack-binaries.sh
       - .github/workflows/binaries.yml
       - .github/workflows/release.yml
@@ -217,6 +219,7 @@ jobs:
           fi
           for image in $(jq -r '.[]' <<< "$IMAGES"); do
             echo "::group::$image"
+            .github/scripts/docker-pull.sh "$image"
             docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w "$image" .github/scripts/with-node.sh node .github/scripts/install-check.ts packages "$PLATFORM"
             echo "::endgroup::"
           done

@@ -10,9 +10,11 @@ import (
 	"github.com/reylosql/reylo/go/internal/engine"
 )
 
-// manifests are the files that make a directory a package's, a JavaScript package's or a Rust
-// crate's, as package_dir in engine/native/src/project.rs reads them.
-var manifests = []string{"package.json", "Cargo.toml"}
+// manifests are the files that make a directory a project's root: a JavaScript package's, a Rust
+// crate's or a Go module's. The engine (MANIFESTS in engine/native/src/project.rs) and the type
+// check (MANIFESTS in src/project.ts) keep the same list, and all three are held to
+// engine/native/src/project-cases.json.
+var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 

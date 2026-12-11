@@ -314,10 +314,11 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value can differ from the same value in a column. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it, and any other number past 2^53 is rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 <Pairs>
 
+- `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
 - `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
@@ -326,11 +327,29 @@ Inside JSON, a value can differ from the same value in a column. A `BIGINT` past
 
 </Pairs>
 
-A string stored as UTF-16 or UTF-32 goes in as its bytes. To get its text, convert it to `utf8mb4`:
+MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
+
+| Value | Inside JSON |
+| --- | --- |
+| `TIME` of 32 hours or more | hours modulo 32 before MySQL 9.5.0, including 8.0 and 8.4; use `CAST(t AS CHAR)` |
+| `AVG()` of exact values | 9 truncated fraction digits instead of the column's scale, as `/` was before 9.3.0 |
+| `GEOMETRY` | GeoJSON with no SRID before 9.5.0; from 9.5.0, a `crs` member such as `"urn:ogc:def:crs:EPSG::3857"` |
+
+What MySQL 8.4 returns for `TIME` and `AVG()`:
 
 <Pairs>
 
-- `json_object('k', CONVERT('Ada' USING utf16))` → `{ k: "\u0000A\u0000d\u0000a" }`
+- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
+- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `[1.666666666]`
+
+</Pairs>
+
+**UTF-16 and UTF-32 text**
+
+MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its bytes. Reylo refuses such text inside built JSON wherever it comes from: a `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, or `SET` column, a view, or an expression. The error names the column that holds the document and suggests converting it to `utf8mb4`:
+
+<Pairs>
+
 - `json_object('k', CONVERT(CONVERT('Ada' USING utf16) USING utf8mb4))` → `{ k: "Ada" }`
 
 </Pairs>
@@ -425,7 +444,7 @@ To read a new row's id, select `last_insert_id()` on the connection that ran the
 import mysql from "mysql2/promise";
 import lastInsertId from "./my_last_insert_id.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const conn = await db.getConnection();
 // … run an insert on conn, then:
 const { id } = await lastInsertId.run(conn);
@@ -613,7 +632,7 @@ import mysql from "mysql2/promise";
 import mysqlCallbacks from "mysql2";
 import getUser from "./my_get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -622,7 +641,7 @@ await getUser.run(conn, { id: 1 });
 await conn.commit();
 conn.release();
 
-const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL);
+const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL!);
 await getUser.run(callbackPool, { id: 1 });
 ```
 
@@ -642,7 +661,7 @@ import mariadb from "mariadb";
 import mariadbCallbacks from "mariadb/callback";
 import getUser from "./my_get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -651,7 +670,7 @@ await getUser.run(conn, { id: 1 });
 await conn.commit();
 await conn.release();
 
-const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL);
+const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL!);
 await getUser.run(callbackPool, { id: 1 });
 ```
 
@@ -695,7 +714,7 @@ Pass a connection, or the transaction it hands its callback:
 import { connect } from "@planetscale/database";
 import getUser from "./my_get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction((tx) => getUser.run(tx, { id: 1 }));
@@ -713,7 +732,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 import { SQL } from "bun";
 import getUser from "./my_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.begin(async (tx) => {
@@ -726,7 +745,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Bun loses the microseconds of a `DATETIME` before Reylo sees them. Before Bun 1.4.4, it also drops all-zero and `TIME` fractions, and can return a `DECIMAL` as a `bigint`. Bun 1.4 can't read a `VECTOR` at all, so select `vector_to_string(v)` instead.
+Bun loses the microseconds of a `DATETIME` before Reylo sees them. Before Bun 1.4.4, it also drops all-zero and `TIME` fractions, and can return a `DECIMAL` as a `bigint`. Bun 1.4 can't read a `VECTOR` at all, so select `vector_to_string(v)` instead. Bun also parses JSON before Reylo sees it, so a `DECIMAL` inside JSON throws unless cast to text.
 
 ### Drizzle
 
@@ -736,7 +755,7 @@ Pass a Drizzle connection made over `mysql2` or PlanetScale, or a transaction or
 import { drizzle } from "drizzle-orm/mysql2";
 import getUser from "./my_get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -753,7 +772,7 @@ Pass a Knex instance over `mysql2` or `mariadb`, or a transaction or savepoint t
 import knex from "knex";
 import getUser from "./my_get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (trx) => {
@@ -798,7 +817,7 @@ $ reylo migrate new add_bio
 $ reylo migrate deploy --dry-run
 ```
 
-Reylo Migrate diffs MySQL schemas and guards against table-copying `ALTER` statements and lock hazards ([MySQL migrations](/docs/migrate/mysql)).
+Reylo Migrate diffs MySQL schemas, flags table-copying `ALTER` statements, and deploys in strict mode ([MySQL migrations](/docs/migrate/mysql)).
 
 ## Limits
 

@@ -40,7 +40,7 @@ Pass a connection from `connect()`, a `Client`, or the transaction that `.transa
 import { connect } from "@planetscale/database";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 //    ^?
 
@@ -67,7 +67,7 @@ Pass a pool, or a connection taken from one, which can run a transaction:
 import mysql from "mysql2/promise";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -128,7 +128,7 @@ import { Client } from "@planetscale/database";
 import { drizzle } from "drizzle-orm/planetscale-serverless";
 import getUser from "./get_user.sql";
 
-const db = drizzle(new Client({ url: process.env.DATABASE_URL }));
+const db = drizzle(new Client({ url: process.env.DATABASE_URL! }));
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -185,12 +185,12 @@ select id, name, email from users where id = ? /*file='queries%2Fget_user.sql'*/
 
 ## PlanetScale Postgres
 
-A PlanetScale Postgres database is Postgres. Point `direct_url` at its direct connection on port 5432. PgBouncer, on port 6432, can fail to describe a query:
+A PlanetScale Postgres database is Postgres. Point `direct_url` at its direct connection on port 5432. PgBouncer on port 6432 can fail to describe a query, and [migrations](/docs/migrate/postgres) refuse it:
 
 ```sh title=".env"
 # pgbouncer, for your app
 DATABASE_URL=postgres://…:6432/…
-# the direct connection, for the type check
+# the direct connection, for the type check and migrations
 DIRECT_DATABASE_URL=postgres://…:5432/…
 ```
 

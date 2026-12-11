@@ -1,0 +1,47 @@
+---
+title: Deployment
+description: Deploy Reylo Migrate on Vercel, Render, Kubernetes, Railway, Fly.io, and managed database platforms.
+---
+
+<p className="dk-subheader">Deploying migrations across hosting and database platforms</p>
+
+Run `reylo migrate deploy` in your host's pre-deploy or release hook before new application instances take traffic ([deploying workflow](/docs/migrate/usage#deploying)).
+
+## Hosting platforms
+
+Pick your hosting platform for its release hook, build setup, and container image:
+
+<LinkCards>
+  <LinkCard title="Vercel" href="/docs/vercel" icon="vercel" description="Build on a dry-run shadow of the pending schema, then migrate production before traffic switches." />
+  <LinkCard title="Render" href="/docs/render" icon="render" description="Run migrations as your service's pre-deploy command with a direct database URL." />
+  <LinkCard title="Kubernetes" href="/docs/kubernetes" icon="kubernetes" description="Ship a migration image as a Helm, Argo CD, or Flux Job, or an init container." />
+  <LinkCard title="Railway" href="/docs/railway" icon="railway" description="Configure a pre-deploy command and direct connection string for each deploy." />
+  <LinkCard title="Fly.io" href="/docs/fly" icon="fly" description="Run migrations in fly.toml's release command on a temporary Machine." />
+</LinkCards>
+
+## Database platforms
+
+These managed databases have platform-specific migration connections, shadow setups, or embedded runners:
+
+<LinkCards>
+  <LinkCard title="Aurora DSQL" href="/docs/aurora-dsql#migrations" icon="aws" badge="Preview" description="Ephemeral shadow clusters, IAM auth tokens, and releasing interrupted runs." />
+  <LinkCard title="Prisma Postgres" href="/docs/prisma-postgres#migrations" icon="prisma" description="Direct connection strings, shadow databases, and platform-owned schemas." />
+  <LinkCard title="Cloudflare D1" href="/docs/d1#migrations" icon="cloudflare" description="Running Reylo migrations locally and applying them to D1 with Wrangler." />
+  <LinkCard title="Durable Objects" href="/docs/durable-objects#migrations" icon="cloudflare" description="Bundling locked SQL migrations to run inside your Durable Object constructor." />
+  <LinkCard title="Turso" href="/docs/turso#migrations" icon="turso" description="Migrating Turso Cloud over libsql URLs and freeing interrupted locks." />
+</LinkCards>
+
+## General deploy sequence
+
+On any other host, test on a shadow in CI before deploying and verify afterward:
+
+```sh
+# in CI, before deploying
+reylo migrate deploy --dry-run
+
+# during deployment, before new code receives traffic
+reylo migrate deploy
+
+# after deployment
+reylo migrate status
+```

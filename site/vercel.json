@@ -126,7 +126,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/?$",
+      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -156,7 +156,7 @@
       }
     },
     {
-      "src": "^/docs/migrate/(usage|dialects|postgres|mysql|sqlite|cli|compare)/?$",
+      "src": "^/docs/migrate/(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)/?$",
       "has": [
         {
           "type": "header",
@@ -180,6 +180,36 @@
         }
       ],
       "dest": "/docs/migrate.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/deslop/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/deslop.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/deslop/([a-z0-9-]+)/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/deslop/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
@@ -510,7 +540,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)",
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -519,7 +549,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/",
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|protocol|migrate)/",
       "headers": [
         {
           "key": "Vary",
@@ -546,7 +576,7 @@
       ]
     },
     {
-      "source": "/docs/migrate/:sub(usage|dialects|postgres|mysql|sqlite|cli|compare)",
+      "source": "/docs/migrate/:sub(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)",
       "headers": [
         {
           "key": "Vary",
@@ -555,7 +585,43 @@
       ]
     },
     {
-      "source": "/docs/migrate/:sub(usage|dialects|postgres|mysql|sqlite|cli|compare)/",
+      "source": "/docs/migrate/:sub(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/deslop",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/deslop/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/deslop/:slug",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/deslop/:slug/",
       "headers": [
         {
           "key": "Vary",

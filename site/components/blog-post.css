@@ -759,15 +759,20 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib-h2 {
   color: color-mix(in oklab, var(--color-fd-muted-foreground) 78%, transparent);
 }
 
-.bl-toc-item-appendix-start {
-  margin-top: 0.625rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 60%, transparent);
+.bl-toc-appendix-sep {
+  display: block;
+  height: 22px;
+  line-height: 0;
+  pointer-events: none;
+}
+
+.bl-toc-appendix-sep circle {
+  fill: color-mix(in oklab, var(--color-fd-foreground) 18%, transparent);
 }
 
 .bl-toc-item-appendix-start .bl-toc-rail {
-  top: 0.5rem;
-  height: calc(100% - 0.5rem);
+  top: 0;
+  height: 100%;
 }
 
 .bl-toc-rail {

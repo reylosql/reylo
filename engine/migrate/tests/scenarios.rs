@@ -2722,6 +2722,15 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
             assert_has!(p.output(), r"✓ 20261027110000_index\.sql +applied");
         }
+    } else if landed && p.d == Dialect::Postgres {
+        // Postgres finishes a concurrent build after the run that sent it is gone: the dry run says
+        // so, and deploy records it without building it again.
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! Postgres finished 20261027110000_index\.sql after the run that started it was interrupted\n  Deploy records it without running it:\n    reylo migrate deploy");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Recorded 20261027110000_index\.sql, which Postgres finished after an interrupted run[\s\S]*Up to date");
+        assert!(!out.contains("applied"), "{out}");
     } else if landed {
         // Its change is in place, so this database isn't as Reylo's last finished run left it: deploy
         // refuses, a dry run says what happened, and history push records it.
@@ -4974,6 +4983,11 @@ on!(
     a_replaced_column_is_a_stated_drop,
     a_rename_to_a_name_that_needs_quotes,
     an_index_left_invalid_by_a_cut_off_build_is_dropped_and_built_again,
+    a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends,
+    a_finished_build_is_recorded_only_where_it_accounts_for_every_change,
+    a_finished_build_on_a_partition_is_recorded,
+    a_finished_builds_next_migrations_are_tested_after_it,
+    a_concurrent_drop_that_outlived_its_run_is_recorded,
     a_renamed_tables_sequence_keeps_counting,
     a_table_renamed_as_it_gains_a_column_keeps_its_rows_and_index,
     an_enum_label_a_partition_uses_is_committed_first,
@@ -7823,12 +7837,12 @@ mod adversarial {
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Shadow databases leave out what \S+ owns here, the platform's, so a migration that uses it fails in them: a role reylo_platform on their server that madv_rolemaker, the role they are made as, may SET ROLE to lets them make it");
+        assert_has!(p.output(), r"Shadow databases leave out what \S+ owns here, the platform's, so a migration that uses it fails in them. To let them make it, create a role reylo_platform on their server and grant it to madv_rolemaker, the role they are made as");
         // Shadows made on shadow_url's server, as its role: that role is the one named.
         let shadowed = Options { shadow_url: Some(as_role(&p.url, "madv_hosted")), ..p.opts() };
         let mut out = Vec::new();
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
-        assert_has!(out.join("\n"), r"a role reylo_platform on their server that madv_hosted, the role they are made as, may SET ROLE to lets them make it");
+        assert_has!(out.join("\n"), r"create a role reylo_platform on their server and grant it to madv_hosted, the role they are made as");
         assert_eq!(roles(&p).await, before, "a run made or granted a role");
     }
 
@@ -8968,13 +8982,13 @@ mod adversarial {
     }
 
     pub async fn a_migrations_session_setting_is_never_carried_by_the_cache(mut p: P) {
-        // The first migration leaves its session's search_path on app, which puts the second's
-        // table there in a replay; the second sets it back. A shadow copied from a cache opens a new
-        // session, without it.
+        // The first migration sets its session's search_path to app, which stays in its own file:
+        // the second's table is in public in a replay, and in a shadow copied from a cache, which
+        // opens a new session, alike.
         p.file("20261027100000_app.sql", "create schema app; set search_path = app, public;");
         p.file("20261027110000_t.sql", "create table t (id int); reset search_path;");
         p.file("20261027120000_u.sql", "create table u (id int);");
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         assert_eq!(p.check_every_way().await.0, 0);
         // The target applies the first alone, so the check's history stops in the middle.
         let later = ["20261027110000_t.sql", "20261027120000_u.sql"].map(|f| (f, std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()));
@@ -8987,7 +9001,7 @@ mod adversarial {
         for (f, sql) in &later {
             p.file(f, sql);
         }
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         p.check_every_way().await;
     }
 
@@ -10067,6 +10081,169 @@ mod adversarial {
         assert_has!(&out, r"Dropped index public\.t_x, left invalid by an interrupted run of 20261027110000_unique\.sql");
         assert_has!(&out, r"✓ 20261027110000_unique\.sql +applied");
         assert!(p.rows("select 1 from pg_index where not indisvalid").await.is_empty());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// The run was cut off during a concurrent build: its row marked started, and Postgres went on with
+    /// the build in the session that holds the run's lock. While it runs, the dry run names it and a
+    /// deploy waits for it, saying what holds it once the session's limit runs out; once it has
+    /// finished, deploy records the migration and goes on with the next.
+    pub async fn a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends(mut p: P) {
+        p.schema("create table t (x int);");
+        p.file("20261027100000_t.sql", "create table t (x int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1), (1)").await;
+        let build = "create unique index concurrently on t (x);";
+        p.file("20261027110000_unique.sql", build);
+        p.file("20261027120000_y.sql", "alter table t add column y int;");
+        p.schema("create table t (x int, y int); create unique index on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_unique.sql', '{build}', null)")).await;
+        // The build as it runs: its index invalid, and its session holding the run's lock and its table's.
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        assert!(db.script(build).await.is_err());
+        db.rows("select pg_advisory_lock(hashtextextended('reylo_migrate', 0))").await.unwrap();
+        db.exec("begin").await.unwrap();
+        db.exec("lock table t in share update exclusive mode").await.unwrap();
+        let pid = db.rows("select pg_backend_pid()::text as p").await.unwrap()[0].text("p").to_string();
+        p.output();
+        assert_eq!(p.dry_run().await, 1);
+        let out = p.output();
+        assert_has!(&out, &format!(r"✗ An interrupted run of 20261027110000_unique\.sql is still building index public\.t_x_idx \(process {pid}\)\n[\s\S]*Deploy, which waits for it:\n    reylo migrate deploy\n[\s\S]*select pg_cancel_backend\({pid}\);"));
+        assert!(!out.contains("changed outside"), "{out}");
+        // A deploy waits for it, and says what holds it once its session's limit runs out.
+        p.exec(&format!("alter database {} set lock_timeout = '300ms'", p.name)).await;
+        p.relock();
+        let opts = p.opts();
+        let e = reylo_migrate::deploy(&opts, &mut |_: &str| {}).await.expect_err("the build's session holds the run's lock");
+        assert!(e.to_string().contains(&format!("another reylo migrate run (process {pid}) held this database past this session's lock_timeout (300ms)")), "{e}");
+        p.exec(&format!("alter database {} reset lock_timeout", p.name)).await;
+        // It ends, its index valid.
+        db.exec("rollback").await.unwrap();
+        db.close().await;
+        p.exec("delete from t where ctid = (select max(ctid) from t)").await;
+        p.exec("reindex index t_x_idx").await;
+        assert_eq!(p.rows("select 1 from pg_index where indexrelid = 't_x_idx'::regclass and indisvalid").await.len(), 1);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Recorded 20261027110000_unique\.sql, which Postgres finished after an interrupted run");
+        assert_has!(&out, r"✓ 20261027120000_y\.sql +applied");
+        assert!(!out.contains("✓ 20261027110000_unique"), "{out}");
+        assert_eq!(p.rows("select 1 from __reylo_migrations where applied_at is not null").await.len(), 3);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// A partition's indexes are no part of the fingerprint, so a build on one that finished leaves it
+    /// as it was: the index it names, there and valid, says it ran, and it is recorded rather than run
+    /// again, which would fail on that index.
+    pub async fn a_finished_build_on_a_partition_is_recorded(mut p: P) {
+        let v = "create table m (x int) partition by range (x); create table m1 partition of m for values from (0) to (10);";
+        p.schema(v);
+        p.file("20261027100000_m.sql", v);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let build = "create index concurrently m1_x on m1 (x);";
+        p.file("20261027110000_index.sql", build);
+        p.schema(&format!("{v} create index m1_x on m1 (x);"));
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_index\.sql, which Postgres finished after an interrupted run");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// A finished build is recorded only where it is all that changed since the last finished run,
+    /// and only as the statement its file still holds.
+    pub async fn a_finished_build_is_recorded_only_where_it_accounts_for_every_change(mut p: P) {
+        p.schema("create table t (x int, y int);");
+        p.file("20261027100000_t.sql", "create table t (x int, y int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let build = "create index concurrently t_x on t (x);";
+        p.file("20261027110000_index.sql", build);
+        p.schema("create table t (x int, y int); create index t_x on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        // Another change beside it.
+        p.exec("create index t_y on t (y)").await;
+        p.output();
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"was changed outside its migrations[\s\S]*t_y");
+        p.exec("drop index t_y").await;
+        // The file edited since the run started it.
+        p.file("20261027110000_index.sql", "create index concurrently t_x on t (x, y);");
+        p.output();
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), "was changed outside its migrations");
+        p.file("20261027110000_index.sql", build);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_index\.sql");
+    }
+
+    /// The dry run tests the migrations after a finished build as the deploy runs them, after it: one
+    /// that names its index runs, and the rows the one after it meets are read.
+    pub async fn a_finished_builds_next_migrations_are_tested_after_it(mut p: P) {
+        p.schema("create table t (x int, y int);");
+        p.file("20261027100000_t.sql", "create table t (x int, y int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1, null)").await;
+        let build = "create unique index concurrently t_x on t (x);";
+        p.file("20261027110000_index.sql", build);
+        p.file("20261027120000_rename.sql", "alter index t_x rename to t_x2;");
+        p.file("20261027130000_y.sql", "alter table t alter column y set not null;");
+        p.schema("create table t (x int, y int not null); create unique index t_x2 on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        p.output();
+        p.dry_run().await;
+        let out = p.output();
+        assert_has!(&out, r"! Postgres finished 20261027110000_index\.sql after the run that started it was interrupted");
+        assert_has!(&out, r"20261027130000_y\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row has nulls in t\.y\n");
+    }
+
+    /// A concurrent drop goes on after its run is gone too: finished, or left invalid by a cancel, its
+    /// migration is recorded, never run again on an index it already took away.
+    pub async fn a_concurrent_drop_that_outlived_its_run_is_recorded(mut p: P) {
+        p.schema("create schema s; create table s.t (x int); create index t_x on s.t (x); create index t_x2 on s.t (x);");
+        p.file("20261027100000_t.sql", "create schema s; create table s.t (x int); create index t_x on s.t (x); create index t_x2 on s.t (x);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        // Finished: the index is gone.
+        let drop = "drop index concurrently s.t_x;";
+        p.file("20261027110000_drop.sql", drop);
+        p.schema("create schema s; create table s.t (x int); create index t_x2 on s.t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_drop.sql', '{drop}', null)")).await;
+        p.exec(drop).await;
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! Postgres finished 20261027110000_drop\.sql after the run that started it was interrupted");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_drop\.sql, which Postgres finished after an interrupted run");
+        // Cancelled partway: the index left invalid, which deploy drops, then records the migration.
+        let drop = "drop index concurrently s.t_x2;";
+        p.file("20261027120000_drop.sql", drop);
+        p.schema("create schema s; create table s.t (x int);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027120000_drop.sql', '{drop}', null)")).await;
+        // The drop marks the index invalid, then waits on a transaction reading the table until its
+        // timeout cancels it.
+        let mut reader = Db::connect(&p.url, &p.dir).await.unwrap();
+        reader.exec("begin").await.unwrap();
+        reader.rows("select * from s.t").await.unwrap();
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        db.exec("set statement_timeout = '500ms'").await.unwrap();
+        assert!(db.script(drop).await.is_err());
+        db.close().await;
+        reader.exec("rollback").await.unwrap();
+        reader.close().await;
+        assert_eq!(p.rows("select 1 from pg_index where indexrelid = 's.t_x2'::regclass and not indisvalid").await.len(), 1);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Dropped index s\.t_x2, left invalid by an interrupted run of 20261027120000_drop\.sql");
+        assert_has!(&out, r"Recorded 20261027120000_drop\.sql");
+        assert!(p.rows("select 1 from pg_class where relname = 't_x2'").await.is_empty());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_has!(p.output(), "Up to date");
     }
@@ -12716,9 +12893,10 @@ async fn a_dry_run_reads_the_session_as_the_deploy_does(mut p: P) {
     assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "3");
 }
 
-/// A Postgres migration that changes how its session reads text, which the next migration's text then
-/// reads by in the deploy: the shadow keeps the setting, and refuses what it can't read as the deploy does.
-async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
+/// A Postgres migration that changes how its session reads text: the next migration's text is read
+/// by the session's own setting, in the shadow as in the deploy, since each migration leaves the
+/// session's settings as it found them.
+async fn a_dry_run_reads_the_next_file_by_the_sessions_own_settings(mut p: P) {
     if p.d != Dialect::Postgres {
         return;
     }
@@ -12727,9 +12905,16 @@ async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
     p.file("20990101010000_off.sql", "set standard_conforming_strings = off;");
     p.file("20990101020000_d.sql", "create table d (s text default 'x\\ny');");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let dry = p.dry_run().await;
+    let out = p.output();
     // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
-    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+    if dry == 1 {
+        assert_has!(out, r"20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+        return;
+    }
+    assert_eq!(dry, 0, "{out}");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select column_default from information_schema.columns where table_name = 'd'").await[0].text("column_default"), "'x\\ny'::text");
 }
 
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {
@@ -12862,7 +13047,7 @@ for_each_dialect!(
     a_dry_run_that_refuses_runs_no_command,
     a_dry_run_changes_nothing_outside_its_shadow,
     a_dry_run_reads_the_session_as_the_deploy_does,
-    a_dry_run_keeps_a_session_setting_the_deploy_keeps,
+    a_dry_run_reads_the_next_file_by_the_sessions_own_settings,
     a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses,
     a_first_deploys_sqlite_file_is_left_to_the_command,
 );
@@ -12910,4 +13095,38 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
     assert_eq!(prod.rows("select name from app.__reylo_migrations where applied_at is not null").await.len(), 2);
     forget(&dev).await;
     forget(&prod.url).await;
+}
+
+/// A setting one migration changes is the session's own again for the next, on a run of several
+/// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
+/// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
+/// turns it off. A `set` still holds for the rest of its own file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        let url = p.url.clone();
+        p.linear();
+        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+        let (setting, files): (&str, &[&str]) = match d {
+            // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
+            // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
+            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
+            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
+        };
+        p.schema("create table inside (v text);\ncreate table seen (v text);");
+        for (k, sql) in files.iter().enumerate() {
+            p.file(&format!("2026120100000{k}_step.sql"), sql);
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+        }
+        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+        assert_eq!(seen, own, "{setting} after the first file, in a reset");
+        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        forget(&url).await;
+    }
 }

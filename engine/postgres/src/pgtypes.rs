@@ -3,7 +3,7 @@
 
 use crate::host::{as_bool, as_strings, as_u32};
 use reylo_engine_core::types::{
-    ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, TextType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
+    ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, StringType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -621,7 +621,7 @@ impl TypeRegistry {
             let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
             let kind = match ty.kind {
                 Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
-                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
                 Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
                 Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),
                 other => other,
@@ -652,7 +652,7 @@ impl TypeRegistry {
                 Some(base) if !base.is_unknown() => base.named(t.qualified()),
                 _ => Type::unknown(),
             },
-            TypeKind::Enum => Type::text_of(t.labels.clone()).named(t.qualified()),
+            TypeKind::Enum => Type::string_of(t.labels.clone()).named(t.qualified()),
             TypeKind::Composite if !t.fields.is_empty() => {
                 let fields = t
                     .fields
@@ -710,8 +710,8 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
     let n = (typmod - 4).max(0) as u64;
     match (builtin, t.name.as_str(), ty.kind) {
         // `char(n)` pads what it stores to exactly n code points; `varchar(n)` stores at most n.
-        (true, "varchar", Kind::Text(text)) => Type { kind: Kind::Text(TextType { size: Some(Size { max: Some(n), ..Size::default() }), ..text }), ..ty },
-        (true, "bpchar", Kind::Text(text)) => Type { kind: Kind::Text(TextType { size: Some(Size::exact(n)), ..text }), ..ty },
+        (true, "varchar", Kind::String(text)) => Type { kind: Kind::String(StringType { size: Some(Size { max: Some(n), ..Size::default() }), ..text }), ..ty },
+        (true, "bpchar", Kind::String(text)) => Type { kind: Kind::String(StringType { size: Some(Size::exact(n)), ..text }), ..ty },
         // A sized `numeric` holds NaN, never an infinity, and no bound beyond what its precision
         // and scale imply.
         (true, "numeric", Kind::Decimal(_)) if typmod >= 4 => {
@@ -720,9 +720,9 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
             let scale = ((packed & 0x7ff) ^ 0x400) - 0x400;
             Type { kind: Kind::Decimal(DecimalType { precision: Some(precision), min_scale: Some(scale), max_scale: Some(scale), nan: true, ..DecimalType::default() }), ..ty }
         }
-        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: tick(typmod), ..time }), ..ty },
-        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: tick(typmod), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
-        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: tick(typmod), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
+        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: Some(tick(typmod)), ..time }), ..ty },
+        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: Some(tick(typmod)), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
+        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: Some(tick(typmod)), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
         (true, "interval", Kind::Duration(duration)) => Type { kind: Kind::Duration(interval(duration, typmod)), ..ty },
         (true, "bit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size::exact(typmod as u64)), ..array }), ..ty },
         (true, "varbit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size { max: Some(typmod as u64), ..Size::default() }), ..array }), ..ty },
@@ -740,6 +740,14 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
                 5 => Some(GeometrySubtype::Multilinestring),
                 6 => Some(GeometrySubtype::Multipolygon),
                 7 => Some(GeometrySubtype::Geometrycollection),
+                8 => Some(GeometrySubtype::Circularstring),
+                9 => Some(GeometrySubtype::Compoundcurve),
+                10 => Some(GeometrySubtype::Curvepolygon),
+                11 => Some(GeometrySubtype::Multicurve),
+                12 => Some(GeometrySubtype::Multisurface),
+                13 => Some(GeometrySubtype::Polyhedralsurface),
+                14 => Some(GeometrySubtype::Triangle),
+                15 => Some(GeometrySubtype::Tin),
                 _ => None,
             };
             let coordinates = match (typmod & 2 != 0, typmod & 1 != 0) {
@@ -795,7 +803,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
     const WHOLE_HOURS: &str = "P2147483648M2147483648DT2562047788H";
     let range = (typmod >> 16) & 0x7fff;
     let precision = typmod & 0xffff;
-    let narrowed = |max: String, tick: Option<String>| DurationType { max, tick, infinity: duration.infinity };
+    let narrowed = |max: String, tick: Option<String>| DurationType { max: Some(max), tick, infinity: duration.infinity };
     if range == FULL_RANGE || range & SECOND != 0 {
         if precision == FULL_PRECISION || precision > 6 {
             return duration;
@@ -827,7 +835,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
 /// two, through any domain; `bpchar` pads what it stores, so its values are not the list's.
 pub fn with_values(ty: Type, values: &[String]) -> Type {
     match ty.kind {
-        Kind::Text(_) if !values.is_empty() => Type::one_of(ty, values.to_vec()),
+        Kind::String(_) if !values.is_empty() => Type::one_of(ty, values.to_vec()),
         // An array a CHECK holds within a list of strings holds no NULL element either: `<@` finds
         // NULL in no list ([`crate::postgres::check_array_values`]).
         Kind::Array(array) if !values.is_empty() => {
@@ -840,7 +848,7 @@ pub fn with_values(ty: Type, values: &[String]) -> Type {
 
 /// Postgres's text, which holds any character but NUL, in every server encoding.
 pub fn text() -> Type {
-    Type::new(Kind::Text(TextType { code_points: Some(vec![[1, MAX_CODE_POINT]]), ..TextType::default() }))
+    Type::new(Kind::String(StringType { code_points: Some(vec![[1, MAX_CODE_POINT]]), ..StringType::default() }))
 }
 
 /// Postgres's floats, which hold infinity, -infinity and NaN.
@@ -865,7 +873,7 @@ fn base_type(t: &PgType) -> Type {
     let address = |bytes: u64, prefix: u32| {
         Type::structure(vec![
             Field::new("address", Type::new(Kind::Bytes(BytesType { size: Some(Size::exact(bytes)), ..BytesType::default() })), false),
-            Field::new("prefix", Type::new(Kind::Integer(IntegerType { bits: 8, unsigned: true, bounds: Bounds { max: Some(prefix.to_string()), ..Bounds::default() }, ..IntegerType::default() })), false),
+            Field::new("prefix", Type::new(Kind::Integer(IntegerType { bits: Some(8), unsigned: true, bounds: Bounds { max: Some(prefix.to_string()), ..Bounds::default() }, ..IntegerType::default() })), false),
         ])
     };
     let builtin = t.namespace.as_deref().is_none_or(|n| n == "pg_catalog");
@@ -890,14 +898,14 @@ fn base_type(t: &PgType) -> Type {
         (true, "bytea") => Type::bytes(),
         (true, "uuid") => Type::uuid(),
         (true, "date") => Type::new(Kind::Date(DateType { bounds: Bounds::between(DATE_MIN, DATE_MAX), infinity: true })),
-        (true, "timestamp") => Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), bounds: Bounds::between("-4713-11-24T00:00:00", "+294276-12-31T23:59:59.999999"), infinity: true })),
-        (true, "timestamptz") => Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), bounds: Bounds::between("-4713-11-24T00:00:00Z", "+294276-12-31T23:59:59.999999Z"), infinity: true })),
-        (true, "time") => Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: false, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
-        (true, "timetz") => Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: true, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
+        (true, "timestamp") => Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), bounds: Bounds::between("-4713-11-24T00:00:00", "+294276-12-31T23:59:59.999999"), infinity: true })),
+        (true, "timestamptz") => Type::new(Kind::Instant(InstantType { tick: Some(MICROSECOND.into()), bounds: Bounds::between("-4713-11-24T00:00:00Z", "+294276-12-31T23:59:59.999999Z"), infinity: true })),
+        (true, "time") => Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), offset: false, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
+        (true, "timetz") => Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), offset: true, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
         // Infinite intervals came with version 17, which the engine does not tell apart: an
         // interval may be infinite.
         (true, "interval") => Type::new(Kind::Duration(DurationType {
-            max: "P2147483648M2147483648DT2562047788H54.775808S".into(),
+            max: Some("P2147483648M2147483648DT2562047788H54.775808S".into()),
             tick: Some(MICROSECOND.into()),
             infinity: true,
         })),
@@ -1044,8 +1052,8 @@ mod tests {
         let registry = TypeRegistry::with_builtins();
         let json = |oid: u32, typmod: i32| serde_json::to_value(registry.render_typmod(oid, typmod)).unwrap();
         // varchar(20) and char(5): n + 4.
-        assert_eq!(json(oid::VARCHAR, 24), json!({"kind": "text", "code_points": [[1, 1114111]], "size": {"max": 20}, "label": "varchar"}));
-        assert_eq!(json(oid::BPCHAR, 9), json!({"kind": "text", "code_points": [[1, 1114111]], "size": {"exact": 5}, "label": "bpchar"}));
+        assert_eq!(json(oid::VARCHAR, 24), json!({"kind": "string", "code_points": [[1, 1114111]], "size": {"max": 20}, "label": "varchar"}));
+        assert_eq!(json(oid::BPCHAR, 9), json!({"kind": "string", "code_points": [[1, 1114111]], "size": {"exact": 5}, "label": "bpchar"}));
         // numeric(10,2), numeric(5,-2) and numeric(5): NaN and no infinity, no bound beyond the digits.
         assert_eq!(json(oid::NUMERIC, 655366), json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "nan": true, "label": "numeric"}));
         assert_eq!(json(oid::NUMERIC, 329730), json!({"kind": "decimal", "precision": 5, "min_scale": -2, "max_scale": -2, "nan": true, "label": "numeric"}));
@@ -1124,7 +1132,7 @@ mod tests {
         registry.insert_rows(&[row(90001, "vector", "b", 0, 0, ",", "extensions", 0), row(90002, "hstore", "b", 0, 0, ",", "public", 0), row(90003, "ltree", "b", 0, 0, ",", "public", 0), row(90004, "Odd Range", "r", 0, 0, ",", "My Schema", 23)]);
         assert_eq!(registry.render(90001).short(), "extensions.vector(float(8,23)[])");
         assert_eq!(serde_json::to_value(registry.render(90001)).unwrap(), json!({"kind": "array", "element": {"type": {"kind": "float", "exponent_bits": 8, "mantissa_bits": 23}}, "label": "extensions.vector"}));
-        assert_eq!(registry.render(90002).short(), "public.hstore(text(¬NUL) => text(¬NUL)?)");
+        assert_eq!(registry.render(90002).short(), "public.hstore(string(¬NUL) => string(¬NUL)?)");
         assert_eq!(registry.render(90003), Type::opaque("public.ltree"));
         assert_eq!(registry.render(90004).label.as_deref(), Some("\"My Schema\".\"Odd Range\""));
     }

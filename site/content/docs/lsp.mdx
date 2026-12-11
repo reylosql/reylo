@@ -1,0 +1,82 @@
+---
+title: LSP
+description: Configure Reylo's SQL language server (reylo lsp) in VS Code, Zed, Neovim, and Helix for diagnostics, hover types, completion, and go-to-definition.
+---
+
+<p className="dk-subheader">Language server for SQL files</p>
+
+Run `reylo lsp` in your editor for live database diagnostics, inferred types on hover, schema completion, and go-to-definition.
+
+## Setup
+
+Install the extension for your editor, or point any LSP client at `reylo lsp`:
+
+```bash tab="VS Code"
+code --install-extension reylo.reylo
+```
+
+```json title="settings.json" tab="Zed"
+{
+  "auto_install_extensions": { "sql": true, "reylo-lsp": true }
+}
+```
+
+```lua title="init.lua" tab="Neovim"
+vim.lsp.config("reylo", {
+  cmd = { "reylo", "lsp" },
+  filetypes = { "sql" },
+  root_markers = { ".reylo.yaml", "package.json" },
+})
+vim.lsp.enable("reylo")
+```
+
+```toml title="languages.toml" tab="Helix"
+[language-server.reylo]
+command = "reylo"
+args = ["lsp"]
+
+[[language]]
+name = "sql"
+language-servers = ["reylo"]
+```
+
+The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo` first, falling back to `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, or run **Reylo: Restart the language server**. Each file resolves its project and database from its own directory, just like `reylo analyze`.
+
+## Features
+
+What `reylo lsp` provides as you edit a `.sql` file:
+
+- **Live diagnostics.** Syntax errors update on every edit from the dialect's grammar. Database errors, such as `column u.emial does not exist` with SQLSTATE `42703`, appear from your database after a 250 ms pause. Hover any squiggle to read the full error.
+- **Inferred types on hover.** Hover a column to see its inferred type (`posts.published_at timestamptz?`) and result type. Hover a table to list its declared columns (`posts ( id int4, … )`). Hover `select` to see the query's cardinality (`-- SELECT (many)`) alongside its parameters and columns.
+- **Schema completion.** Completion suggests tables and columns along with their types.
+- **Go to definition.** Jump from a table or column to its `create table` in `reylo/`. Jump from an alias to its definition, or from a parameter to its first use.
+
+Analysis runs off the editor's message loop, so a locked table or unreachable server doesn't block edits.
+
+## Files without a database
+
+Projects without a configured database still get syntax errors and completion from their own SQL. Set a default dialect:
+
+```json title="settings.json" tab="VS Code"
+{
+  "reylo.dialect": "postgres"
+}
+```
+
+```bash tab="Other editors"
+reylo lsp --dialect postgres
+```
+
+## URLs that run commands
+
+Opening a `.sql` file never runs shell commands from `.reylo.yaml`. A `direct_url` containing `$(command)` runs only once you opt in:
+
+```json title="settings.json" tab="VS Code"
+{
+  "reylo.allowUrlCommand": true
+}
+```
+
+```bash tab="Other editors"
+reylo lsp --allow-url-command
+```

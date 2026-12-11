@@ -6,8 +6,9 @@
 -- says it may be, a truth value 1 or 0. A value nests as JSON only where it keeps SQLite's JSON
 -- subtype; where it may not, its type is any JSON: an aggregate beside a window call, which SQLite
 -- reads back from a subquery of its own, and a VIRTUAL generated column, which it computes where the
--- column is read. No statement reads the BLOB column into a
--- document: SQLite reads a BLOB as JSONB there, and the seeded empty blob is an error.
+-- column is read. A statement that reads the BLOB column into a document is refused: SQLite
+-- reads a BLOB as JSONB there, writing another value or text that isn't JSON. Its hex() is text,
+-- and a jsonb_*() result is the document it holds.
 create table users (id integer primary key, name text not null, email text unique, github_id bigint, score real, active boolean not null default 1, extra, n numeric, doc text);
 create table posts (id integer primary key, user_id integer not null references users (id), title text not null, body text, cover blob) strict;
 create view titled as select id, user_id, json_object('id', id, 'title', title) as post from posts;

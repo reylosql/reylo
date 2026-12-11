@@ -2615,6 +2615,7 @@ dependencies = [
  "reylo-engine-core",
  "reylo-tiberius",
  "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-postgres",

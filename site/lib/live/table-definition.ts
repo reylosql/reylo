@@ -1,4 +1,4 @@
-// A table's `create table` statement, read out of a schema's DDL by the table's name: what the playground's editor shows when the reader hovers a table's name in the query (lib/live/editor.ts).
+// A schema's tables, read out of its DDL: their names, which the playground's editor underlines in the query, and each one's `create table` statement, which it shows when the reader hovers the name (lib/live/editor.ts).
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -19,4 +19,9 @@ export function tableDefinition(ddl: string, name: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** The names of the tables `ddl` creates, lowercased. */
+export function tableNames(ddl: string): Set<string> {
+  return new Set([...ddl.matchAll(/create\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:"?public"?\.)?"?([\w$]+)"?/gi)].map((m) => m[1]!.toLowerCase()));
 }

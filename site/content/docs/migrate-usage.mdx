@@ -55,7 +55,7 @@ $ reylo migrate deploy
 $ reylo migrate status
 ```
 
-Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
+Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. Your app's database user then needs permission to alter the schema, which a separate deploy step avoids. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs. Drop a column only once no running code reads it. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration instead of editing deployed files.
 
@@ -126,7 +126,7 @@ await migrate(sql);
 ```
 
 ```ts tab="pg"
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 await migrate(pool);
 ```
 
@@ -143,7 +143,7 @@ await migrate(db);
 
 How `migrate()` runs:
 
-- **WebAssembly engine:** Passing a client runs the same deploy as the CLI in WebAssembly for Node, Bun, and Deno ([Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api)). Connect directly on Postgres and MySQL, never through a transaction pooler (Neon's `-pooler` hosts and Supabase's port 6543 are refused).
+- **WebAssembly engine:** Passing a client runs the same deploy as the CLI in WebAssembly for Node, Bun, and Deno ([Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api)). Connect directly on Postgres and MySQL, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting, and a run through any other that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 - **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
 
 Calling `migrate()` or `migrate({ url })` spawns the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to point elsewhere:
@@ -163,7 +163,7 @@ if !status.is_current() {
 }
 ```
 
-A run holds a session, so connect this pool directly, never through a transaction pooler. Neon's `-pooler` hosts and Supabase's port 6543 are refused; any other transaction pooler goes undetected.
+A run holds a session, so connect this pool directly, never through a transaction pooler. Known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 
 The crate compiles again when a migration, the lock or `reylo/schema.sql` changes. The lock lists each new migration, so without one, have a build script watch the directory:
 
@@ -380,9 +380,23 @@ $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
 
 How Reylo Migrate handles new indexes and constraints depends on the database:
 
-- **Postgres:** Builds new and changed indexes with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). Splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints across two files. For `CHECK` and `SET NOT NULL`, Reylo prepends a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
-- **MySQL:** Adding a foreign key to an existing table blocks writes during the row scan. Running `new` requires `--blocking` ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)).
-- **SQLite:** Constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
+<DialectRule dialects="Postgres,MySQL,SQLite">
+<Dialect value="Postgres">
+
+New and changed indexes build with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints split across two files. Split `CHECK` and `SET NOT NULL` migrations also prepend a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
+
+</Dialect>
+<Dialect value="MySQL">
+
+Adding a foreign key to an existing table blocks writes during the row scan. Running `reylo migrate new` requires [`--blocking`](/docs/migrate/mysql#locks-table-copies-and-ddl-commits).
+
+</Dialect>
+<Dialect value="SQLite">
+
+Constraint and schema edits generate foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds) that keep rows, `rowid`, and dependent objects intact.
+
+</Dialect>
+</DialectRule>
 
 ### Changing a column's type [#type-changes]
 

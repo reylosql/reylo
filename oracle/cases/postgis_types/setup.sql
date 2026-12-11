@@ -11,3 +11,11 @@ create table places (
   bounds box2d,
   trail geometry[]
 );
+-- A curve or a polyhedral surface has no GeoJSON form, and PostGIS's cast to JSON fails on every row
+-- that holds one: a document that would hold one is refused. Its lines or its text are written.
+create table curves (
+  id int primary key,
+  arc geometry(CircularString) not null,
+  solid geometry(PolyhedralSurfaceZ)
+);
+insert into curves values (1, 'CIRCULARSTRING(0 0,1 1,2 0)', 'POLYHEDRALSURFACE(((0 0 0,0 1 0,1 1 0,0 0 0)))');

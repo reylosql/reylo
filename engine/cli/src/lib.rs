@@ -31,6 +31,9 @@ mod lint;
 mod lsp;
 mod matched;
 mod scans;
+mod ts_drivers;
+mod ts_generate;
+mod ts_module;
 mod typescript;
 mod yaml;
 
@@ -41,7 +44,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 /// The CLI page's own block (site/content/docs/cli.mdx), which shows the Rust lines only where the
-/// docs show Rust. `engine` and `lsp` are left out: a language's tooling runs them, not a person.
+/// docs show Rust. `engine` is left out: a language's tooling runs it, not a person.
 const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:
@@ -53,11 +56,15 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, a command after --,
-                           or a built-in generator
+  generate [paths]         Run generators from .reylo.yaml, -g <name>, or a
+                           command after --
+    -g, --generator <name> Run one generator (built-in or from .reylo.yaml)
     -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
+  lsp                      Serve the language server for .sql files
+    --dialect <name>       The dialect of files whose project names no database
+    --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -71,37 +78,36 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...]
-                      [--url <url>]
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<file.sql | directory | 'glob'> ...]
+                      [-g <name>]... [--url <url>]
+       reylo generate [<file.sql | directory | 'glob'> ...]
+                      -g <typescript | rust-sqlx> --out <file> [--url <url>]
        reylo generate [<file.sql | directory | 'glob'> ...] [--url <url>]
                       -- <command> [<args>...]
-       reylo generate <typescript | rust-sqlx>
-                      [<file.sql | directory | 'glob'> ...] --out <file>
-                      [--url <url>]
 
-Runs generators configured under `generators:` in .reylo.yaml, a command passed
-after `--`, or a built-in generator.
+Runs generators configured under `generators:` in .reylo.yaml, a built-in
+generator (-g typescript or -g rust-sqlx), or an ad-hoc command after `--`.
 
-Generators:
-  typescript                Each query as an export, with .run() and its types;
-                            runs from the reylo npm package, which the file
-                            imports
-  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
-                            writes them, for the crate's reylo dependency
+Built-in generators:
+  -g typescript             Each query as an export, with .run() and its types
+                            (requires query paths and --out <file.ts>)
+  -g rust-sqlx              Query, Row and .run() on sqlx, as #[reylo::query]
+                            writes them (reads src/ when no paths are given)
 
 Third-party generators (configured in .reylo.yaml, or passed after `--`):
   generators:
     zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
   reylo generate 'queries/*.sql' -- node scripts/gen-zod.ts
 
-With no generator name, `reylo generate` runs every generator declared under
-`generators:`. Pass `-- <command> [<args>...]` to run one command directly with
-no .reylo.yaml required (using DATABASE_URL or --url). Passing paths or globs
-scopes the `queries` array to matching .sql files and sets `scoped: true`. Each
-generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin
-carrying the database `schema` and analyzed `queries`, writes its own files,
-and replies with one JSON-RPC response line on stdout. Exits with 1 when any
-statement or generator fails.";
+With no -g flag, `reylo generate` runs every generator declared under
+`generators:`. Pass -g <name> (repeatable for configured generators) to run
+specific generators, or `-- <command> [<args>...]` to run one command directly
+with no .reylo.yaml required (using DATABASE_URL or --url). Positional paths or
+globs scope the `queries` array to matching .sql files and set `scoped: true`.
+Each generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on
+stdin carrying `schema` and analyzed `queries` (with exact-token `text` parts
+and `bind` order), writes its own files, and replies with one JSON-RPC response
+line on stdout. Exits with 1 when any statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
@@ -610,83 +616,197 @@ fn ci(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0"))
 }
 
-/// `reylo generate [generator] [paths...] [--url <url>] [--out <file>] [-- <command> ...]`.
+/// Whether the arguments before `--` select only the built-in `typescript` generator (no `--`
+/// command and no other `-g` flag), so help and flag-usage hints point at `-g typescript --help`.
+fn selects_only_typescript(before_dash: &[String], has_dash: bool) -> bool {
+    if has_dash {
+        return false;
+    }
+    let mut matched = false;
+    let mut i = 0;
+    while i < before_dash.len() {
+        let a = &before_dash[i];
+        if a == "-g" || a == "--generator" {
+            if before_dash.get(i + 1).map(String::as_str) == Some("typescript") && !matched {
+                matched = true;
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if a == "-g=typescript" || a == "--generator=typescript" {
+            if matched {
+                return false;
+            }
+            matched = true;
+        } else if a.starts_with("-g=") || a.starts_with("--generator=") {
+            return false;
+        }
+        i += 1;
+    }
+    matched
+}
+
+/// `reylo generate [paths...] [-g <name>]... [--url <url>] [--out <file>] [-- <command> ...]`.
 fn generate_command(args: &[String]) -> i32 {
-    if args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
-        println!("{GENERATE_USAGE}");
+    let (before_dash, adhoc_cmd) = match args.iter().position(|a| a == "--") {
+        Some(pos) => (&args[..pos], Some(&args[pos + 1..])),
+        None => (args, None),
+    };
+    let only_ts = selects_only_typescript(before_dash, adhoc_cmd.is_some());
+    let help_hint = if only_ts { "reylo generate -g typescript --help" } else { "reylo generate --help" };
+    if before_dash.iter().any(|a| a == "--help" || a == "-h") {
+        if only_ts {
+            println!("{}", ts_generate::USAGE);
+        } else {
+            println!("{GENERATE_USAGE}");
+        }
         return 0;
     }
-    if args.iter().any(|a| a == "--") {
-        return generators::run(args);
-    }
-    if let Some("typescript") = args.first().map(String::as_str) {
-        eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
-        return 2;
-    }
-    if args.first().map(String::as_str) != Some("rust-sqlx") {
-        return generators::run(args);
-    }
-    if !args[1..].iter().any(|a| a == "--out" || a == "-o" || a.starts_with("--out=")) {
-        eprintln!("reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)");
-        return 2;
-    }
-    let mut builder = reylo_build::generate::rust_sqlx();
-    let mut rest = args[1..].iter();
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut out: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut rest = before_dash.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--out" || arg == "-o" {
+        if arg == "-g" || arg == "--generator" {
             match rest.next() {
-                Some(file) => builder = builder.out(file),
-                None => {
-                    eprintln!("reylo generate: --out takes a file");
+                Some(name) if !name.is_empty() && !name.starts_with('-') => selected.push(name.clone()),
+                _ => {
+                    eprintln!("reylo generate: {arg} takes a generator name ({help_hint})");
+                    return 2;
+                }
+            }
+        } else if let Some(name) = arg.strip_prefix("--generator=").or_else(|| arg.strip_prefix("-g=")) {
+            if name.is_empty() || name.starts_with('-') {
+                eprintln!("reylo generate: --generator takes a generator name ({help_hint})");
+                return 2;
+            }
+            selected.push(name.to_string());
+        } else if arg == "--out" || arg == "-o" {
+            match rest.next() {
+                Some(file) if !file.is_empty() => out = Some(file.clone()),
+                _ => {
+                    eprintln!("reylo generate: --out takes a file ({help_hint})");
                     return 2;
                 }
             }
         } else if let Some(file) = arg.strip_prefix("--out=") {
-            builder = builder.out(file);
-        } else if arg == "--url" || arg.starts_with("--url=") {
-            let url = match arg.strip_prefix("--url=") {
-                Some(url) => Some(url.to_string()),
-                None => rest.next().cloned(),
-            };
-            match url.filter(|u| !u.is_empty() && !u.starts_with('-')).map(|u| named_url(&u)) {
-                Some(Ok(url)) => builder = builder.url(url),
-                Some(Err(why)) => {
+            if file.is_empty() {
+                eprintln!("reylo generate: --out takes a file ({help_hint})");
+                return 2;
+            }
+            out = Some(file.to_string());
+        } else if arg == "--url" {
+            match rest.next() {
+                Some(u) if !u.is_empty() && !u.starts_with('-') => url = Some(u.clone()),
+                _ => {
+                    eprintln!("reylo generate: --url takes a database URL ({help_hint})");
+                    return 2;
+                }
+            }
+        } else if let Some(u) = arg.strip_prefix("--url=") {
+            if u.is_empty() || u.starts_with('-') {
+                eprintln!("reylo generate: --url takes a database URL ({help_hint})");
+                return 2;
+            }
+            url = Some(u.to_string());
+        } else if arg.starts_with('-') {
+            eprintln!("reylo generate: unknown option {arg} ({help_hint})");
+            return 2;
+        } else {
+            paths.push(arg.clone());
+        }
+    }
+
+    // Check for duplicate `-g` names.
+    for i in 0..selected.len() {
+        if selected[i + 1..].iter().any(|other| other == &selected[i]) {
+            eprintln!("reylo generate: generator `{}` was named more than once", selected[i]);
+            return 2;
+        }
+    }
+
+    if let Some(cmd) = adhoc_cmd {
+        if cmd.is_empty() {
+            eprintln!("reylo generate: -- needs a command to run, as reylo generate -- node scripts/gen.ts");
+            return 2;
+        }
+        if !selected.is_empty() {
+            eprintln!("reylo generate: -- <command> cannot be combined with -g / --generator (reylo generate --help)");
+            return 2;
+        }
+        if out.is_some() {
+            eprintln!("reylo generate: --out is only for built-in generators (-g typescript, -g rust-sqlx); pass output flags in the command after --");
+            return 2;
+        }
+        return generators::run(&[], &paths, url, Some(cmd));
+    }
+
+    if let Some(builtin) = selected.iter().find(|n| matches!(n.as_str(), "typescript" | "rust-sqlx")) {
+        if selected.len() > 1 {
+            eprintln!("reylo generate: built-in generator `{builtin}` cannot be combined with other -g flags");
+            return 2;
+        }
+        if builtin == "typescript" {
+            return ts_generate::run(&paths, out.as_deref(), url.as_deref());
+        }
+        let Some(out_file) = out else {
+            eprintln!("reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)");
+            return 2;
+        };
+        let mut builder = reylo_build::generate::rust_sqlx().out(out_file);
+        if let Some(u) = url {
+            match named_url(&u) {
+                Ok(resolved) => builder = builder.url(resolved),
+                Err(why) => {
                     eprintln!("reylo generate: {why} (reylo generate --help)");
                     return 2;
                 }
-                None => {
-                    eprintln!("reylo generate: --url takes a database URL (reylo generate --help)");
-                    return 2;
-                }
             }
-        } else if arg.starts_with('-') {
-            eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
-            return 2;
-        } else {
-            builder = builder.input(arg);
+        }
+        for path in paths {
+            builder = builder.input(path);
+        }
+        use reylo_migrate::commands::paint;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        return match builder.run() {
+            Ok(written) => {
+                for file in &written {
+                    let path = file.path.strip_prefix(&cwd).unwrap_or(&file.path).display();
+                    if file.changed {
+                        println!("{} Wrote {path}", paint("green", "✓"));
+                    } else {
+                        println!("{}", paint("dim", &format!("» No change to {path}")));
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                for line in e.to_string().lines() {
+                    eprintln!("{} {line}", paint("bold red", "✗"));
+                }
+                1
+            }
+        };
+    }
+
+    if selected.is_empty() {
+        if let Some(first @ ("typescript" | "rust-sqlx")) = paths.first().map(String::as_str) {
+            if !std::env::current_dir().map(|d| d.join(first).exists()).unwrap_or(false) {
+                eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate -g {first}` (paths are positional; reylo generate --help)");
+                return 2;
+            }
         }
     }
-    use reylo_migrate::commands::paint;
-    let cwd = std::env::current_dir().unwrap_or_default();
-    match builder.run() {
-        Ok(written) => {
-            for file in &written {
-                let path = file.path.strip_prefix(&cwd).unwrap_or(&file.path).display();
-                if file.changed {
-                    println!("{} Wrote {path}", paint("green", "✓"));
-                } else {
-                    println!("{}", paint("dim", &format!("» No change to {path}")));
-                }
-            }
-            0
-        }
-        Err(e) => {
-            for line in e.to_string().lines() {
-                eprintln!("{} {line}", paint("bold red", "✗"));
-            }
-            1
-        }
+
+    if out.is_some() {
+        eprintln!("reylo generate: --out is only for built-in generators (-g typescript, -g rust-sqlx); pass output flags in .reylo.yaml");
+        return 2;
     }
+
+    generators::run(&selected, &paths, url, None)
 }
 
 /// The database `--url` names, as the generator reads it: a relative SQLite path in it is the
@@ -742,14 +862,41 @@ async fn in_scope<F: std::future::Future>(args: &Args, opts: &Options, developme
     }
 }
 
+/// Wraps a database's [`reylo_engine::Program`] to answer the CLI's own requests (`emit`, the
+/// TypeScript module emitter) over the same JSON-line channel as `reylo engine <database>`, without
+/// changing `reylo-engine`'s crate or cache fingerprint.
+struct CliProgram<P>(P);
+
+impl<P: reylo_engine::Program> reylo_engine::Program for CliProgram<P> {
+    fn call(&self, request: &str) -> String {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(request) {
+            if v["op"] == "emit" {
+                return ts_module::handle_emit(&v).to_string();
+            }
+        }
+        self.0.call(request)
+    }
+
+    async fn serve(&mut self, request: &serde_json::Value) -> Option<serde_json::Value> {
+        if request["op"] == "emit" {
+            return Some(ts_module::handle_emit(request));
+        }
+        self.0.serve(request).await
+    }
+
+    fn fingerprint(&self) -> String {
+        self.0.fingerprint()
+    }
+}
+
 fn engine_command(args: &[String]) -> i32 {
     let call = args.get(1).map(String::as_str) == Some("call");
     match args.first().map(String::as_str) {
-        Some("postgres") => reylo_engine::serve(reylo_engine::postgres::Postgres::default(), call),
-        Some("mysql") => reylo_engine::serve(reylo_engine::mysql::Mysql::default(), call),
-        Some("sqlite") => reylo_engine::serve(reylo_engine::sqlite::Sqlite::default(), call),
-        Some("sqlserver") => reylo_engine::serve(reylo_engine::sqlserver::Sqlserver::default(), call),
-        Some("clickhouse") => reylo_engine::serve(reylo_engine::clickhouse::Clickhouse::default(), call),
+        Some("postgres") => reylo_engine::serve(CliProgram(reylo_engine::postgres::Postgres::default()), call),
+        Some("mysql") => reylo_engine::serve(CliProgram(reylo_engine::mysql::Mysql::default()), call),
+        Some("sqlite") => reylo_engine::serve(CliProgram(reylo_engine::sqlite::Sqlite::default()), call),
+        Some("sqlserver") => reylo_engine::serve(CliProgram(reylo_engine::sqlserver::Sqlserver::default()), call),
+        Some("clickhouse") => reylo_engine::serve(CliProgram(reylo_engine::clickhouse::Clickhouse::default()), call),
         other => {
             eprintln!("reylo engine: name a database: postgres, mysql, sqlite, clickhouse or sqlserver{}", other.map(|o| format!(" (not {o})")).unwrap_or_default());
             return 2;

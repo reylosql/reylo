@@ -199,8 +199,8 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		case "uuid":
 			m.file.imports["github.com/google/uuid"] = true
 			return "uuid.UUID", nil
-		case "hex":
-			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
+		case "bytea":
+			// Postgres writes a bytea as its text in bytea_output, and reads one back from it.
 			m.pkg.uses["JSONBytes"] = true
 			return "JSONBytes", nil
 		}
@@ -249,7 +249,7 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 	}
 	switch {
 	case len(texts) == len(values):
-		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "text"}, Values: texts}, at.name)
+		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: texts}, at.name)
 	case ints:
 		return "int64", nil
 	case numbers:

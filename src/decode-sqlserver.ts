@@ -27,7 +27,7 @@
 //   it, which the pool proves once by reading a decimal back as its text;
 // - a `datetimeoffset` is a Date of its instant whose `offsetMinutes`, and `getTimezoneOffset()`
 //   for a tedious from before it reads that, give the offset it was written with.
-import { DecodeError, describe, ParameterError, type Columns, type Kind } from "./values.ts";
+import { DecodeError, describe, ParameterError, parseJson, readsExactJson, type Columns, type Kind } from "./values.ts";
 import { bareName, type EngineType } from "./engine-type.ts";
 import { readSqlserverError } from "./query-error.ts";
 import type { AnyClient as Client, Bound, QueryModule, Runtime } from "./execute.ts";
@@ -161,12 +161,17 @@ const DATE = /^([+-]?\d{4,6})-(\d{2})-(\d{2})$/;
 const DATETIME = /^([+-]?\d{4,6})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 const ZONED = /^([+-]?\d{4,6})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?\s*(?:Z|([+-])(\d{2}):?(\d{2}))$/i;
 
-/** A Date of the UTC fields given, with the digits past the millisecond in tedious's `nanosecondDelta`, which it writes. */
-function utcDate(year: number, month: number, day: number, h: number, m: number, s: number, fraction: string | undefined): Date {
+/**
+ * A Date of the UTC fields given, with the digits past the millisecond in tedious's
+ * `nanosecondDelta`, which it writes; undefined for a day or a time the calendar lacks
+ * (`2026-02-30`, `24:00:00`), which a Date rolls onto another and SQL Server refuses as text.
+ */
+function utcDate(year: number, month: number, day: number, h: number, m: number, s: number, fraction: string | undefined): Date | undefined {
   const digits = (fraction ?? "").padEnd(7, "0").slice(0, 7);
   const d = new Date(0);
   d.setUTCFullYear(year, month - 1, day);
   d.setUTCHours(h, m, s, Number(digits.slice(0, 3)));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day || d.getUTCHours() !== h || d.getUTCMinutes() !== m || d.getUTCSeconds() !== s) return undefined;
   Object.defineProperty(d, "nanosecondDelta", { value: Number(digits.slice(3)) / 1e7, enumerable: false });
   return d;
 }
@@ -181,20 +186,22 @@ function bindValue(t: EngineType, v: unknown, name: string): unknown {
   let m: RegExpExecArray | null;
   switch (label) {
     case "date":
-      if ((m = DATE.exec(v))) return utcDate(num(m[1]), num(m[2]), num(m[3]), 0, 0, 0, undefined);
+      if ((m = DATE.exec(v))) return utcDate(num(m[1]), num(m[2]), num(m[3]), 0, 0, 0, undefined) ?? refused(label, v, name);
       break;
     case "time":
-      if ((m = TIME.exec(v))) return utcDate(1970, 1, 1, num(m[1]), num(m[2]), num(m[3]), m[4]);
+      if ((m = TIME.exec(v))) return utcDate(1970, 1, 1, num(m[1]), num(m[2]), num(m[3]), m[4]) ?? refused(label, v, name);
       break;
     case "datetime2":
     case "datetime":
     case "smalldatetime":
-      if ((m = DATETIME.exec(v))) return utcDate(num(m[1]), num(m[2]), num(m[3]), num(m[4]), num(m[5]), num(m[6]), m[7]);
+      if ((m = DATETIME.exec(v))) return utcDate(num(m[1]), num(m[2]), num(m[3]), num(m[4]), num(m[5]), num(m[6]), m[7]) ?? refused(label, v, name);
       break;
     case "datetimeoffset":
       if ((m = ZONED.exec(v))) {
+        // An offset past SQL Server's ±14:00, or of 60 minutes or more, is no offset it reads.
+        if (m[8] !== undefined && (num(m[10]) >= 60 || num(m[9]) * 60 + num(m[10]) > 14 * 60)) refused(label, v, name);
         const offset = m[8] === undefined ? 0 : (m[8] === "-" ? -1 : 1) * (num(m[9]) * 60 + num(m[10]));
-        const local = utcDate(num(m[1]), num(m[2]), num(m[3]), num(m[4]), num(m[5]), num(m[6]), m[7]);
+        const local = utcDate(num(m[1]), num(m[2]), num(m[3]), num(m[4]), num(m[5]), num(m[6]), m[7]) ?? refused(label, v, name);
         const instant = new Date(local.getTime() - offset * 60000);
         Object.defineProperty(instant, "nanosecondDelta", { value: (local as Date & { nanosecondDelta: number }).nanosecondDelta, enumerable: false });
         Object.defineProperty(instant, "offsetMinutes", { value: offset, enumerable: false });
@@ -206,6 +213,10 @@ function bindValue(t: EngineType, v: unknown, name: string): unknown {
     default:
       return v;
   }
+  return refused(label, v, name);
+}
+
+function refused(label: string, v: string, name: string): never {
   throw new TypeError(`Parameter "${name}" is a SQL Server ${label}, and ${JSON.stringify(v)} is not its text.`);
 }
 
@@ -226,11 +237,11 @@ function fraction(d: Date, scale: number): string {
 }
 
 /** A column's value as its representation, by the SQL type its metadata names. */
-function decodeValue(v: unknown, column: MssqlColumn, kind: Kind | undefined, name: string): unknown {
+function decodeValue(v: unknown, column: MssqlColumn, kind: Kind | undefined, name: string, exact = false): unknown {
   if (v === null || v === undefined) return null;
   // A document: one the statement built with `for json`, `json_object` or `json_array`, which the
-  // server sends as its text, or a `json` column.
-  if (kind === "json" && typeof v === "string") return JSON.parse(v);
+  // server sends as its text, or a `json` column; read with its numbers' texts where it holds a decimal.
+  if (kind === "json" && typeof v === "string") return parseJson(v, exact);
   const type = column.type?.declaration?.toLowerCase();
   const scale = column.scale ?? 7;
   switch (type) {
@@ -362,23 +373,24 @@ async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, 
   const rows: unknown[][] = result?.recordset ?? [];
   const meta: MssqlColumn[] = result?.columns?.[0] ?? [];
   const columns: Columns = query.columns ?? meta.map((m) => [m.name, "unknown"] as const);
+  const exact = readsExactJson(query.nonFinite);
   return rows.map((row) => {
     const out: Record<string, unknown> = {};
     columns.forEach(([name, kind], i) => {
-      out[name] = decodeValue(row[i], meta[i] ?? { name }, kind, name);
+      out[name] = decodeValue(row[i], meta[i] ?? { name }, kind, name, exact);
     });
     return out;
   });
 }
 
 /** A column's raw value, as a Standard Query's `decode` takes it (src/standard-query.ts): `.run()`'s, which the raw value already is. */
-function sqlserverDecoder(name: string, kind: Kind): (v: unknown) => unknown {
+function sqlserverDecoder(name: string, kind: Kind, _delim?: string, _inJson?: unknown, _nested?: unknown, _dropped?: unknown, _dimensions?: unknown, exact = false): (v: unknown) => unknown {
   return (v) => {
     if (v === null || v === undefined) return null;
     if (kind === "int8" && (typeof v === "string" || typeof v === "number")) return BigInt(v);
     if (kind === "decimal" && typeof v !== "string") throw new DecodeError(`Column "${name}" holds ${describe(v)}, and a SQL Server decimal's raw value is its exact text, which tedious gives with options.decimalAsString.`);
     // A document, as .run() reads it: the text the server sends, parsed.
-    if (kind === "json" && typeof v === "string") return JSON.parse(v);
+    if (kind === "json" && typeof v === "string") return parseJson(v, exact);
     return v;
   };
 }

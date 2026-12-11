@@ -1943,7 +1943,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 // and MariaDB does not type at all: the cast says it is text.
                 let base = cast.written.split('(').next().unwrap_or(&cast.written);
                 if dialect == Dialect::Mysql && cast.around.is_none() && mysql_text(base) && p.ty.is_unknown() {
-                    p.ty = Type::text();
+                    p.ty = Type::string();
                 }
                 // SQLite's `json(?)` takes JSON text, and the parameter is a JSON value, written
                 // as its text as every MySQL and SQLite JSON parameter is.
@@ -1994,6 +1994,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 default: None,
                 comment: None,
                 title: None,
+                read_only: false,
+                write_only: false,
+                ext: None,
             })
             .collect();
         // The column list against the table: only once the database took every type.
@@ -3080,6 +3083,7 @@ mod tests {
                     if add {
                         a.rewritten.sql = format!("{added}{}", a.rewritten.sql);
                         a.rewritten.spans = a.rewritten.spans.iter().map(|&(os, oe, rs, re)| (os, oe, rs + added.len(), re + added.len())).collect();
+                        a.rewritten.tokens = a.rewritten.tokens.iter().map(|t| crate::lex::Token { start: t.start + added.len(), end: t.end + added.len(), name: t.name.clone() }).collect();
                         a.rewritten.inserted = vec![(0, 0, added.len())];
                     }
                     Some(a)
@@ -3121,7 +3125,7 @@ mod tests {
             .iter()
             .map(|r| TableColumn { name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true })
             .collect();
-        let fields: Vec<Field> = found[0].members.iter().map(|m| Field { optional: m.omittable(), ..Field::new(m.name.clone(), Type::text().named("text"), !m.not_null) }).collect();
+        let fields: Vec<Field> = found[0].members.iter().map(|m| Field { optional: m.omittable(), ..Field::new(m.name.clone(), Type::string().named("text"), !m.not_null) }).collect();
         let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].message.starts_with("v.note is a column of a view with no default of its own"), "{}", d[0].message);
@@ -3133,7 +3137,7 @@ mod tests {
         let found = find(sql, Dialect::Postgres, &Server::default()).unwrap();
         let column = |name: &str, base: &str, written: &str| TableColumn { name: name.into(), base: base.into(), written: written.into(), not_null: true, has_default: false, generated: false, always: false, default: None, inherited: false };
         let columns = vec![column("d", "text", "text"), column("s", "Status", "\"Status\"")];
-        let named = |name: &str| Type::text().named(name);
+        let named = |name: &str| Type::string().named(name);
         let fields: Vec<Field> = vec![
             Field::new("d", named("public.dom_t"), false),
             Field::new("s", named("public.\"Status\""), false),

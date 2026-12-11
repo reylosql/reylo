@@ -620,6 +620,7 @@
   position: absolute;
   z-index: 60;
   min-width: 9.5rem;
+  width: max-content;
   padding: 4px;
   border: 1px solid var(--color-fd-border);
   border-radius: 9px;
@@ -651,6 +652,46 @@
   color: var(--color-fd-popover-foreground);
   text-align: start;
   white-space: nowrap;
+}
+
+.reylo-db-list > button > span {
+  white-space: nowrap;
+}
+
+/* ── Rule-based dialect switcher (`<DialectRule>`, components/dialect-tabs.tsx) ──
+   A thin 1px hairline with Reylo's borderless database switch seated inline at its right edge,
+   over flush, unindented dialect prose (`<DialectTabs follow>`). */
+#nd-page .reylo-dialect-rule {
+  margin-block: 1.5rem 1.25rem;
+}
+
+#nd-page .reylo-dialect-rule-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  margin-bottom: 0.75rem;
+}
+
+#nd-page .reylo-dialect-rule-line {
+  flex: 1;
+  height: 1px;
+  background: var(--color-fd-border);
+}
+
+#nd-page .reylo-dialect-rule-bar > .reylo-db-switch {
+  margin-inline-end: -6px;
+}
+
+#nd-page .reylo-dialect-rule > .dk-variant-follow {
+  margin-block: 0;
+}
+
+#nd-page .reylo-dialect-rule > .dk-variant-follow > .dk-variant-panel > :first-child {
+  margin-top: 0;
+}
+
+#nd-page .reylo-dialect-rule > .dk-variant-follow > .dk-variant-panel > :last-child {
+  margin-bottom: 0;
 }
 
 .reylo-db-list > button:is(:hover, :focus-visible) {
@@ -924,6 +965,258 @@
 .dk-pages-sub .dk-pages-item[aria-current='page']::before {
   left: -0.875rem;
   z-index: 1;
+}
+
+/* ── Top-left product switcher (`<ProductSwitcher>`, components/product-switcher.tsx) ──
+   Fumadocs root-toggle card directly under the wordmark. Every label and subtitle stays on a single
+   line (`white-space: nowrap`) so neither card nor menu ever wraps. */
+.reylo-switcher {
+  position: relative;
+  width: 100%;
+}
+
+.reylo-switcher-trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5625rem;
+  background: var(--color-fd-card);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.reylo-switcher-trigger:hover,
+.reylo-switcher-trigger[aria-expanded='true'] {
+  border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.reylo-switcher-trigger:focus-visible,
+.reylo-switcher-option:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.reylo-switcher-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 0.4375rem;
+  border: 1px solid hsl(44, 72%, 82%);
+  background: hsl(44, 100%, 95%);
+  color: hsl(38, 72%, 28%);
+  flex: none;
+}
+
+.dark .reylo-switcher-tile {
+  border-color: color-mix(in oklab, #fbc40e 28%, var(--color-fd-border));
+  background: color-mix(in oklab, #fbc40e 13%, var(--color-fd-card));
+  color: #fbc40e;
+}
+
+.reylo-switcher-tile.is-migrate {
+  border-color: hsl(0, 0%, 86%);
+  background: hsl(0, 0%, 95%);
+  color: hsl(0, 0%, 24%);
+}
+
+.dark .reylo-switcher-tile.is-migrate {
+  border-color: hsl(0, 0%, 22%);
+  background: hsl(0, 0%, 12.5%);
+  color: hsl(0, 0%, 88%);
+}
+
+.reylo-switcher-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.reylo-switcher-title {
+  font-size: 0.875rem;
+  line-height: 1.125rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.reylo-switcher-sub {
+  font-size: 0.71875rem;
+  line-height: 1rem;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+}
+
+.reylo-switcher-chevrons {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.8;
+  transition: color 120ms;
+}
+
+.reylo-switcher-trigger:hover .reylo-switcher-chevrons {
+  color: var(--color-fd-foreground);
+}
+
+.reylo-switcher-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-width: max-content;
+  top: calc(100% + 0.3125rem);
+  z-index: 50;
+  padding: 0.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-popover);
+  color: var(--color-fd-popover-foreground);
+  box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.18), 0 2px 6px -1px rgb(0 0 0 / 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.dark .reylo-switcher-menu {
+  box-shadow: 0 18px 40px -10px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.04);
+}
+
+.reylo-switcher-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border-radius: 0.4375rem;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 100ms;
+}
+
+.reylo-switcher-option:hover {
+  background: var(--color-fd-accent);
+}
+
+.reylo-switcher-option[data-active] {
+  background: color-mix(in oklab, var(--color-fd-accent) 65%, transparent);
+}
+
+.reylo-switcher-check {
+  flex: none;
+  margin-inline-start: 0.25rem;
+  color: var(--color-fd-primary);
+  visibility: hidden;
+}
+
+.reylo-switcher-option[data-active] .reylo-switcher-check {
+  visibility: visible;
+}
+
+/* ── Overview link cards (`<LinkCards>` / `<LinkCard>`, components/link-cards.tsx) ── */
+.reylo-link-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 38rem) {
+  .reylo-link-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.reylo-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.9375rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.reylo-link-card:hover {
+  border-color: color-mix(in oklab, var(--color-fd-foreground) 28%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.reylo-link-card:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.reylo-link-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.reylo-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+  /* Lifted 0.3px to centre the icon tile on IBM Plex Sans's cap band (ink-align.mjs). */
+  translate: 0 -0.3px;
+  flex: none;
+}
+
+.reylo-card-icon svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  display: block;
+}
+
+.reylo-card-icon svg.is-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.reylo-link-card-title {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.reylo-link-card-arrow {
+  margin-inline-start: auto;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0;
+  flex: none;
+  transition: opacity 120ms, transform 120ms;
+}
+
+.reylo-link-card:hover .reylo-link-card-arrow {
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+.reylo-link-card-desc {
+  margin: 0;
+  font-size: 0.84375rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* ── The comparison, /compare (components/compare-table.tsx) ──

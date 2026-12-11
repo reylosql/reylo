@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams(), .watch()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
 
 ## Usage
 
@@ -13,7 +13,7 @@ Write a query in a `.sql` file, import it, and run it with your database driver.
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -43,13 +43,13 @@ To run a query, pass your database client and the query's parameters to `.run()`
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 //    ^?
 ```
 
-The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects.
+The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects. When the database refuses a query, `.run()` throws the driver's error unchanged; [`.try()`](#try) returns `{ error }` with uniform fields.
 
 #### Postgres [#postgres-drivers]
 
@@ -57,7 +57,7 @@ The example above is showing usage with the postgres.js driver, but the `.run()`
 import pg from "pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -66,7 +66,7 @@ const user = await getUser.run(db, { id: 1 });
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -75,7 +75,7 @@ const user = await getUser.run(db, { id: 1 });
 import { SQL } from "bun";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -94,7 +94,7 @@ import { neon } from "@neondatabase/serverless";
 import getUser from "./get_user.sql";
 
 // a query over HTTP
-const db = neon(process.env.DATABASE_URL);
+const db = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -103,7 +103,7 @@ import pgPromise from "pg-promise";
 import getUser from "./get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -129,7 +129,7 @@ const user = await getUser.run(sql, { id: 1 });
 import { Pool } from "drizzle-orm/postgres/client";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -147,7 +147,7 @@ const user = await getUser.run(db, { id: 1 });
 import knex from "knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -173,7 +173,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 import mysql from "mysql2/promise";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -183,7 +183,7 @@ const user = await getUser.run(db, { id: 1 });
 import mariadb from "mariadb";
 import getUser from "./get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -193,7 +193,7 @@ const user = await getUser.run(db, { id: 1 });
 import { connect } from "@planetscale/database";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -202,7 +202,7 @@ const user = await getUser.run(db, { id: 1 });
 import { SQL } from "bun";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -220,7 +220,7 @@ const user = await getUser.run(db, { id: 1 });
 import knex from "knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -434,7 +434,7 @@ Pass a transaction's client to `.run()`, as you pass the client:
 import pg from "pg";
 import createUser from "./create_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 const client = await db.connect();
@@ -455,7 +455,7 @@ try {
 import postgres from "postgres";
 import createUser from "./create_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -468,7 +468,7 @@ await db.begin(async (tx) => {
 import { SQL } from "bun";
 import createUser from "./create_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -495,7 +495,7 @@ import { Pool } from "@neondatabase/serverless";
 import createUser from "./create_user.sql";
 
 // a transaction takes a Pool, over a WebSocket: both inserts land, or neither
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
 const client = await pool.connect();
 try {
   await client.query("begin");
@@ -515,7 +515,7 @@ import pgPromise from "pg-promise";
 import createUser from "./create_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.tx(async (tx) => {
@@ -561,7 +561,7 @@ try {
 import { Pool } from "drizzle-orm/postgres/client";
 import createUser from "./create_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (tx) => {
@@ -587,7 +587,7 @@ await db.transaction(async (tx) => {
 import knex from "knex";
 import createUser from "./create_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (trx) => {
@@ -625,7 +625,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 import mysql from "mysql2/promise";
 import createUser from "./create_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 const conn = await db.getConnection();
@@ -647,7 +647,7 @@ try {
 import mariadb from "mariadb";
 import createUser from "./create_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 const conn = await db.getConnection();
@@ -669,7 +669,7 @@ try {
 import { connect } from "@planetscale/database";
 import createUser from "./create_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (tx) => {
@@ -682,7 +682,7 @@ await db.transaction(async (tx) => {
 import { SQL } from "bun";
 import createUser from "./create_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -708,7 +708,7 @@ await db.transaction(async (tx) => {
 import knex from "knex";
 import createUser from "./create_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (trx) => {
@@ -1188,3 +1188,86 @@ const bound = getUser.bindParams({ id: 1 });
 ```
 
 Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.
+
+### `.watch()` [preview]
+
+To watch a query on a live-query client, call `.watch()`. Pass a client implementing `~standard.watch`, the query's parameters, and optional client options:
+
+```ts twoslash
+import type { StandardWatchV1 } from "reylo";
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+}
+declare const live: typeof db & StandardWatchV1<typeof import("./get_user.sql").default.dialect, PollTypes>;
+// ---cut---
+import getUser from "./get_user.sql";
+
+const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
+```
+
+Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client accepts any query. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
+
+#### Binding and dynamic queries
+
+Calling `.bindClient()` on a live-query client exposes `.watch()` on the returned function. Calling `.bindParams()` exposes `.watch()` on the bound query:
+
+```ts twoslash
+import type { StandardWatchV1 } from "reylo";
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+}
+declare const live: typeof db & StandardWatchV1<typeof import("./get_user.sql").default.dialect, PollTypes>;
+// ---cut---
+import getUser from "./get_user.sql";
+
+const get = getUser.bindClient(live);
+const stream = get.watch({ id: 1 }, { every: 5000 });
+
+const bound = getUser.bindParams({ id: 1 });
+const sameStream = bound.watch(live, { every: 5000 });
+```
+
+Dynamic queries built with `.extend()` support `.watch()` too, and `count()` narrows a list query to one row.
+
+#### Implementing a client
+
+Implement `StandardWatchV1` from `reylo` on a client's `"~standard"` object. Like Standard Schema, `StandardWatchV1` is type-only, so a library can copy it with no runtime dependency:
+
+```ts
+import type { StandardWatchV1 } from "reylo";
+
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+  // optional: a one-key object instead of unknown refuses a query at type-check time
+  // readonly requires: this["isList"] extends false ? unknown
+  //   : this["ordered"] extends true ? unknown
+  //   : { readonly "A watched list needs a total order": true };
+}
+
+const client: StandardWatchV1<"postgres", PollTypes> = {
+  "~standard": {
+    version: 1,
+    vendor: "poll",
+    watch: {
+      dialect: "postgres",
+      subscribe(query, input, options) {
+        // run query["~standard"].query: encode(input), then decode(rows), every `every` ms
+      },
+    },
+  },
+};
+```
+
+Inside `StandardWatchV1.Types`, a client reads query metadata through `this` and defines its own types:
+
+| Member | Role |
+| --- | --- |
+| `this["input"]`, `this["output"]` | Inferred parameter and decoded result types |
+| `this["cardinality"]`, `this["isList"]`, `this["ordered"]` | Row count, whether the result is a list (`boolean` when the cardinality is unknown), and total-order flag |
+| `options`, `result` | Caller options type and `.watch()` return type |
+| `requires` (optional) | `unknown` when accepted, or a one-key object naming why the type check refuses the query |
+
+Each call to `subscribe(query, input, options)` receives the query object, the caller's input, and options as passed. When the caller leaves the parameters out, `input` is `undefined`.

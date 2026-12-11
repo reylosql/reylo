@@ -2,7 +2,7 @@
 title: "Configuration"
 ---
 
-Configure Reylo in a `.reylo.yaml` (or `.reylo.yml`) file beside `package.json`. Every key is optional:
+Configure Reylo in `.reylo.yaml` or `.reylo.yml` beside `package.json`, `Cargo.toml`, or `go.mod`. Every key is optional:
 
 ```yaml title=".reylo.yaml"
 # the dev database Reylo reads your schema from (the default)
@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-For a `.sql` file, Reylo uses the nearest `package.json` at or above that file. Workspace packages keep their own `.reylo.yaml` even when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A `package.json` in your home directory doesn't count.
+Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. Workspace packages, crates, and Go modules keep their own `.reylo.yaml` and `.env` when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
 
 ## `direct_url`
 
@@ -285,7 +285,7 @@ A codec refuses a value its type can't hold, and the error names the column:
 - A big.js value refuses a `numeric` that holds `NaN` or an infinity.
 - GeoJSON refuses a geometry with M coordinates or curves.
 
-A parameter takes the codec's type too. A codec reaches nested values, such as an array's elements or a row value's fields. A value inside JSON the query builds keeps its JSON type.
+A parameter takes the codec's type too. A codec reaches nested values, such as an array's elements or a row value's fields. Inside JSON the query builds, `decimal` reaches decimal values; every other value keeps its JSON type.
 
 Some codecs need more of your project:
 
@@ -301,29 +301,18 @@ A 64-bit integer is always a `bigint`, its one exact type. Cast it in the query 
 
 ## `generators` [preview]
 
-Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to a command list:
+Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to its command and CLI arguments:
 
 ```yaml title=".reylo.yaml"
 generators:
-  zod: [node, scripts/gen-zod.ts]
-```
-
-Use the object form to pass free-form `options` to the generator:
-
-```yaml title=".reylo.yaml"
-generators:
-  zod:
-    command: [node, scripts/gen-zod.ts]
-    options:
-      out: src/zod.ts
+  zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
 ```
 
 How `generators` behaves:
 
-- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators.
-- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment.
-- **Literal options.** Reylo passes `options` through as JSON without expanding `${VAR}` placeholders.
-- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name.
+- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators (`-g typescript`<Rust> and `-g rust-sqlx`</Rust>).
+- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment and passes arguments verbatim without expanding `${VAR}` placeholders.
+- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name (or only those named with `-g`).
 - **Protocol.** Each generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
 
 ## `shadow_url`

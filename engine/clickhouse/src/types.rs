@@ -14,7 +14,7 @@
 //! is never typed with a value it could not decode: the semi-structured types (`JSON`, `Dynamic`),
 //! an aggregate function's state, the intervals and the times of day.
 
-use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, TextType, TupleType, Type};
+use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, StringType, TupleType, Type};
 
 /// A type as ClickHouse names it: its name, and the arguments in its parentheses.
 #[derive(Debug, Clone, PartialEq)]
@@ -565,7 +565,7 @@ fn keeps(to: &Named, from: &Named) -> bool {
         }
         ("DateTime", "DateTime") => true,
         // A tick of a coarser clock is a whole number of a finer one's. A clock of nanoseconds
-        // ends in 2262, before the others' 2299, and an instant past its end wraps with no error.
+        // ends in 2262, before the others', and an instant past its end wraps with no error.
         ("DateTime64", "DateTime64") => {
             let (ticks, into) = (from.number(0).unwrap_or(3), to.number(0).unwrap_or(3));
             ticks == into || (ticks < into && into < 9)
@@ -614,7 +614,7 @@ fn geometry(name: &str) -> Option<&'static str> {
 }
 
 fn text(size: Option<Size>) -> Type {
-    Type::new(Kind::Text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, size, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: Some("UTF-8".into()), ill_formed: true, size, ..StringType::default() }))
 }
 
 fn float(exponent_bits: u32, mantissa_bits: u32) -> Type {
@@ -630,6 +630,30 @@ fn tick(scale: u32) -> String {
     }
 }
 
+/// The instants every release reads a `DateTime64` parameter of `digits` as written: 1900 to 2299,
+/// as far as 64 bits of nanoseconds reach at 9.
+fn to_every_release(digits: u32) -> Bounds {
+    let max = match digits {
+        0 => "2299-12-31T23:59:59Z".to_string(),
+        ..=8 => format!("2299-12-31T23:59:59.{}Z", "9".repeat(digits as usize)),
+        _ => "2262-04-11T23:47:16.854775807Z".into(),
+    };
+    Bounds::between("1900-01-01T00:00:00Z", max)
+}
+
+/// The instants a `DateTime64` of `digits` holds: from 26.7, 0000-01-01 to 9999-12-31 in its zone,
+/// as far as its 64 bits of ticks reach at 8 and 9 digits; before, 1900 to 2299, within those. A
+/// zone's offset is under a day, its local mean time's included (+15:13:42 in Metlakatla).
+fn instants(digits: u32) -> Bounds {
+    let max = match digits {
+        ..=7 => format!("+10000-01-01T23:59:59{}Z", if digits == 0 { String::new() } else { format!(".{}", "9".repeat(digits as usize)) }),
+        8 => "4892-10-07T21:52:48.54775807Z".into(),
+        _ => "2262-04-11T23:47:16.854775807Z".into(),
+    };
+    let min = if digits >= 9 { "1677-09-21T00:12:43.145224192Z" } else { "-0001-12-31T00:00:00Z" };
+    Bounds::between(min, &max)
+}
+
 /// The slot a value of the type fills, as a statement returns one: its type descriptor, and whether
 /// it may be NULL.
 pub fn slot(t: &Named) -> Result<Slot, Unread> {
@@ -637,7 +661,9 @@ pub fn slot(t: &Named) -> Result<Slot, Unread> {
 }
 
 /// The slot a parameter of the type fills. It differs from a returned value's in a decimal's
-/// precision alone: the server reads a parameter's text against the precision its type names.
+/// precision, since the server reads a parameter's text against the precision its type names, and
+/// in a `Date32`'s and a `DateTime64`'s bounds: 1900 to 2299, which every release reads as written
+/// and the run time holds a parameter to, where a release before 26.8 reads another as another day.
 pub fn parameter(t: &Named) -> Result<Slot, Unread> {
     read(t, true)
 }
@@ -687,15 +713,21 @@ fn read(t: &Named, written: bool) -> Result<Slot, Unread> {
         "String" => text(None),
         "FixedString" => text(Some(Size { unit: Some(SizeUnit::Byte), exact: Some(u64::from(t.number(0).ok_or_else(unread)?)), ..Size::default() })),
         "UUID" => Type::uuid(),
-        "IPv4" => Type::new(Kind::Text(TextType { format: Some("ipv4".into()), ..TextType::default() })),
-        "IPv6" => Type::new(Kind::Text(TextType { format: Some("ipv6".into()), ..TextType::default() })),
+        "IPv4" => Type::new(Kind::String(StringType { format: Some("ipv4".into()), ..StringType::default() })),
+        "IPv6" => Type::new(Kind::String(StringType { format: Some("ipv6".into()), ..StringType::default() })),
         "Date" => Type::new(Kind::Date(DateType { bounds: Bounds::between("1970-01-01", "2149-06-06"), infinity: false })),
-        "Date32" => Type::new(Kind::Date(DateType { bounds: Bounds::between("1900-01-01", "2299-12-31"), infinity: false })),
-        "DateTime" => Type::new(Kind::Instant(InstantType { tick: "1".into(), bounds: Bounds::between("1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"), infinity: false })),
-        "DateTime64" => Type::new(Kind::Instant(InstantType { tick: tick(t.number(0).ok_or_else(unread)?), ..InstantType::default() })),
+        // 0000-01-01 to 9999-12-31 from 26.8, and 1900-01-01 to 2299-12-31 before.
+        "Date32" if written => Type::new(Kind::Date(DateType { bounds: Bounds::between("1900-01-01", "2299-12-31"), infinity: false })),
+        "Date32" => Type::new(Kind::Date(DateType { bounds: Bounds::between("0000-01-01", "9999-12-31"), infinity: false })),
+        "DateTime" => Type::new(Kind::Instant(InstantType { tick: Some("1".into()), bounds: Bounds::between("1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"), infinity: false })),
+        "DateTime64" => {
+            let digits = t.number(0).ok_or_else(unread)?;
+            let bounds = if written { to_every_release(digits) } else { instants(digits) };
+            Type::new(Kind::Instant(InstantType { tick: Some(tick(digits)), bounds, infinity: false }))
+        }
         "Enum8" | "Enum16" => {
             let labels: Option<Vec<String>> = t.args.iter().map(|a| if let Arg::Label(label, _) = a { Some(label.clone()) } else { None }).collect();
-            Type::text_of(labels.filter(|l| !l.is_empty()).ok_or_else(unread)?)
+            Type::string_of(labels.filter(|l| !l.is_empty()).ok_or_else(unread)?)
         }
         "Array" => {
             let [Arg::Type(element)] = t.args.as_slice() else { return Err(unread()) };
@@ -841,8 +873,8 @@ mod tests {
         assert_eq!(typed("UInt8"), json!({"type": {"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}}));
         assert_eq!(typed("Int256"), json!({"type": {"kind": "integer", "bits": 256, "label": "Int256"}}));
         assert_eq!(typed("Nullable(Int64)"), json!({"type": {"kind": "integer", "bits": 64, "label": "Int64"}, "nullable": true}));
-        assert_eq!(typed("LowCardinality(Nullable(String))"), json!({"type": {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "label": "String"}, "nullable": true}));
-        assert_eq!(typed("FixedString(4)"), json!({"type": {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "exact": 4}, "label": "FixedString"}}));
+        assert_eq!(typed("LowCardinality(Nullable(String))"), json!({"type": {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "label": "String"}, "nullable": true}));
+        assert_eq!(typed("FixedString(4)"), json!({"type": {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "exact": 4}, "label": "FixedString"}}));
         // A returned decimal has the digits its storage holds, and a parameter those its type names.
         assert_eq!(typed("Decimal(18, 4)"), json!({"type": {"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "label": "Decimal"}}));
         assert_eq!(typed("Decimal64(2)"), json!({"type": {"kind": "decimal", "precision": 19, "min_scale": 2, "max_scale": 2, "label": "Decimal64"}}));
@@ -854,20 +886,28 @@ mod tests {
         let nested = written("Tuple(a Decimal32(2), b Array(Decimal(38, 2)))").to_string();
         assert!(nested.contains("\"precision\":9") && nested.contains("\"precision\":38"), "{nested}");
         assert_eq!(typed("Float64"), json!({"type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true, "nan": true, "label": "Float64"}}));
-        assert_eq!(typed("DateTime64(3, 'UTC')"), json!({"type": {"kind": "instant", "tick": "1/1000", "label": "DateTime64"}}));
+        assert_eq!(typed("DateTime64(3, 'UTC')"), json!({"type": {"kind": "instant", "tick": "1/1000", "min": "-0001-12-31T00:00:00Z", "max": "+10000-01-01T23:59:59.999Z", "label": "DateTime64"}}));
+        // Its 64 bits of ticks end the range at 8 and 9 digits.
+        assert_eq!(typed("DateTime64(9)")["type"]["min"], json!("1677-09-21T00:12:43.145224192Z"));
+        assert_eq!(typed("DateTime64(8)")["type"]["max"], json!("4892-10-07T21:52:48.54775807Z"));
+        assert_eq!(typed("Date32")["type"]["min"], json!("0000-01-01"));
+        // A parameter holds what every release reads as written, as the run time holds it to.
+        assert_eq!((written("Date32")["type"]["min"].clone(), written("Date32")["type"]["max"].clone()), (json!("1900-01-01"), json!("2299-12-31")));
+        assert_eq!(written("DateTime64(3)")["type"]["max"], json!("2299-12-31T23:59:59.999Z"));
+        assert_eq!(written("DateTime64(9)")["type"]["max"], json!("2262-04-11T23:47:16.854775807Z"));
         assert_eq!(typed("DateTime('Asia/Tokyo')"), json!({"type": {"kind": "instant", "tick": "1", "min": "1970-01-01T00:00:00Z", "max": "2106-02-07T06:28:15Z", "label": "DateTime"}}));
         assert_eq!(typed("Date"), json!({"type": {"kind": "date", "min": "1970-01-01", "max": "2149-06-06", "label": "Date"}}));
-        assert_eq!(typed("Enum8('admin' = 1, 'member' = 2)"), json!({"type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "admin"}, {"value": "member"}], "label": "Enum8"}}));
+        assert_eq!(typed("Enum8('admin' = 1, 'member' = 2)"), json!({"type": {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "admin"}, {"value": "member"}], "label": "Enum8"}}));
         assert_eq!(typed("Array(Nullable(UInt8))"), json!({"type": {"kind": "array", "element": {"type": {"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, "nullable": true}}}));
         assert_eq!(typed("Tuple(UInt8, Nullable(String))")["type"]["elements"][1]["nullable"], json!(true));
         assert_eq!(typed("Tuple(n UInt8, s String)")["type"]["fields"][1]["name"], json!("s"));
         assert_eq!(typed("Map(String, UInt8)")["type"]["element"]["type"]["fields"][0]["name"], json!("key"));
         assert_eq!(typed("Map(String, UInt8)")["type"]["label"], json!("Map"));
-        assert_eq!(typed("Variant(String, UInt8)"), json!({"type": {"kind": "union", "members": [{"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "label": "String"}]}, "nullable": true}));
+        assert_eq!(typed("Variant(String, UInt8)"), json!({"type": {"kind": "union", "members": [{"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "label": "String"}]}, "nullable": true}));
         assert_eq!(typed("Nullable(Nothing)"), json!({"type": {"kind": "null"}, "nullable": true}));
         assert_eq!(typed("Point")["type"]["label"], json!("Point"));
         assert_eq!(typed("SimpleAggregateFunction(sum, UInt64)")["type"]["bits"], json!(64));
-        assert_eq!(typed("IPv4"), json!({"type": {"kind": "text", "format": "ipv4", "label": "IPv4"}}));
+        assert_eq!(typed("IPv4"), json!({"type": {"kind": "string", "format": "ipv4", "label": "IPv4"}}));
     }
 
     #[test]

@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn nested_values_break_level_by_level() {
-        let value = json!({ "result": { "kind": "table", "cardinality": "at_most_one", "columns": [{ "name": "email", "type": { "kind": "text", "code_points": [[1, 1114111]], "size": { "max": 255 }, "label": "varchar" } }] } });
+        let value = json!({ "result": { "kind": "table", "cardinality": "at_most_one", "columns": [{ "name": "email", "type": { "kind": "string", "code_points": [[1, 1114111]], "size": { "max": 255 }, "label": "varchar" } }] } });
         assert_eq!(
             compact(&value),
             r#"{
@@ -123,7 +123,7 @@ mod tests {
       {
         "name": "email",
         "type": {
-          "kind": "text",
+          "kind": "string",
           "code_points": [[1, 1114111]],
           "size": { "max": 255 },
           "label": "varchar"

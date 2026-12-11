@@ -206,6 +206,25 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
+    // A parameter alone as a sort key inside an aggregate or a parenthesized query refuses the
+    // statement before the prepare, which may send no definition for it ([`unprepared_keys`]). It is
+    // the error any parameter as a whole sort key is ([`constant_keys`]), with nothing typed.
+    // Read as the session reads it, and again with IGNORE_SPACE, where `group_concat (…)` is the
+    // built-in, as the statement's tree is below.
+    let tree = match syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options()) {
+        tree if tree.errors.is_empty() => tree,
+        _ => syntax::mysql::parse_tree_with(&rewritten.sql, SessionDialect(dialect.0, dialect.1, true).options()),
+    };
+    let unprepared = unprepared_keys(&tree);
+    if !unprepared.is_empty() {
+        let refused = |(start, alone): (usize, bool)| {
+            let at = rewritten.to_original(start);
+            let end = lexed.placeholders.iter().find(|p| p.start == at).map_or(at + 1, |p| p.end);
+            let d = crate::analysis::constant_key(sql, at, end, crate::analysis::KeyClause::OrderBy, alone);
+            Diagnostic { message: format!("MySQL's prepare may send no definition for a parameter alone in the ORDER BY of an aggregate or a subquery, so the statement is not typed: {}", d.message), code: 6, ..d }
+        };
+        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, unprepared.into_iter().map(refused).collect()));
+    }
     // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
     // the tables a parameter is written to.
     let raw = host.describe(&rewritten.sql);
@@ -599,7 +618,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = described.map_or_else(Type::unknown, |p| param_type(p.r#type, p.charset));
             // Only an integer or a BIT context is narrowed: those are the ones the prepare describes alike for every column. So are
             // an ENUM's and a SET's, which the prepare describes as a string, the text a label and members are bound as.
-            let labelled = |t: &Type| matches!(&t.kind, TyKind::Array(a) if a.distinct) || matches!(&t.kind, TyKind::Enum(_));
+            let labelled = |t: &Type| matches!(&t.kind, TyKind::Array(a) if a.distinct) || matches!(&t.kind, TyKind::Enum(_) | TyKind::Literal(_));
             let ty = match (described, typed.types.get(name)) {
                 (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
@@ -938,8 +957,6 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     let mut outcomes: Vec<Option<MysqlDescribe>> = Vec::with_capacity(plan.probes.len());
     // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
     let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
-    // Per probe, the columns MySQL may write into a document unconverted.
-    let mut unconverted: Vec<Vec<bool>> = Vec::with_capacity(plan.probes.len());
     for probe in &plan.probes {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
@@ -957,25 +974,16 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
                         documents.push(Vec::new());
                     }
                 }
-                match self::unconverted(read.as_ref(), &d, views, host) {
-                    Some(found) => unconverted.push(found),
-                    None => {
-                        pending = true;
-                        unconverted.push(Vec::new());
-                    }
-                }
                 outcomes.push(Some(d));
             }
             Some(Err(_)) => {
                 outcomes.push(None);
                 documents.push(Vec::new());
-                unconverted.push(Vec::new());
             }
             None => {
                 pending = true;
                 outcomes.push(None);
                 documents.push(Vec::new());
-                unconverted.push(Vec::new());
             }
         }
     }
@@ -1040,7 +1048,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
     for (target, shape) in &plan.columns {
         if let Some(slot) = targets.get_mut(*target) {
-            *slot = Some(resolve(shape, &outcomes, &plan, &flows, &documents, &unconverted, views, false));
+            *slot = Some(resolve(shape, &outcomes, &plan, &flows, &documents, views, false));
         }
     }
     let count = described.columns.len();
@@ -2199,6 +2207,52 @@ const PASSED: u8 = 64;
 /// Every kind of placeholder.
 const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 
+/// Each parameter alone, in parentheses or under a unary plus (which MySQL's grammar drops), as a key
+/// of an ORDER BY inside an aggregate or a parenthesized query: where its `?` starts in the text the
+/// tree was read from, and whether it is its ORDER BY's only key. MySQL's prepare counts such a
+/// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`, on
+/// every release from 8.0 to 26.7) or the query is merged into the one around it (a derived
+/// table's or a WITH query's, as 8.4 does), sends no definition for it, so a client that reads the
+/// reply by the count, as the engine's does, waits for one more definition without end. A nested
+/// query's is refused whether the server would merge it or not. Read off the parser's tree, which
+/// every form of the statement is in.
+fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
+    let kind = |id: syntax::NodeId| syntax::mysql::kind_name(tree.node(id).kind);
+    let mut parents = vec![None; tree.nodes.len()];
+    for id in 0..tree.nodes.len() as syntax::NodeId {
+        for &c in tree.children(id) {
+            parents[c as usize] = Some(id);
+        }
+    }
+    let ancestors = |id: syntax::NodeId| std::iter::successors(parents[id as usize], |&n| parents[n as usize]);
+    // The clause a key's list belongs to.
+    let clause = |item: syntax::NodeId| ancestors(item).find(|&n| kind(n) != "ByList");
+    let leaves = |id: syntax::NodeId| {
+        let (mut stack, mut out) = (vec![id], Vec::new());
+        while let Some(n) = stack.pop() {
+            match tree.node(n).leaf {
+                true => out.push(n),
+                false => stack.extend(tree.children(n).iter().rev()),
+            }
+        }
+        out
+    };
+    let items: Vec<syntax::NodeId> = (0..tree.nodes.len() as syntax::NodeId).filter(|&id| kind(id) == "ByItem").collect();
+    let mut out = Vec::new();
+    for &item in &items {
+        let Some(order) = clause(item).filter(|&c| kind(c) == "OrderBy" && ancestors(c).any(|n| matches!(kind(n), "SumExpr" | "SubSelect"))) else { continue };
+        let Some(&key) = tree.children(item).first() else { continue };
+        let leaves = leaves(key);
+        let mut marks = leaves.iter().filter(|&&l| kind(l) == "\"?\"");
+        let (Some(&mark), None) = (marks.next(), marks.next()) else { continue };
+        if leaves.iter().all(|&l| l == mark || matches!(kind(l), "'('" | "')'" | "'+'")) {
+            let alone = items.iter().filter(|&&other| clause(other) == Some(order)).count() == 1;
+            out.push((tree.node(mark).start as usize, alone));
+        }
+    }
+    out
+}
+
 /// The error of each parameter that is, bare or under casts and collations, a whole key of an
 /// ORDER BY (a statement's, a window's, an aggregate's, an UPDATE's or a DELETE's), a GROUP BY or a
 /// window's PARTITION BY, in the statement, its WITH queries, its derived tables and the subqueries
@@ -2210,7 +2264,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     fn param(e: &Expr) -> Option<(u64, u64)> {
         match e {
             Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => Some((v.span.start.line, v.span.start.column)),
-            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => param(inner),
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => param(inner),
             _ => None,
         }
     }
@@ -2860,6 +2914,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     }
     let mut sql = String::with_capacity(rewritten.sql.len() + 11 * raw.params.len());
     let mut spans = Vec::with_capacity(rewritten.spans.len());
+    let mut tokens = Vec::with_capacity(rewritten.tokens.len());
     let mut from = 0;
     for (i, &(os, oe, rs, re)) in rewritten.spans.iter().enumerate() {
         sql.push_str(&rewritten.sql[from..rs]);
@@ -2868,7 +2923,11 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
         if vector {
             sql.push_str("to_vector(");
         }
+        let inner_start = sql.len();
         sql.push_str(&rewritten.sql[rs..re]);
+        if let Some(tok) = rewritten.tokens.get(i) {
+            tokens.push(lex::Token { start: inner_start + (tok.start - rs), end: inner_start + (tok.end - rs), name: tok.name.clone() });
+        }
         if vector {
             sql.push(')');
         }
@@ -2879,7 +2938,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     // Each text the rewrite added moved with the wraps before it.
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
-    lex::Rewritten { sql, order: rewritten.order, spans, inserted }
+    lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's
@@ -3062,24 +3121,24 @@ fn param_type(code: u32, charset: u32) -> Type {
 
 /// One shape plus its probes' prepares as the column's type and whether it is never NULL. A leaf
 /// stored under its definition ([`stored_column`]) takes its narrowing, its `TEXT`'s capacity
-/// counted in code points, since the probe's origin may be a derived column's own name, and no
-/// length for a CHAR or VARCHAR whose bytes MySQL may write into the document ([`unconverted`]).
+/// counted in code points, since the probe's origin may be a derived column's own name; text
+/// MySQL writes into a document as its bytes is marked so ([`crate::mysql_types::in_encoding`]).
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], unconverted: &[Vec<bool>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
+fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
     match shape {
         Shape::Object { fields, non_null } => {
             let fields = fields
                 .iter()
                 .map(|(k, s)| {
-                    let (ty, nn) = resolve(s, outcomes, plan, flows, documents, unconverted, views, true);
+                    let (ty, nn) = resolve(s, outcomes, plan, flows, documents, views, true);
                     Field::new(k.clone(), ty, !nn)
                 })
                 .collect();
             (Type::structure(fields), *non_null)
         }
         Shape::Array { items, non_null, .. } => {
-            let (ty, nn) = resolve(items, outcomes, plan, flows, documents, unconverted, views, true);
+            let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
             (Type::array(Slot::new(ty, !nn)), *non_null)
         }
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
@@ -3088,7 +3147,14 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), c.flags & 1 != 0),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
-                let ty = if unconverted.get(*probe).and_then(|u| u.get(*index)) == Some(&true) { column_type(c) } else { defined_type(c, Some(views), None) };
+                let ty = defined_type(c, Some(views), None);
+                // Text MySQL writes as its bytes, which core's table of JSON writers refuses: the
+                // engine's session sets no `character_set_results`, so the prepare names each
+                // value's own character set, an expression's and a view's column's alike.
+                let ty = match crate::mysql_types::unconverted_in_json(c.charset) {
+                    Some(encoding) => crate::mysql_types::in_encoding(ty, encoding),
+                    None => ty,
+                };
                 // A TINYINT the server computes may merge a YEAR, which MySQL before 9.2 prepares as
                 // a TINYINT and a document holds whole (2026): inside one it is the SMALLINT MySQL 9.2
                 // merges them into.
@@ -3114,7 +3180,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             None => (Type::unknown(), false),
         },
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
-        Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, unconverted, views, inside).0, false),
+        Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
         _ => (Type::unknown(), false),
     }
 }
@@ -3331,104 +3397,6 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
         }
     }
     Some(out)
-}
-
-/// Per result column, whether it is a table's CHAR or VARCHAR column that may store its values in a
-/// character set MySQL writes into a document unconverted
-/// ([`crate::mysql_types::unconverted_in_json`]), where they hold more characters than its length.
-/// The session's own columns of the tables the probe reads, at any depth, say which
-/// ([`session_charsets`]): none where none of them holds a column of such a set. Else the column's
-/// own set decides where the prepare's origin of the column is the column itself
-/// ([`crate::mysql_params::traced_from`]), and any column may elsewhere: through a derived table or
-/// a WITH query the origin names the derived column, and may name an alias in place of the table. A
-/// table named by its schema or one the session will not show is one whose columns are not read,
-/// and a probe the engine does not read may read any. A `TEXT`'s capacity is in bytes, which bound
-/// the characters a document holds of them too.
-fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashSet<String>, host: &Host) -> Lazy<Vec<bool>> {
-    let sized: Vec<bool> = raw.columns.iter().map(|c| stored_column(c, Some(views)) && matches!(column_type(c).label.as_deref(), Some("char" | "varchar"))).collect();
-    if !sized.contains(&true) {
-        return Some(sized);
-    }
-    let Some(statement) = statement else { return Some(sized) };
-    let mut tables = crate::mysql_params::tables(statement).read;
-    tables.sort();
-    tables.dedup();
-    // Per table, as the statement names it, each column's character set, or `None` where it is not
-    // read. Only a table the catalog lists is shown: `SHOW FULL COLUMNS` of any other name, `DUAL`
-    // or a TEMPORARY table's, is refused only as it runs, which stops the analysis. A TEMPORARY
-    // table that hides none is one whose columns are not read.
-    let listed = match answered_by_table(host, crate::mysql_params::TYPES_QUERY, &tables)? {
-        Ok((_, answers)) => answers,
-        Err(_) => Default::default(),
-    };
-    let mut charsets: Vec<(String, Option<HashMap<String, String>>)> = Vec::with_capacity(tables.len());
-    let mut pending = false;
-    for table in tables {
-        if listed.name(&table).is_none() {
-            charsets.push((table, None));
-            continue;
-        }
-        match session_charsets(&table, host) {
-            Some(found) => charsets.push((table, found)),
-            None => pending = true,
-        }
-    }
-    if pending {
-        return None;
-    }
-    let wide = |charset: &String| crate::mysql_types::unconverted_in_json(charset);
-    let every_one_read = !crate::mysql_params::reads_by_schema(statement) && charsets.iter().all(|(_, columns)| columns.is_some());
-    if every_one_read && !charsets.iter().flat_map(|(_, columns)| columns.iter().flat_map(HashMap::values)).any(wide) {
-        return Some(vec![false; raw.columns.len()]);
-    }
-    // The table the prepare names: the one of that name, else the one name that differs from it in
-    // case alone, as a server that folds names reports it.
-    let named = |table: &str| -> Option<&HashMap<String, String>> {
-        if let Some((_, columns)) = charsets.iter().find(|(name, _)| name == table) {
-            return columns.as_ref();
-        }
-        match charsets.iter().filter(|(name, _)| name.eq_ignore_ascii_case(table)).collect::<Vec<_>>().as_slice() {
-            [(_, columns)] => columns.as_ref(),
-            _ => None,
-        }
-    };
-    let own = crate::mysql_params::traced_from(statement).unwrap_or_default();
-    Some(
-        raw.columns
-            .iter()
-            .zip(sized)
-            .map(|(c, sized)| {
-                let Some(table) = c.org_table.as_deref().filter(|_| sized) else { return false };
-                if !own.iter().any(|t| t.eq_ignore_ascii_case(table)) {
-                    return true;
-                }
-                c.org_name.as_deref().and_then(|name| named(table)?.get(&name.to_ascii_lowercase())).is_none_or(wide)
-            })
-            .collect(),
-    )
-}
-
-/// Each column of a table, in lower case, with its character set, empty for none, as the session's
-/// own `SHOW FULL COLUMNS` has it, which reads the table the name resolves to: `information_schema`
-/// lists none of a TEMPORARY table's columns, and lists those of a table one of the same name hides.
-/// Asked only of a table the catalog lists, which the session can show. `None` where it is not read.
-fn session_charsets(table: &str, host: &Host) -> Lazy<Option<HashMap<String, String>>> {
-    // A host writes a value at each `?` of a catalog query, so a name holding one cannot be asked about.
-    if table.contains('?') {
-        return Some(None);
-    }
-    let sql = format!("SHOW FULL COLUMNS FROM `{}`", table.replace('`', "``"));
-    let Ok(rows) = host.query(&sql, Vec::new(), Scope::Statement)? else { return Some(None) };
-    // `Field`, `Type`, `Collation`, …: a collation's name opens with its character set's.
-    Some(Some(
-        rows.iter()
-            .filter_map(|row| {
-                let column = row.first().and_then(as_str)?;
-                let charset = row.get(2).and_then(as_str).and_then(|collation| collation.split('_').next()).unwrap_or_default();
-                Some((column.to_ascii_lowercase(), charset.to_ascii_lowercase()))
-            })
-            .collect(),
-    ))
 }
 
 /// The tables of a SELECT whose columns' origins in the prepare are the columns themselves: one
@@ -4828,18 +4796,21 @@ mod tests {
         // GROUP BY, alone and beside another key.
         assert_eq!(keys("select count(*) as n from users group by :g")[0].2, "group by :g puts every row in one group, since a parameter is a value and not a column's name; choose the column with case :g when 'name' then name end");
         assert!(keys("select count(*) as n from users group by name, :g")[0].2.starts_with("group by :g groups every row by the same value"));
-        // A window's keys, a named window's, an aggregate's ORDER BY, and a write's.
+        // A window's keys, a named window's, and a write's.
         let sql = "select row_number() over (partition by :p order by :o) as n from users";
         let found = keys(sql);
         assert_eq!(found.iter().map(|(s, _, m)| (*s, m.split(',').next().unwrap().to_string())).collect::<Vec<_>>(), [(at(sql, ":p"), "partition by :p puts every row in one partition".to_string()), (at(sql, ":o"), "order by :o sorts every row by the same value".to_string())]);
         assert_eq!(keys("select row_number() over w as n from users window w as (partition by :p)").len(), 1);
-        assert_eq!(keys("select group_concat(name order by :o separator ',') as names from users").len(), 1);
+        // An aggregate's ORDER BY refuses the statement before the prepare, which may lose the parameter.
+        assert_eq!(full("select group_concat(name order by :o separator ',') as names from users").diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [6]);
         assert_eq!(keys("delete from users order by :o limit 10").len(), 1);
-        // In a subquery, a WITH query and a set operation's ORDER BY.
-        assert_eq!(keys("select id from (select id from users order by :s limit 3) t").len(), 1);
+        // A WITH query's GROUP BY and a set operation's ORDER BY; a subquery's ORDER BY refuses the
+        // statement before the prepare, which may lose the parameter.
         assert_eq!(keys("with t as (select name from users group by :g, name) select name from t").len(), 1);
-        assert_eq!(keys("select id from users where id in (select id from (select id from users order by :s limit 3) x)").len(), 1);
         assert_eq!(keys("select id from users union select id from users order by :s").len(), 1);
+        for sql in ["select id from (select id from users order by :s limit 3) t", "select id from users where id in (select id from (select id from users order by :s limit 3) x)"] {
+            assert_eq!(full(sql).diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [6], "{sql}");
+        }
         // A key that holds a parameter chooses a column with it; a position and a LIMIT are none.
         for sql in [
             "select id, name from users order by case :sort when 'name' then name end",
@@ -5061,7 +5032,7 @@ mod tests {
         assert_eq!(types("select -:x as c, abs(:y) as d", &[5, 5], &[5, 5]), "bigint | double | decimal bigint | double | decimal");
         // A string for a DECIMAL makes the product a DOUBLE where it is written into the text,
         // and is the value itself where nothing computes with it.
-        assert_eq!(types("select id * :rate as c, coalesce(:fallback, price) as d, +:plus as e, round(:rounded) as f from users", &[246, 246, 246, 246], &[246, 246, 246, 246]), "bigint | double | decimal bigint | double | decimal | text bigint | double | decimal | text bigint | double | decimal");
+        assert_eq!(types("select id * :rate as c, coalesce(:fallback, price) as d, +:plus as e, round(:rounded) as f from users", &[246, 246, 246, 246], &[246, 246, 246, 246]), "bigint | double | decimal bigint | double | decimal | string bigint | double | decimal | string bigint | double | decimal");
         assert_eq!(types("select length(:s) as c, year(:d) as d, app.pick(:t) as e", &[8, 8, 8], &[253, 10, 253]), "bigint bigint bigint");
         // A comparison and a cast are their own types whatever the value is, and so is a column
         // beside the placeholder: a comparison is a truth value.
@@ -5072,9 +5043,9 @@ mod tests {
         assert_eq!(types("select (select max(:n + p.id) from posts p) as c from users", &[8], &[8]), "bigint | double | decimal");
         assert_eq!(types("select id from users where id = :n union all select :m + 1", &[8], &[8, 8]), "bigint | double | decimal");
         // A `Date` bound for a DATE makes the sum a DATETIME, and a string written into the text a string.
-        assert_eq!(types("select :day + interval 1 day as c, addtime(:t, '1') as d", &[10, 11], &[10, 11]), "text | date | datetime | time unknown");
+        assert_eq!(types("select :day + interval 1 day as c, addtime(:t, '1') as d", &[10, 11], &[10, 11]), "string | date | datetime | time unknown");
         assert_eq!(types("select created + interval :n day as c from users", &[10], &[8]), "date");
-        assert_eq!(types("select adddate(created, :n) as c, addtime(:t, '1') as d from users", &[10, 11], &[8, 11]), "text | date | datetime | time unknown");
+        assert_eq!(types("select adddate(created, :n) as c, addtime(:t, '1') as d from users", &[10, 11], &[8, 11]), "string | date | datetime | time unknown");
         // A bit operation is a number or a string of bytes by what it is given, and a form the
         // walk does not read may be anything.
         assert_eq!(types("select ~:a as c, :b | 1 as d, bit_count(:c) as e, id | 1 as f from users", &[253, 8, 8, 8], &[253, 8, 253]), "unknown unknown unknown bigint");
@@ -5259,13 +5230,12 @@ mod tests {
     }
 
     #[test]
-    fn a_column_inside_a_document_keeps_its_length_by_the_character_set_the_session_resolves() {
-        // `information_schema` lists the permanent `t`, in utf8mb4, while a TEMPORARY `t` the
-        // session reads hides it; `SHOW FULL COLUMNS` reads what the session resolves. `None` for a
-        // `t` the catalog does not list, a TEMPORARY table that hides none.
-        let doc = |shown: Option<&str>| {
+    fn text_a_document_holds_is_marked_by_the_character_set_the_prepare_names() {
+        // The engine's session sets no character_set_results, so a prepare names each value's own
+        // set: a column's, a view's or an expression's alike.
+        let doc = |collation: u32| {
             let json = json!({ "name": "doc", "type": 245, "flags": 0, "charset": 63, "length": 4_294_967_295u32, "decimals": 0, "schema": "", "org_table": "", "org_name": "" });
-            let u = json!({ "name": "u", "type": 253, "flags": 0, "charset": 255, "length": 16, "decimals": 0, "schema": "app", "org_table": "t", "org_name": "u" });
+            let u = json!({ "name": "u", "type": 253, "flags": 0, "charset": collation, "length": 16, "decimals": 0, "schema": "app", "org_table": "t", "org_name": "u" });
             let mut answers: HashMap<String, crate::api::Answer> = HashMap::new();
             for _ in 0..8 {
                 let host = Host::new(&answers);
@@ -5276,9 +5246,7 @@ mod tests {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, sql } if sql.to_ascii_lowercase().contains("json_object") => (id, json!({ "mysql": { "columns": [json.clone()], "params": [] } })),
                         crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": [u.clone()], "params": [] } })),
-                        // MySQL refuses `SHOW FULL COLUMNS` of a table it does not hold only as it runs, which stops the analysis.
-                        crate::api::Need::Query { id, sql, .. } if sql.starts_with("SHOW FULL COLUMNS") => (id, json!({ "rows": [["u", "varchar(4)", shown.expect("a table the catalog does not list is not shown"), "YES", "", null, "", "select", ""]] })),
-                        crate::api::Need::Query { id, sql, .. } if sql == crate::mysql_params::TYPES_QUERY => (id, json!({ "rows": if shown.is_some() { json!([["t", "u", "varchar", "varchar(4)", "", "", "utf8mb4"]]) } else { json!([]) } })),
+                        crate::api::Need::Query { id, sql, .. } if sql == crate::mysql_params::TYPES_QUERY => (id, json!({ "rows": [["t", "u", "varchar", "varchar(4)", "", "", "utf8mb4"]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
                     answers.insert(id, serde_json::from_value(answer).unwrap());
@@ -5286,9 +5254,12 @@ mod tests {
             }
             panic!("the analysis never settled")
         };
-        assert_eq!(doc(Some("utf8mb4_0900_ai_ci")), "json { k: varchar(≤4)? }");
-        assert_eq!(doc(Some("utf32_general_ci")), "json { k: varchar? }");
-        assert_eq!(doc(None), "json { k: varchar? }");
+        assert_eq!(doc(255), "json { k: varchar(≤4)? }");
+        // utf32, utf16, utf16le and ucs2: written as their bytes, which core's table refuses.
+        assert_eq!(doc(60), "json { k: varchar(≤4, UTF-32)? }");
+        for collation in [54, 56, 35, 101] {
+            assert!(doc(collation).contains("UTF-16"), "{collation}");
+        }
     }
 
     #[test]
@@ -5358,6 +5329,54 @@ mod tests {
             }
         }
         panic!("the analysis never settled")
+    }
+
+    #[test]
+    fn a_parameter_alone_as_a_nested_sort_key_is_refused_before_the_prepare() {
+        // MySQL's prepare counts it and may send no definition for it, which leaves a client that
+        // reads the reply by the count waiting without end, so nothing is prepared.
+        for sql in [
+            "select group_concat(title order by :p) as t from posts",
+            "select group_concat(title order by ((:p))) as t from posts",
+            "select group_concat(title order by +:p) as t from posts",
+            "select trim(group_concat(title order by :p)) as t from posts",
+            "select group_concat(distinct title order by title, :p desc separator ';') as t from posts",
+            "select (select group_concat(title order by :p) from posts) as t",
+            "select group_concat (title order by :p) as t from posts",
+            "select title from (select title from posts order by :p) d",
+            "with c as (select title from posts order by :p) select title from c",
+        ] {
+            let a = analyzed_by(sql, &|_| panic!("{sql} was prepared"));
+            assert_eq!(a.diagnostics.iter().map(|d| (d.code, &sql[d.start..d.start + d.length])).collect::<Vec<_>>(), [(6, ":p")], "{sql}");
+            assert!(a.diagnostics[0].message.starts_with("MySQL's prepare may send no definition for a parameter alone in the ORDER BY of an aggregate or a subquery, so the statement is not typed: order by :p sorts every row by the same value"), "{}", a.diagnostics[0].message);
+        }
+        // A key that only holds a parameter, a cast one, and the statement's own, a window's or a
+        // set operation's ORDER BY are prepared, whose description holds the parameter.
+        for sql in [
+            "select group_concat(title order by :p + 0) as t from posts",
+            "select group_concat(title order by -:p) as t from posts",
+            "select group_concat(title order by cast(:p as char)) as t from posts",
+            "select group_concat(:p) as t from posts",
+            "select title as t from posts order by :p",
+            "select title as t from posts order by +:p",
+            "select row_number() over (order by :p) as t from posts",
+            "select title as t from posts union select title from posts order by :p",
+            "select title as t from (select title from posts) d order by :p",
+            "select (select row_number() over (order by :p) from posts limit 1) as t",
+            "select group_concat(title order by '?') as t from posts where id = :p",
+            "select group_concat(title order by /* ? */ id) as t from posts where id = :p",
+        ] {
+            let prepared = std::cell::Cell::new(false);
+            analyzed_by(sql, &|_| {
+                prepared.set(true);
+                json!({ "columns": [{ "name": "t", "type": 253, "flags": 0 }], "params": [{ "type": 253 }] })
+            });
+            assert!(prepared.get(), "{sql}");
+        }
+        // A unary plus is no part of the key, which MySQL's grammar drops: the statement's own is the
+        // error a bare parameter as a sort key is, its rest typed.
+        let plus = analyzed_by("select title as t from posts order by +:p", &|_| json!({ "columns": [{ "name": "t", "type": 253, "flags": 0 }], "params": [{ "type": 253 }] }));
+        assert_eq!((plus.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), plus.columns.len()), (vec![17], 1));
     }
 
     #[test]

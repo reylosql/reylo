@@ -34,7 +34,7 @@ Formats:
   yaml                      The type descriptor, a YAML document per statement
   typescript                Its parameters and what .run() resolves to, as
                             TypeScript types
-  rust                      Its module for sqlx, as reylo generate rust-sqlx
+  rust                      Its module for sqlx, as reylo generate -g rust-sqlx
                             writes it
 
 The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
@@ -152,6 +152,24 @@ impl Session {
             Session::Mysql(s) => s.scans(analysis).await,
             Session::Sqlite(s) => s.scans(analysis),
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
+        }
+    }
+
+    pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
+        match self {
+            Session::Postgres(s) => s.schema().await,
+            Session::Mysql(s) => s.schema().await,
+            Session::Sqlite(s) => s.schema(),
+            Session::Sqlserver(s) => s.schema().await,
+            Session::Clickhouse(s) => s.schema(),
+        }
+    }
+
+    /// Analyzes `sql` against `label`, returning `(analysis, kept, after, again)` for cache safety.
+    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+        match self {
+            Session::Clickhouse(s) => s.analyze_for(sql, label),
+            other => Ok((other.analyze(sql).await?, true, None, true)),
         }
     }
 }
@@ -510,6 +528,7 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
                 comment: None,
                 params: Vec::new(),
                 result: ResultRows::new(Cardinality::Many, Vec::new(), Vec::new(), Vec::new()),
+                types: Default::default(),
                 capabilities: None,
                 diagnostics: vec![Diagnostic { message, start: 0, end: utf16_offset(sql, sql.len()), code: None }],
             },

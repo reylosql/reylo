@@ -19,9 +19,25 @@ const QUERY_INTERRUPTED: u16 = 1317;
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
 
-/// The analysis of `sql`, its needs answered over `conn`.
+/// The analysis of `sql`, its needs answered over `conn`, which describes each value in its own
+/// character set while it runs: with no `character_set_results`, a prepare's column names the set
+/// of the value itself, an expression's and a view's column's too, where it otherwise names the one
+/// results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set whose
+/// every character takes two bytes or more as its bytes. The session's own setting is put back
+/// after; a server that refuses the setting is analyzed as before.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await
+    let kept: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.ok();
+    let own = kept.is_some() && conn.query_drop("set session character_set_results = NULL").await.is_ok();
+    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await;
+    if own {
+        // A character set's name is letters, digits and underscores.
+        let back = match kept.flatten() {
+            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => name,
+            _ => "NULL".to_string(),
+        };
+        let _ = conn.query_drop(format!("set session character_set_results = {back}")).await;
+    }
+    analysis
 }
 
 /// The engine's needs, answered over a connection.

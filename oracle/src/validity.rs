@@ -111,7 +111,7 @@ mod tests {
         let valid = json!({"params": [{"name": "id", "type": {"kind": "integer", "bits": 64}}], "columns": [{"name": "n", "nullable": true, "type": {"kind": "json", "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"type": "string"}}}}]});
         assert_eq!(violations(&valid), Vec::<String>::new());
         let invalid = json!({"params": [], "columns": [
-            {"name": "a", "type": {"kind": "array", "element": {"type": {"kind": "text", "size": {"min": 4, "max": 4}}}}},
+            {"name": "a", "type": {"kind": "array", "element": {"type": {"kind": "string", "size": {"min": 4, "max": 4}}}}},
             {"name": "b", "type": {"kind": "integer", "bits": 32, "unsigned": false}},
             {"name": "c", "type": {"kind": "no such kind"}},
         ]});
@@ -122,10 +122,10 @@ mod tests {
         assert!(found[1].starts_with("column b: its type ") && found[1].contains("reads back as"), "{}", found[1]);
         assert!(found[2].starts_with("column c: its type does not read as the format's"), "{}", found[2]);
         // A document's content is no part of the format: an analysis writes its schema.
-        let content = json!({"columns": [{"name": "f", "type": {"kind": "json", "content": {"type": {"kind": "text"}}}}]});
+        let content = json!({"columns": [{"name": "f", "type": {"kind": "json", "content": {"type": {"kind": "string"}}}}]});
         assert!(violations(&content).iter().any(|v| v.contains("/content") && v.contains("a field the format does not define")), "{:?}", violations(&content));
         // A type the schema refuses, as a field it does not define, though serde reads past it.
-        let unknown = json!({"columns": [{"name": "d", "type": {"kind": "array", "element": {"type": {"kind": "text", "colour": "red"}}}}]});
+        let unknown = json!({"columns": [{"name": "d", "type": {"kind": "array", "element": {"type": {"kind": "string", "colour": "red"}}}}]});
         let found = violations(&unknown);
         assert!(found.iter().any(|v| v == "column d: its type is no Type of the format's JSON Schema: at \"/element/type/colour\": a field the format does not define"), "{found:?}");
         // A kind no position takes, which every kind of the union refuses at its `kind`.

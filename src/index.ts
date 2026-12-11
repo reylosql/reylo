@@ -5,6 +5,7 @@ import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
+import { watcherOf, type StandardWatchV1 } from "./standard-watch.ts";
 import type { Structured } from "./rows.ts";
 import { lastOfEach, type RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
@@ -29,6 +30,7 @@ export type { Clause, Column, Fragment } from "./clauses.ts";
 export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
+export type { StandardWatchV1 } from "./standard-watch.ts";
 export { checks } from "./checks.ts";
 export { codecRuntime, type CodecRuntime } from "./codecs.ts";
 export { postgresTypes } from "./postgres-types.ts";
@@ -166,22 +168,51 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * @preview A new release may change it.
    */
   extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? Cs : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
-  /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. */
-  bindClient(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
-  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bindParams({ id: 1 }), …])`. */
-  bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
+  /**
+   * Watches the statement on a client that keeps a query's result live (Standard Watch,
+   * `~standard.watch`): the parameters as `.run()` takes them, then the client's own options, and
+   * it returns what the client returns. The client's types say what it takes and gives for this
+   * query, and which queries it refuses.
+   *
+   * @preview A new release may change it.
+   */
+  watch<W extends StandardWatchV1<D>>(client: W & StandardWatchV1.InferRequires<W, this>, ...args: WatchArgs<Params, StandardWatchV1.InferOptions<W, this>>): StandardWatchV1.InferResult<W, this>;
+  /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. On a client that watches queries, `get.watch({ id: 1 })` watches it too. */
+  bindClient<W extends ClientFor<D> & StandardWatchV1<D>>(client: W): BoundClient<Params, Row, C> & BoundWatch<Params, W, this>;
+  bindClient(client: ClientFor<D>): BoundClient<Params, Row, C>;
+  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bindParams({ id: 1 }), …])`, and `.watch(client)` watches. */
+  bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D, OrderOf<this>>;
 }
 
-/** A query with its parameters bound (`.bindParams()`), which `batch()` runs. */
-export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialect> {
+/** The function `.bindClient()` returns: the statement run on its client. */
+export type BoundClient<Params, Row, C extends Cardinality> = (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
+
+/** The `.watch()` of the function `.bindClient()` returns on a client that watches queries: the query watched on it. */
+export interface BoundWatch<Params, W extends StandardWatchV1, Q extends StandardTypedV1> {
+  /** Watches the statement on the bound client, as `query.watch(client, …)` does. */
+  watch(this: StandardWatchV1.InferRequires<W, Q>, ...args: WatchArgs<Params, StandardWatchV1.InferOptions<W, Q>>): StandardWatchV1.InferResult<W, Q>;
+}
+
+/** A query with its parameters bound (`.bindParams()`), which `batch()` runs and `.watch()` watches. `Ordered` says whether its order is total (`ordered: true`). */
+export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialect, Ordered extends boolean = false> {
   readonly query: Query<Params, Row, C, D>;
   readonly params: Params;
+  /** Watches the statement with the bound parameters, as `query.watch(client, params, …)` does. */
+  watch<W extends StandardWatchV1<D>>(client: W & StandardWatchV1.InferRequires<W, Ordering<Query<Params, Row, C, D>, Ordered>>, ...options: StandardWatchV1.OptionsArg<StandardWatchV1.InferOptions<W, Ordering<Query<Params, Row, C, D>, Ordered>>>): StandardWatchV1.InferResult<W, Ordering<Query<Params, Row, C, D>, Ordered>>;
 }
 
+/** Whether a query's order is total: its declared type's `ordered: true`. */
+type OrderOf<Q> = Q extends { readonly "~standard": { readonly query: { readonly ordered: true } } } ? true : false;
+
+/** A query with its order total where `Ordered` says so, as a module's declared type writes it. */
+type Ordering<Q, Ordered extends boolean> = Ordered extends true ? Q & { readonly "~standard": { readonly query: { readonly ordered: true } } } : Q;
+
 /** Each bound query's result, as its `.run()` resolves to it, in the queries' order. */
-export type BatchResults<T extends readonly BoundQuery<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: BatchResult<T[K]> };
+export type BatchResults<T extends readonly Batchable<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: BatchResult<T[K]> };
 /** One bound query's result; a union of bound queries gives each one's own. */
-type BatchResult<B> = B extends BoundQuery<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never;
+type BatchResult<B> = B extends Batchable<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never;
+/** What `batch()` reads of a bound query: its query and its parameters. */
+type Batchable<Params, Row, C extends Cardinality, D extends Dialect> = Pick<BoundQuery<Params, Row, C, D>, "query" | "params">;
 
 /** What `batch()` reads of each query that `define` made, kept off the query object: its module, the naming of Reylo's errors about it, and its result from the batch's rows, published on the tracing channel as `.run()`'s is. */
 type Batched = { readonly module: QueryModule; named(error: unknown): unknown; result(client: unknown, params: Record<string, unknown>, rows: () => Promise<unknown[]>): Promise<unknown> };
@@ -192,7 +223,7 @@ const batched = new WeakMap<object, Batched>();
  * resolves to each one's result as its `.run()` would. Each value is checked before anything is
  * sent. A statement that fails rejects with D1's error, and nothing is written.
  */
-export function batch<const T extends readonly BoundQuery<any, any, Cardinality, "sqlite">[]>(db: BatchClient, queries: T): Promise<BatchResults<T>> {
+export function batch<const T extends readonly Batchable<any, any, Cardinality, "sqlite">[]>(db: BatchClient, queries: T): Promise<BatchResults<T>> {
   try {
     const each = queries.map((bound) => {
       const b = batched.get(bound?.query);
@@ -233,6 +264,13 @@ export type QueryColumns<Row> = [Row] extends [never]
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
 
+/** The parameters argument, then a client's options, which `.watch()` takes: the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none, and the options where the client's can be. */
+export type WatchArgs<Params, Options> = {} extends Params
+  ? [] extends StandardWatchV1.OptionsArg<Options>
+    ? [params?: Params, options?: Options]
+    : [params: Params | undefined, options: Options]
+  : [params: Params, ...StandardWatchV1.OptionsArg<Options>];
+
 /** The parameters argument, then the options (`{ signal }`): the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
 export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
 
@@ -257,7 +295,7 @@ export type QueryDefinition = {
   inputs?: Inputs;
   /** Each output column's name and kind (src/values.ts), in order: every build step puts them in the module, and the run time gives each value its kind by them. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer or, on Postgres, an array written from a Postgres array, `null` for one that holds neither: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type (src/values.ts, `JsonNumbers`). */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type, and reads such a decimal as its digits or by its codec (`decimal:<library>`, whose class `libraries` passes) (src/values.ts, `JsonNumbers`). */
   nonFinite?: readonly (JsonNumbers | null)[];
   /** Each row as an object of the columns' names, one shape for every row (src/row.ts): every build step writes it beside `columns`; a query defined by hand without it builds the same object in a loop. */
   row?: RowBuilder;
@@ -479,16 +517,23 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
       return queryOf(clauses[0]![CLAUSE].assemble(module, clauses), readOnly);
     }) as unknown as Query<Params, Row, C, D>["extend"],
+    watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
-      (params?: Params, ...rest: unknown[]) => {
-        try {
-          argumentsOf("the function .bindClient() returns", params, rest, false, true);
-        } catch (error) {
-          return Promise.reject(error);
-        }
-        return run(client, params ?? ({} as Params), undefined);
-      }) as Query<Params, Row, C, D>["bindClient"],
-    bindParams: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bindParams"],
+      Object.assign(
+        (params?: Params, ...rest: unknown[]) => {
+          try {
+            argumentsOf("the function .bindClient() returns", params, rest, false, true);
+          } catch (error) {
+            return Promise.reject(error);
+          }
+          return run(client, params ?? ({} as Params), undefined);
+        },
+        { watch: (params?: Params, options?: unknown) => watchOn(client, params, options) },
+      )) as Query<Params, Row, C, D>["bindClient"],
+    bindParams: ((params?: Params) => {
+      // `.watch()` hands the client the parameters as they were given, `undefined` where they were left out.
+      return { query, params: params ?? ({} as Params), watch: (client: unknown, options?: unknown) => watchOn(client, params, options) };
+    }) as Query<Params, Row, C, D>["bindParams"],
   };
   // Each column, as `$` and its name, which no property of the query's own can be.
   Object.assign(query, columnsOf(module));
@@ -510,6 +555,14 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       return tracing.tracePromise(() => read(context), context);
     },
   });
+  // `.watch()`, and the `.watch()` of a query with its client or its parameters bound. The client owns
+  // everything about watching, so its own errors and its result pass through as they are.
+  function watchOn(client: unknown, params: Params | undefined, options: unknown): unknown {
+    const watch = watcherOf(client, dialect, where);
+    // A client runs the statement again as the data changes, which would repeat a write.
+    if (!readOnly) throw new TypeError(`${where}.watch() takes a query that only reads, and this one may write, lock rows or call a volatile function, which each run would do again: run it with .run().`);
+    return watch.subscribe(query as never, params, options);
+  }
   // `.run()`, `.try()` and the function `.bindClient()` returns, `.run()` and `.try()` with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;

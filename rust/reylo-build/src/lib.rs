@@ -854,9 +854,9 @@ mod tests {
     fn a_declared_field_is_bound_as_the_parameters_own_type() {
         let params = serde_json::json!([
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } },
-            { "name": "names", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "text" } }, "label": "_text" } },
+            { "name": "names", "type": { "kind": "array", "element": { "type": { "kind": "string", "label": "text" } }, "label": "_text" } },
             { "name": "prefs", "type": { "kind": "json", "label": "jsonb" } },
-            { "name": "title", "type": { "kind": "text", "label": "varchar" } }
+            { "name": "title", "type": { "kind": "string", "label": "varchar" } }
         ]);
         let module = declared(params, &[("id", "crate::UserId"), ("names", "Vec<Option<std::borrow::Cow<'static, str>>>"), ("prefs", "crate::Prefs"), ("title", "String")]);
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.

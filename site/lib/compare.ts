@@ -34,10 +34,10 @@ export const compareRows: { id: string; label: string; asks?: string }[] = [
   { id: 'no-codegen', label: 'No codegen', asks: 'Types appear with nothing to generate or commit.' },
   { id: 'from-the-database', label: 'Live database', asks: 'Types come from your running database, not from a copy of its schema.' },
   { id: 'outer-joins', label: 'Nullable left joins', asks: 'A column from the joined side of a `left join` is typed as possibly null, and the other side is not.' },
-  { id: 'expression-nullability', label: 'Nullable expressions', asks: 'It knows that `count(*)` is never null and that `max(x)` can be.' },
+  { id: 'expression-nullability', label: 'Nullable expressions', asks: 'Expression nullability is inferred: `count(*)` is never null, and `max(x)` can be.' },
   { id: 'parameter-types', label: 'Parameter types', asks: 'Each parameter is typed from the query, with no annotation.' },
   { id: 'parameter-nullability', label: 'Nullable parameters', asks: 'A parameter written to a nullable column takes `null`, and one compared with `=` does not.' },
-  { id: 'cardinality', label: 'Cardinality', asks: 'It works out how many rows a query returns: at most one for a lookup by primary key, exactly one for `count(*)`.' },
+  { id: 'cardinality', label: 'Cardinality', asks: 'Row cardinality is inferred from the query: at most one row for a primary-key lookup, exactly one for `count(*)`.' },
   { id: 'json-shapes', label: 'Nested JSON', asks: 'The JSON a query builds, as with `json_agg(json_build_object(…))`, is typed by its shape.' },
   { id: 'json-schema', label: 'JSON Schema types', asks: 'A `jsonb` column is typed by the JSON Schema its `CHECK` holds it to.' },
   { id: 'postgres', label: 'Postgres' },
@@ -85,7 +85,6 @@ export const migrateTools = [
 
 /** The rows of the migration table, each with what it asks of a tool. */
 export const migrateRows: { id: string; label: string; asks?: string }[] = [
-  { id: 'sql-schema', label: 'Schema in SQL', asks: 'Your schema is plain SQL files, and a change to them becomes a migration.' },
   { id: 'check', label: 'Check constraints', asks: 'A new or changed check constraint becomes a migration.' },
   { id: 'expression-indexes', label: 'Expression indexes', asks: 'An index on an expression, such as `lower(email)`, becomes a migration.' },
   { id: 'partial-indexes', label: 'Partial indexes', asks: 'An index with a `where` clause becomes a migration.' },
@@ -97,18 +96,12 @@ export const migrateRows: { id: string; label: string; asks?: string }[] = [
   { id: 'rls', label: 'Row level security', asks: "A new policy, or a change to its expression, becomes a migration." },
   { id: 'extensions', label: 'Extensions', asks: 'An extension your schema creates becomes a migration.' },
   { id: 'grants', label: 'Grants', asks: 'A new grant becomes a migration.' },
-  { id: 'three-dialects', label: 'Postgres, MySQL, SQLite', asks: 'It writes migrations from your schema on all three.' },
   { id: 'renames', label: 'Renames', asks: 'A renamed column keeps its rows, rather than being dropped and added again.' },
-  { id: 'data-loss', label: 'Data-loss guard', asks: 'Dropping a column that holds rows waits for you to confirm it.' },
   { id: 'view-dependencies', label: 'Dependent views', asks: 'Retyping a column that a view reads takes the view down and puts it back around the change.' },
   { id: 'non-blocking', label: 'Non-blocking indexes', asks: 'A new index on a Postgres table is built without blocking writes.' },
-  { id: 'non-blocking-checks', label: 'Non-blocking checks', asks: 'A new or changed check constraint on Postgres is validated without blocking writes.' },
-  { id: 'shadow', label: 'Shadow database', asks: 'Each migration is tried on a throwaway database before it runs.' },
+  { id: 'non-blocking-checks', label: 'Non-blocking check revalidation', asks: 'A new or changed check constraint on Postgres is validated without blocking writes.' },
   { id: 'drift', label: 'Drift detection', asks: 'A deploy onto a database someone changed by hand is refused.' },
-  { id: 'edited', label: 'Edited migrations', asks: 'A deploy onto a database that ran a migration since edited is refused.' },
   { id: 'out-of-order', label: 'Out-of-order migrations', asks: 'A migration that sorts before one a database already ran is caught.' },
-  { id: 'branch-switch', label: 'Branch switching', asks: "After a branch switch, the development database rewinds the other branch's migrations, keeping the rest." },
-  { id: 'lockfile', label: 'Strict order in git', asks: 'Two branches that each add a migration conflict in git.' },
   { id: 'open-source', label: 'Free and open source', asks: 'Everything above is in a release under an open source license.' },
 ];
 

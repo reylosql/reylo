@@ -242,8 +242,17 @@ const ROUNDED = 9223372036854775808;
 /** An integer's digits, as libSQL under intMode "string" hands one over. */
 const DIGITS = /^[+-]?\d+$/;
 
+/** The plan of each column a row keeps, the last of each name (`plan`), worked out once per module and way of reading: a module's columns never change. */
+function plansOf(columns: Columns, exact: boolean, rounds: boolean): readonly Plan[] {
+  let byWay = columnPlans.get(columns);
+  if (byWay === undefined) columnPlans.set(columns, (byWay = []));
+  const way = (exact ? 2 : 0) + (rounds ? 1 : 0);
+  return (byWay[way] ??= lastOfEach(columns).map(([name, kind]) => plan(name, kind, exact, rounds)));
+}
+const columnPlans = new WeakMap<Columns, (readonly Plan[] | undefined)[]>();
+
 /**
- * What each column's values need, worked out once per call rather than per value. SQLite holds a
+ * What each column's values need, worked out once per module rather than per value. SQLite holds a
  * column to its declared type only in a STRICT table: elsewhere it stores a value of any storage
  * class in any column, the text 'abc' in an INTEGER column and a BLOB in a TEXT one, and a column
  * declared BOOLEAN holds whatever was stored in it. A value the column's type does not allow is
@@ -336,7 +345,7 @@ export function normalize(rows: unknown[], columns: Columns | undefined, { exact
   // sqlite3 and the sqlite wrapper assign each name to the row they build, with no way to read by position, so the value of this column is gone. `row.__proto__` would read Object.prototype.
   if (hasProto(columns) && !Object.hasOwn(rows[0] as object, "__proto__")) throw new DecodeError(`This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.`);
   // The last column of each name, whose value a row keeps.
-  const plans = (columns ? lastOfEach(columns) : Object.keys(rows[0] as object).map((name) => [name, "unknown"] as const)).map(([name, kind]) => plan(name, kind, exact, rounds));
+  const plans = columns ? plansOf(columns, exact, rounds) : Object.keys(rows[0] as object).map((name) => plan(name, "unknown", exact, rounds));
   const n = plans.length;
   for (const row of rows as Record<string, unknown>[]) {
     if (Object.getPrototypeOf(row) === null) Object.setPrototypeOf(row, Object.prototype);
@@ -559,7 +568,7 @@ export const sqliteWasmDriver: SqliteDriver = {
   label: "prepare(sql) as on the oo1 Database of @sqlite.org/sqlite-wasm",
   atOnce: (c) => isSyncSqlite(c) && isSqliteWasm(c),
   runSync(c, { query, bound: { text, values, names } }) {
-    return runSqliteWasm(c, text, sqliteWasmValues(names, values), query.columns);
+    return runSqliteWasm(c, text, sqliteWasmValues(c, names, values), query.columns);
   },
 };
 
@@ -602,13 +611,34 @@ function tursoValues(names: readonly string[], values: unknown[]): void {
   });
 }
 
-// SQLite Wasm binds a whole number as a 64-bit integer, which wraps around past 2^63: 1e20 would be
-// stored as 7766279631452241920.
-function sqliteWasmValues(names: readonly string[], values: unknown[]): unknown[] {
+// Before SQLITE_WASM_EXACT, SQLite Wasm bound a whole number as a 64-bit integer, which wraps
+// around past 2^63: 1e20 was stored as 7766279631452241920. From it, such a number binds as a REAL.
+function sqliteWasmValues(db: Client, names: readonly string[], values: unknown[]): unknown[] {
   values.forEach((v, i) => {
-    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63))) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number.`);
+    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !sqliteWasmExact(db)) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm ${SQLITE_WASM_EXACT} and later bind it as a REAL.`);
   });
   return values;
+}
+
+/** The first SQLite Wasm that binds a whole number past 2^63 as a REAL. */
+const SQLITE_WASM_EXACT = "3.55.0";
+const sqliteWasmChecked = new WeakMap<object, boolean>();
+
+// Each database is asked once which its SQLite Wasm does: the number 2^63 bound to typeof(?).
+function sqliteWasmExact(db: Client): boolean {
+  let exact = sqliteWasmChecked.get(db);
+  if (exact === undefined) {
+    const st = db.prepare("select typeof(?)") as Statement;
+    try {
+      st.bind([2 ** 63]);
+      st.step();
+      exact = st.get([])[0] === "real";
+    } finally {
+      st.finalize();
+    }
+    sqliteWasmChecked.set(db, exact);
+  }
+  return exact;
 }
 
 // SQLite Wasm's oo1 Database: prepare() and selectObjects(), which no other driver has. Its

@@ -1,16 +1,16 @@
-before_right.sql: many () -> { x: text(UTF-8, ill-formed)? }
-coalesced.sql: many () -> { x: text(UTF-8, ill-formed) }
-compared.sql: many () -> { l: text(UTF-8, ill-formed) }
+before_right.sql: many () -> { x: string(UTF-8, ill-formed)? }
+coalesced.sql: many () -> { x: string(UTF-8, ill-formed) }
+compared.sql: many () -> { l: string(UTF-8, ill-formed) }
 constants_only.sql: one () -> { v: int64?, c: int64 }
 either_arm.sql: many () -> { n: unknown }
 grouped.sql: many () -> { n: unknown, c: int64 }
-inside.sql: many () -> { u: text(UTF-8, ill-formed) }
-is_null.sql: many () -> { x: text(UTF-8, ill-formed)? }
+inside.sql: many () -> { u: string(UTF-8, ill-formed) }
+is_null.sql: many () -> { x: string(UTF-8, ill-formed)? }
 json_path.sql: many () -> { n: unknown }
 lone_aggregate.sql: one () -> { n: unknown?, c: int64 }
 one_arm.sql: many () -> { n: unknown? }
-other_collation.sql: many () -> { v: text(UTF-8, ill-formed)? }
+other_collation.sql: many () -> { v: string(UTF-8, ill-formed)? }
 other_path.sql: many () -> { n: unknown? }
-outer_in_aggregate.sql: many () -> { x: text(UTF-8, ill-formed)? }
+outer_in_aggregate.sql: many () -> { x: string(UTF-8, ill-formed)? }
 outer_in_aggregate_json.sql: many () -> { o: json { x: string?, c: int64 } }
 random_call.sql: many () -> { r: int64? }

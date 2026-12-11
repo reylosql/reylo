@@ -592,6 +592,20 @@ test("postgres.js: a statement with parameters is prepared on its connection and
   }
 });
 
+// A client that keeps postgres.js's members and adds its own, a query() for Standard Queries and a
+// transaction() among them, is postgres.js to Reylo: each driver is known by the members it has.
+test("postgres.js: a client that adds members of its own to postgres.js's, a query() among them, runs as postgres.js", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_execute_superset");
+  const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :n::int8 as n", params: ["n"], columns: [["n", "int8"]] };
+  try {
+    const client = Object.assign(own.sql, { query: () => assert.fail("Reylo runs the statement through unsafe()"), transaction: () => assert.fail("Reylo opens no transaction") });
+    assert.deepEqual(plain((await execute(client, q, { n: 1 })) as object[]), [{ n: 1n }]);
+    assert.deepEqual(await client.begin(async (tx: never) => plain((await execute(tx, q, { n: 2 })) as object[])), [{ n: 2n }]);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("postgres.js: JSON and array parameters beside an untyped one reach the server as written on every run, in a transaction too", { skip: pgLive }, async () => {
   // postgres.js 4 serializes the values of such a statement by the types the server described for
   // it: the JSON text was stored as a JSON string from the second run, and the jsonb[] literal was
@@ -1973,12 +1987,27 @@ test("sqlite: SQLite Wasm's oo1 Database answers at once, its statements read ro
     assert.equal(big.runSync(db).big, 2n ** 60n);
     const unique = insert.trySync(db, { email: "ada@example.com", big: null }).error;
     assert.deepEqual({ ...unique, message: unique?.message }, { message: "UNIQUE constraint failed: users.email", code: "SQLITE_CONSTRAINT_UNIQUE", errcode: 2067, table: "users", columns: ["email"], constraint: undefined });
-    // It binds a whole number as a 64-bit integer, which wraps around past 2^63, so one is refused before anything runs.
+    // From 3.55.0 it binds a whole number past 2^63 as a REAL; before, as a 64-bit integer that wraps
+    // around, so there one is refused before anything runs. Which one a database does is asked once.
     const real = defineQuery<{ r: number }, { r: number }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("select :r as r", "sqlite"), cardinality: "one" });
+    const kind = defineQuery<{ r: number }, { kind: string }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("select typeof(:r) as kind", "sqlite"), cardinality: "one" });
     assert.deepEqual(real.runSync(db, { r: 2 ** 40 }), { r: 2 ** 40 });
-    assert.throws(() => real.runSync(db, { r: 1e20 }), /Parameter "r" is 100000000000000000000, a whole number past 2\^63, which SQLite Wasm binds as a 64-bit integer that wraps around/);
-    assert.throws(() => real.runSync(db, { r: -(2 ** 63) - 2 ** 11 }), /a whole number past 2\^63/);
+    assert.deepEqual(real.runSync(db, { r: 1e20 }), { r: 1e20 });
+    assert.deepEqual(kind.runSync(db, { r: 2 ** 63 }), { kind: "real" });
+    assert.deepEqual(kind.runSync(db, { r: -(2 ** 63) - 2 ** 11 }), { kind: "real" });
+    assert.deepEqual(kind.runSync(db, { r: -(2 ** 63) }), { kind: "integer" });
     assert.deepEqual(real.runSync(db, { r: 1.5 }), { r: 1.5 });
+    const older = new Proxy(new sqlite3.oo1.DB(":memory:"), {
+      // It answers the probe, typeof(2^63), as SQLite Wasm before 3.55.0 does.
+      get: (target, key) => (key === "prepare" ? (sql: string) => target.prepare(sql === "select typeof(?)" ? "select 'integer' where ? is not null" : sql) : typeof target[key] === "function" ? target[key].bind(target) : target[key]),
+    });
+    try {
+      assert.deepEqual(real.runSync(older, { r: 2 ** 40 }), { r: 2 ** 40 });
+      assert.throws(() => real.runSync(older, { r: 1e20 }), /Parameter "r" is 100000000000000000000, a whole number past 2\^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm 3\.55\.0 and later bind it as a REAL/);
+      assert.throws(() => real.runSync(older, { r: -(2 ** 63) - 2 ** 11 }), /a whole number past 2\^63/);
+    } finally {
+      older.close();
+    }
     assert.equal(db.openStatementCount(), 0, "every statement Reylo prepared was finalized");
   } finally {
     db.close();
@@ -2201,28 +2230,30 @@ test("postgres: Slonik, through a tag from its own createSqlTag that passes ever
     columns: [["n", "decimal"], ["at", "timestamptz"], ["iv", "interval"], ["nums", "decimal[]"], ["flag", "bool"], ["price", "text"]],
   };
   assert.deepEqual(await execute(client([row], fields, { typeParsers: [{ name: "citext" }] }), q, { id: 9007199254740993n, raw: Uint8Array.of(1, 2) }), [decoded]);
-  // The statement as written, the literal and the comment untouched; the values in its order, as the tag takes them.
-  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $slonik_1 and raw = $slonik_2 and note is not distinct from $slonik_3");
+  // The statement as Reylo compiled it, the literal and the comment untouched, and its values in `$n` order.
+  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $1 and raw = $2 and note is not distinct from $3");
   assert.deepEqual(sent[0]!.values, [9007199254740993n, "\\x0102", null]);
   const names = sent[0]!.typeParsers!.map((p) => p.name);
   for (const name of ["numeric", "timestamptz", "interval", "int8", "date", "json", "citext"]) assert.ok(names.includes(name), name);
   // The comment naming the file ends the statement, after every placeholder.
   sent.length = 0;
   await execute(client([], []), { ...q, sqlcommenter: true, source: "queries/q.sql" }, { id: 1, raw: Uint8Array.of(1) });
-  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $slonik_1 and raw = $slonik_2 and note is not distinct from $slonik_3 /*file='queries%2Fq.sql'*/");
-  // A query defined by hand without its placeholders' places is refused, rather than split where nobody found one.
+  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $1 and raw = $2 and note is not distinct from $3 /*file='queries%2Fq.sql'*/");
+  // A query defined by hand needs no places of its placeholders.
   sent.length = 0;
-  await assert.rejects(() => execute(client([], []), { dialect: "postgres", sql: "select $1::int", params: ["id"], text: "select $1::int", order: ["id"] }, { id: 1 }) as Promise<unknown>, (e: Error) => e instanceof TypeError && e.message.includes("a query defined by hand needs `marks` there"));
-  assert.equal(sent.length, 0);
-  // Positional placeholders out of order bind in the order they appear.
+  await execute(client([], []), { dialect: "postgres", sql: "select $1::int", params: ["id"], text: "select $1::int", order: ["id"] }, { id: 1 });
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $1::int", [1]]);
+  // Positional placeholders out of order bind by their numbers.
   sent.length = 0;
   const positional: QueryModule<"postgres"> = { dialect: "postgres", sql: "select $2::int as b, $1::text as a", params: ["1", "2"] };
   await execute(client([], []), positional, { 1: "x", 2: 7 });
-  assert.deepEqual(sent[0]!.values, [7, "x"]);
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $2::int as b, $1::text as a", ["x", 7]]);
   // A query defined by hand, with no kinds: each column by its type's oid.
   assert.deepEqual(await execute(client([{ at: "2026-10-23 05:34:56.123456-07" }], [{ name: "at", dataTypeId: 1184 }]), { dialect: "postgres", sql: "select at from t", params: [] }), [{ at: "2026-10-23T12:34:56.123456Z" }]);
-  // A parameter used twice would be two parameters to Slonik's tag.
-  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag assigns each value its own \$n placeholder/);
+  // A parameter used twice is one value, at `$1` twice.
+  sent.length = 0;
+  await execute(client([], []), pg, { id: 1, name: "ada" });
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $1::int as id, $2 as name, $1 as again", [1, "ada"]]);
   // A value the driver converted anyway (a custom driverFactory ignores the query's parsers).
   await assert.rejects(() => execute(client([{ ...row, n: 12345678901234567000 }], fields), q, { id: 1, raw: Uint8Array.of(1) }) as Promise<unknown>, /Column "n" reached Reylo already converted by Slonik's driver \(number\)/);
   // An interceptor that rewrites rows, on a pool or a transaction, is refused before anything runs.

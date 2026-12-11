@@ -4,6 +4,7 @@
 import { transformerNotationDiff, transformerNotationFocus, transformerNotationHighlight, transformerNotationWordHighlight, } from '@shikijs/transformers';
 import { isSpecialLang } from 'shiki/core';
 import { iconShortcuts, icons } from "./code-icons.js";
+import { planTerminalHighlight } from "./terminal.js";
 /**
  * The language and code of a `<pre><code class="language-…">`, and the code fence's meta string,
  * which `mdast-util-to-hast` keeps on the `code` element.
@@ -50,17 +51,17 @@ function parseMeta(meta) {
     return data;
 }
 /** The language's icon, as HTML, on the `<pre>` as its `icon` property. */
-const transformerIcon = {
+const iconTransformer = (displayLang) => ({
     name: 'rehype-code:icon',
     pre(pre) {
-        const lang = this.options.lang;
+        const lang = displayLang || this.options.lang;
         if (!lang)
             return;
         const icon = icons[lang in iconShortcuts ? iconShortcuts[lang] : lang] ?? icons.default;
         pre.properties.icon = `<svg viewBox="${icon.viewBox}"><path d="${icon.d}" fill="${icon.fill}" /></svg>`;
         return pre;
     },
-};
+});
 /** A block with a `tab="…"` meta, wrapped in `<Tab value="…">`, for MDX options without `remarkCodeTab`, which groups the blocks instead. */
 const transformerTab = {
     name: 'rehype-code:tab',
@@ -137,14 +138,17 @@ export function rehypeCode(options = {}) {
         if (!isSpecialLang(lang) && !shiki.getLoadedLanguages().includes(lang) && lang in shiki.getBundledLanguages()) {
             await shiki.loadLanguage(lang);
         }
+        const raw = code.endsWith('\n') ? code.slice(0, -1) : code;
+        const terminalPlan = planTerminalHighlight(shiki, lang, raw, codeOptions);
         let postprocess;
-        const fragment = shiki.codeToHast(code.endsWith('\n') ? code.slice(0, -1) : code, {
+        const fragment = shiki.codeToHast(terminalPlan ? terminalPlan.shikiCode : raw, {
             ...codeOptions,
-            lang,
+            lang: terminalPlan ? terminalPlan.shikiLang : lang,
             structure: 'classic',
             transformers: [
+                ...(terminalPlan?.transformer ? [terminalPlan.transformer] : []),
                 ...transformers,
-                transformerIcon,
+                iconTransformer(lang),
                 transformerTab,
                 {
                     enforce: 'post',

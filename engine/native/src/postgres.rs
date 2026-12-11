@@ -423,7 +423,7 @@ fn writes_dates(ty: &reylo_engine_core::types::Type) -> bool {
     use reylo_engine_core::types::Kind;
     match &ty.kind {
         Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => true,
-        Kind::Enum(e) => writes_dates(&e.ty),
+        Kind::Enum(e) | Kind::Literal(e) => writes_dates(&e.ty),
         Kind::Array(a) => writes_dates(&a.element.ty),
         Kind::Range(r) | Kind::Multirange(r) => writes_dates(&r.subtype),
         Kind::Struct(s) => s.fields.iter().any(|f| writes_dates(&f.ty)),
@@ -542,6 +542,11 @@ impl Session {
     /// ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
+    }
+
+    /// The schema's fingerprint ([`Connection::schema`]).
+    pub async fn schema(&mut self) -> Result<crate::Schema, Failure> {
+        self.connection.schema().await.map_err(|answer| Failure::of(&answer))
     }
 }
 
@@ -1371,7 +1376,7 @@ mod tests {
             assert_eq!(analysis(vec![ty.clone()], "German, DMY").len(), 1, "{ty:?}");
         }
         // JSON is ISO's text under every style, and a statement with no date has nothing to say.
-        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), Type::text(), Type::integer(64)], "Postgres, MDY").is_empty());
+        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), Type::string(), Type::integer(64)], "Postgres, MDY").is_empty());
     }
 
     #[test]

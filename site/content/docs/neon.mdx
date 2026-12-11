@@ -59,7 +59,7 @@ Pass `neon()` from `@neondatabase/serverless`, which sends each query over HTTP:
 import { neon } from "@neondatabase/serverless";
 import getUser from "./get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL);
+const sql = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(sql, { id: 1 });
 //    ^?
 ```
@@ -80,7 +80,7 @@ Run a transaction on a client checked out of a `Pool`:
 import { Pool } from "@neondatabase/serverless";
 import createUser from "./create_user.sql";
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
 
 // both inserts land, or neither
 const client = await pool.connect();
@@ -116,7 +116,7 @@ Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js clie
 import pg from "pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -124,7 +124,7 @@ const user = await getUser.run(db, { id: 1 });
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -132,7 +132,7 @@ const user = await getUser.run(db, { id: 1 });
 import { Pool } from "drizzle-orm/postgres/client";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 ```
 

@@ -420,7 +420,7 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             None => (Type::unknown(), true),
         },
         Json::Any { nullable } => (Type::json(), *nullable),
-        Json::Text { nullable } => (Type::text(), *nullable),
+        Json::Text { nullable } => (Type::string(), *nullable),
     }
 }
 

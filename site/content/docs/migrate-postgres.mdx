@@ -5,7 +5,7 @@ description: SQL-first Postgres migrations with concurrent indexes, strict check
 
 <p className="dk-subheader">SQL-first migrations for Postgres</p>
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
 
 <MigrationsDiagram />
 
@@ -13,18 +13,18 @@ What it handles for Postgres (see the [tool comparison](/docs/migrate/compare)):
 
 - **Concurrent indexes and non-blocking constraints.** Generates `CREATE INDEX CONCURRENTLY` and splits `NOT VALID` constraints across files. Deploy locks cap at 500 ms with automatic retries.
 - **Strict checks and live-row dry runs.** Prepends non-blocking pre-checks to catch bad rows before DDL runs. Dry runs check live rows and print copyable `SELECT` queries for violations.
-- **RLS, triggers, and views.** Tracks RLS policies, triggers, and views alongside materialized views and functions. Partitions, enums, and domains are diffed alongside exclusion constraints and extensions.
+- **RLS, triggers, and views.** Diffs RLS policies, triggers, views, materialized views, functions, partitions, enums, domains, exclusion constraints, and extensions.
 - **Explicit drops, renames, and drift checks.** Refuses silent drops and lossy casts until named with `--drop` or `--rename`. Shadow checks catch schema drift before deploy.
 
 Supported setups:
 
 | | |
 | --- | --- |
-| Install | Standalone native binary; works with any language or stack, no Node required |
+| Install | Standalone native binary (Homebrew, curl, PowerShell, Scoop, or npm) |
 | Postgres versions | 14 to 19 |
 | Connection | Direct Postgres URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), never a transaction pooler |
 | Shadow databases | `CREATE DATABASE` on your server (cached up to 32), or [`shadow_url`](/docs/configuration#shadow_url) |
-| Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
+| Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Prisma Postgres](/docs/prisma-postgres), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
 | Programmatic API | Optional in-process WebAssembly `migrate(client)` for JS/TS (`pg` or postgres.js 4+), or CLI-backed `migrate()` |
 | Query typing | Optional TypeScript type inference for `.sql` queries ([Postgres queries](/docs/postgres)) |
 
@@ -145,11 +145,17 @@ create index concurrently orders_email on orders (email);
 
 Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one.
 
+If a deploy is killed during a concurrent build or drop, Postgres keeps running it in the background:
+
+- **Still running:** The next `reylo migrate deploy` waits behind the session's lock, then records the migration and continues. A role's `lock_timeout` or `statement_timeout` stops the wait and names the process. Running `--dry-run` reports the index and process with a `pg_cancel_backend()` query to stop it.
+- **Finished:** Once Postgres completes the build or drop, the next deploy records the migration without running it again and continues.
+- **Failed or cancelled:** An unfinished build leaves the index invalid, so the next deploy drops it and builds it again. An unfinished drop is finished and recorded.
+
 ### Strict checks and split constraints [#strict-checks]
 
-Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Using `not valid` skips that scan, yet creates a trap: Postgres enforces it on every later `update`, even one that only touches another column:
+Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Adding it `not valid` skips that scan, but Postgres still checks it on every later `update`, even one that touches another column:
 
-```sql title="The NOT VALID trap on products (price >= 0, with row (1, 'Free sample', 0))"
+```sql title="NOT VALID check on products (price >= 0, with row (1, 'Free sample', 0))"
 -- NOT VALID skips existing rows during ALTER TABLE
 alter table products add constraint products_price_positive check (price > 0) not valid;
 
@@ -190,7 +196,7 @@ alter table products add constraint products_price_check check (price > 0) not v
 alter table products validate constraint products_price_check;
 ```
 
-With a `price = 0` row in the table, `reylo migrate deploy` stops on file 1 before touching the catalog. The old check stays intact, unrelated updates keep working, and deploy prints the query to inspect failing rows:
+With a `price = 0` row in the table, `reylo migrate deploy` fails on file 1 before altering the table, keeping the existing check and printing a query to list violating rows:
 
 ```terminal
 $ reylo migrate deploy
@@ -374,7 +380,7 @@ create domain email as text check (value like '%@%');
 
 ### Generated and identity columns [#generated-columns]
 
-Use `generated always as identity` and `generated always as (…) stored` columns without workarounds:
+Declare `generated always as identity` and `generated always as (…) stored` columns in `schema.sql`:
 
 ```sql
 create table line_items (
@@ -559,6 +565,7 @@ Reylo Migrate accounts for the differences across hosted Postgres providers:
 
 - **[Supabase](/docs/supabase):** Excludes Supabase's built-in platform objects while tracking your `auth.users` foreign keys and `supabase_realtime` publication changes. Connect via the direct connection or session pooler on port 5432, never the transaction pooler on port 6543. Creating `pg_cron` requires the direct connection so the shadow can use `contrib_regression` briefly.
 - **[Neon](/docs/neon):** Neon roles include `CREATEDB` for shadow databases. Point `direct_url` at `DATABASE_URL_UNPOOLED` instead of a `-pooler` host.
+- **[Prisma Postgres](/docs/prisma-postgres):** Leaves the platform's `prisma_postgres` extension alone, and its role can create shadow databases. Point `direct_url` at `db.prisma.io` instead of `pooled.db.prisma.io`.
 - **[Aurora DSQL](/docs/aurora-dsql#shadow-clusters):** Creates temporary shadow clusters in your region, splits DDL into one statement per file, and builds indexes with `create index async`.
 - **Azure Database for PostgreSQL:** List each extension your migrations create in the server's `azure.extensions` parameter.
 - **Timescale Cloud:** Refuses `create database`, so point `shadow_url` at a `timescale/timescaledb-ha` server.
@@ -612,7 +619,7 @@ import postgres from "postgres";
 import { migrate } from "reylo";
 
 // postgres.js 4 or later
-const sql = postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL!);
 await migrate(sql);
 ```
 
@@ -620,7 +627,7 @@ await migrate(sql);
 import pg from "pg";
 import { migrate } from "reylo";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 await migrate(pool);
 ```
 
@@ -628,7 +635,7 @@ The same deploy engine runs in WebAssembly across Node, Bun, and Deno. Your depl
 
 What to know when passing a Postgres client:
 
-- **Direct connection required:** A deploy holds a session advisory lock, so connect directly rather than through a transaction pooler. Neon `-pooler` hosts and Supabase port 6543 are refused before connecting.
+- **Direct connection required:** A deploy holds a session advisory lock, so connect directly instead of through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 - **Bundled migrations:** Reylo bundles migrations with Vite, Rollup, and Rolldown. Plugins for esbuild, Next.js `withReylo`, and `reylo/webpack` on webpack or Rspack bundle them too.
 - **Client limits:** Pass a standard `pg` client, never `pg-native`, and a postgres.js client without `transform.column` or `transform.row`.
 - **Rollback-safe startup:** Concurrent app instances take turns behind the advisory lock. An older release warns and runs nothing if newer migrations already ran.

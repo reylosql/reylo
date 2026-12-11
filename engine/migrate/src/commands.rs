@@ -350,13 +350,26 @@ fn on_its_database(command: &str, development: bool) -> String {
     }
 }
 
+/// The key of the lock a run of `reylo migrate` holds on a Postgres database ([`lock`]).
+const PG_RUN_LOCK: &str = "hashtextextended('reylo_migrate', 0)";
+
+/// Whether the `pg_locks` row `l` is the run's lock on the connected database, granted: an advisory
+/// lock on a 64-bit key, which the row splits into its high half (`classid`) and its low half
+/// (`objid`), and which each database of a server holds apart.
+fn pg_run_lock(l: &str) -> String {
+    format!(
+        "({l}.locktype = 'advisory' and {l}.granted and {l}.objsubid = 1 and ({l}.classid::bigint << 32 | {l}.objid::bigint) = {PG_RUN_LOCK} and {l}.database = (select oid from pg_database where datname = current_database()))"
+    )
+}
+
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
     if db.is_dsql() {
         return Ok(());
     }
     match db.dialect() {
-        Dialect::Postgres => db.exec("select pg_advisory_unlock(hashtextextended('reylo_migrate', 0))").await,
+        // Only where this session holds it: another's, or none, would have the server warn.
+        Dialect::Postgres => db.exec(&format!("select pg_advisory_unlock({PG_RUN_LOCK}) from pg_locks l where l.pid = pg_backend_pid() and {}", pg_run_lock("l"))).await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
         Dialect::Sqlserver => db.exec("exec sp_releaseapplock @Resource = N'reylo_migrate', @LockOwner = 'Session'").await,
         // The file's lock is released with the file, which the run dropped.
@@ -916,8 +929,9 @@ async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Err
 
 /// What a run holds while it lasts, from [`lock`] to [`release`].
 enum Held {
-    /// Nothing to release here: a session's lock, which its connection's close releases (a host's run
-    /// releases it with [`unlock`], since the host's connection outlives the run), or none at all.
+    /// A session's lock, which its connection's close releases (a host's run releases it with
+    /// [`unlock`], since the host's connection outlives the run), or none at all: on Postgres,
+    /// [`release`] releases it itself ([`release_session`]).
     Session,
     /// A file's lock, released as the file closes.
     #[cfg(not(target_family = "wasm"))]
@@ -960,6 +974,7 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
     // A file held beside the row is released after the row is deleted, as this function returns, so that
     // a run on this machine waiting for the file finds the row gone.
     let (table, holder, _file) = match held {
+        Held::Session if db.dialect() == Dialect::Postgres => return release_session(db).await,
         Held::Session => return Ok(()),
         #[cfg(not(target_family = "wasm"))]
         Held::File(file) => {
@@ -970,6 +985,22 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
     };
     let delete = format!("delete from {table} where id = 1 and holder = {}", crate::db::literal(&holder));
     retried(db, &delete).await.map(|_| ()).map_err(|e| Error::new(format!("couldn't mark this run finished on the database ({}), so the next run will refuse it: once nothing else is running, free it with reylo migrate release", e.message)))
+}
+
+/// Releases a Postgres run's session lock, which closing the connection would release too, to learn
+/// whether this session still holds it. A transaction pooler gives each transaction whichever server
+/// session is free, so the lock stays on the session it was taken on, which the pooler keeps open past
+/// the run, and the next run waits for it: where the release finds the lock elsewhere, the run says
+/// so, naming that session. The release and the search are one statement, which a pooler runs on one
+/// session. A release that fails leaves the lock to the connection's close.
+async fn release_session(db: &mut Db) -> Result<(), Error> {
+    let read = format!("select pg_advisory_unlock({PG_RUN_LOCK}) as ok, (select l.pid::text from pg_locks l where l.pid <> pg_backend_pid() and {} limit 1) as pid", pg_run_lock("l"));
+    let Ok(rows) = db.rows(&read).await else { return Ok(()) };
+    let Some(row) = rows.first() else { return Ok(()) };
+    let Some(pid) = row.get("pid").filter(|_| !row.flag("ok")).map(str::to_string) else { return Ok(()) };
+    Err(Error::new(format!(
+        "this run finished, but its lock stayed on another session of the server, {pid}, as a connection through a transaction pooler leaves it, and the next run will wait for it: connect without the pooler, and once nothing else is running end that session with select pg_terminate_backend({pid})"
+    )))
 }
 
 /// Runs a statement on Aurora DSQL, again where it lost a race to another transaction (40001), as
@@ -1157,7 +1188,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
             let started = crate::time::Instant::now();
             let mut pause = std::time::Duration::from_millis(50).min(longest);
             loop {
-                if db.rows("select pg_try_advisory_lock(hashtextextended('reylo_migrate', 0)) as ok").await?.first().is_some_and(|r| r.flag("ok")) {
+                if db.rows(&format!("select pg_try_advisory_lock({PG_RUN_LOCK}) as ok")).await?.first().is_some_and(|r| r.flag("ok")) {
                     return Ok(Ok(Held::Session));
                 }
                 let mut wait = pause;
@@ -1165,7 +1196,10 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error::new(format!("another reylo migrate run held this database past this session's {name} ({shown}); try again once it finishes")));
+                        // The session holding it, and what it runs: a run killed during a concurrent
+                        // index build holds it in the server until the build ends.
+                        let holder = db.rows(&format!("select a.pid::text as pid, case when a.state = 'active' then ', running ' || regexp_replace(left(a.query, 80), '\\s+', ' ', 'g') else '' end as q from pg_locks l join pg_stat_activity a on a.pid = l.pid where {RUN_LOCK} limit 1")).await.ok().and_then(|rows| rows.first().map(|r| format!(" (process {}{})", r.text("pid"), r.text("q"))));
+                        return Err(Error::new(format!("another reylo migrate run{} held this database past this session's {name} ({shown}); try again once it finishes", holder.unwrap_or_default())));
                     }
                     wait = wait.min(left);
                 }
@@ -1484,16 +1518,95 @@ async fn analyze_retyped(db: &mut Db, before: &ColumnStats) {
     }
 }
 
+/// The settings a session holds, which each migration leaves as it found them ([`run_undone`]):
+/// one run of several files on one session (a deploy, a reset, a shadow's replay, an app's own
+/// connection) would otherwise start each file with the settings the file before it set, where
+/// `migrate dev`, which runs a file a session, starts each with the session's own. A `set` still
+/// holds for the rest of its own file. On Postgres, the built-in settings set on the session
+/// (`search_path`, any `set` or `set_config` of one) and the role, which `pg_settings` leaves out;
+/// a custom setting (`myapp.tenant`) is listed nowhere, so it isn't. On MySQL, the session's
+/// variables (`sql_mode`, `foreign_key_checks`), and its user variables where the account may list
+/// them. Elsewhere, and where the session's variables can't be listed, none.
+struct Settings(std::collections::BTreeMap<String, Option<String>>);
+
+/// MySQL session variables the server changes by itself as statements run, which no migration sets.
+const MYSQL_MOVING: &[&str] = &["timestamp", "last_insert_id", "identity", "insert_id", "rand_seed1", "rand_seed2", "warning_count", "error_count"];
+
+impl Settings {
+    async fn read(db: &mut Db) -> Option<Settings> {
+        // The settings, then those an account may not be allowed to list, which are left out alone.
+        let (needed, optional): (&[&str], &[&str]) = match db.dialect() {
+            Dialect::Postgres if !db.is_dsql() => (&["select name, setting from pg_settings where source = 'session' union all select 'role', current_setting('role')"], &[]),
+            Dialect::Mysql => (
+                &["select lower(variable_name) as name, variable_value as setting from performance_schema.session_variables"],
+                &["select concat('@', variable_name) as name, cast(variable_value as char) as setting from performance_schema.user_variables_by_thread where thread_id = ps_current_thread_id()"],
+            ),
+            _ => return None,
+        };
+        let mut held = std::collections::BTreeMap::new();
+        for (sql, required) in needed.iter().map(|s| (s, true)).chain(optional.iter().map(|s| (s, false))) {
+            let rows = match db.rows(sql).await {
+                Ok(rows) => rows,
+                // A server that can't list them (MySQL with performance_schema off) leaves them as they are.
+                Err(_) if required => return None,
+                Err(_) => continue,
+            };
+            for row in rows {
+                let name = row.text("name").to_string();
+                if !MYSQL_MOVING.contains(&name.as_str()) {
+                    held.insert(name, row.get("setting").map(str::to_string));
+                }
+            }
+        }
+        Some(Settings(held))
+    }
+
+    /// Sets back each setting the migration changed, and takes off each it added.
+    async fn restore(&self, db: &mut Db) {
+        let Some(now) = Settings::read(db).await else { return };
+        let names: std::collections::BTreeSet<&String> = self.0.keys().chain(now.0.keys()).collect();
+        for name in names {
+            let (was, is) = (self.0.get(name), now.0.get(name));
+            if was == is {
+                continue;
+            }
+            let sql = match (db.dialect(), was) {
+                (Dialect::Postgres, Some(Some(role))) if name == "role" => {
+                    if role == "none" { "reset role".to_string() } else { format!("set role \"{}\"", role.replace('"', "\"\"")) }
+                }
+                (Dialect::Postgres, Some(Some(value))) => format!("select set_config({}, {}, false)", crate::db::literal(name), crate::db::literal(value)),
+                (Dialect::Postgres, _) => format!("select set_config(name, reset_val, false) from pg_settings where name = {}", crate::db::literal(name)),
+                // A user variable can't be dropped, so one the migration made is NULL, as an unset one reads.
+                (Dialect::Mysql, Some(Some(value))) if name.starts_with('@') => format!("set {name} = {}", crate::db::literal(value)),
+                (Dialect::Mysql, _) if name.starts_with('@') => format!("set {name} = null"),
+                // A number is set as one: MySQL refuses a string for an integer variable.
+                (Dialect::Mysql, Some(Some(value))) if !value.contains('\\') => match value.parse::<i64>() {
+                    Ok(n) => format!("set session `{name}` = {n}"),
+                    Err(_) => format!("set session `{name}` = {}", crate::db::literal(value)),
+                },
+                _ => continue,
+            };
+            let _ = db.exec(&sql).await;
+        }
+    }
+}
+
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
 /// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
 /// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
 /// have left part of itself, or finished before its row could be written.
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
     let undone = db.dialect() != Dialect::Mysql;
+    let settings = Settings::read(db).await;
     let mut tries = 1;
     loop {
         match run_once(db, m, record, applied).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if let Some(settings) = &settings {
+                    settings.restore(db).await;
+                }
+                return Ok(());
+            }
             Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
             Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
             Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
@@ -2762,10 +2875,14 @@ pub struct Plan {
     pub resumed: Option<String>,
     /// The records that are lone statements cut off before their row was finished, which landed.
     pub landed: Vec<String>,
+    /// The records that are concurrent index statements Postgres finished after the run that sent
+    /// them was gone, which deploy records itself ([`finished_on_server`]).
+    pub finished: Vec<String>,
     /// The invalid indexes such statements left, which `deploy` drops before running them again.
     pub leftovers: Vec<Leftover>,
-    /// The migrations the database ran, in its order: with no lock, a pending one that sorts before
-    /// any of them must be shown to end where name order does.
+    /// The migrations the database ran, in its order, then those Postgres finished after an
+    /// interrupted run ([`Plan::finished`]): with no lock, a pending one that sorts before any of them
+    /// must be shown to end where name order does.
     pub ran: Vec<Migration>,
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
@@ -2804,13 +2921,131 @@ async fn leftovers(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Leftover>,
         let Some(statement) = split_statements(&m.sql, Dialect::Postgres).into_iter().next() else { continue };
         let Some(found) = leftover_filter(&statement.text) else { continue };
         for r in db
-            .rows(&format!("select format('%I.%I', n.nspname, c.relname) as qualified, pg_get_indexdef(c.oid) as def from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()) and {found}"))
+            .rows(&format!("select format('%I.%I', n.nspname, c.relname) as qualified, pg_get_indexdef(c.oid) as def from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and not exists {} and {found}", sessions_on_table("1")))
             .await?
         {
             out.push(Leftover { migration: m.name.clone(), index: r.text("qualified").to_string(), line: format!("index {} (invalid)", r.text("def")) });
         }
     }
     Ok(out)
+}
+
+/// The query of the other sessions working on the table of `pg_index i`, selecting `select`: a
+/// concurrent build, drop or rebuild of one of its indexes holds a share update exclusive lock on it
+/// while it runs, which every role sees, with the role that holds it (an autovacuum worker has none).
+fn sessions_on_table(select: &str) -> String {
+    format!("(select {select} from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid())")
+}
+
+/// The started rows' statement, where it builds, drops or rebuilds an index concurrently.
+fn concurrent_rows(history: &[HistoryRow]) -> Vec<(&HistoryRow, ConcurrentIndex)> {
+    history
+        .iter()
+        .filter(|r| !r.applied)
+        .filter_map(|r| {
+            // The one statement, without the comments above it.
+            let statement = split_statements(&r.sql, Dialect::Postgres).into_iter().next()?;
+            Some((r, concurrent_index(&statement.text)?))
+        })
+        .collect()
+}
+
+/// The condition for a `pg_locks l` row that is the lock a run of `reylo migrate` holds on this
+/// Postgres database ([`lock`]), held by its session: an advisory lock is a database's own, and every
+/// database's runs take one of the same key.
+const RUN_LOCK: &str = "l.locktype = 'advisory' and l.granted and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.objsubid = 1 and ((l.classid::int8 << 32) | l.objid::int8) = hashtextextended('reylo_migrate', 0)";
+
+/// A cut-off concurrent index statement still running: Postgres runs a statement to its end after
+/// the process that sent it is gone, unless it notices first, so a build, a drop or a rebuild goes on
+/// once the run is killed, in the session that holds the run's lock and its table's. A deploy waits
+/// for that lock; the dry run, which takes none, says what holds it.
+async fn still_running(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Problem>, Error> {
+    if db.dialect() != Dialect::Postgres {
+        return Ok(vec![]);
+    }
+    let mut problems = Vec::new();
+    for (m, found) in concurrent_rows(history) {
+        let pids = sessions_on_table(&format!("string_agg(distinct a.pid::text, ', ') filter (where exists (select 1 from pg_locks r where r.pid = a.pid and {}))", RUN_LOCK.replace("l.", "r.")));
+        let filter = &found.filter;
+        for r in db.rows(&format!("select * from (select format('%I.%I', n.nspname, c.relname) as qualified, {pids} as pids from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and {filter}) x where pids is not null")).await? {
+            let doing = match found.kind {
+                Concurrently::Create { .. } => "building",
+                Concurrently::Drop(_) => "dropping",
+                Concurrently::Reindex => "rebuilding",
+            };
+            let pids = r.text("pids");
+            let mut problem = Problem::new("cut-off-still-running", format!("An interrupted run of {} is still {doing} index {} (process {pids})", m.name, r.text("qualified")))
+                .note("Postgres goes on with the statement after the run that sent it is gone, and a deploy waits for it, then records the migration.")
+                .fix("Deploy, which waits for it", &["reylo migrate deploy"]);
+            if !pids.contains(',') {
+                let cancel = format!("select pg_cancel_backend({pids});");
+                problem = problem.fix("Or stop it, and deploy runs the migration again", &[cancel.as_str(), "reylo migrate deploy"]);
+            }
+            problems.push(problem);
+        }
+    }
+    Ok(problems)
+}
+
+/// The started rows whose concurrent index statement Postgres finished after the run that sent it
+/// was gone, and the file that still reads as it, as the server says: a build whose index its
+/// statement names is there and valid, or a drop whose index is gone or left invalid. A build that
+/// names none took a name the server picked, which an index there before may have, so it counts only
+/// where its index is new since `stored`, the schema the last finished run left. Each is recorded
+/// where every line by which the schema differs from `stored` is the index of one of them; an index
+/// the fingerprint leaves out, as a partition's is, differs by none. Anything else changed keeps
+/// the database's refusal.
+async fn finished_on_server(db: &mut Db, history: &[HistoryRow], files: &[Migration], live: &[String], stored: Option<&[String]>) -> Result<Vec<Migration>, Error> {
+    let (gone, came) = match stored {
+        Some(stored) => difference(stored, &fingerprinted(live, Dialect::Postgres)),
+        None => (vec![], vec![]),
+    };
+    let (mut gone_tied, mut came_tied) = (vec![false; gone.len()], vec![false; came.len()]);
+    let mut finished = Vec::new();
+    for (m, found) in concurrent_rows(history) {
+        let Some(file) = files.iter().find(|f| f.name == m.name && same_statements(&f.sql, &m.sql, Dialect::Postgres)) else { continue };
+        let (lines, tied, names, named) = match &found.kind {
+            Concurrently::Create { named } => {
+                let filter = &found.filter;
+                let rows = db.rows(&format!("select quote_ident(n.nspname) as s, quote_ident(c.relname) as i from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where i.indisvalid and {filter}")).await?;
+                (&came, &mut came_tied, rows.iter().map(|r| (vec![r.text("s").to_string()], r.text("i").to_string())).collect::<Vec<_>>(), *named)
+            }
+            // A drop that named an index valid now didn't land. One it named with no schema was found
+            // on the search path, as one is now.
+            Concurrently::Drop(name) => {
+                let name = format!("'{}'", name.replace('\'', "''"));
+                let rows = db.rows(&format!("select quote_ident(p[array_length(p, 1)]::name) as i, coalesce((select quote_ident(n.nspname) from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = to_regclass({name})), case when array_length(p, 1) > 1 then quote_ident(p[array_length(p, 1) - 1]::name) end) as s, exists (select 1 from pg_index x where x.indexrelid = to_regclass({name}) and x.indisvalid) as valid from parse_ident({name}, false) p")).await?;
+                let Some(r) = rows.first().filter(|r| !r.flag("valid")) else { continue };
+                let schemas = match r.get("s") {
+                    Some(s) => vec![s.to_string()],
+                    None => db.rows("select quote_ident(s) as s from unnest(current_schemas(true)) s").await?.iter().map(|r| r.text("s").to_string()).collect(),
+                };
+                (&gone, &mut gone_tied, vec![(schemas, r.text("i").to_string())], true)
+            }
+            Concurrently::Reindex => continue,
+        };
+        let mut new = false;
+        for (k, line) in lines.iter().enumerate() {
+            if names.iter().any(|(schemas, index)| schemas.iter().any(|s| names_index(line, s, index))) {
+                tied[k] = true;
+                new = true;
+            }
+        }
+        if new || (named && !names.is_empty()) {
+            finished.push(file.clone());
+        }
+    }
+    let all = gone_tied.iter().chain(&came_tied).all(|t| *t);
+    Ok(if all { finished } else { vec![] })
+}
+
+/// Whether a catalog line is the index `name` in `schema`'s, each as `quote_ident` writes it: as
+/// `pg_get_indexdef` writes an index, its name with no schema, on its table, which names its schema.
+fn names_index(line: &str, schema: &str, name: &str) -> bool {
+    let Some(rest) = line.strip_prefix("index CREATE ") else { return false };
+    let rest = rest.strip_prefix("UNIQUE ").unwrap_or(rest);
+    let Some(rest) = rest.strip_prefix("INDEX ").and_then(|r| r.strip_prefix(name)).and_then(|r| r.strip_prefix(" ON ")) else { return false };
+    rest.strip_prefix("ONLY ").unwrap_or(rest).strip_prefix(schema).is_some_and(|r| r.starts_with('.'))
 }
 
 /// The catalog filter, over `pg_index i` and `pg_class c`, for the indexes a Postgres statement
@@ -2820,6 +3055,28 @@ async fn leftovers(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Leftover>,
 /// What it can't tie to the statement it leaves out: an invalid index it doesn't select is a change
 /// deploy refuses to run past, where one it selects wrongly is dropped.
 fn leftover_filter(statement: &str) -> Option<String> {
+    concurrent_index(statement).map(|c| c.filter)
+}
+
+/// What a Postgres statement that builds, drops or rebuilds an index concurrently does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Concurrently {
+    /// Whether it names its index: one it doesn't takes a name the server picks, which may be an
+    /// index's that was there before it.
+    Create { named: bool },
+    /// The index it drops, as written.
+    Drop(String),
+    Reindex,
+}
+
+/// A statement that builds, drops or rebuilds an index concurrently: what it does, and the catalog
+/// filter for the indexes it works on ([`leftover_filter`]).
+struct ConcurrentIndex {
+    kind: Concurrently,
+    filter: String,
+}
+
+fn concurrent_index(statement: &str) -> Option<ConcurrentIndex> {
     const S: &str = r"[ \t\n\r\x0B\x0C]";
     static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
         let part = r#"(?:"(?:[^"]|"")*"|[^ \t\n\r\x0B\x0C(".;*]+)"#;
@@ -2855,7 +3112,7 @@ fn leftover_filter(statement: &str) -> Option<String> {
         // first 63 bytes, as `name` does.
         let table = c.get(2).or(c.get(3))?.as_str();
         let on = format!("i.indrelid = to_regclass({})", literal(table));
-        return match c.get(1).map(|m| m.as_str()) {
+        let filter = match c.get(1).map(|m| m.as_str()) {
             Some(name) if name.starts_with(|c: char| c == '"' || c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()) => Some(format!("{on} and c.relname = ((parse_ident({}, false))[1])::name", literal(name))),
             // No name the server would have taken, so no index it built.
             Some(_) => None,
@@ -2898,9 +3155,10 @@ fn leftover_filter(statement: &str) -> Option<String> {
                 Some(format!(r"{on} and c.relname ~ '_idx[0-9]*$' and (starts_with(c.relname, (select t.relname from pg_class t where t.oid = i.indrelid) || '_') or octet_length(c.relname) >= 56) and i.indisunique = {unique} and coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false) = {distinct} and i.indpred is null and i.indnkeyatts = {} and i.indexprs is null and string_to_array(i.indkey::text, ' ')::int2[] = array[{}]::int2[]", keys.len(), picked.join(", ")))
             }
         };
+        return filter.map(|filter| ConcurrentIndex { kind: Concurrently::Create { named: c.get(1).is_some() }, filter });
     }
     if let Some(c) = drop.captures(sql) {
-        return Some(format!("c.oid = to_regclass({})", literal(&c[1])));
+        return Some(ConcurrentIndex { kind: Concurrently::Drop(c[1].to_string()), filter: format!("c.oid = to_regclass({})", literal(&c[1])) });
     }
     let c = reindex.captures(sql)?;
     // Concurrently as a keyword, or as an option that isn't turned off.
@@ -2927,9 +3185,9 @@ fn leftover_filter(statement: &str) -> Option<String> {
     // of its definition whose name is the copy's base, or starts with it where the server cut a long
     // name to fit 63 bytes.
     let base = r"regexp_replace(c.relname, '_cc(new|old)[0-9]*$', '')";
-    Some(format!(
+    Some(ConcurrentIndex { kind: Concurrently::Reindex, filter: format!(
         r"c.relname ~ '_cc(new|old)[0-9]*$' and exists (select 1 from pg_index o join pg_class oc on oc.oid = o.indexrelid where o.indrelid = i.indrelid and oc.oid <> c.oid and {originals} and {base} <> '' and (oc.relname = {base} or (starts_with(oc.relname, {base}) and octet_length(c.relname) >= 60)) and o.indkey = i.indkey and o.indclass = i.indclass and o.indcollation = i.indcollation and o.indoption = i.indoption and o.indisunique = i.indisunique and coalesce((to_jsonb(o) ->> 'indnullsnotdistinct')::boolean, false) = coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false) and oc.relam = c.relam and o.indnkeyatts = i.indnkeyatts and coalesce(pg_get_expr(o.indexprs, o.indrelid), '') = coalesce(pg_get_expr(i.indexprs, i.indrelid), '') and coalesce(pg_get_expr(o.indpred, o.indrelid), '') = coalesce(pg_get_expr(i.indpred, i.indrelid), ''))"
-    ))
+    ) })
 }
 
 /// The comma-separated items of the parenthesized list `text` starts with, each quote and nested
@@ -2996,6 +3254,25 @@ fn index_column(item: &str) -> Option<&str> {
     (!item[..end].is_empty() && !item[end..].trim_start().starts_with('(')).then(|| &item[..end])
 }
 
+/// Marks the started rows of `names` applied, as the run that started them would have, each with the
+/// pending mark of the schema now, then stores its fingerprint on the last of them: a run cut off
+/// between the two leaves a mark the next one goes on from, never an applied row with nothing to
+/// compare.
+async fn record_finished(db: &mut Db, names: &[String], log: Log<'_>) -> Result<(), Error> {
+    let d = db.dialect();
+    let history = history_table(db).await?;
+    let stamp = SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None));
+    let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+    for name in names {
+        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, name.as_str()]).await?;
+        log(&note(format!("Recorded {name}, which Postgres finished after an interrupted run")));
+    }
+    match names.last() {
+        Some(last) => store_fingerprint(db, last).await,
+        None => Ok(()),
+    }
+}
+
 async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Result<(), Error> {
     for x in leftovers {
         // Still invalid, and no session's build on its table since the plan read it: a concurrent
@@ -3003,7 +3280,7 @@ async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Re
         // role that holds it (an autovacuum worker has none). Where either has changed, the plan no
         // longer holds, so the run stops and its migration stays to run again.
         let index = format!("'{}'", x.index.replace('\'', "''"));
-        let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()))::text as free from pg_index i where i.indexrelid = to_regclass({index})")).await?;
+        let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists {})::text as free from pg_index i where i.indexrelid = to_regclass({index})", sessions_on_table("1"))).await?;
         let Some(row) = now.first() else { continue };
         if row.text("valid") == "true" || row.text("free") != "true" {
             return Err(Error::new(format!("another session is working on the table of index {}, left invalid by an interrupted run of {}; deploy again once it finishes", x.index, x.migration)));
@@ -3804,6 +4081,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         return Ok(Plan { problems: with_stamp(vec![problem.clone()]), ..Plan::default() });
     }
 
+    // A cut-off concurrent index statement still running holds back what follows it.
+    let still = still_running(db, &history).await?;
+    if !still.is_empty() {
+        return Ok(Plan { problems: with_stamp(still), ..Plan::default() });
+    }
     // An index a cut-off `create index concurrently` left invalid is dropped before its migration
     // runs again, so it is compared as gone.
     let leftovers = leftovers(db, &history).await?;
@@ -3837,6 +4119,23 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
         None => None,
     };
+    // A cut-off concurrent index statement Postgres finished after the run that sent it was gone is
+    // recorded as run, where it accounts for every change since the last finished run: run again,
+    // a build would fail on its index or make a second one, and a drop on the index it took away.
+    let finished = match (unchanged, applied.last()) {
+        (Some(false), Some(last)) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => match stored_catalog(db, &last.name).await? {
+            Some(stored) => finished_on_server(db, &history, &files, &live, Some(&stored)).await?,
+            None => vec![],
+        },
+        (Some(true), _) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
+        _ => vec![],
+    };
+    let unchanged = if finished.is_empty() { unchanged } else { Some(true) };
+    let pending: Vec<Migration> = pending.into_iter().filter(|m| !finished.iter().any(|f| f.name == m.name)).collect();
+    let finished_names: Vec<String> = finished.iter().map(|m| m.name.clone()).collect();
+    // What every check after it holds the pending migrations to has run it: they run after it.
+    let ran: Vec<Migration> = applied_files.iter().chain(&finished).cloned().collect();
+    let records: Vec<Migration> = records.into_iter().chain(finished).collect();
     let Some(server) = server else {
         // No replay: the fingerprint says whether the database is as Reylo's last run left it.
         if unchanged == Some(false) {
@@ -3871,7 +4170,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 .fix("If they don't, start the migrations from this database", &["reylo migrate init"]);
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
-        return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ahead, ..Plan::default() });
+        return Ok(Plan { problems: with_stamp(vec![]), records, pending, unchanged, resumed, finished: finished_names, leftovers, ran, ahead, ..Plan::default() });
     };
     // Without the `cli` feature there is no server to make shadows on.
     #[cfg(not(feature = "cli"))]
@@ -3888,7 +4187,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead, untried: run.untried })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, finished: finished_names, leftovers, ran, deploys, ahead, untried: run.untried })
     }
 }
 
@@ -4460,7 +4759,9 @@ fn sets_default_privileges(opts: &Options) -> bool {
 fn created_extensions(opts: &Options) -> Vec<String> {
     let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
-    texts.iter().flat_map(|t| extensions_in(t)).collect()
+    // A platform's own extension is never the project's, though a file written by an earlier `init`
+    // creates it: no reset drops it.
+    texts.iter().flat_map(|t| extensions_in(t)).filter(|e| !crate::catalog::PLATFORM_OWN_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e))).collect()
 }
 
 /// The schemas the project's own files create.
@@ -5306,8 +5607,8 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    if let Some(note) = server.note() {
-        log(&paint("dim", note));
+    for line in server.note().into_iter().flat_map(str::lines) {
+        log(&note(line));
     }
 }
 
@@ -5455,6 +5756,12 @@ async fn ready_run(db: &mut Db, opts: &Options, log: Log<'_>, applied: &[serde_j
             set_result(serde_json::json!({ "migrations": applied }));
         }
         return Ok(Ready::Done(refuse(&plan.problems, log)));
+    }
+    // What Postgres finished after an interrupted run is recorded before anything runs, with any
+    // index such a run left invalid dropped first.
+    if !plan.finished.is_empty() {
+        drop_leftovers(db, &plan.leftovers, log).await?;
+        record_finished(db, &plan.finished, log).await?;
     }
     let history = read_history(db).await?;
     if plan.unchanged.is_none() && history.iter().any(|r| r.applied) {
@@ -6313,8 +6620,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         log(&then(format!("{} Deploys are blocked until this database's fingerprint is recorded", paint("yellow", "!")), &[("Record it", &["reylo migrate history push"])]));
     }
     log(&schema_line(opts));
-    for x in &plan.leftovers {
+    // A drop Postgres finished partway is recorded, never run again: its line says so below.
+    for x in plan.leftovers.iter().filter(|x| !plan.finished.contains(&x.migration)) {
         log(&then(format!("{} An interrupted run of {} left {} invalid", paint("yellow", "!"), x.migration, x.index), &[("Drop it and run the migration again", &["reylo migrate deploy"])]));
+    }
+    for name in &plan.finished {
+        log(&then(format!("{} Postgres finished {name} after the run that started it was interrupted", paint("yellow", "!")), &[("Deploy records it without running it", &["reylo migrate deploy"])]));
     }
     for name in &plan.landed {
         log(&then(format!("{} An interrupted run of {name} already applied its change", paint("yellow", "!")), &[("Record it without running it", &["reylo migrate history push"])]));
@@ -6383,7 +6694,8 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
     // A database ahead of the files keeps what it ran beyond them, which the shadow replays from the
     // texts its history kept.
     let deployed: &[Migration] = if plan.unchanged == Some(true) || plan.landed.is_empty() { &plan.pending } else { &plan.deploys };
-    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(&plan.records).chain(deployed).collect();
+    // What Postgres finished after an interrupted run is in `ran` already.
+    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(plan.records.iter().filter(|m| !plan.finished.contains(&m.name))).chain(deployed).collect();
     let texts: Vec<&str> = steps.iter().map(|m| m.sql.as_str()).collect();
     // What tells a build's caches that this run's shadow is another database from any before it, as
     // its URL may not, and which holds no credential: one key a run. The same migrations can type
@@ -14698,6 +15010,42 @@ mod tests {
             db.exec(&clean).await.unwrap();
             assert!(matches!(&write, super::RowRead::Unread(why) if why == "reading the rows would write to this database"));
             assert!(matches!(&other, super::RowRead::Unread(why) if why == "the read failed on this database"));
+        }
+    }
+
+    /// A run's lock that a transaction pooler left on another session is named there, and one this
+    /// session holds is released, on a database of the test's own on the server `REYLO_TEST_PG` names,
+    /// skipped without it.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_lock_left_on_another_session_is_named() {
+        use crate::db::{open_postgres, with_database, Db};
+        let Ok(base) = std::env::var("REYLO_TEST_PG") else { return };
+        let (name, other) = (format!("reylo_run_lock_{}", std::process::id()), format!("reylo_run_lock_other_{}", std::process::id()));
+        let mut admin = Db::Postgres(open_postgres(&base).await.unwrap(), false);
+        for db in [&name, &other] {
+            admin.exec(&format!("drop database if exists {db}")).await.unwrap();
+            admin.exec(&format!("create database {db}")).await.unwrap();
+        }
+        let url = with_database(&base, &name);
+        let (mut run, mut pooled) = (Db::Postgres(open_postgres(&url).await.unwrap(), false), Db::Postgres(open_postgres(&url).await.unwrap(), false));
+        let mut elsewhere = Db::Postgres(open_postgres(&with_database(&base, &other)).await.unwrap(), false);
+        run.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
+        super::release_session(&mut run).await.unwrap();
+        // Another database's run lock is that database's, never named.
+        elsewhere.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
+        super::release_session(&mut run).await.unwrap();
+        // The lock taken on the pooler's other session, which the run's release finds there.
+        let rows = pooled.rows(&format!("select pg_backend_pid()::text as pid from (select pg_advisory_lock({})) l", super::PG_RUN_LOCK)).await.unwrap();
+        let pid = rows.first().unwrap().text("pid").to_string();
+        let e = super::release_session(&mut run).await.unwrap_err();
+        assert!(e.message.contains(&format!("pg_terminate_backend({pid})")), "{}", e.message);
+        // A host's release leaves another session's lock alone.
+        super::unlock(&mut run).await.unwrap();
+        super::release_session(&mut pooled).await.unwrap();
+        drop((run, pooled, elsewhere));
+        for db in [&name, &other] {
+            admin.exec(&format!("drop database {db} with (force)")).await.unwrap();
         }
     }
 

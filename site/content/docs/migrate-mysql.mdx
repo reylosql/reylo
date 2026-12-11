@@ -5,7 +5,7 @@ description: SQL-first MySQL migrations with LOCK=NONE table-copy guards, single
 
 <p className="dk-subheader">SQL-first migrations for MySQL</p>
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your MySQL `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your MySQL `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
 
 <MigrationsDiagram />
 
@@ -14,13 +14,13 @@ What it handles for MySQL (see the [tool comparison](/docs/migrate/compare)):
 - **Shadow-probed `LOCK=NONE` table-copy guards.** Probes every change on a shadow database for `LOCK=NONE` and `LOCK=SHARED`. Blocking table copies are refused until you pass `--blocking`.
 - **Single-`ALTER` batching and strict-mode deploys.** Combines changes to one table into a single `ALTER TABLE`. Deploys run in strict mode and keep zero values on `AUTO_INCREMENT` columns.
 - **Atomic trigger swaps, views, and events.** Swaps triggers under `LOCK TABLES` so concurrent writes never miss them. Tracks views, routines, and events alongside generated columns and `CHECK` constraints. Partitions and grants are diffed too.
-- **Live-row dry runs and drift checks.** Dry runs check pending constraints against live rows and print copyable `SELECT` queries for violations. Explicit `--drop` and `--rename` flags block silent data loss.
+- **Live-row dry runs and drift checks.** Dry runs check pending constraints against live rows and print `SELECT` queries for violations. Drops and ambiguous renames require `--drop` or `--rename`.
 
 Supported setups:
 
 | | |
 | --- | --- |
-| Install | Standalone native binary; works with any language or stack, no Node required |
+| Install | Standalone native binary (Homebrew, curl, PowerShell, Scoop, or npm) |
 | MySQL versions | 8.0.38 or later; tested on 8.0.38 and 8.4 |
 | Connection URL | A `mysql://` or `mariadb://` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) |
 | Shadow databases | `CREATE DATABASE` on your server, or a separate server via [`shadow_url`](/docs/configuration#shadow_url) |
@@ -111,7 +111,7 @@ Applying to mysql://app@db.example.com:3306/app
 
 ## Locks, table copies, and DDL commits
 
-MySQL commits every DDL statement implicitly and copies entire tables while blocking writes for many `ALTER TABLE` changes. Reylo Migrate guards against those hazards when generating and running migrations.
+MySQL commits every DDL statement implicitly and copies entire tables while blocking writes on many `ALTER TABLE` changes. Reylo Migrate checks for blocking table copies when generating migrations and enforces strict mode on deploy.
 
 ### Blocking table copies
 
@@ -213,7 +213,7 @@ $ reylo migrate new drop_2026 --drop measurements.p2026
 
 ### Interrupted deploys and executable comments
 
-MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy loses its connection mid-migration, the next deploy refuses rather than blindly re-running it.
+MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy drops mid-migration, the next deploy refuses instead of re-running it.
 
 Recover an interrupted deploy in two steps:
 
@@ -226,7 +226,7 @@ Concurrent deploys serialize through MySQL's `GET_LOCK`, scoped to the database 
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
-Declare your whole MySQL schema in plain SQL, not a restricted DSL. Reylo Migrate compares and migrates:
+Declare your MySQL schema in `reylo/schema.sql`. Reylo Migrate compares and migrates:
 
 | Object | What Reylo Migrate tracks |
 | --- | --- |
@@ -436,7 +436,7 @@ Pass a `mysql2` pool or connection to run `reylo migrate deploy` in-process thro
 import mysql from "mysql2/promise";
 import { migrate } from "reylo";
 
-const pool = mysql.createPool(process.env.DATABASE_URL);
+const pool = mysql.createPool(process.env.DATABASE_URL!);
 const ran = await migrate(pool);
 ```
 

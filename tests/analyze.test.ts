@@ -688,7 +688,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     return root;
   };
   const generated = (root: string) => {
-    const run = spawnSync(nativeBinary(), ["generate", "rust-sqlx", "q.sql", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
+    const run = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr + run.stdout);
     return readFileSync(join(root, "queries.rs"), "utf8");
   };
@@ -808,6 +808,22 @@ test("a build fails on a statement the database refuses, at its line and column 
     const file = join(root, "bad.sql");
     writeFileSync(file, sql);
     await assert.rejects(sqlModule(file, sql), /bad\.sql:2:3: no such column: nmae$/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("a build fails on a document that holds a value its database writes no JSON for", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    // SQLite reads a blob inside a document as JSONB: x'01' would come back as true.
+    const sql = "select json_object('b', x'01') as doc";
+    const file = join(root, "blob.sql");
+    writeFileSync(file, sql);
+    await assert.rejects(sqlModule(file, sql), /blob\.sql: .*SQLite reads a blob inside a JSON document as JSONB.*hex\(value\)/);
+    // Its hex is text, which the document holds as it is.
+    await sqlModule(file, "select json_object('b', hex(x'01')) as doc");
   } finally {
     for (const session of Session.opened()) await session.close();
   }

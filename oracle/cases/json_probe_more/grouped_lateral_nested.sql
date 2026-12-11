@@ -1,0 +1,1 @@
+select o.j from docs p cross join lateral (select jsonb_build_object('ys', jsonb_agg(o2.k)) as j from other e cross join lateral (select jsonb_agg(g.a) as k from other g where g.id = e.id group by g.b) o2 group by e.b) o

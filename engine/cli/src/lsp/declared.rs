@@ -109,20 +109,20 @@ impl Renderer {
                     Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::ClickHouse | Dialect::SqlServer => name,
                 }
             }
-            Kind::Text(t) => {
+            Kind::String(t) => {
                 // A length counts code points; one in bytes is a length only where the type is declared in bytes, as ClickHouse's FixedString is, or names the type, as MySQL's TEXT capacities do.
                 let length = t.size.as_ref().filter(|s| s.unit != Some(SizeUnit::Byte) || self.dialect == Dialect::ClickHouse || (self.dialect == Dialect::Mysql && label == Some("text")));
                 self.sized(name(), label, length)
             }
             Kind::Bytes(b) => self.sized(name(), label, b.size.as_ref()),
-            Kind::Time(t) => self.fraction(name(), label, Some(&t.tick)),
-            Kind::DateTime(t) => self.fraction(name(), label, Some(&t.tick)),
-            Kind::Instant(t) => self.fraction(name(), label, Some(&t.tick)),
-            Kind::ZonedDateTime(t) => self.fraction(name(), label, Some(&t.tick)),
+            Kind::Time(t) => self.fraction(name(), label, t.tick.as_deref()),
+            Kind::DateTime(t) => self.fraction(name(), label, t.tick.as_deref()),
+            Kind::Instant(t) => self.fraction(name(), label, t.tick.as_deref()),
+            Kind::ZonedDateTime(t) => self.fraction(name(), label, t.tick.as_deref()),
             // MySQL's TIME is a length of time.
             Kind::Duration(d) => self.fraction(name(), label, d.tick.as_deref()),
-            Kind::Enum(e) => {
-                let values: Vec<String> = e.values.iter().map(|v| if matches!(e.ty.kind, Kind::Text(_)) { self.quote(&v.value) } else { v.value.clone() }).collect();
+            Kind::Enum(e) | Kind::Literal(e) => {
+                let values: Vec<String> = e.values.iter().map(|v| if matches!(e.ty.kind, Kind::String(_)) { self.quote(&v.value) } else { v.value.clone() }).collect();
                 match label {
                     // A type whose declaration lists its values: MySQL's `enum('a','b')`, as its catalog writes it, and ClickHouse's `Enum8('a', 'b')`.
                     Some("enum") if self.dialect == Dialect::Mysql => format!("enum({})", values.join(",")),
@@ -185,6 +185,14 @@ impl Renderer {
                     Some(GeometrySubtype::Multilinestring) => "MultiLineString",
                     Some(GeometrySubtype::Multipolygon) => "MultiPolygon",
                     Some(GeometrySubtype::Geometrycollection) => "GeometryCollection",
+                    Some(GeometrySubtype::Circularstring) => "CircularString",
+                    Some(GeometrySubtype::Compoundcurve) => "CompoundCurve",
+                    Some(GeometrySubtype::Curvepolygon) => "CurvePolygon",
+                    Some(GeometrySubtype::Multicurve) => "MultiCurve",
+                    Some(GeometrySubtype::Multisurface) => "MultiSurface",
+                    Some(GeometrySubtype::Polyhedralsurface) => "PolyhedralSurface",
+                    Some(GeometrySubtype::Triangle) => "Triangle",
+                    Some(GeometrySubtype::Tin) => "Tin",
                     None => "Geometry",
                 };
                 let dimensions = match g.coordinates {
@@ -260,7 +268,7 @@ impl Renderer {
             },
             // MySQL's SET, which lists its members as an enum does.
             Some("set") if self.dialect == Dialect::Mysql => match &a.element.ty.kind {
-                Kind::Enum(e) => format!("set({})", e.values.iter().map(|v| self.quote(&v.value)).collect::<Vec<_>>().join(",")),
+                Kind::Enum(e) | Kind::Literal(e) => format!("set({})", e.values.iter().map(|v| self.quote(&v.value)).collect::<Vec<_>>().join(",")),
                 _ => "set".into(),
             },
             // A type of its own that holds elements, as `bit(7)`, `varbit(5)` and `vector(3)` do, with the length it is declared with.
@@ -365,11 +373,13 @@ impl Renderer {
         };
         match &ty.kind {
             Kind::Boolean(_) => pick("bool", "boolean", "BOOLEAN", "Bool"),
-            Kind::Integer(i) => match self.dialect {
-                Dialect::ClickHouse => format!("{}Int{}", if i.unsigned { "U" } else { "" }, i.bits),
-                Dialect::Sqlite => "INTEGER".into(),
-                Dialect::Mysql => {
-                    let name = match i.bits {
+            // An integer of no stated width is any whole number: a number of no fraction.
+            Kind::Integer(i) if i.bits.is_none() => pick("numeric", "decimal(65,0)", "INTEGER", if i.unsigned { "UInt256" } else { "Int256" }),
+            Kind::Integer(i) => match (self.dialect, i.bits.unwrap_or_default()) {
+                (Dialect::ClickHouse, bits) => format!("{}Int{bits}", if i.unsigned { "U" } else { "" }),
+                (Dialect::Sqlite, _) => "INTEGER".into(),
+                (Dialect::Mysql, bits) => {
+                    let name = match bits {
                         0..=8 => "tinyint",
                         9..=16 => "smallint",
                         17..=24 => "mediumint",
@@ -378,7 +388,7 @@ impl Renderer {
                     };
                     if i.unsigned { format!("{name} unsigned") } else { name.into() }
                 }
-                Dialect::Postgres | Dialect::SqlServer => match i.bits {
+                (Dialect::Postgres | Dialect::SqlServer, bits) => match bits {
                     0..=16 => "int2".into(),
                     17..=32 => "int4".into(),
                     _ => "int8".into(),
@@ -394,7 +404,7 @@ impl Renderer {
                 }
             }
             Kind::Decimal(_) => pick("numeric", "decimal", "NUMERIC", "Decimal"),
-            Kind::Text(_) => pick("text", "text", "TEXT", "String"),
+            Kind::String(_) => pick("text", "text", "TEXT", "String"),
             Kind::Bytes(_) => pick("bytea", "blob", "BLOB", "String"),
             Kind::Uuid(_) => pick("uuid", "uuid", "uuid", "UUID"),
             Kind::Date(_) => pick("date", "date", "date", "Date"),
@@ -443,41 +453,41 @@ fn escaped(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reylo_engine_core::types::{DecimalType, EnumType, EnumValue, Field, IntegerType, JsonType, TextType, TimeType, UnionType, UuidType};
+    use reylo_engine_core::types::{DecimalType, EnumType, EnumValue, Field, IntegerType, JsonType, StringType, TimeType, UnionType, UuidType};
 
     fn declared(dialect: Dialect, ty: &Type) -> String {
         Renderer { dialect, json: false }.ty(ty)
     }
 
-    fn text(t: TextType) -> Type {
-        Type::new(Kind::Text(t))
+    fn text(t: StringType) -> Type {
+        Type::new(Kind::String(t))
     }
 
     #[test]
     fn a_postgres_type_reads_as_its_declaration() {
         let pg = |ty: &Type| declared(Dialect::Postgres, ty);
         // Text holds no NUL on Postgres, which no declaration says.
-        let no_nul = TextType { code_points: Some(vec![[1, 0x10FFFF]]), ..TextType::default() };
+        let no_nul = StringType { code_points: Some(vec![[1, 0x10FFFF]]), ..StringType::default() };
         assert_eq!(pg(&text(no_nul.clone()).named("text")), "text");
-        assert_eq!(pg(&text(TextType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("varchar")), "varchar(255)");
-        assert_eq!(pg(&text(TextType { size: Some(Size::exact(5)), ..no_nul.clone() }).named("bpchar")), "bpchar(5)");
+        assert_eq!(pg(&text(StringType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("varchar")), "varchar(255)");
+        assert_eq!(pg(&text(StringType { size: Some(Size::exact(5)), ..no_nul.clone() }).named("bpchar")), "bpchar(5)");
         assert_eq!(pg(&Type::decimal(DecimalType { precision: Some(10), min_scale: Some(2), max_scale: Some(2), ..DecimalType::default() }).named("numeric")), "numeric(10,2)");
         assert_eq!(pg(&Type::decimal(DecimalType::default()).named("numeric")), "numeric");
-        assert_eq!(pg(&Type::new(Kind::Integer(IntegerType { bits: 32, ..IntegerType::default() })).named("int4")), "int4");
+        assert_eq!(pg(&Type::new(Kind::Integer(IntegerType { bits: Some(32), ..IntegerType::default() })).named("int4")), "int4");
         assert_eq!(pg(&Type::new(Kind::Uuid(UuidType { versions: Some(vec![4]) })).named("uuid")), "uuid");
-        let at = |tick: &str| Type::new(Kind::Time(TimeType { tick: tick.into(), ..TimeType::default() })).named("time");
+        let at = |tick: &str| Type::new(Kind::Time(TimeType { tick: Some(tick.into()), ..TimeType::default() })).named("time");
         assert_eq!(pg(&at("1/1000000")), "time");
         assert_eq!(pg(&at("1/1000")), "time(3)");
         assert_eq!(pg(&at("1")), "time(0)");
-        let varchars = Type::array(Slot::nullable(text(TextType { size: Some(Size::at_most(8)), ..no_nul.clone() }).named("varchar"))).named("_varchar");
+        let varchars = Type::array(Slot::nullable(text(StringType { size: Some(Size::at_most(8)), ..no_nul.clone() }).named("varchar"))).named("_varchar");
         assert_eq!(pg(&varchars), "varchar(8)[]");
         // A length only where the name takes one: a domain's and a fixed-size type's own name take none.
-        assert_eq!(pg(&text(TextType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("public.email")), "public.email");
-        assert_eq!(pg(&Type::array(Slot::nullable(text(TextType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("public.email"))).named("public._email")), "public.email[]");
+        assert_eq!(pg(&text(StringType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("public.email")), "public.email");
+        assert_eq!(pg(&Type::array(Slot::nullable(text(StringType { size: Some(Size::at_most(255)), ..no_nul.clone() }).named("public.email"))).named("public._email")), "public.email[]");
         assert_eq!(pg(&Type::new(Kind::Bytes(reylo_engine_core::types::BytesType { size: Some(Size::exact(6)), media_type: None })).named("macaddr")), "macaddr");
-        let role = Type::text_of(vec!["ADMIN".into(), "USER".into()]).named("public.\"Role\"");
+        let role = Type::string_of(vec!["ADMIN".into(), "USER".into()]).named("public.\"Role\"");
         assert_eq!(pg(&Type::array(Slot::nullable(role.clone())).named("public.\"_Role\"")), "public.\"Role\"[]");
-        let hstore = Type::new(Kind::Map(reylo_engine_core::types::MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None })).named("public.hstore");
+        let hstore = Type::new(Kind::Map(reylo_engine_core::types::MapType { key: Box::new(Slot::non_null(Type::string())), value: Box::new(Slot::nullable(Type::string())), size: None })).named("public.hstore");
         assert_eq!(pg(&hstore), "public.hstore");
         let point = Type::new(Kind::Geometry(reylo_engine_core::types::GeometryType { srid: Some(4326), subtype: Some(GeometrySubtype::Point), coordinates: Some(Coordinates::Xy), ..Default::default() })).named("public.geometry");
         assert_eq!(pg(&point), "public.geometry(Point,4326)");
@@ -486,7 +496,7 @@ mod tests {
         assert_eq!(pg(&slashed), "'a\\b' | 'c'");
         let odd = Type::json_of(Slot::non_null(Type::structure(vec![Field::new("odd key", Type::integer(32).named("int4"), false)]))).named("json");
         assert_eq!(pg(&odd), "json { \"odd key\": int4 }");
-        let mood = Type::new(Kind::Enum(EnumType { ty: Box::new(Type::text()), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("ok".to_string())] })).named("public.mood");
+        let mood = Type::new(Kind::Enum(EnumType { ty: Box::new(Type::string()), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("ok".to_string())] })).named("public.mood");
         assert_eq!(pg(&mood), "public.mood");
         let checked = Type::new(Kind::Enum(EnumType { ty: Box::new(text(no_nul.clone()).named("text")), values: vec![EnumValue::from("active".to_string()), EnumValue::from("it's".to_string())] }));
         assert_eq!(pg(&checked), "'active' | 'it''s'");
@@ -511,7 +521,7 @@ mod tests {
     #[test]
     fn a_sqlite_type_reads_as_declared_or_as_its_storage_class() {
         let lite = |ty: &Type| declared(Dialect::Sqlite, ty);
-        let any_text = || text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, ..TextType::default() });
+        let any_text = || text(StringType { encoding: Some("UTF-8".into()), ill_formed: true, ..StringType::default() });
         assert_eq!(lite(&any_text().named("TEXT")), "TEXT");
         assert_eq!(lite(&any_text()), "TEXT");
         assert_eq!(lite(&any_text().named("VARCHAR(255)")), "VARCHAR(255)");
@@ -526,7 +536,7 @@ mod tests {
     #[test]
     fn a_mysql_type_reads_as_its_declaration() {
         let my = |ty: &Type| declared(Dialect::Mysql, ty);
-        let utf8 = |size: Size| text(TextType { size: Some(size), ..TextType::default() });
+        let utf8 = |size: Size| text(StringType { size: Some(size), ..StringType::default() });
         assert_eq!(my(&utf8(Size::at_most(255)).named("varchar")), "varchar(255)");
         assert_eq!(my(&utf8(Size::bytes_at_most(65535)).named("text")), "text");
         assert_eq!(my(&utf8(Size::bytes_at_most(255)).named("text")), "tinytext");
@@ -536,13 +546,13 @@ mod tests {
         assert_eq!(my(&Type::decimal(DecimalType { precision: Some(10), min_scale: Some(2), max_scale: Some(2), ..DecimalType::default() }).named("decimal")), "decimal(10,2)");
         assert_eq!(my(&Type::unsigned(8).named("tinyint")), "tinyint unsigned");
         assert_eq!(my(&Type::integer(32)), "int");
-        assert_eq!(my(&Type::text_of(vec!["a".into(), "b".into()]).named("enum")), "enum('a','b')");
-        let at = |tick: &str, label: &str| Type::new(Kind::DateTime(reylo_engine_core::types::DateTimeType { tick: tick.into(), ..Default::default() })).named(label);
+        assert_eq!(my(&Type::string_of(vec!["a".into(), "b".into()]).named("enum")), "enum('a','b')");
+        let at = |tick: &str, label: &str| Type::new(Kind::DateTime(reylo_engine_core::types::DateTimeType { tick: Some(tick.into()), ..Default::default() })).named(label);
         assert_eq!(my(&at("1/1000", "datetime")), "datetime(3)");
         assert_eq!(my(&at("1", "datetime")), "datetime");
-        let time = Type::new(Kind::Duration(reylo_engine_core::types::DurationType { max: "PT838H59M59S".into(), tick: Some("1/100000".into()), infinity: false })).named("time");
+        let time = Type::new(Kind::Duration(reylo_engine_core::types::DurationType { max: Some("PT838H59M59S".into()), tick: Some("1/100000".into()), infinity: false })).named("time");
         assert_eq!(my(&time), "time(5)");
-        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::text_of(vec!["x".into(), "y".into()]))) })).named("set");
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::string_of(vec!["x".into(), "y".into()]))) })).named("set");
         assert_eq!(my(&set), "set('x','y')");
         assert_eq!(my(&Type::new(Kind::Bytes(reylo_engine_core::types::BytesType { size: Some(Size::exact(3)), media_type: None })).named("binary")), "binary(3)");
     }
@@ -550,14 +560,14 @@ mod tests {
     #[test]
     fn a_clickhouse_type_reads_as_its_declaration() {
         let ch = |ty: &Type| declared(Dialect::ClickHouse, ty);
-        let string = || text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, ..TextType::default() }).named("String");
+        let string = || text(StringType { encoding: Some("UTF-8".into()), ill_formed: true, ..StringType::default() }).named("String");
         assert_eq!(ch(&string()), "String");
-        assert_eq!(ch(&text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, size: Some(Size { unit: Some(SizeUnit::Byte), exact: Some(4), ..Size::default() }), ..TextType::default() }).named("FixedString")), "FixedString(4)");
+        assert_eq!(ch(&text(StringType { encoding: Some("UTF-8".into()), ill_formed: true, size: Some(Size { unit: Some(SizeUnit::Byte), exact: Some(4), ..Size::default() }), ..StringType::default() }).named("FixedString")), "FixedString(4)");
         assert_eq!(ch(&Type::array(Slot::nullable(Type::integer(32).named("Int32")))), "Array(Nullable(Int32))");
         let pairs = Type::array(Slot::non_null(Type::structure(vec![Field::new("key", string(), false), Field::new("value", Type::unsigned(32).named("UInt32"), false)]))).named("Map");
         assert_eq!(ch(&pairs), "Map(String, UInt32)");
-        assert_eq!(ch(&Type::text_of(vec!["admin".into(), "member".into()]).named("Enum8")), "Enum8('admin', 'member')");
-        assert_eq!(ch(&Type::new(Kind::Instant(reylo_engine_core::types::InstantType { tick: "1/1000".into(), ..Default::default() })).named("DateTime64")), "DateTime64(3)");
+        assert_eq!(ch(&Type::string_of(vec!["admin".into(), "member".into()]).named("Enum8")), "Enum8('admin', 'member')");
+        assert_eq!(ch(&Type::new(Kind::Instant(reylo_engine_core::types::InstantType { tick: Some("1/1000".into()), ..Default::default() })).named("DateTime64")), "DateTime64(3)");
         assert_eq!(ch(&Type::structure(vec![Field::new("x", Type::double().named("Float64"), false), Field::new("label", string(), true)])), "Tuple(x Float64, label Nullable(String))");
         assert_eq!(ch(&Type::structure(vec![Field::new("a.b", Type::unsigned(8).named("UInt8"), false), Field::new("c`d", string(), false)])), "Tuple(`a.b` UInt8, `c\\`d` String)");
         assert_eq!(ch(&Type::decimal(DecimalType { precision: Some(9), min_scale: Some(4), max_scale: Some(4), ..DecimalType::default() }).named("Decimal32")), "Decimal32(4)");
@@ -569,6 +579,6 @@ mod tests {
         let described = Column { described: Some("Nullable(DateTime64(3, 'UTC'))".into()), ..Column::new("at", Type::unknown(), true) };
         assert_eq!(column(Dialect::ClickHouse, &described), "DateTime64(3, 'UTC')?");
         assert_eq!(slot(Dialect::ClickHouse, &Type::new(Kind::Union(UnionType { members: vec![Type::unsigned(8).named("UInt8"), string()] })), true), "Variant(UInt8, String)?");
-        assert_eq!(ch(&Type::text_of(vec!["a\nb".into(), "o'p".into()]).named("Enum8")), "Enum8('a\\nb', 'o''p')");
+        assert_eq!(ch(&Type::string_of(vec!["a\nb".into(), "o'p".into()]).named("Enum8")), "Enum8('a\\nb', 'o''p')");
     }
 }

@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { schemaOf, type EngineType, type Field } from "../src/engine-type.ts";
+import { namedFields, schemaOf, type EngineType, type Field } from "../src/engine-type.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -59,7 +59,7 @@ async function analysis(root: string, url: string, sql: string) {
 function members(t: EngineType): Field[] {
   const record = t.kind === "struct" ? t : t.kind === "array" && t.element.type.kind === "struct" ? t.element.type : undefined;
   assert.ok(record, `a structured parameter's type is a record or an array of them: ${JSON.stringify(t)}`);
-  return record.fields;
+  return namedFields(record);
 }
 
 test("SQLite: an insert's rows are checked and written in their order, a key left out takes its default, and the column list types the parameter", async () => {
@@ -72,7 +72,7 @@ test("SQLite: an insert's rows are checked and written in their order, a key lef
     const a = await analysis(root, url, insert);
     assert.deepEqual(a.params.map((p) => [p.name, p.type.kind, p.members?.map((m) => m.written)]), [["events", "array", ["integer", "text", "text", "real", "json"]]]);
     const events = members(a.params[0]!.type);
-    assert.deepEqual(events.map((f) => [f.name, f.type.kind, f.nullable === true, f.optional === true]), [["id", "integer", false, false], ["ts", "text", false, false], ["status", "text", false, true], ["amount", "float", true, true], ["meta", "json", true, true]]);
+    assert.deepEqual(events.map((f) => [f.name, f.type.kind, f.nullable === true, f.optional === true]), [["id", "integer", false, false], ["ts", "string", false, false], ["status", "string", false, true], ["amount", "float", true, true], ["meta", "json", true, true]]);
     const q = await built(root, url, "insert_events", insert);
     assert.deepEqual(plain(await q.run(db, { events: [{ id: 2, ts: "2026-10-20", status: "done", amount: 1.5, meta: { source: "x" } }, { id: 1, ts: "2026-10-20", status: "late", amount: null, meta: null }] })), [{ id: 2, status: "done" }, { id: 1, status: "late" }]);
     assert.deepEqual(plain(await q.run(db, { events: [{ id: 3, ts: "2026-10-21" }] })), [{ id: 3, status: "new" }]);

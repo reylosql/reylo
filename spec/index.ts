@@ -7,10 +7,11 @@ export type Type =
   | IntegerType
   | FloatType
   | DecimalType
-  | TextType
+  | StringType
   | BytesType
   | UuidType
   | EnumType
+  | LiteralType
   | DateType
   | TimeType
   | DateTimeType
@@ -32,7 +33,8 @@ export type Type =
   | XmlType
   | NullType
   | OpaqueType
-  | UnknownType;
+  | UnknownType
+  | RefType;
 
 /** What every type may carry. */
 export interface Base {
@@ -42,6 +44,8 @@ export interface Base {
   comment?: string;
   /** A short name for the type, written for a reader, as JSON Schema's `title`: `Mailing address`, on a type whose `label` is `public.address`. Like the comment, it says nothing of the values. */
   title?: string;
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** Inclusive bounds on an integer's values, in its canonical text, as JSON Schema's `minimum` and `maximum` are. Every bound on a whole number has an inclusive spelling (`x > 0` is `min: "1"`), so an integer takes no exclusive bound. Bounds narrow its values only beyond what its width implies. */
@@ -56,7 +60,7 @@ export interface Bounded extends InclusivelyBounded {
   exclusive_max?: string;
 }
 
-/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a text's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
+/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a string's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
 export interface Size {
   exact?: number;
   min?: number;
@@ -72,11 +76,12 @@ export interface BooleanType extends Base {
   kind: "boolean";
 }
 
-/** A whole number of a fixed width, two's complement unless `unsigned`: 32 bits for a typical `int`, 128 for a `hugeint`. Its range follows from the width, and bounds narrow it further, as for a year held in 16 bits and kept to 1901 to 2155. An integer of no fixed width is a `decimal` whose scale is at most 0. */
+/** A whole number of the width `bits` gives, two's complement unless `unsigned`: 32 bits for a typical `int`, 128 for a `hugeint`. Its range follows from the width, and bounds narrow it further, as for a year held in 16 bits and kept to 1901 to 2155. With no `bits`, its source states no width, as a JSON Schema `integer` doesn't: it is any whole number. */
 export interface IntegerType extends Base, InclusivelyBounded {
   kind: "integer";
-  bits: number;
-  /** From 0 to 2^bits − 1. */
+  /** Its width in bits. Absent where the source states none. */
+  bits?: number;
+  /** From 0, and up to 2^bits − 1 where `bits` is stated. */
   unsigned?: true;
   multiple_of?: string;
 }
@@ -108,9 +113,9 @@ export interface DecimalType extends Base, Bounded {
   multiple_of?: string;
 }
 
-/** Text. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
-export interface TextType extends Base {
-  kind: "text";
+/** A string. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
+export interface StringType extends Base {
+  kind: "string";
   /** The character set the values are held in, by its IANA name, pinned to one mapping table (spec/README.md): every character is one it encodes. A Unicode encoding (UTF-8, UTF-16, UTF-32, CESU-8, GB18030) encodes every character, so it is written only beside `ill_formed`, or where a size counts its code units or bytes. */
   encoding?: Charset;
   /** Values may be any sequence of the encoding's code units, not only valid text: bytes for UTF-8 or a single-byte set, 16-bit units for UTF-16 (a lone surrogate), 32-bit units up to 0x10FFFF for UTF-32. Written only beside `encoding`. */
@@ -126,7 +131,7 @@ export interface TextType extends Base {
   format?: string;
 }
 
-/** A text's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
+/** A string's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
 export interface TextSize extends Size {
   unit?: "code_unit" | "byte";
 }
@@ -198,13 +203,24 @@ export interface UuidType extends Base {
   versions?: number[];
 }
 
-/** One of a fixed list of values of `type`, in that type's canonical text: an enum's labels, a `CHECK (x IN (…))`, or a constant a statement writes. An enum of one value is a literal: `select 'user' as kind` is `{ kind: "enum", type: { kind: "text" }, values: [{ value: "user" }] }`. The list's order is the source's, and how its values sort is not part of the type. */
+/** Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never itself an enum. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, a string, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
+}
+
+/** One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: "literal", type: { kind: "string" }, value: "user" }`), or the one value of a kind in a list that mixes kinds (`[200, "404"]` is a union of an integer literal and a string literal). */
+export interface LiteralType extends Base {
+  kind: "literal";
+  /** A kind whose values the format writes as text, as an enum's `type` is. */
+  type: Type;
+  /** The value, in its type's canonical text. */
+  value: string;
+  /** The name generated code gives the value, where the source names it, as OpenAPI's `x-enum-varnames` does: `Active` for `active`. */
+  name?: string;
 }
 
 /** One value of an enum. */
@@ -225,7 +241,8 @@ export interface DateType extends Base, Bounded {
 /** A time of day. Its `max` may be `24:00:00`, which some languages' time types refuse. */
 export interface TimeType extends Base, Bounded {
   kind: "time";
-  tick: string;
+  /** Absent where the source states no precision: any step. */
+  tick?: string;
   /** Each value keeps a UTC offset beside the time. */
   offset?: true;
 }
@@ -233,7 +250,8 @@ export interface TimeType extends Base, Bounded {
 /** A date and a time of day as a wall clock reads them, with no zone: no moment until a zone is given. */
 export interface DateTimeType extends Base, Bounded {
   kind: "datetime";
-  tick: string;
+  /** Absent where the source states no precision: any step. */
+  tick?: string;
   /** Also holds infinity and -infinity, which sort after and before every other value. Bounds constrain only the finite values. */
   infinity?: true;
 }
@@ -241,7 +259,8 @@ export interface DateTimeType extends Base, Bounded {
 /** A point on the timeline and nothing else, as Temporal's `Instant`: written in UTC (`2026-11-14T18:14:00Z`). A source that prints one with an offset adds the offset as it prints. Bounds are in UTC. */
 export interface InstantType extends Base, Bounded {
   kind: "instant";
-  tick: string;
+  /** Absent where the source states no precision: any step. */
+  tick?: string;
   /** Also holds infinity and -infinity, which sort after and before every other value. Bounds constrain only the finite values. */
   infinity?: true;
 }
@@ -249,7 +268,8 @@ export interface InstantType extends Base, Bounded {
 /** A point on the timeline and the time zone it was written in, a region or a UTC offset, as Temporal's `ZonedDateTime`: written as RFC 9557 does, `2026-11-14T10:14:00-08:00[America/Los_Angeles]`, or `2026-11-14T10:14:00-08:00[-08:00]` for an offset. Bounds compare the moments. */
 export interface ZonedDateTimeType extends Base, Bounded {
   kind: "zoned_datetime";
-  tick: string;
+  /** Absent where the source states no precision: any step. */
+  tick?: string;
   /** Every value's zone is a UTC offset, never a region, as Java's `OffsetDateTime`. */
   offset_only?: true;
   /** Also holds infinity and -infinity, which sort after and before every other value. Bounds constrain only the finite values. */
@@ -259,9 +279,9 @@ export interface ZonedDateTimeType extends Base, Bounded {
 /** A length of time, in the parts it has (months, days and time), each signed on its own. A month and a day have no fixed length (a month is 28 to 31 days, and a day 23 to 25 hours across a clock change), so a duration that counts them keeps them apart from its time. ISO 8601's intervals, a start and an end, are a `range` here. */
 export interface DurationType extends Base {
   kind: "duration";
-  /** The parts its values have, each at the largest magnitude it reaches, of either sign, as one ISO 8601 duration: months in `M`, days in `D`, then time in `H`, `M` and `S`, its minutes and seconds below 60. A part the type lacks is left out, and a part it has is never 0. A two's complement part reaches one unit further below zero than above it, so it is written at the negative side's magnitude: 32-bit months are `2147483648M`. */
-  max: string;
-  /** The time part's smallest step, written exactly when `max` has a time part. */
+  /** The parts its values have, each at the largest magnitude it reaches, of either sign, as one ISO 8601 duration: months in `M`, days in `D`, then time in `H`, `M` and `S`, its minutes and seconds below 60. A part the type lacks is left out, and a part it has is never 0. A two's complement part reaches one unit further below zero than above it, so it is written at the negative side's magnitude: 32-bit months are `2147483648M`. Absent where the source states none: any part, at any magnitude. */
+  max?: string;
+  /** The time part's smallest step: with a `max`, written exactly when that `max` has a time part; with none, absent where the source states no step. */
   tick?: string;
   /** Also holds infinity and -infinity. */
   infinity?: true;
@@ -286,11 +306,12 @@ export interface TupleType extends Base {
   rest?: Slot;
 }
 
-/** Named fields, in order: a row, a composite type, an object. A struct holds exactly its fields, unless `extra` lets it hold other keys too. A source's sugar over simpler values is a struct carrying its `label`, as a point is `{ x, y }`. */
+/** Named fields, in order: a row, a composite type, an object. A field names one key, or covers every key a pattern matches. A struct holds exactly the keys its fields name or match, unless `extra` lets it hold other keys too. A source's sugar over simpler values is a struct carrying its `label`, as a point is `{ x, y }`. */
 export interface StructType extends Base {
   kind: "struct";
-  fields: Field[];
-  /** Keys beyond its fields, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`: it says nothing of the named fields. A key is text, and none is a field's name. */
+  /** Its named fields first, then its pattern fields. */
+  fields: (Field | PatternField)[];
+  /** Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is a string. */
   extra?: Slot;
 }
 
@@ -330,13 +351,13 @@ export interface JsonType extends Base {
   schema?: { $schema: string; [keyword: string]: unknown; };
 }
 
-/** One of several types: each value is one of them. A union whose values say which member they are is a `tagged_union`. */
+/** One of several types: each value is one of them. Its members are in the source's order, which is the order a reader tries them in, so a value two members hold is the first one's. A union whose values say which member they are is a `tagged_union`. */
 export interface UnionType extends Base {
   kind: "union";
   members: Type[];
 }
 
-/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with text keys, is written as that struct. */
+/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with string keys, is written as that struct. */
 export interface IntersectionType extends Base {
   kind: "intersection";
   members: Type[];
@@ -370,7 +391,7 @@ export interface GeometryType extends Base {
   kind: "geometry";
   model?: "planar" | "geodetic";
   srid?: number;
-  subtype?: "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection";
+  subtype?: "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" | "circularstring" | "compoundcurve" | "curvepolygon" | "multicurve" | "multisurface" | "polyhedralsurface" | "triangle" | "tin";
   coordinates?: "xy" | "xyz" | "xym" | "xyzm";
 }
 
@@ -391,6 +412,8 @@ export interface XmlFragment extends Base {
 /** The value that is always null, in a slot marked `nullable`: the field of a `json_build_object('a', null)`. */
 export interface NullType {
   kind: "null";
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** A type the source knows and the format does not structure: an extension's own type, or one that holds a value of any type, each carrying its own. Its `label` is all the format says; what a value looks like is the driver's to decide. */
@@ -402,6 +425,17 @@ export interface OpaqueType extends Base {
 /** Nothing is known about the values, but whether one may be null, which its slot says. */
 export interface UnknownType {
   kind: "unknown";
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
+}
+
+/** A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`. It stands for that type wherever it appears, so a type may hold itself, as a comment holds its replies. */
+export interface RefType {
+  kind: "ref";
+  /** `#/types/` and the type's name. */
+  ref: string;
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from. */
@@ -420,6 +454,8 @@ export interface StatementDescriptor {
   params: Param[];
   /** What the statement returns, a table: a row of columns per row, and its cardinality. A statement that returns one value is still a row of one column, which keeps the column's name. A row is an object keyed by its columns' names, which keeps only the last of two with one name, so a statement whose result repeats a name (`select a.id, b.id`) has a diagnostic at each later column of it, asking for another name with `as`. The name the database gives a column stands: Postgres calls `select 1`'s `?column?`. */
   result: TableType;
+  /** The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot. */
+  types?: { [keyword: string]: Type; };
   /** What running the statement may do, an upper bound: a flag it lacks, or a table it does not name, is something it cannot do, so a statement whose tables are all `read` and that has no flag only reads. Absent, nothing is said. */
   capabilities?: Capabilities;
   /** What the database or the introspection reports against the statement, each at its place, so an editor can underline it. A statement that does not parse has a diagnostic and no columns. */
@@ -452,6 +488,24 @@ export interface Field extends Slot {
   comment?: string;
   /** A short name for the field, as JSON Schema's `title`. */
   title?: string;
+  /** The field appears where a value is read and never where one is written, as JSON Schema's `readOnly`: an identity column, or a key a server fills in. A request leaves it out. */
+  read_only?: true;
+  /** The field appears where a value is written and never where one is read, as JSON Schema's `writeOnly`: a password. A reply leaves it out. */
+  write_only?: true;
+  /** A tool's own facts about the field, by its namespace. None of them changes which values the field holds. */
+  ext?: { [namespace: string]: unknown; };
+}
+
+/** A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys. */
+export interface PatternField extends Slot {
+  /** The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`. */
+  pattern: string;
+  /** A short name for the field, as JSON Schema's `title`. */
+  title?: string;
+  /** What the keys hold, as the source documents it. */
+  comment?: string;
+  /** A tool's own facts about the field, by its namespace. None of them changes which values the field holds. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** A statement's parameter. Where the statement writes it whole into a column, its type is that column's: `insert into t (price) values (:price)` into a decimal of scale 2 gives `price` that scale, though the database describes the parameter with none and would round 1.234. That is stricter than the server, never looser. */

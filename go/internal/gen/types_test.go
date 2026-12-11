@@ -61,7 +61,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, false, "int64"},
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "text"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "column \"c\" is an array of JSON documents"},
 		{sqlLib, "mysql", &Type{Kind: "instant"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "date"}, true, "string"},
@@ -75,13 +75,13 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "column \"c\" is the composite public.point"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "text"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
+		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
 		{sqlLib, "sqlite", &Type{Kind: "boolean"}, true, "bool"},
 		{sqlLib, "sqlite", &Type{Kind: "boolean"}, false, "bool"},
 		{sqlLib, "sqlserver", &Type{Kind: "uuid"}, true, "uuid.UUID"},
 		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, false, "column \"c\" is integer, which has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "unknown"}, true, "json.RawMessage"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "text"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect
@@ -113,7 +113,7 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
 		{sqlLib, `{"type": "integer", "minimum": -170141183460469231731687303715884105728, "maximum": 170141183460469231731687303715884105727}`, "json.Number"},
-		{pgx, `{"type": "string", "format": "hex"}`, "JSONBytes"},
+		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
 		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},

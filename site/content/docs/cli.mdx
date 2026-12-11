@@ -55,11 +55,15 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, a command after --,
-                           or a built-in generator
+  generate [paths]         Run generators from .reylo.yaml, -g <name>, or a
+                           command after --
+    -g, --generator <name> Run one generator (built-in or from .reylo.yaml)
     -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
+  lsp                      Serve the language server for .sql files
+    --dialect <name>       The dialect of files whose project names no database
+    --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -107,7 +111,7 @@ $ reylo analyze queries/get_user.sql
       {
         "name": "email",
         "type": {
-          "kind": "text",
+          "kind": "string",
           "code_points": [[1, 1114111]],
           "size": { "max": 255 },
           "label": "varchar"
@@ -116,7 +120,7 @@ $ reylo analyze queries/get_user.sql
       {
         "name": "bio",
         "type": {
-          "kind": "text",
+          "kind": "string",
           "code_points": [[1, 1114111]],
           "label": "text"
         },
@@ -145,11 +149,11 @@ Each field of the result:
 | `capabilities` | The tables the statement reads or writes |
 | `diagnostics` | What the database reports where it refuses the statement |
 
-All type information follows the [Reylo Type Defs](/docs/typedefs) specification.
+Statement descriptors and value types follow [Reylo Type Defs](/docs/typedefs), and CLI stream rules are documented in [Protocol](/docs/protocol#reylo-analyze).
 
 <Callout title="Preview">
 
-[Reylo Type Defs](/docs/typedefs) is in preview until 1.0.0, so fields may still change. It's designed for building [custom code generators](/docs/reylo/cli#custom-codegen) and tooling on top of Reylo.
+[Reylo Type Defs](/docs/typedefs) and the [Protocol](/docs/protocol) are in preview until 1.0.0, so fields may still change.
 
 </Callout>
 
@@ -294,7 +298,16 @@ What `reylo lint` checks:
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
-Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+
+## `reylo lsp`
+
+Serves the language server [your editor](/docs/lsp) runs for `.sql` files:
+
+```sh
+reylo lsp
+reylo lsp --dialect postgres
+```
 
 ## `reylo migrate`
 
@@ -480,34 +493,34 @@ reylo db introspect
 reylo db introspect --schema app
 ```
 
-## `reylo generate`
+## `reylo generate` [preview]
 
 Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
 
-Run every configured generator, name one, scope `queries` to matching paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
+Run every configured generator, select generators with `-g`, scope `queries` with positional paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
 
 ```sh
 reylo generate
-reylo generate zod
-reylo generate zod 'src/queries/**/*.sql'
+reylo generate -g zod
+reylo generate 'src/queries/**/*.sql' -g zod
 reylo generate 'src/queries/**/*.sql' -- node scripts/gen-zod.ts
 reylo generate --url "$STAGING_DATABASE_URL"
 ```
 
-Each custom generator receives your schema and analyzed queries over JSON-RPC ([Custom codegen](/docs/reylo/cli#custom-codegen)).
+Each [custom generator](/docs/reylo/cli#custom-codegen) receives your schema and analyzed queries over the [JSON-RPC protocol](/docs/protocol#reylo-generate-protocol).
 
-Run the built-in `typescript` generator with `--out` to write every query into one [TypeScript file](/docs/typescript#codegen):
+Run the built-in `typescript` generator with `-g typescript` and `--out` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
-$ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
+$ reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
 ✓ Wrote src/queries.ts
 ```
 
 <Rust>
-Name `rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
+Pass `-g rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
-reylo generate rust-sqlx --out src/queries.rs
+reylo generate -g rust-sqlx --out src/queries.rs
 ```
 
 </Rust>

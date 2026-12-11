@@ -1,13 +1,11 @@
 ---
 title: Migrating from Drizzle
-description: Move a Drizzle project to Reylo one query at a time. Covers sharing your Drizzle connection, converting queries, moving schema rules into SQL, switching from Drizzle Kit to Reylo Migrate and deployment.
+description: Move a Drizzle project's queries, schema, and migrations to Reylo. Covers sharing your Drizzle connection, converting queries, SQL schema rules, Reylo Migrate, and deployment.
 ---
 
-<p className="dk-subheader">Move a Drizzle project to Reylo one query at a time</p>
+<p className="dk-subheader">Move your queries, schema, and migrations from Drizzle to Reylo</p>
 
-You can migrate from Drizzle to [Reylo](/) one query at a time without replacing your database client.
-
-Pass your Drizzle `db`, `tx` or nested savepoint straight to `.run()`, as an interim step or long-term:
+Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](/) incrementally without replacing your database client:
 
 ```ts twoslash tab="main.ts"
 // @filename: schema.ts
@@ -25,7 +23,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { users } from "./schema";
 import renameUser from "./rename_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 
 await db.transaction(async (tx) => {
   const user = await renameUser.run(tx, { id: "u_1", name: "Bob" });
@@ -324,6 +322,8 @@ returning id
 
 </InferenceCard>
 
+MySQL unpacks [bulk inserts](/docs/inference#bulk-inserts) with `json_table()` and SQLite uses `json_each()`.
+
 ### Quick reference
 
 Other Drizzle patterns and their SQL equivalents:
@@ -331,7 +331,7 @@ Other Drizzle patterns and their SQL equivalents:
 | Drizzle | Reylo |
 | --- | --- |
 | `.leftJoin(users, eq(posts.authorId, users.id))` | `left join users u on u.id = p."authorId"` |
-| `inArray(posts.id, ids)` | `id = any(:ids::uuid[])` ([Filtering by a list](/docs/inference#filtering-by-a-list)) |
+| `inArray(posts.id, ids)` | `id = any(:ids::uuid[])` on Postgres; pass a JSON array to `json_table()` on MySQL or `json_each()` on SQLite ([Filtering by a list](/docs/inference#filtering-by-a-list)) |
 | `db.insert(users).values({ … }).returning()` | `insert into users (…) values (…) returning …` |
 | `.onConflictDoUpdate({ target, set }).returning()` | `insert … on conflict (email) do update … returning …` |
 | `db.update(users).set({ name }).where(eq(users.id, id)).returning()` | `update users set name = :name where id = :id returning …` |
@@ -454,6 +454,9 @@ On SQLite, Drizzle decodes booleans, timestamps and JSON in JavaScript over plai
 | `text({ mode: "json" }).$type<…>()` | `string \| null` | SQLite has no JSON column type; call `JSON.parse()` in TypeScript |
 | `text({ enum: [...] })` | `string` | SQLite `CHECK` constraints do not narrow column types |
 | `blob({ mode: "bigint" })` | `Uint8Array \| null` | Drizzle stores decimal text in a `BLOB`, so Reylo returns raw bytes |
+| `numeric({ mode: "bigint" })` | `number \| string` | Declare `bigint` on a non-`STRICT` table to infer `bigint`, exact past 2^53 on [most drivers](/docs/sqlite#drivers) (libSQL needs `intMode: "bigint"`); otherwise a stored integer past 2^53 makes `.run()` throw an error naming the column. On D1 and Durable Objects, select `cast(amount as text)` |
+| `numeric()`, `numeric({ mode: "number" })` | `number \| string` | SQLite has no decimal type (`NUMERIC` stores `"12.50"` as `12.5`). Store exact amounts as integers of the smallest unit ([Decimals](/docs/sqlite#decimals)) |
+| `blob({ mode: "json" })`, and `blob()` from Drizzle 1.0 | `Uint8Array \| null` | Drizzle stores JSON text bytes in a `BLOB`. Select `cast(settings as text)` for a `string`, then call `JSON.parse()` in TypeScript |
 
 When you change declared column types or add defaults in SQLite, Reylo Migrate writes the table-rebuild migration automatically.
 
@@ -599,3 +602,4 @@ TypeScript can't catch these runtime differences, so audit converted code for ea
 | String timestamps | For `timestamp({ mode: "string" })`, Drizzle returns `"2026-11-30 12:00:00"`, while Reylo returns `"2026-11-30T12:00:00.000000"`. Avoid raw string comparison against old values |
 | Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset (`-08:00`), while columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
 | SQLite Unix seconds | For `integer({ mode: "timestamp" })`, Reylo returns Unix seconds, so `new Date(n)` gives 1970. Multiply by `1000` or format with `strftime()` |
+| Catching database errors | Drizzle wraps failures in `DrizzleQueryError` with the driver error as `cause`, while `.run()` and `.runSync()` throw the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). Checks for `instanceof DrizzleQueryError` or `error.cause` stop matching; inspect the driver error directly or use [`.try()`](/docs/typescript#try), which returns `{ error }` with uniform fields and the driver error as `cause` |

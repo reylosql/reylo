@@ -103,7 +103,7 @@ func TestTargets(t *testing.T) {
 
 // TestMethodNames refuses a parameter whose Go field would take the name of one of its Query's methods.
 func TestMethodNames(t *testing.T) {
-	text := &Type{Kind: "text"}
+	text := &Type{Kind: "string"}
 	for _, c := range []struct {
 		target target
 		param  string
@@ -277,5 +277,90 @@ func TestReyloConfig(t *testing.T) {
 	}
 	if strings.Join(got, " ") != filepath.FromSlash("app/q/get.sql") {
 		t.Errorf("read %v", got)
+	}
+}
+
+// TestProjectCases finds each case's package directory and project file as the engine and the type
+// check do, held to engine/native/src/project-cases.json (which they read too); its env files are
+// theirs to read, and none of this package's.
+func TestProjectCases(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "native", "src", "project-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Manifests []string `json:"manifests"`
+		Cases     []struct {
+			Case    string            `json:"case"`
+			Tree    map[string]string `json:"tree"`
+			From    string            `json:"from"`
+			Package *string           `json:"package"`
+			File    *string           `json:"file"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(text, &table); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifests, table.Manifests) {
+		t.Fatalf("manifests are %v, and project-cases.json says %v", manifests, table.Manifests)
+	}
+	p := &projects{of: map[string]string{}}
+	at := func(root string, rel *string) string {
+		if rel == nil {
+			return ""
+		}
+		return filepath.Join(root, filepath.FromSlash(*rel))
+	}
+	// Each manifest makes the directory holding it a project's root.
+	for _, m := range manifests {
+		root := t.TempDir()
+		os.MkdirAll(filepath.Join(root, "db"), 0o755)
+		os.WriteFile(filepath.Join(root, m), nil, 0o644)
+		if got := p.packageDir(filepath.Join(root, "db")); got != root {
+			t.Errorf("%s: the package directory is %q", m, got)
+		}
+	}
+	for _, c := range table.Cases {
+		root := t.TempDir()
+		for f, body := range c.Tree {
+			path := filepath.Join(root, filepath.FromSlash(f))
+			os.MkdirAll(filepath.Dir(path), 0o755)
+			os.WriteFile(path, []byte(body), 0o644)
+		}
+		from := filepath.Join(root, filepath.FromSlash(c.From))
+		if got, want := p.packageDir(from), at(root, c.Package); got != want {
+			t.Errorf("%s: the package directory is %q, want %q", c.Case, got, want)
+		}
+		if got, want := p.find(from), at(root, c.File); got != want {
+			t.Errorf("%s: the project file is %q, want %q", c.Case, got, want)
+		}
+	}
+}
+
+// TestNestedModule leaves a nested module out of ./..., as go does, since it is a project of its
+// own; it is read when named.
+func TestNestedModule(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{"a/go.mod", "a/db/q.sql", "a/sub/go.mod", "a/sub/db/r.sql"} {
+		p := filepath.Join(root, filepath.FromSlash(f))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("select 1"), 0o644)
+	}
+	t.Chdir(root)
+	t.Setenv("REYLO_CONFIG", "")
+	for arg, want := range map[string]string{"a/...": "a/db/q.sql", "a/sub/...": "a/sub/db/r.sql"} {
+		dirs, err := inputs([]string{arg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, d := range dirs {
+			for _, f := range d.files {
+				got = append(got, filepath.ToSlash(f))
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s read %v, want %s", arg, got, want)
+		}
 	}
 }

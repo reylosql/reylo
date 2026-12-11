@@ -82,7 +82,15 @@ While the Content Mapper API lets Reylo integrate with the TypeScript compiler, 
 <Tabs items={["Node", "Bun", "Nub", "Vite / Rollup", "Next.js", "esbuild", "webpack", "Rspack", "Jest"]}>
 <Tab value="Node" id="setup-node">
 
-Load Reylo's preload with `--import`:
+Set `"type": "module"` in `package.json` so Node and `tsc` treat `.ts` files as ES modules:
+
+```jsonc title="package.json"
+{
+  "type": "module" // [!code ++]
+}
+```
+
+Then load Reylo's preload with `--import`:
 
 ```sh
 node --env-file=.env --import reylo/register main.ts
@@ -434,7 +442,7 @@ Set up your editor:
    }
    ```
 
-3. Trust the workspace, and click **Allow** when the extension asks to use the workspace's TypeScript. Content mappers run in a trusted workspace only. Missed it? It waits under the bell in the status bar, or **Developer: Reload Window** asks again.
+3. Trust the workspace and click **Allow** when prompted to use the workspace's TypeScript. Content mappers run in trusted workspaces only. If you dismiss the prompt, reopen it from the status bar bell or run **Developer: Reload Window**.
 
 Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
 
@@ -451,7 +459,7 @@ Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
    }
    ```
 
-3. Trust the workspace, and click **Allow** when the extension asks to use the workspace's TypeScript. Content mappers run in a trusted workspace only. Missed it? It waits under the bell in the status bar, or **Developer: Reload Window** asks again.
+3. Trust the workspace and click **Allow** when prompted to use the workspace's TypeScript. Content mappers run in trusted workspaces only. If you dismiss the prompt, reopen it from the status bar bell or run **Developer: Reload Window**.
 
 Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
 

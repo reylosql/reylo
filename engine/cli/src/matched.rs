@@ -1,9 +1,11 @@
-//! The `reylo` a Rust project locks. Installed once (Homebrew, the install script, cargo-binstall),
-//! `reylo` run inside a Rust project runs the version the project's `Cargo.lock` locks the `reylo`
-//! crate at, which its macro's engine is: where that is another version than this one, the release's
-//! binary of it for this platform, fetched once into the user's cache and checked against the
-//! release's `SHA256SUMS`, runs in its place. npm's `reylo` command pins its own version, and says
-//! so to the binary it runs.
+//! The `reylo` a Rust or JavaScript project locks. Installed once (Homebrew, the install script,
+//! cargo-binstall), `reylo` run inside a Rust project runs the version `Cargo.lock` locks the
+//! `reylo` crate at, and inside a JavaScript project runs the version `node_modules/reylo/package.json`
+//! installs (so `reylo generate -g typescript` emits code matching the project's `reylo/module` run
+//! time). Where that is another version than this one, the release's binary of it for this platform,
+//! fetched once into the user's cache and checked against the release's `SHA256SUMS`, runs in its
+//! place — never a binary inside `node_modules/`. npm's `reylo` command pins its own version, and
+//! says so to the binary it runs.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -38,15 +40,24 @@ const PLATFORM: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "a
 
 const EXE: &str = if cfg!(windows) { "reylo.exe" } else { "reylo" };
 
-/// Where the project in the working directory locks another version of `reylo` than this one: that
-/// version's exit status, having run it with `args`. `None` runs this one: outside a Rust project,
-/// in one that locks this version or holds `reylo` by path (a checkout of Reylo's own repository),
-/// with [`MATCHED`] set, and for `reylo engine` and `reylo shell`, which a frontend starts and pins itself.
+/// Where the project locks another version of `reylo` than this one: that version's exit status,
+/// having run it with `args`. `None` runs this one: outside a Rust or JS project that locks
+/// `reylo`, in one that locks this version or holds `reylo` by path in `Cargo.lock`, with
+/// [`MATCHED`] set, and for `reylo engine` and `reylo shell`, which a frontend starts and pins itself.
 pub fn elsewhere(args: &[String]) -> Option<i32> {
     if std::env::var_os(MATCHED).is_some() || args.first().is_some_and(|a| a == "engine" || a == "shell") {
         return None;
     }
-    let (lock, wanted) = locked(&std::env::current_dir().ok()?)?;
+    let cwd = std::env::current_dir().ok()?;
+    let js_anchor = js_anchor_dir(args, &cwd);
+    let (lock, wanted) = match resolve_lock(&cwd, &js_anchor) {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(why) => {
+            eprintln!("reylo: {why}");
+            return Some(1);
+        }
+    };
     if wanted == VERSION {
         return None;
     }
@@ -59,11 +70,75 @@ pub fn elsewhere(args: &[String]) -> Option<i32> {
     }
 }
 
+/// Resolves the version locked by `Cargo.lock` (from `cwd`) and `node_modules/reylo/package.json`
+/// (from `js_anchor`), refusing a mismatch between the two or Yarn Plug'n'Play without `node_modules`.
+fn resolve_lock(cwd: &Path, js_anchor: &Path) -> Result<Option<(PathBuf, String)>, String> {
+    let cargo = locked_cargo(cwd);
+    let js = locked_js(js_anchor)?;
+    match (cargo, js) {
+        (Some((c_lock, c_ver)), Some((j_lock, j_ver))) if c_ver != j_ver => Err(format!(
+            "{} locks reylo {c_ver} and {} installs reylo {j_ver}: align their versions, or set {MATCHED}=1 to run this reylo {VERSION}.",
+            c_lock.display(),
+            j_lock.display()
+        )),
+        (Some(c), _) => Ok(Some(c)),
+        (None, Some(j)) => Ok(Some(j)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// For `reylo generate -g typescript --out <file>`, anchors `node_modules/reylo` resolution to the
+/// target output file's directory (so monorepo builds match the importing package's `reylo`);
+/// otherwise uses `cwd`.
+fn js_anchor_dir(args: &[String], cwd: &Path) -> PathBuf {
+    if args.first().map(String::as_str) != Some("generate") {
+        return cwd.to_path_buf();
+    }
+    let before_dash = match args.iter().position(|a| a == "--") {
+        Some(pos) => &args[1..pos],
+        None => &args[1..],
+    };
+    let mut is_ts = false;
+    let mut out: Option<&str> = None;
+    let mut i = 0;
+    while i < before_dash.len() {
+        let a = before_dash[i].as_str();
+        if (a == "-g" || a == "--generator") && before_dash.get(i + 1).map(String::as_str) == Some("typescript") {
+            is_ts = true;
+            i += 2;
+            continue;
+        }
+        if a == "-g=typescript" || a == "--generator=typescript" {
+            is_ts = true;
+        } else if (a == "--out" || a == "-o") && i + 1 < before_dash.len() {
+            out = Some(before_dash[i + 1].as_str());
+            i += 2;
+            continue;
+        } else if let Some(file) = a.strip_prefix("--out=") {
+            out = Some(file);
+        }
+        i += 1;
+    }
+    if !is_ts {
+        return cwd.to_path_buf();
+    }
+    let Some(out_file) = out else { return cwd.to_path_buf() };
+    let target = crate::ts_drivers::normalize_path(&cwd.join(out_file));
+    let mut dir = target.parent().unwrap_or(cwd);
+    while !dir.exists() {
+        match dir.parent() {
+            Some(p) => dir = p,
+            None => return cwd.to_path_buf(),
+        }
+    }
+    dir.to_path_buf()
+}
+
 /// The nearest `Cargo.lock` at or above `dir`, and the version it locks the `reylo` crate at, where
 /// it locks one from a registry or git, the newest where it locks several. A `version` that is not
 /// one Cargo writes ([`is_version`]) locks nothing: it names the cache directory and the release
 /// whose binary runs, and a path there would run whatever file it reaches.
-fn locked(dir: &Path) -> Option<(PathBuf, String)> {
+fn locked_cargo(dir: &Path) -> Option<(PathBuf, String)> {
     let lock = dir.ancestors().map(|d| d.join("Cargo.lock")).find(|p| p.is_file())?;
     let text = std::fs::read_to_string(&lock).ok()?;
     let mut found: Vec<String> = Vec::new();
@@ -75,6 +150,50 @@ fn locked(dir: &Path) -> Option<(PathBuf, String)> {
     }
     found.sort_by(|a, b| numbers(a).cmp(&numbers(b)));
     Some((lock, found.pop()?))
+}
+
+/// The nearest `node_modules/reylo/package.json` at or above `dir` (following symlinks as npm,
+/// pnpm, bun and Deno lay them out), returning only its validated semver string so the official
+/// release binary is fetched and checked against `SHA256SUMS`. Refuses Yarn Plug'n'Play when a
+/// project declares `reylo` with `.pnp.cjs`/`.pnp.mjs` and no `node_modules/reylo`.
+fn locked_js(dir: &Path) -> Result<Option<(PathBuf, String)>, String> {
+    let mut saw_reylo_dep = false;
+    let mut pnp_root: Option<PathBuf> = None;
+    for at in dir.ancestors() {
+        let pkg_json = at.join("node_modules").join("reylo").join("package.json");
+        if pkg_json.is_file() {
+            let Ok(text) = std::fs::read_to_string(&pkg_json) else { continue };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if val["name"].as_str() != Some("reylo") {
+                continue;
+            }
+            if let Some(v) = val["version"].as_str().filter(|v| is_version(v)) {
+                return Ok(Some((pkg_json, v.to_string())));
+            }
+            return Ok(None);
+        }
+        if !saw_reylo_dep {
+            if let Ok(text) = std::fs::read_to_string(at.join("package.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    saw_reylo_dep = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+                        .iter()
+                        .any(|sec| val.get(*sec).and_then(|d| d.get("reylo")).is_some());
+                }
+            }
+        }
+        if pnp_root.is_none() && (at.join(".pnp.cjs").is_file() || at.join(".pnp.mjs").is_file()) {
+            pnp_root = Some(at.to_path_buf());
+        }
+    }
+    if saw_reylo_dep {
+        if let Some(root) = pnp_root {
+            return Err(format!(
+                "{} uses Yarn Plug'n'Play (no node_modules/reylo): run `yarn reylo ...` so the version matches your installed reylo package, or set {MATCHED}=1 to run this reylo {VERSION}.",
+                root.display()
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `version` is a version as Cargo writes one: three numbers between dots, then a
@@ -186,7 +305,7 @@ fn run(binary: &Path, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_version, locked, numbers};
+    use super::{is_version, js_anchor_dir, locked_cargo, locked_js, numbers, resolve_lock};
 
     #[test]
     fn a_projects_lock_names_the_version_it_runs() {
@@ -199,10 +318,10 @@ mod tests {
         )
         .unwrap();
         // Found from a directory under the lock's.
-        assert_eq!(locked(&nested).map(|(_, v)| v), Some("0.8.2".to_string()));
+        assert_eq!(locked_cargo(&nested).map(|(_, v)| v), Some("0.8.2".to_string()));
         // `reylo` by path, as a checkout of Reylo's own repository holds it, is no version to run.
         std::fs::write(dir.join("Cargo.lock"), "[[package]]\nname = \"reylo\"\nversion = \"0.8.2\"\n").unwrap();
-        assert_eq!(locked(&nested), None);
+        assert_eq!(locked_cargo(&nested), None);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(numbers("0.10.0") > numbers("0.9.1"));
     }
@@ -216,16 +335,61 @@ mod tests {
         for version in ["/tmp/payload", "../../payload", "0.8.2/../../payload", "C:\\payload", "0.8", "0.8.x", ""] {
             assert!(!is_version(version), "{version}");
             std::fs::write(dir.join("Cargo.lock"), lock(version)).unwrap();
-            assert_eq!(locked(&dir), None, "{version}");
+            assert_eq!(locked_cargo(&dir), None, "{version}");
         }
         for version in ["0.8.2", "0.8.0-beta.0", "1.0.0-rc.1+build.5", "10.20.30"] {
             assert!(is_version(version), "{version}");
             std::fs::write(dir.join("Cargo.lock"), lock(version)).unwrap();
-            assert_eq!(locked(&dir).map(|(_, v)| v), Some(version.to_string()), "{version}");
+            assert_eq!(locked_cargo(&dir).map(|(_, v)| v), Some(version.to_string()), "{version}");
         }
         // One the lock holds beside a real version is passed over, not run.
         std::fs::write(dir.join("Cargo.lock"), format!("{}{}", lock("0.8.2"), lock("9.9.9/../../payload"))).unwrap();
-        assert_eq!(locked(&dir).map(|(_, v)| v), Some("0.8.2".to_string()));
+        assert_eq!(locked_cargo(&dir).map(|(_, v)| v), Some("0.8.2".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn js_node_modules_and_pnp_and_conflict_resolution() {
+        let dir = std::env::temp_dir().join(format!("reylo-matched-js-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("apps/web");
+        std::fs::create_dir_all(app.join("node_modules/reylo")).unwrap();
+        std::fs::write(app.join("node_modules/reylo/package.json"), r#"{"name":"reylo","version":"0.11.0"}"#).unwrap();
+
+        // Anchoring to `--out apps/web/src/queries.ts` finds apps/web's node_modules/reylo.
+        let args: Vec<String> = ["generate", "-g", "typescript", "sql", "--out", "apps/web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
+        let anchor = js_anchor_dir(&args, &dir);
+        assert_eq!(anchor, app);
+        assert_eq!(locked_js(&anchor).unwrap().map(|(_, v)| v), Some("0.11.0".into()));
+
+        // Conflicting Cargo.lock and node_modules/reylo refuses loudly.
+        std::fs::write(dir.join("Cargo.lock"), "[[package]]\nname = \"reylo\"\nversion = \"0.10.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+        let err = resolve_lock(&dir, &anchor).unwrap_err();
+        assert!(err.contains("0.10.0") && err.contains("0.11.0"), "{err}");
+
+        // Matching versions agree cleanly.
+        std::fs::write(dir.join("Cargo.lock"), "[[package]]\nname = \"reylo\"\nversion = \"0.11.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+        assert_eq!(resolve_lock(&dir, &anchor).unwrap().map(|(_, v)| v), Some("0.11.0".into()));
+
+        // Path-traversal version in package.json is ignored.
+        std::fs::write(app.join("node_modules/reylo/package.json"), r#"{"name":"reylo","version":"../../evil"}"#).unwrap();
+        assert_eq!(locked_js(&app).unwrap(), None);
+
+        // Yarn PnP with reylo declared (at root or in a workspace member) refuses with guidance; without reylo, passes through.
+        let pnp = dir.join("pnp-app");
+        let pnp_member = pnp.join("packages/web");
+        std::fs::create_dir_all(&pnp_member).unwrap();
+        std::fs::write(pnp.join(".pnp.cjs"), "").unwrap();
+        std::fs::write(pnp.join("package.json"), r#"{"name":"other","dependencies":{}}"#).unwrap();
+        assert_eq!(locked_js(&pnp).unwrap(), None);
+        std::fs::write(pnp_member.join("package.json"), r#"{"name":"web","dependencies":{"reylo":"^0.11.0"}}"#).unwrap();
+        assert!(locked_js(&pnp_member).unwrap_err().contains("yarn reylo"));
+        // Relative `--out` with `..` normalizes past sibling directories.
+        let api = dir.join("apps/api");
+        std::fs::create_dir_all(&api).unwrap();
+        let rel_args: Vec<String> = ["generate", "-g", "typescript", "sql", "--out", "../web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(js_anchor_dir(&rel_args, &api), app);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

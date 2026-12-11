@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, MANIFESTS, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -59,6 +59,31 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
     assert.match(url, /^sqlite:/);
     assert.equal(sqlitePath(url, "/"), path);
     assert.equal(urlQuery(url), "immutable=1");
+  }
+});
+
+test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
+  // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; source?: string | null; missing?: string; error?: string };
+  const table: { manifests: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
+  assert.deepEqual([...MANIFESTS], table.manifests);
+  // Each manifest makes the directory holding it a project's root.
+  for (const manifest of MANIFESTS) {
+    const root = tree({ [manifest]: "", "db/q.sql": "select 1" });
+    assert.equal(packageDir(join(root, "db"), {}), root, manifest);
+  }
+  const e = await engine("postgres");
+  for (const c of table.cases) {
+    const root = tree(c.tree);
+    const from = join(root, c.from);
+    // Outside any package, the package directory is the directory itself.
+    assert.equal(packageDir(from, {}), c.package === null ? from : join(root, c.package), c.case);
+    assert.equal(findProjectFile(from, {}), c.file === null ? undefined : join(root, c.file), c.case);
+    const project = resolveProject(e, from, {});
+    assert.equal(project.error, c.error, c.case);
+    if (c.error !== undefined) continue;
+    assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
+    if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }
 });
 

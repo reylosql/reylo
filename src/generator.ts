@@ -7,7 +7,7 @@
 //   import { writeFileSync } from "node:fs";
 //   import { defineGenerator } from "reylo/generator";
 //
-//   defineGenerator(({ schema, queries, options }) => {
+//   defineGenerator(({ schema, queries }) => {
 //     writeFileSync("src/generated.ts", render(schema, queries));
 //     return { files: ["src/generated.ts"] };
 //   });
@@ -18,27 +18,50 @@ import { Console } from "node:console";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Dialect, StatementDescriptor, Type } from "../spec/index.ts";
+import { REYLO_VERSION } from "./version.ts";
 
 export type * from "../spec/index.ts";
+export { REYLO_VERSION };
+
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function parseSemver(value: string): [number, number, number] | undefined {
+  const match = SEMVER.exec(value);
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * Whether a received protocol `version` is wire-compatible with `expected` (defaulting to the
+ * installed `REYLO_VERSION`): same `0.minor` before 1.0, same `major` from 1.0 onward.
+ */
+export function isCompatibleVersion(received: string, expected: string = REYLO_VERSION): boolean {
+  const got = parseSemver(received);
+  const want = parseSemver(expected);
+  if (!got || !want) return false;
+  return want[0] === 0 ? got[0] === 0 && got[1] === want[1] : got[0] === want[0];
+}
+
+function expectedVersionRange(expected: string): string {
+  const want = parseSemver(expected);
+  if (!want) return expected;
+  return want[0] === 0 ? `0.${want[1]}.x` : `${want[0]}.x`;
+}
 
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request. */
 export interface GenerateParams {
-  /** Protocol major version. */
-  version: 1;
-  /** Reylo CLI version (e.g. "0.10.0"). */
-  reylo_version: string;
+  /** Reylo version (e.g. "0.12.0"); follows semver compatibility (same `0.minor` pre-1.0, same `major` from 1.0). */
+  version: string;
   /** Database dialect and server version (RTD `Dialect`). */
   dialect: Dialect;
   /** Absolute path to the project root (directory of `.reylo.yaml` / `package.json`). */
   root: string;
   /** Present and true when `reylo generate` was invoked with an explicit path or glob filter. */
   scoped?: true;
-  /** Full database schema descriptor. */
+  /** Database schema descriptor. */
   schema: SchemaDescriptor;
   /** Analyzed `.sql` query files, sorted deterministically by `file`. */
   queries: QueryEntry[];
-  /** Free-form options object from this generator's entry in `.reylo.yaml`, if configured. */
-  options?: Record<string, unknown>;
 }
 
 /** One analyzed `.sql` query file passed to a generator. */
@@ -49,6 +72,41 @@ export interface QueryEntry {
   raw: string;
   /** Full RTD `StatementDescriptor` (same shape as `reylo analyze --format json`). */
   descriptor: StatementDescriptor;
+  /** `descriptor.sql` cut at each bare driver token (never a cast or wrapper); `strings.length === slots.length + 1`, empty strings kept. */
+  text: QueryText;
+  /** How a database driver binds parameter values for `descriptor.sql`. */
+  bind: QueryBind;
+  /** MySQL only: session quoting flags required for `text.slots` to match placeholders. */
+  sql_mode?: MysqlSqlMode;
+}
+
+/** `descriptor.sql` split into alternating SQL literal strings and bare driver placeholder tokens. */
+export interface QueryText {
+  strings: string[];
+  slots: SqlSlot[];
+}
+
+/** One bare driver placeholder occurrence in `descriptor.sql`. */
+export interface SqlSlot {
+  /** 0-based index into `descriptor.params`. */
+  index: number;
+  /** Bare driver placeholder token in `descriptor.sql` (`"$1"`, `"?"`, `"@p_1"`, `"{id:Int64}"`). */
+  token: string;
+  /** Bind-by-name key when `bind.by === "name"` (`"p_1"` on SQL Server, `"id"` on ClickHouse). */
+  key?: string;
+  /** ClickHouse native parameter type inside `{name:Type}` (e.g. `"Int64"`). */
+  native_type?: string;
+}
+
+/** How a database driver takes parameter values for `descriptor.sql`. */
+export type QueryBind =
+  | { by: "position"; order: number[] }
+  | { by: "name" };
+
+/** MySQL session quoting flags required for `text.slots` to match placeholders. */
+export interface MysqlSqlMode {
+  backslash_escapes: boolean;
+  ansi_quotes: boolean;
 }
 
 /** The optional `result` returned from a generator handler. */
@@ -62,14 +120,28 @@ export interface GenerateResult {
 /** Structured database schema descriptor using RTD `Type` on every column. */
 export interface SchemaDescriptor {
   dialect: Dialect;
-  /** Active default namespace ("public" on Postgres, current DB on MySQL/ClickHouse, "main" on SQLite, "dbo" on SQL Server). */
+  /** Active default namespace (e.g. connection's current schema on Postgres/SQL Server, active database on MySQL/ClickHouse, `"main"` on SQLite). */
   default_schema?: string;
+  /** Application schemas present in the database (Postgres, SQL Server). */
+  schemas?: string[];
+  /** Installed extensions, excluding `plpgsql` (Postgres). */
+  extensions?: string[];
+  /** Default database character set (MySQL). */
+  charset?: string;
+  /** Default database collation (MySQL). */
+  collation?: string;
   /** Tables and views, sorted deterministically by `(schema, name)`. */
   tables: SchemaTable[];
   /** Named user-defined types (Postgres enums, domains, composites, ranges). */
   types?: SchemaNamedType[];
-  /** Dialect-specific objects outside the shared relational core. */
-  extras?: DialectExtras;
+  /** Stored functions and procedures (Postgres, MySQL). */
+  routines?: SchemaRoutine[];
+}
+
+/** Qualified table reference (e.g. Postgres `partition_of` parent relation). */
+export interface TableRef {
+  schema?: string;
+  table: string;
 }
 
 export type TableKind = "table" | "view" | "materialized_view" | "foreign_table";
@@ -88,8 +160,28 @@ export interface SchemaTable {
   indexes?: Index[];
   /** Raw CHECK expressions (enforced type narrowings are already folded into `column.type`). */
   checks?: CheckConstraint[];
-  /** Dialect-specific table metadata (e.g. Postgres `rls`/`partition_of`, MySQL `engine`/`collation`, SQLite `strict`/`without_rowid`, ClickHouse `engine`/`sorting_key`). */
-  extras?: Record<string, unknown>;
+  /** Triggers attached to this table or view (Postgres, MySQL, SQLite, SQL Server). */
+  triggers?: SchemaTrigger[];
+  /** Row-level security policies attached to this table (Postgres). */
+  policies?: SchemaPolicy[];
+  /** Row-level security enabled on this table (Postgres). */
+  rls?: true;
+  /** Parent partitioned table when this table is a declarative partition (Postgres). */
+  partition_of?: TableRef;
+  /** Storage engine (MySQL e.g. `"InnoDB"`, ClickHouse e.g. `"MergeTree"`). */
+  engine?: string;
+  /** Table default collation (MySQL). */
+  collation?: string;
+  /** Created with `STRICT` (SQLite). */
+  strict?: true;
+  /** Created with `WITHOUT ROWID` (SQLite). */
+  without_rowid?: true;
+  /** `ORDER BY` sorting key expression (ClickHouse). */
+  sorting_key?: string;
+  /** `PARTITION BY` expression (ClickHouse). */
+  partition_key?: string;
+  /** Non-unique sparse `PRIMARY KEY` expression (ClickHouse). */
+  primary_key_expression?: string;
 }
 
 export type GeneratedKind = "identity_always" | "identity_by_default" | "stored" | "virtual" | "auto_increment";
@@ -98,6 +190,8 @@ export interface SchemaColumn {
   name: string;
   /** Full RTD `Type`, matching `StatementDescriptor`. */
   type: Type;
+  /** Catalog declared type string (e.g. `"varchar(255)"`, `"int unsigned"`). */
+  declared_type?: string;
   /** Accepts NULL (matches RTD `Slot.nullable`). */
   nullable?: true;
   /** Omittable on INSERT (has DEFAULT, IDENTITY, SERIAL, AUTO_INCREMENT, or GENERATED). */
@@ -106,11 +200,15 @@ export interface SchemaColumn {
   default_sql?: string;
   /** Auto-generated or identity column kind, when applicable. */
   generated?: GeneratedKind;
+  /** Server-rendered generation expression (Postgres, MySQL, SQL Server, ClickHouse). */
+  generated_expression?: string;
   /** Cannot be supplied directly on INSERT/UPDATE (e.g. `GENERATED ALWAYS AS`, materialized views). */
   readonly?: true;
+  /** Column collation (Postgres explicit override, MySQL, SQL Server). */
+  collation?: string;
+  /** Input-only `EPHEMERAL` column (ClickHouse). */
+  ephemeral?: true;
   comment?: string;
-  /** Dialect-specific column metadata (e.g. `declared_type`, `collation`, `generated_expression`). */
-  extras?: Record<string, unknown>;
 }
 
 export interface PrimaryKey {
@@ -164,7 +262,7 @@ export interface Index {
 export interface CheckConstraint {
   name?: string;
   expression: string;
-  /** Postgres `NOT VALID` or SQL Server `is_not_trusted` (unvalidated — not reflected in `column.type`). */
+  /** Postgres `NOT VALID`, SQL Server `is_not_trusted`, or MySQL `NOT ENFORCED` (not reflected in `column.type`). */
   not_valid?: true;
 }
 
@@ -176,63 +274,32 @@ export interface SchemaNamedType {
   kind: NamedTypeKind;
   /** RTD representation (`EnumType`, `StructType`, `RangeType`, or narrowed base `Type` for domains). */
   type: Type;
+  /** For `kind: "domain"`: qualified name of the ultimate base type (e.g. `"int4"`, `"text"`, `"public.vector"`). */
+  base?: string;
   comment?: string;
 }
 
-export interface SchemaFunction {
-  schema: string;
+export type RoutineKind = "function" | "procedure";
+
+export interface SchemaRoutine {
+  schema?: string;
   name: string;
-  definition: string;
+  kind: RoutineKind;
+  /** Dialect-specific routine SQL or body, omitted when unavailable. */
+  definition?: string;
 }
 
 export interface SchemaPolicy {
-  schema: string;
-  table: string;
   name: string;
+  /** Summary clause including permissiveness, command, target roles, and predicates. */
   definition: string;
 }
 
 export interface SchemaTrigger {
-  schema?: string;
-  table: string;
   name: string;
-  definition: string;
+  /** Dialect-specific trigger SQL or action statement, omitted when unavailable. */
+  definition?: string;
 }
-
-export interface MysqlRoutine {
-  name: string;
-  kind: string;
-  definition: string;
-}
-
-export type DialectExtras =
-  | {
-      dialect: "postgres";
-      schemas?: string[];
-      extensions?: string[];
-      functions?: SchemaFunction[];
-      policies?: SchemaPolicy[];
-      triggers?: SchemaTrigger[];
-    }
-  | {
-      dialect: "mysql";
-      charset?: string;
-      collation?: string;
-      routines?: MysqlRoutine[];
-      triggers?: SchemaTrigger[];
-    }
-  | {
-      dialect: "sqlite";
-      triggers?: SchemaTrigger[];
-    }
-  | {
-      dialect: "sqlserver";
-      schemas?: string[];
-      triggers?: SchemaTrigger[];
-    }
-  | {
-      dialect: "clickhouse";
-    };
 
 export type GeneratorHandler = (params: GenerateParams) => void | GenerateResult | Promise<void | GenerateResult>;
 
@@ -289,14 +356,15 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
     }
     if (request.method === "generate") {
       const params = request.params as { version?: unknown } | null | undefined;
-      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== 1) {
+      const version = params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined;
+      if (typeof version !== "string" || !isCompatibleVersion(version, REYLO_VERSION)) {
         if (id !== undefined) {
           await writeLine(output, {
             jsonrpc: "2.0",
             id,
             error: {
               code: -32602,
-              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected 1)`,
+              message: `Unsupported generator protocol version: ${JSON.stringify(version)} (expected ${expectedVersionRange(REYLO_VERSION)}, matching reylo ${REYLO_VERSION})`,
             },
           });
         }

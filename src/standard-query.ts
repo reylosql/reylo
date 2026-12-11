@@ -13,10 +13,10 @@
 // mysql2's binary protocol drops, before 3.25, trailing zeros (`.000`) that `.run()` writes back
 // from the column's metadata. A ClickHouse query alone maps no values: it binds none in a list and reads
 // none raw, so its `encode`, `decode` and `output` throw and it has no `columns` (`standardQuery`).
-import { codecsOf, compile, jsonNumbersOf, rawStatement, sentText, type Dialect, type QueryModule } from "./execute.ts";
+import { codecsOf, compile, jsonReaderOf, rawStatement, sentText, type Dialect, type QueryModule } from "./execute.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { lastOfEach, rowOf, type RowBuilder } from "./row.ts";
-import { DecodeError } from "./values.ts";
+import { DecodeError, holdsDecimal } from "./values.ts";
 
 /** The Standard Query interface: a statement a driver can execute, as a typed function from an input to an output. */
 export interface StandardQueryV1<Input = unknown, Output = Input, D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect>
@@ -165,9 +165,10 @@ export function standardQuery<D extends Dialect, Output>(module: QueryModule<D>,
     const kept = new Set(lastOfEach(module.columns!.map(([name], i) => [name, i] as const)).map(([, i]) => i));
     return (decoders = module.columns!.map(([name, kind, delim], i): ((v: never) => unknown) => {
       const at = module.nonFinite?.[i] ?? undefined;
-      const inJson = at === undefined ? undefined : (v: unknown) => jsonNumbersOf(module)(v, at, name);
+      const inJson = at === undefined ? undefined : (v: unknown) => jsonReaderOf(module)(v, at, name);
       // Postgres's decoder reads a document's plan itself, before an array's dimensions; on MySQL and SQLite it is read here, as `.run()` reads it.
-      const read = module.runtime.decoder(name, kind, delim, dialect === "postgres" ? inJson : undefined, module.nestedArrays, !kept.has(i), module.dimensions);
+      // A document that holds a decimal is read with its numbers' texts (src/values.ts, `exactJson`).
+      const read = module.runtime.decoder(name, kind, delim, dialect === "postgres" ? inJson : undefined, module.nestedArrays, !kept.has(i), module.dimensions, at !== undefined && holdsDecimal(at));
       const decode = inJson === undefined || dialect === "postgres" ? read : (v: never) => inJson(read(v));
       // A family the project file's `js.codecs` gives another type takes it here too, as in `.run()` (src/codecs.ts).
       const plan = module.codecs?.[name];

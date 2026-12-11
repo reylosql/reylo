@@ -29,11 +29,14 @@ function transform(_source: string, path: string, options: Options): { code: str
   return { code: options.supportsStaticESM ? code : commonJs(path, code) };
 }
 
-// The loader's module has one import, two named exports and a default (`src/loader.ts`); each is
-// one line, since the values are JSON.
+// The loader's module has a named import from "reylo/module", optional library default/namespace
+// imports (decimal libraries, ip-address, mssql), named exports and a default (`engine/cli/src/ts_module.rs`);
+// each is one line, since the values are JSON.
 export function commonJs(path: string, code: string): string {
   const out = code
     .replace(/^import \{ (define\w*Query(?:, \w+)*) \} from "reylo\/module";$/m, (_, names: string) => `const { ${names} } = require("reylo/module");`)
+    .replace(/^import \* as (\w+) from ("[^"]+");$/gm, "const $1 = require($2);")
+    .replace(/^import (\w+) from ("[^"]+");$/gm, "const $1 = ((m) => (m && m.__esModule ? m.default : m))(require($2));")
     .replace(/^export const (\w+) = /gm, "const $1 = exports.$1 = ")
     .replace(/^export default /m, "exports.default = ");
   if (/^(import|export) /m.test(out)) throw new Error(`${path}: reylo's module has a shape reylo/jest cannot make CommonJS.`);

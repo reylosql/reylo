@@ -92,6 +92,11 @@ for (const file of readdirSync(reylo, { recursive: true, encoding: "utf8" }).fil
   const path = join(reylo, file);
   writeFileSync(path, transformSync(readFileSync(path, "utf8"), { loader: "js", legalComments: "inline" }).code);
 }
+// Inline Reylo's version into dist/reylo/src/version.js so shipped consumers and bundled
+// third-party generators never depend on JSON import attributes or an adjacent package.json.
+const versionFile = join(reylo, "src", "version.js");
+if (!existsSync(versionFile)) throw new Error(`${versionFile} is missing: tsconfig.build.json did not emit src/version.js`);
+writeFileSync(versionFile, `export const REYLO_VERSION = ${JSON.stringify(pkg.version)};\n`);
 // Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (src/migrate-host.ts), written
 // into src/migrate-module.js gzipped and in base64, so that every runtime and bundler takes it as
 // the module it imports: `--migrate-wasm`, else the one beside the binaries (.github/scripts/

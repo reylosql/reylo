@@ -3,19 +3,21 @@
 //! JSON-RPC 2.0 on stdio.
 //!
 //! Each generator receives the full `SchemaDescriptor` (with RTD `Type` on every column) and the
-//! analyzed `QueryEntry[]` (with RTD `StatementDescriptor` on every query), writes its own files
-//! directly, and replies with one JSON-RPC 2.0 response line.
+//! analyzed `QueryEntry[]` (with RTD `StatementDescriptor`, exact placeholder `text` parts, and
+//! driver `bind` metadata on every query), writes its own files directly, and replies with one
+//! JSON-RPC 2.0 response line.
 
 use crate::analyze::{check, failed_at, reported, Session};
 use reylo_engine::project::{self, Project};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
+use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
+use reylo_engine_core::types::{DialectVersion, Kind, StatementDescriptor};
 use reylo_migrate::commands::paint;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,16 +29,13 @@ fn is_false(b: &bool) -> bool {
 /// The `params` object of a JSON-RPC 2.0 `generate` request.
 #[derive(Debug, Clone, Serialize)]
 pub struct GenerateParams<'a> {
-    pub version: u32,
-    pub reylo_version: &'static str,
+    pub version: &'static str,
     pub dialect: &'a DialectVersion,
     pub root: String,
     #[serde(skip_serializing_if = "is_false")]
     pub scoped: bool,
     pub schema: &'a SchemaDescriptor,
     pub queries: &'a [QueryEntry],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<&'a Map<String, Value>>,
 }
 
 /// One analyzed `.sql` query file passed to a generator.
@@ -48,6 +47,47 @@ pub struct QueryEntry {
     pub raw: String,
     /// Full RTD `StatementDescriptor`.
     pub descriptor: StatementDescriptor,
+    /// `descriptor.sql` cut at each bare driver token (never a cast or wrapper);
+    /// `strings.len() == slots.len() + 1` with empty strings kept.
+    pub text: QueryText,
+    /// How a database driver binds parameter values for `descriptor.sql`.
+    pub bind: QueryBind,
+    /// MySQL only: session quoting flags required for `text.slots` to match placeholders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_mode: Option<MysqlSqlMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueryText {
+    pub strings: Vec<String>,
+    pub slots: Vec<SqlSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SqlSlot {
+    /// 0-based index into `descriptor.params`.
+    pub index: usize,
+    /// Bare driver placeholder token in `descriptor.sql` (`"$1"`, `"?"`, `"@p_1"`, `"{id:Int64}"`).
+    pub token: String,
+    /// Bind-by-name key when `bind.by == "name"` (`"p_1"` on SQL Server, `"id"` on ClickHouse).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// ClickHouse native parameter type inside `{name:Type}` (e.g. `"Int64"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum QueryBind {
+    Position { order: Vec<usize> },
+    Name,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MysqlSqlMode {
+    pub backslash_escapes: bool,
+    pub ansi_quotes: bool,
 }
 
 /// The optional `result` payload a generator may return in its JSON-RPC 2.0 response.
@@ -59,63 +99,20 @@ pub struct GenerateResult {
     pub warnings: Vec<String>,
 }
 
-/// Whether `arg` looks like a `.sql` file, path or glob rather than a generator name.
-fn is_path_like(arg: &str, cwd: &Path) -> bool {
-    reylo_build::files::is_glob(arg)
-        || Path::new(arg).extension().is_some_and(|e| e.eq_ignore_ascii_case("sql"))
-        || arg.contains('/')
-        || arg.contains('\\')
-        || matches!(arg, "." | "..")
-        || cwd.join(arg).exists()
-}
-
 /// One generator invocation: either a named entry from `.reylo.yaml` (run from `project.root`) or
 /// an ad-hoc `-- <command> [<args>...]` invocation (run from the caller's `cwd`).
 struct Target<'a> {
     name: Option<&'a str>,
     command: &'a [String],
-    options: Option<&'a Map<String, Value>>,
     work_dir: &'a Path,
 }
 
-/// Runs configured generators, one named generator, or an ad-hoc command passed after `--`,
-/// optionally scoping `queries` to matching paths/globs.
-pub fn run(args: &[String]) -> i32 {
-    let (before_dash, adhoc_cmd) = match args.iter().position(|a| a == "--") {
-        Some(pos) => (&args[..pos], Some(&args[pos + 1..])),
-        None => (args, None),
-    };
-    if let Some(cmd) = adhoc_cmd {
-        if cmd.is_empty() {
-            eprintln!("reylo generate: -- needs a command to run, as reylo generate -- node scripts/gen.ts");
-            return 2;
-        }
-    }
-
-    let mut url: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut rest = before_dash.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--url" => match rest.next() {
-                Some(value) => url = Some(value.clone()),
-                None => {
-                    eprintln!("reylo generate: --url takes a value");
-                    return 2;
-                }
-            },
-            _ if arg.starts_with("--url=") => url = Some(arg["--url=".len()..].to_string()),
-            _ if arg.starts_with('-') => {
-                eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
-                return 2;
-            }
-            _ => positional.push(arg.clone()),
-        }
-    }
-
+/// Runs configured generators (all when `selected_names` is empty, or the `-g` subset) or an ad-hoc
+/// command passed after `--`, with optional positional query paths/globs and `--url`.
+pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adhoc_cmd: Option<&[String]>) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
-    let project = match Project::resolve(&cwd, env) {
+    let project = match Project::resolve(&cwd, env.clone()) {
         Ok(project) => project,
         Err(message) => {
             eprintln!("reylo generate: {message}");
@@ -126,50 +123,47 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("reylo generate: {notice}");
     }
 
-    // Resolve which generators to run and which positional args are query paths/globs.
-    let (selected, paths): (Vec<Target<'_>>, &[String]) = if let Some(cmd) = adhoc_cmd {
-        (vec![Target { name: None, command: cmd, options: None, work_dir: &cwd }], &positional)
-    } else if let Some((first, tail)) = positional.split_first() {
-        if let Some(gen) = project.config.generators.get(first.as_str()) {
-            (vec![Target { name: Some(first.as_str()), command: gen.command(), options: gen.options(), work_dir: &project.root }], tail)
-        } else if matches!(first.as_str(), "typescript" | "rust-sqlx") {
-            eprintln!("reylo generate: built-in generator `{first}` must be named first (`reylo generate {first} ... --out <file>`) and does not take --url");
-            return 2;
-        } else if !project.config.generators.is_empty() && is_path_like(first, &cwd) {
-            // Positional arg is a path or glob: run every configured generator scoped to those paths.
-            (
-                project
-                    .config
-                    .generators
-                    .iter()
-                    .map(|(k, v)| Target { name: Some(k.as_str()), command: v.command(), options: v.options(), work_dir: &project.root })
-                    .collect(),
-                &positional,
-            )
-        } else {
-            let names = if project.config.generators.is_empty() {
-                "typescript or rust-sqlx".to_string()
-            } else {
-                let mut available = vec!["typescript", "rust-sqlx"];
-                available.extend(project.config.generators.keys().map(String::as_str));
-                available.join(", ")
-            };
-            eprintln!("reylo generate: no generator {first}: use {names} (reylo generate --help)");
+    let selected: Vec<Target<'_>> = if let Some(cmd) = adhoc_cmd {
+        vec![Target { name: None, command: cmd, work_dir: &cwd }]
+    } else if !selected_names.is_empty() {
+        let mut out = Vec::with_capacity(selected_names.len());
+        for name in selected_names {
+            match project.config.generators.get(name.as_str()) {
+                Some(cmd) => out.push(Target { name: Some(name.as_str()), command: cmd, work_dir: &project.root }),
+                None => {
+                    let names = available_generators(&project);
+                    eprintln!("reylo generate: no generator {name}: use {names} (reylo generate --help)");
+                    return 2;
+                }
+            }
+        }
+        out
+    } else {
+        // Catch the pre-`-g` spelling (`reylo generate typescript ...` or `reylo generate zod ...`)
+        // when the first positional does not exist on disk and names a built-in or configured generator.
+        if let Some(first) = paths.first() {
+            if !cwd.join(first).exists()
+                && (matches!(first.as_str(), "typescript" | "rust-sqlx") || project.config.generators.contains_key(first.as_str()))
+            {
+                eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate -g {first}` (paths are positional; reylo generate --help)");
+                return 2;
+            }
+        }
+        if project.config.generators.is_empty() {
+            let file = project
+                .file
+                .as_deref()
+                .map(|p| shown(&cwd, p))
+                .unwrap_or_else(|| ".reylo.yaml".to_string());
+            eprintln!("reylo generate: no generators configured under `generators:` in {file}; pass -g typescript --out <file>, -g rust-sqlx --out <file>, or -- <command> (reylo generate --help)");
             return 2;
         }
-    } else if project.config.generators.is_empty() {
-        println!("{}", crate::GENERATE_USAGE);
-        return 2;
-    } else {
-        (
-            project
-                .config
-                .generators
-                .iter()
-                .map(|(k, v)| Target { name: Some(k.as_str()), command: v.command(), options: v.options(), work_dir: &project.root })
-                .collect(),
-            &[],
-        )
+        project
+            .config
+            .generators
+            .iter()
+            .map(|(k, cmd)| Target { name: Some(k.as_str()), command: cmd, work_dir: &project.root })
+            .collect()
     };
 
     // Resolve the database URL and dialect.
@@ -209,9 +203,84 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if scoped && !given {
+        for path in &sql_paths {
+            if let Some(dir) = path.parent() {
+                if let Some(other_file) = project::find(dir, &cwd, &env) {
+                    if project.file.as_ref() != Some(&other_file) {
+                        eprintln!(
+                            "reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url",
+                            shown(&cwd, path),
+                            shown(&cwd, &other_file)
+                        );
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected))
+}
+
+fn available_generators(project: &Project) -> String {
+    if project.config.generators.is_empty() {
+        "typescript or rust-sqlx".to_string()
+    } else {
+        let mut available = vec!["typescript", "rust-sqlx"];
+        available.extend(project.config.generators.keys().map(String::as_str));
+        available.join(", ")
+    }
+}
+
+/// Builds exact-token `QueryText` and driver `QueryBind` metadata from an analyzed statement.
+pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, descriptor: &StatementDescriptor) -> Result<(QueryText, QueryBind), String> {
+    let sql = &descriptor.sql;
+    let mut strings = Vec::with_capacity(analysis.rewritten.tokens.len() + 1);
+    let mut slots = Vec::with_capacity(analysis.rewritten.tokens.len());
+    let mut cursor = 0;
+
+    for tok in &analysis.rewritten.tokens {
+        if tok.start < cursor || tok.end < tok.start || tok.end > sql.len() || !sql.is_char_boundary(tok.start) || !sql.is_char_boundary(tok.end) {
+            return Err(format!("internal error: placeholder span {}..{} is out of bounds for rewritten SQL", tok.start, tok.end));
+        }
+        strings.push(sql[cursor..tok.start].to_string());
+        let token = &sql[tok.start..tok.end];
+        let Some(index) = descriptor.params.iter().position(|p| p.name == tok.name) else {
+            return Err(format!("internal error: placeholder token `{token}` references unknown parameter `{}`", tok.name));
+        };
+        let (key, native_type) = match dialect {
+            Dialect::Sqlserver => (Some(token.strip_prefix('@').unwrap_or(token).to_string()), None),
+            Dialect::Clickhouse => {
+                let inner = token.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(token);
+                match inner.split_once(':') {
+                    Some((k, ty)) => (Some(k.to_string()), Some(ty.to_string())),
+                    None => (Some(tok.name.clone()), None),
+                }
+            }
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => (None, None),
+        };
+        slots.push(SqlSlot { index, token: token.to_string(), key, native_type });
+        cursor = tok.end;
+    }
+    strings.push(sql[cursor..].to_string());
+
+    let bind = match dialect {
+        Dialect::Sqlserver | Dialect::Clickhouse => QueryBind::Name,
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => {
+            let mut order = Vec::with_capacity(analysis.rewritten.order.len());
+            for name in &analysis.rewritten.order {
+                let Some(index) = descriptor.params.iter().position(|p| &p.name == name) else {
+                    return Err(format!("internal error: bind order references unknown parameter `{name}`"));
+                };
+                order.push(index);
+            }
+            QueryBind::Position { order }
+        }
+    };
+
+    Ok((QueryText { strings, slots }, bind))
 }
 
 async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
@@ -260,6 +329,7 @@ async fn run_all(
 
     // 1. Analyze every query first; abort before invoking generators if any query fails.
     let mut queries = Vec::with_capacity(sql_paths.len());
+    let mut referenced_domains: BTreeMap<String, String> = BTreeMap::new();
     let mut has_errors = false;
     for path in sql_paths {
         let rel = shown(&project.root, path);
@@ -272,8 +342,8 @@ async fn run_all(
             }
         };
         // A statement's diagnostics are those `reylo analyze` reports, with its untyped parameters.
-        let descriptor = match check(&mut session, &raw, &dialect_version, dialect, project).await {
-            Ok((descriptor, _)) => descriptor,
+        let (descriptor, analysis) = match check(&mut session, &raw, &dialect_version, dialect, project).await {
+            Ok(pair) => pair,
             Err(failure) => {
                 eprintln!("reylo generate: {}", failed_at(Some(&rel), &failure));
                 return 2;
@@ -286,22 +356,51 @@ async fn run_all(
             has_errors = true;
             continue;
         }
-        queries.push(QueryEntry { file: rel, raw, descriptor });
+        let Some(analysis) = analysis else {
+            continue;
+        };
+        if has_dynamic_mysql_rows_insert(dialect, &analysis) {
+            eprintln!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", paint("bold red", "✗"));
+            has_errors = true;
+            continue;
+        }
+        for (domain, base) in &analysis.domains {
+            referenced_domains.entry(domain.clone()).or_insert_with(|| base.clone());
+        }
+        let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
+            Ok(pair) => pair,
+            Err(message) => {
+                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
+                has_errors = true;
+                continue;
+            }
+        };
+        let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
+        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
     }
     if has_errors {
+        if !scoped {
+            eprintln!("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
+        }
         return 1;
     }
     // Sort deterministically by normalized forward-slash `file` path across all platforms.
     queries.sort_by(|a, b| a.file.cmp(&b.file));
 
     // 2. Introspect the schema once and share it across every generator.
-    let schema = match read_schema(&mut session).await {
+    let mut schema = match read_schema(&mut session).await {
         Ok(schema) => schema,
         Err(failure) => {
             eprintln!("reylo generate: cannot read database schema: {failure}");
             return 2;
         }
     };
+    if let Session::Postgres(pg) = &mut session {
+        if let Err(failure) = schema::merge_postgres_domains(pg, &mut schema, &referenced_domains).await {
+            eprintln!("reylo generate: cannot read referenced domains: {failure}");
+            return 2;
+        }
+    }
 
     // 3. Invoke each selected generator over one-shot NDJSON JSON-RPC 2.0 on stdio.
     let child_env = project.resolved_env();
@@ -309,14 +408,12 @@ async fn run_all(
     let mut failed = false;
     for target in selected {
         let params = GenerateParams {
-            version: 1,
-            reylo_version: env!("CARGO_PKG_VERSION"),
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect_version,
             root: root_str.clone(),
             scoped,
             schema: &schema,
             queries: &queries,
-            options: target.options,
         };
         let label = target.name.unwrap_or_else(|| {
             target
@@ -357,6 +454,34 @@ async fn run_all(
         }
     }
     i32::from(failed)
+}
+
+/// Whether a MySQL statement uses a `::row` or `::rows` insert parameter with at least one
+/// optional/nullable member, which rewrites its column/value lists per call at runtime and has no
+/// single static SQL text.
+fn has_dynamic_mysql_rows_insert(dialect: Dialect, analysis: &Analysis) -> bool {
+    if dialect != Dialect::Mysql {
+        return false;
+    }
+    analysis.structured.iter().any(|s| {
+        if s.lists.is_empty() {
+            return false;
+        }
+        analysis.params.iter().any(|p| {
+            if p.name != s.name {
+                return false;
+            }
+            let fields = match &p.ty.kind {
+                Kind::Struct(st) => &st.fields,
+                Kind::Array(arr) => match &arr.element.ty.kind {
+                    Kind::Struct(st) => &st.fields,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            fields.iter().any(|f| f.optional)
+        })
+    })
 }
 
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
@@ -429,7 +554,7 @@ fn resolve_windows_program(program: &str, root: &Path, env: &HashMap<String, Str
 }
 
 /// Spawns one generator command, writes a single NDJSON JSON-RPC 2.0 `generate` request line to
-/// its stdin and closes stdin (one-shot v1), reads one JSON-RPC 2.0 response line from its stdout,
+/// its stdin and closes stdin (one-shot), reads one JSON-RPC 2.0 response line from its stdout,
 /// closes stdout and waits for exit 0.
 pub(crate) fn invoke_generator(
     name: &str,
@@ -558,15 +683,19 @@ fn shown(base: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reylo_engine::schema::{DialectExtras, SchemaDescriptor};
+    use reylo_engine::schema::SchemaDescriptor;
 
     fn sample_schema() -> SchemaDescriptor {
         SchemaDescriptor {
             dialect: DialectVersion { name: "sqlite".into(), version: "3.53.0".into() },
             default_schema: Some("main".into()),
+            schemas: Vec::new(),
+            extensions: Vec::new(),
+            charset: None,
+            collation: None,
             tables: Vec::new(),
             types: Vec::new(),
-            extras: Some(DialectExtras::Sqlite { triggers: Vec::new() }),
+            routines: Vec::new(),
         }
     }
 
@@ -576,17 +705,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
-        let mut opts = Map::new();
-        opts.insert("out".into(), Value::String("out.txt".into()));
         let params = GenerateParams {
-            version: 1,
-            reylo_version: "0.10.0",
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,
             schema: &schema,
             queries: &[],
-            options: Some(&opts),
         };
         #[cfg(unix)]
         {
@@ -618,14 +743,12 @@ mod tests {
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
         let params = GenerateParams {
-            version: 1,
-            reylo_version: "0.10.0",
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,
             schema: &schema,
             queries: &[],
-            options: None,
         };
         #[cfg(unix)]
         {
@@ -658,5 +781,101 @@ mod tests {
             let err = invoke_generator("bad-ver", &bad_ver_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("jsonrpc"), "{err}");
         }
+    }
+
+    #[test]
+    fn builds_exact_token_text_and_bind_across_dialects() {
+        use reylo_engine_core::lex::{self, Target};
+        use reylo_engine_core::types::Type;
+
+        let join = |t: &QueryText| -> String {
+            assert_eq!(t.strings.len(), t.slots.len() + 1);
+            let mut out = t.strings[0].clone();
+            for (slot, after) in t.slots.iter().zip(&t.strings[1..]) {
+                out.push_str(&slot.token);
+                out.push_str(after);
+            }
+            out
+        };
+
+        // 1. Postgres out-of-order positional ($2 ... $1) with non-ASCII before placeholder.
+        let pg_sql = "select 'café', $2, $1";
+        let mut pg = reylo_engine_core::analysis::bare_of(pg_sql, Dialect::Postgres, Vec::new());
+        pg.params = vec![
+            reylo_engine_core::api::Param::new("1", Type::unknown()),
+            reylo_engine_core::api::Param::new("2", Type::unknown()),
+        ];
+        let pg_desc = pg.descriptor(pg_sql, DialectVersion { name: "postgres".into(), version: "18".into() });
+        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &pg, &pg_desc).unwrap();
+        assert_eq!(join(&text), pg_desc.sql);
+        assert_eq!(text.strings, ["select 'café', ", ", ", ""]);
+        assert_eq!(text.slots, [
+            SqlSlot { index: 1, token: "$2".into(), key: None, native_type: None },
+            SqlSlot { index: 0, token: "$1".into(), key: None, native_type: None },
+        ]);
+        assert_eq!(bind, QueryBind::Position { order: vec![0, 1] });
+
+        // 2. SQLite out-of-order ?2 ... ?1 rewrites to `?` bound in text order [1, 0].
+        let sq_sql = "select ?2, ?1";
+        let mut sq = reylo_engine_core::analysis::bare_of(sq_sql, Dialect::Sqlite, Vec::new());
+        sq.params = vec![
+            reylo_engine_core::api::Param::new("1", Type::unknown()),
+            reylo_engine_core::api::Param::new("2", Type::unknown()),
+        ];
+        let sq_desc = sq.descriptor(sq_sql, DialectVersion { name: "sqlite".into(), version: "3.53".into() });
+        let (text, bind) = build_query_text_and_bind(Dialect::Sqlite, &sq, &sq_desc).unwrap();
+        assert_eq!(join(&text), sq_desc.sql);
+        assert_eq!(text.slots, [
+            SqlSlot { index: 1, token: "?".into(), key: None, native_type: None },
+            SqlSlot { index: 0, token: "?".into(), key: None, native_type: None },
+        ]);
+        assert_eq!(bind, QueryBind::Position { order: vec![1, 0] });
+
+        // 3. SQL Server named `@id` rewrites to `@p_1` with key `"p_1"`, even inside `CAST(...)`.
+        let ms_sql = "select CAST(:id AS int)";
+        let mut ms = reylo_engine_core::analysis::bare_of(ms_sql, Dialect::Sqlserver, Vec::new());
+        ms.params = vec![reylo_engine_core::api::Param::new("id", Type::unknown())];
+        // Widen `spans` as structured::analyze does around a cast, keeping `tokens` exact.
+        ms.rewritten.spans[0] = (7, 23, 7, 24);
+        let ms_desc = ms.descriptor(ms_sql, DialectVersion { name: "sqlserver".into(), version: "16".into() });
+        let (text, bind) = build_query_text_and_bind(Dialect::Sqlserver, &ms, &ms_desc).unwrap();
+        assert_eq!(join(&text), ms_desc.sql);
+        assert_eq!(text.strings, ["select CAST(", " AS int)"]);
+        assert_eq!(text.slots, [SqlSlot { index: 0, token: "@p_1".into(), key: Some("p_1".into()), native_type: None }]);
+        assert_eq!(bind, QueryBind::Name);
+
+        // 4. ClickHouse repeated `{id:Int64}` maps both occurrences to param index 0 with key + native_type.
+        let ch_sql = "select {id:Int64} + {id:Int64}";
+        let lexed = lex::lex(ch_sql, Dialect::Clickhouse).unwrap();
+        let mut ch = reylo_engine_core::analysis::bare(ch_sql, &lexed, Dialect::Clickhouse, Vec::new());
+        ch.rewritten = lex::rewrite_with(ch_sql, &lexed, Target::Braced, &|name, _| format!("{{{name}:Int64}}"));
+        ch.params = vec![reylo_engine_core::api::Param::new("id", Type::unknown())];
+        let ch_desc = ch.descriptor(ch_sql, DialectVersion { name: "clickhouse".into(), version: "25".into() });
+        let (text, bind) = build_query_text_and_bind(Dialect::Clickhouse, &ch, &ch_desc).unwrap();
+        assert_eq!(join(&text), ch_desc.sql);
+        assert_eq!(text.strings, ["select ", " + ", ""]);
+        assert_eq!(text.slots, [
+            SqlSlot { index: 0, token: "{id:Int64}".into(), key: Some("id".into()), native_type: Some("Int64".into()) },
+            SqlSlot { index: 0, token: "{id:Int64}".into(), key: Some("id".into()), native_type: Some("Int64".into()) },
+        ]);
+        assert_eq!(bind, QueryBind::Name);
+
+        // 5. Parameterless query produces strings=[sql], slots=[].
+        let plain_sql = "select 1";
+        let plain = reylo_engine_core::analysis::bare_of(plain_sql, Dialect::Postgres, Vec::new());
+        let plain_desc = plain.descriptor(plain_sql, DialectVersion { name: "postgres".into(), version: "18".into() });
+        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &plain, &plain_desc).unwrap();
+        assert_eq!(text.strings, ["select 1"]);
+        assert!(text.slots.is_empty());
+        assert_eq!(bind, QueryBind::Position { order: vec![] });
+
+        // 6. Unmatched token or bind-order name fails closed instead of silently binding param 0.
+        let mut bad = reylo_engine_core::analysis::bare_of("select $1", Dialect::Postgres, Vec::new());
+        bad.params.clear();
+        let bad_desc = bad.descriptor("select $1", DialectVersion { name: "postgres".into(), version: "18".into() });
+        assert!(build_query_text_and_bind(Dialect::Postgres, &bad, &bad_desc).is_err());
+        bad.rewritten.tokens.clear();
+        bad.rewritten.order = vec!["ghost".into()];
+        assert!(build_query_text_and_bind(Dialect::Postgres, &bad, &bad_desc).is_err());
     }
 }
