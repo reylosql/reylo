@@ -38,9 +38,9 @@ diff -ru a/Cargo.toml b/Cargo.toml
  ]
  
  [features]
-+# The features of tiberius's that this copy builds: TDS 7.3 and 8.0, TLS over rustls, and its value
-+# types. Windows and Kerberos sign-in, native-tls, OpenSSL and the smol SQL Browser are left out, with
-+# the dependencies only they take.
++# The features of tiberius's that this copy builds: TDS 7.3 and 8.0, TLS over rustls, its value types,
++# and on Windows a sign-in as the Windows user (`winauth`). Kerberos and NTLM sign-in off Windows,
++# native-tls, OpenSSL and the smol SQL Browser are left out, with the dependencies only they take.
  all = [
      "chrono",
      "time",
@@ -223,7 +223,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [dependencies.tokio-util]
  version = "0.7"
-@@ -316,82 +227,10 @@
+@@ -316,82 +227,14 @@
  [dependencies.zeroize]
  version = "1.8.2"
  
@@ -298,10 +298,10 @@ diff -ru a/Cargo.toml b/Cargo.toml
 -version = "0.18"
 -optional = true
 -
--[target."cfg(windows)".dependencies.winauth]
--version = "0.0.5"
--optional = true
--
+ [target."cfg(windows)".dependencies.winauth]
+ version = "0.0.5"
+ optional = true
+ 
 -[lints.rust.unexpected_cfgs]
 -level = "warn"
 -priority = 0

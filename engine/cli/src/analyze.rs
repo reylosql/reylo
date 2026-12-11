@@ -336,7 +336,7 @@ impl Database {
             Err(message) => return Err(message),
         };
         let Some(dialect) = project::dialect_of(&url) else {
-            return Err(format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
+            return Err(format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
         };
         // A relative SQLite path in a URL typed on the command line is the shell's, from the working
         // directory; one in the project's URL is from the project's root, as the type check reads it.

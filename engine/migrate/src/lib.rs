@@ -116,9 +116,12 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// The database a URL's scheme names.
+    /// The database a URL's scheme names, or SQL Server for an ADO.NET connection string.
     pub fn of_url(url: &str) -> Result<Dialect, Error> {
         use reylo_engine_core::dialect::Dialect as Core;
+        if reylo_engine_core::url::sqlserver::is_connection_string(url) {
+            return Ok(Dialect::Sqlserver);
+        }
         let lower = url.to_ascii_lowercase();
         let scheme = lower.split_once(':').map(|(s, _)| s).unwrap_or_default();
         // The schemes the type check reads, from the engine's one table of them, then those only
@@ -264,6 +267,7 @@ mod tests {
         assert_eq!(Dialect::of_url(":memory:").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url("sqlserver://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("mssql://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
+        assert_eq!(Dialect::of_url("Server=localhost;Database=app;Integrated Security=true").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("libsql://app-acme.turso.io").unwrap(), Dialect::Sqlite);
         assert!(Dialect::of_url("duckdb:./app.db").is_err());
         assert_eq!(percent_decode("a%20b%2"), "a b%2");

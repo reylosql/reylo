@@ -28,6 +28,7 @@
 use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, out_of_order, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use reylo_engine::AnswerCache;
 use reylo_engine_core::types::{Kind, SizeUnit, Type};
+use reylo_engine_core::url::sqlserver::{with_database, Connection};
 use reylo_engine::sqlserver::Conn;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -44,19 +45,9 @@ pub struct Server {
 }
 
 /// `url` with its database named `db`.
-fn with_database(url: &str, db: &str) -> String {
-    let Some(scheme) = url.find("://") else { return url.to_string() };
-    let rest = &url[scheme + 3..];
-    let authority = rest.find(['/', '?']).unwrap_or(rest.len());
-    let query = rest[authority..].find('?').map(|q| &rest[authority + q..]).unwrap_or("");
-    format!("{}{}/{db}{query}", &url[..scheme + 3], &rest[..authority])
-}
-
+/// The TCP port the server the URL names listens on, where it is given or the default.
 fn port_of(url: &str) -> Option<u16> {
-    let rest = &url[url.find("://")? + 3..];
-    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
-    let host = authority.rsplit('@').next()?;
-    Some(host.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(1433))
+    Connection::parse(url).ok()?.server.port()
 }
 
 pub async fn connect(url: &str) -> Result<Server, String> {

@@ -17,7 +17,7 @@ mysql = ["dep:reylo-engine-mysql", "tls", "dep:mysql_async"]
 sqlite = ["dep:reylo-engine-sqlite", "dep:rusqlite"]
 # tiberius makes its own TLS connection, for which the program installs rustls's ring provider, and a
 # sign-in with Microsoft Entra ID takes its token from azure_identity.
-sqlserver = ["dep:reylo-engine-sqlserver", "dep:tiberius", "dep:futures-io", "dep:tokio-util", "dep:rustls", "dep:azure_core", "dep:azure_identity", "dep:reqwest"]
+sqlserver = ["dep:reylo-engine-sqlserver", "dep:tiberius", "dep:futures-io", "dep:tokio-util", "dep:rustls", "dep:azure_core", "dep:azure_identity", "dep:reqwest", "dep:windows-sys"]
 # ClickHouse is reached over its HTTP interface, with the client the `reylo` binary already fetches
 # with, and its TLS: rustls over ring, checked against Mozilla's roots.
 clickhouse = ["dep:reylo-engine-clickhouse", "dep:ureq"]
@@ -69,9 +69,10 @@ tokio-postgres-rustls = { version = "0.14", optional = true }
 # TLS over rustls and ring, as the Postgres program's.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"], optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
-# TDS 7.3 and later (SQL Server 2008 and later), over rustls with ring for its crypto, as the
-# program's every other connection.
-tiberius = { workspace = true, features = ["tds73", "rustls"], optional = true }
+# TDS 7.3 and later (SQL Server 2008 and later), and TDS 8.0's strict encryption, over rustls with
+# ring for its crypto, as the program's every other connection; on Windows, a sign-in as the Windows
+# user over SSPI (`winauth`, a Windows dependency of tiberius's alone).
+tiberius = { workspace = true, features = ["tds80", "rustls", "winauth"], optional = true }
 futures-io = { version = "0.3", optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 # Entra ID sign-in: a token from Microsoft's identity crate, over reqwest with no TLS provider of its
@@ -92,8 +93,10 @@ rustls-platform-verifier = { version = "0.6", optional = true }
 ring = { version = "0.17", optional = true }
 
 # Windows has no `sh`: a `$(command)` of the project file runs in Deno's shell there (src/shell.rs).
+# A LocalDB instance is started through LocalDB's own API, found in the registry (src/sqlserver_net.rs).
 [target.'cfg(windows)'.dependencies]
 deno_task_shell = "=0.33.3"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry"], optional = true }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 # The WebAssembly component (engine/wasip2) has no operating system's certificate store.

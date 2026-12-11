@@ -109,6 +109,7 @@ type Replies = {
   lex: Extract<Response, { status: "lexed" }>;
   analyze: Extract<Response, { status: "need" | "analysis" }>;
   config: Extract<Response, { status: "config" | "configError" }>;
+  connection: Extract<Response, { status: "connection" }>;
   emit: { status: "emitted" } & EmittedModule;
   open: { status: "opened"; conn: number; version: string };
   /** `kept`, `after` and `again` are ClickHouse's alone, for a request that names a `label` (`Connection.analyzeFor`). */
@@ -147,6 +148,7 @@ const COMPLETE: { readonly [O in Op]: (reply: Record<string, unknown>) => boolea
   lex: (r) => r.status === "lexed" && isObject(r.lexed),
   analyze: (r) => (r.status === "need" && Array.isArray(r.needs)) || (r.status === "analysis" && isObject(r.analysis)),
   config: (r) => (r.status === "config" && isObject(r.config)) || (r.status === "configError" && isObject(r.error)),
+  connection: (r) => r.status === "connection" && typeof r.name === "string" && typeof r.shown === "string",
   emit: (r) => r.status === "emitted" && typeof r.code === "string" && Array.isArray(r.imports) && Array.isArray(r.libraries) && Array.isArray(r.pieces),
   open: (r) => r.status === "opened" && typeof r.conn === "number" && typeof r.version === "string",
   run: (r) => r.status === "analysis" && isObject(r.analysis),
@@ -175,7 +177,7 @@ const unexpected = (op: Op, reply: Reply) => `the engine answered ${op} with ${q
  * what came back.
  */
 function coreAnswer(op: unknown, reply: Reply): Response {
-  if (op !== "ping" && op !== "lex" && op !== "analyze" && op !== "config") return { status: "error", message: `reylo asked the engine's core for ${JSON.stringify(op)}, which it does not answer` };
+  if (op !== "ping" && op !== "lex" && op !== "analyze" && op !== "config" && op !== "connection") return { status: "error", message: `reylo asked the engine's core for ${JSON.stringify(op)}, which it does not answer` };
   if (complete(op, reply)) return reply;
   if (reply.status === "error" && "message" in reply && typeof reply.message === "string") return { status: "error", message: reply.message };
   return { status: "error", message: unexpected(op, reply) };
@@ -229,10 +231,10 @@ export interface Connection {
 /** The key a request's answer is kept by, for the requests whose answer is the same for the same request: `config` and `lex`. */
 function keptKey(request: object): string | undefined {
   const op = (request as { op?: unknown }).op;
-  return op === "config" || op === "lex" ? JSON.stringify(request) : undefined;
+  return op === "config" || op === "lex" || op === "connection" ? JSON.stringify(request) : undefined;
 }
 
-/** How many answers to `config` and `lex` are kept: each is the same for the same request, and a type check asks again for each file it transforms. */
+/** How many answers to `config`, `lex` and `connection` are kept: each is the same for the same request, and a type check asks again for each file it transforms. */
 const KEPT_ANSWERS = 512;
 
 /** One database's engine, as the `reylo` executable serves it. */
@@ -264,7 +266,8 @@ export class Engine extends EngineCore {
   /**
    * The answer to a request that needs no database, while this thread waits: `reylo engine
    * <database> call`, a process of its own, for a caller that cannot wait (the project file's
-   * `config`). The answers to `config` and `lex`, the same for the same request, are kept.
+   * `config`, a SQL Server `connection`). The answers to `config`, `lex` and `connection`, the
+   * same for the same request, are kept.
    */
   override call(request: object): Response {
     const key = keptKey(request);

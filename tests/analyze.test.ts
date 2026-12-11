@@ -495,8 +495,9 @@ test("an entry is named by its server and the URL's parameters that choose the d
     { case: "a ClickHouse database header before a bearer token", url: "clickhouse+http://127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics&access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a ClickHouse database header after a bearer token", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret&http_header_X-ClickHouse-Database=analytics", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a bearer token alone", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/" },
-    // SQL Server's database setting, in any case, as the engine reads it, which reylo-build reads no URL of either; its password never reaches a name.
-    { case: "a SQL Server database setting", url: "sqlserver://sa:secret@127.0.0.1:1433?Database=app&encrypt=true", server: "sqlserver://sa@127.0.0.1:1433?Database=app" },
+    // A SQL Server connection, named by the engine's reader of it the same in either spelling, which reylo-build reads neither of; its password never reaches a name.
+    { case: "a SQL Server database setting", url: "sqlserver://sa:secret@127.0.0.1:1433?Database=app&encrypt=true", server: "sqlserver://sa@127.0.0.1:1433/app" },
+    { case: "a SQL Server connection string", url: "Server=tcp:127.0.0.1,1433;Initial Catalog=app;User ID=sa;Password=secret", server: "sqlserver://sa@127.0.0.1:1433/app" },
   );
   const root = mkdtempSync(join(tmpdir(), "reylo-entry-names-"));
   writeFileSync(join(root, "package.json"), "{}");
