@@ -17,9 +17,9 @@ export async function loader() {
   };
 }
 
-const title = 'Database Deslop — 33 SQL, migration, and ORM rules for coding agents';
+const title = 'Database Deslop — Thirty-three database rules for coding agents';
 const description =
-  '33 rules that keep coding agents from writing broken schemas, unsafe migrations, and ORM slop — across Postgres, MySQL, and SQLite. 100% pure Markdown, zero runtime code.';
+  'Thirty-three database rules for coding agents. Postgres, MySQL, and SQLite. Pure Markdown.';
 
 export function meta(): Route.MetaDescriptors {
   const url = `${siteUrl}/deslop`;
