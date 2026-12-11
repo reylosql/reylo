@@ -10,5 +10,5 @@ derived_on_condition.sql: many () -> { n: int64? }
 derived_on_false.sql: many () -> { n: int64? }
 derived_on_left_test.sql: many () -> { n: int64? }
 derived_on_one.sql: many () -> { n: int64 }
-literal_cte_scalar.sql: one () -> { r: text(UTF-8, ill-formed) }
-where_false_scalar.sql: one () -> { r: text(UTF-8, ill-formed)? }
+literal_cte_scalar.sql: one () -> { r: string(UTF-8, ill-formed) }
+where_false_scalar.sql: one () -> { r: string(UTF-8, ill-formed)? }

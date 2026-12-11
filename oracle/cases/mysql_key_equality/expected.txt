@@ -145,8 +145,8 @@ row_subquery.sql: many (id: int32) -> { id: int }
 row_subquery_correlated.sql: many () -> { id: int }
 row_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
 row_subquery_ordered_by_correlated.sql: many () -> { a: int }
-set_param.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
-set_scan.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
+set_param.sql: at_most_one (flags: set{string('x' | 'y')}) -> { flags: set{string('x' | 'y')} }
+set_scan.sql: at_most_one (flags: set{string('x' | 'y')}) -> { flags: set{string('x' | 'y')} }
 system_variable_key.sql: many () -> { id: int }
 text_abs.sql: many (n: varchar) -> { id: int }
 text_arithmetic.sql: many (n: int32) -> { id: int }
