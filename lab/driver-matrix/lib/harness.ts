@@ -10,6 +10,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import type { EngineType } from "../../../src/engine-type.ts";
 import { defineQuery } from "../../../src/index.ts";
 import { columnKind } from "../../../src/values.ts";
 import { handWritten } from "./hand-written.ts";
@@ -448,7 +449,7 @@ const TYPED_COLUMNS: Record<Dialect, ([string, string] | [string, string, string
 };
 
 const mood = { kind: "enum", type: { kind: "string" }, values: [{ value: "ok" }, { value: "sad" }], label: "driver_matrix.mood" };
-const my = (kind: string, label: string, more: object = {}) => ({ kind, ...more, label });
+const my = (kind: EngineType["kind"], label: string, more: object = {}) => ({ kind, ...more, label });
 /** The parameter types the engine gives `c = :c` for each `typed` column (tests/render.test.ts, ROUND_TRIPS): on MySQL by the column it is compared with (engine/mysql `mysql_params.rs`), on SQLite by the column's affinity. */
 const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   postgres: {
@@ -463,7 +464,7 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   mysql: {
     big: my("integer", "bigint", { bits: 64 }), ubig: my("integer", "bigint", { bits: 64, unsigned: true }), amount: my("decimal", "decimal"), day: my("date", "date"), at: my("datetime", "datetime", { tick: "1/1000000" }), doc: my("json", "json"),
     bit1: { kind: "union", members: [{ kind: "boolean" }, my("array", "bit", { element: { type: { kind: "boolean" } } })] }, raw: my("bytes", "blob"), tags: my("array", "set", { distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "x" }, { value: "y" }, { value: "z" }] } } }), kind: my("enum", "enum", { type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] }),
-    flag: my("integer", "tinyint(1)", { bits: 8 }), yr: my("integer", "year", { bits: 16, min: "0", max: "2155" }), f8: my("float", "double", { exponent_bits: 11, mantissa_bits: 52 }), tm: my("duration", "time", { max: "PT838H59M59S", tick: "1/1000000" }), s: my("text", "varchar"),
+    flag: my("integer", "tinyint(1)", { bits: 8 }), yr: my("integer", "year", { bits: 16, min: "0", max: "2155" }), f8: my("float", "double", { exponent_bits: 11, mantissa_bits: 52 }), tm: my("duration", "time", { max: "PT838H59M59S", tick: "1/1000000" }), s: my("string", "varchar"),
     zero: my("float", "double", { exponent_bits: 11, mantissa_bits: 52 }), tm6: my("duration", "time", { max: "PT838H59M59S", tick: "1/1000000" }),
   },
   sqlite: {
