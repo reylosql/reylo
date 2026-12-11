@@ -173,7 +173,7 @@ test("the project file sits beside package.json, and its direct_url, env files a
   assert.deepEqual([inherited.file, inherited.root, inherited.url, inherited.urlSource], [join(nested, ".reylo.yaml"), nested, "file:./a.db", '"direct_url" in ../../.reylo.yaml']);
   // Its app's SQLite drivers are still its own package's.
   assert.equal(inherited.package, web);
-  for (const name of [".reylo.yaml", ".reylo.yml", ".env.local", ".env"]) assert.ok(inherited.watched.includes(join(web, name)), name);
+  for (const name of [".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/migrations"]) assert.ok(inherited.watched.includes(join(web, name)), name);
   writeFileSync(join(web, ".env.local"), "DATABASE_URL=file:./web.db\n");
   assert.equal(findProjectFile(web, {}), undefined);
   assert.deepEqual([resolveProject(e, web, {}).root, resolveProject(e, web, {}).urlSource], [web, "DATABASE_URL in .env.local"]);

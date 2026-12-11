@@ -82,11 +82,13 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// The files that give a package configuration of its own: a project file, or an env file a project
-/// reads by default. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
+/// The files that give a package configuration of its own: a project file, an env file a project
+/// reads by default, or what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project
+/// file names another): its schema, its migrations and its lock. Its cache alone is not one, since a
+/// type check writes it wherever it ran. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
 /// (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to
 /// project-cases.json.
-pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env"];
+pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
 fn configured(dir: &Path) -> bool {
@@ -154,22 +156,6 @@ pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
 /// its project's package ([`project_package`]), else `from`.
 pub fn project_root(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> PathBuf {
     find(from, cwd, env).as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, env)).unwrap_or_else(|| from.to_path_buf())
-}
-
-/// What Reylo Migrate keeps in a Reylo directory: its schema, its migrations and its lock.
-const REYLO_DIR_FILES: &[&str] = &["schema.sql", "migrations", "reylo.lock"];
-
-/// The Reylo directory of the package at or above `from` where that package takes another's project,
-/// which then never reads it, and that project's manifest: a package with migrations of its own but
-/// no project file or env file would otherwise run its project's migrations without a word.
-fn stranded(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, PathBuf)> {
-    let own = package_dir(from, env)?;
-    let project = project_package(from, env).filter(|p| *p != own)?;
-    let dir = own.join("reylo");
-    if !REYLO_DIR_FILES.iter().any(|name| dir.join(name).exists()) {
-        return None;
-    }
-    Some((dir, MANIFESTS.iter().map(|m| project.join(m)).find(|m| m.exists())?))
 }
 
 /// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
@@ -292,10 +278,6 @@ impl Project {
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
                 return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
-            }
-            if let Some((dir, manifest)) = stranded(from, &env) {
-                let (last, rest) = OWN_CONFIG.split_last().expect("names");
-                return Err(format!("{} is not read: its package has no {} or {last} of its own, so its project is the one beside {}; give it one, or name its project file in REYLO_CONFIG.", shown(cwd, &dir), rest.join(", "), shown(cwd, &manifest)));
             }
         }
         let root = project_root(from, cwd, &env);

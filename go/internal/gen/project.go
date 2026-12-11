@@ -19,11 +19,13 @@ var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 
-// ownConfig are the files that give a package configuration of its own: a project file, or an env
-// file a project reads by default. The engine (OWN_CONFIG in engine/native/src/project.rs) and the
+// ownConfig are the files that give a package configuration of its own: a project file, an env file
+// a project reads by default, or what Reylo Migrate keeps in its Reylo directory (reylo/, as no
+// project file names another): its schema, its migrations and its lock. Its cache alone is not one,
+// since a type check writes it wherever it ran. The engine (OWN_CONFIG in engine/native/src/project.rs) and the
 // type check (OWN_CONFIG in src/project.ts) keep the same list, all three held to
 // engine/native/src/project-cases.json.
-var ownConfig = append(append([]string{}, projectFiles...), ".env.local", ".env")
+var ownConfig = append(append([]string{}, projectFiles...), ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock")
 
 // projects finds the project a directory belongs to as the engine does (engine/native/src/project.rs),
 // to tell its Reylo directory: reylo/, or the one the project file's dir names, which holds the
@@ -93,7 +95,7 @@ func (p *projects) packageDir(from string) string {
 // configured says whether d is a package that holds configuration of its own (ownConfig).
 func configured(d string) bool {
 	return slices.ContainsFunc(manifests, func(m string) bool { return exists(filepath.Join(d, m)) }) &&
-		slices.ContainsFunc(ownConfig, func(name string) bool { return exists(filepath.Join(d, name)) })
+		slices.ContainsFunc(ownConfig, func(name string) bool { return exists(filepath.Join(d, filepath.FromSlash(name))) })
 }
 
 // projectDir is the package whose project the package at or above from belongs to: the nearest

@@ -127,8 +127,8 @@ export function packageDir(from: string, env: Record<string, string | undefined>
   return manifestDir(from, env) ?? resolve(from);
 }
 
-/** The files that give a package configuration of its own: a project file, or an env file a project reads by default. The engine (`OWN_CONFIG` in engine/native/src/project.rs) and the Go module's search (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to engine/native/src/project-cases.json. */
-export const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES];
+/** The files that give a package configuration of its own: a project file, an env file a project reads by default, or what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project file names another): its schema, its migrations and its lock. Its cache alone is not one, since a type check writes it wherever it ran. The engine (`OWN_CONFIG` in engine/native/src/project.rs) and the Go module's search (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to engine/native/src/project-cases.json. */
+export const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /** Whether the package `dir` holds configuration of its own (`OWN_CONFIG`). */
 function configured(dir: string): boolean {
@@ -162,23 +162,6 @@ function projectPackage(from: string, env: Record<string, string | undefined>): 
 export function projectRoot(from: string, env: Record<string, string | undefined> = process.env): string {
   const file = findProjectFile(from, env);
   return file ? dirname(file) : (projectPackage(from, env) ?? resolve(from));
-}
-
-/** What Reylo Migrate keeps in a Reylo directory: its schema, its migrations and its lock. */
-const REYLO_DIR_FILES = ["schema.sql", "migrations", "reylo.lock"];
-
-/**
- * The Reylo directory of the package at or above `from` where that package takes another's project,
- * which then never reads it, and that project's manifest: a package with migrations of its own but
- * no project file or env file would otherwise run its project's migrations without a word.
- */
-function stranded(from: string, env: Record<string, string | undefined>): { dir: string; manifest: string } | undefined {
-  const own = manifestDir(from, env);
-  const project = projectPackage(from, env);
-  if (own === undefined || project === undefined || project === own) return undefined;
-  const dir = join(own, "reylo");
-  if (!REYLO_DIR_FILES.some((name) => existsSync(join(dir, name)))) return undefined;
-  return { dir, manifest: MANIFESTS.map((name) => join(project, name)).find((path) => existsSync(path))! };
 }
 
 /** The project file in `dir`, if any. */
@@ -539,9 +522,6 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
   const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
-  // So is a Reylo directory of a package that takes another's project, as the engine says it.
-  const left = env.REYLO_CONFIG || below ? undefined : stranded(projectDir, env);
-  if (left) error = `${shown(left.dir)} is not read: its package has no ${OWN_CONFIG.slice(0, -1).join(", ")} or ${OWN_CONFIG.at(-1)} of its own, so its project is the one beside ${shown(left.manifest)}; give it one, or name its project file in REYLO_CONFIG.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.
