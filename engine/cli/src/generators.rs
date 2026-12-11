@@ -30,7 +30,6 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct GenerateParams<'a> {
     pub version: &'static str,
-    pub reylo_version: &'static str,
     pub dialect: &'a DialectVersion,
     pub root: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -409,8 +408,7 @@ async fn run_all(
     let mut failed = false;
     for target in selected {
         let params = GenerateParams {
-            version: "preview",
-            reylo_version: env!("CARGO_PKG_VERSION"),
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect_version,
             root: root_str.clone(),
             scoped,
@@ -708,8 +706,7 @@ mod tests {
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
         let params = GenerateParams {
-            version: "preview",
-            reylo_version: "0.12.0",
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,
@@ -746,8 +743,7 @@ mod tests {
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
         let params = GenerateParams {
-            version: "preview",
-            reylo_version: "0.12.0",
+            version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,

@@ -1,2 +1,3 @@
+enum_beside_text.sql: invalid input value for enum audit_action: "a" (22P02)
 json_defaults_differ.sql: the server does not prepare it: type modifier is not allowed for type "jsonb" (42601)
 server_refuses.sql: the server does not prepare it: operator does not exist: text = integer (42883)

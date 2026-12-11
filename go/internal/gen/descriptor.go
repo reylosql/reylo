@@ -34,6 +34,9 @@ type Slot struct {
 	Nullable bool   `json:"nullable"`
 	Optional bool   `json:"optional"`
 	Comment  string `json:"comment"`
+	// A struct's field for every key a pattern matches, in place of a name; nil on a named field,
+	// since an empty pattern is one too.
+	Pattern *string `json:"pattern"`
 }
 
 // Type is a type of the descriptor; Kind says which fields mean anything.
@@ -58,4 +61,21 @@ type Type struct {
 type EnumValue struct {
 	Value string `json:"value"`
 	Name  string `json:"name"`
+}
+
+// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it.
+func (t *Type) UnmarshalJSON(data []byte) error {
+	type plain Type
+	if err := json.Unmarshal(data, (*plain)(t)); err != nil {
+		return err
+	}
+	if t.Kind != "literal" {
+		return nil
+	}
+	var one EnumValue
+	if err := json.Unmarshal(data, &one); err != nil {
+		return err
+	}
+	t.Kind, t.Values = "enum", []EnumValue{one}
+	return nil
 }

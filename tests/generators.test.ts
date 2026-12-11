@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { runGenerator, type GenerateParams } from "../src/generator.ts";
+import { build as esbuild } from "esbuild";
+import { isCompatibleVersion, REYLO_VERSION, runGenerator, type GenerateParams } from "../src/generator.ts";
 import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
@@ -41,16 +42,41 @@ defineGenerator((params) => {
   return relPath;
 }
 
+test("isCompatibleVersion follows semver rules pre-1.0 and from 1.0 onward", () => {
+  assert.equal(isCompatibleVersion("0.11.1", "0.11.1"), true);
+  assert.equal(isCompatibleVersion("0.11.0", "0.11.1"), true);
+  assert.equal(isCompatibleVersion("0.11.9-rc.1", "0.11.1"), true);
+  assert.equal(isCompatibleVersion("0.10.9", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("0.12.0", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("1.0.0", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("1.0.0", "1.2.3"), true);
+  assert.equal(isCompatibleVersion("1.9.4", "1.2.3"), true);
+  assert.equal(isCompatibleVersion("0.12.0", "1.2.3"), false);
+  assert.equal(isCompatibleVersion("2.0.0", "1.2.3"), false);
+  assert.equal(isCompatibleVersion("preview", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("2026-12-10", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("0.11", "0.11.1"), false);
+  assert.equal(isCompatibleVersion("0.11.1foo", "0.11.1"), false);
+});
+
 test("runGenerator handles generate, unknown methods, parse errors and handler throws", async () => {
+  const [major, minor] = REYLO_VERSION.split(".").map(Number) as [number, number];
+  const compatiblePatch = `${major}.${minor}.99`;
+  const incompatibleVersion = major === 0 ? `0.${minor + 1}.0` : `${major + 1}.0.0`;
+  const expectedRange = major === 0 ? `0.${minor}.x` : `${major}.x`;
+
   const lines = [
-    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: "preview", reylo_version: "0.12.0", dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: REYLO_VERSION, dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "unknownMethod", params: {} }),
     "not json at all",
     "null",
     "123",
     "[]",
-    JSON.stringify({ id: 3, method: "generate", params: { version: "preview" } }),
+    JSON.stringify({ id: 3, method: "generate", params: { version: REYLO_VERSION } }),
     JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 1 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 5, method: "generate", params: { version: "preview" } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 6, method: "generate", params: { version: incompatibleVersion } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 8, method: "generate", params: { version: compatiblePatch, dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
   ].join("\n") + "\n";
 
   const chunks: string[] = [];
@@ -60,16 +86,18 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
       cb();
     },
   });
+  const seenVersions: string[] = [];
   await runGenerator(
     (params) => {
-      assert.equal(params.version, "preview");
+      seenVersions.push(params.version);
       return { files: ["out.ts"], warnings: ["note"] };
     },
     Readable.from([lines]),
     output,
   );
+  assert.deepEqual(seenVersions, [REYLO_VERSION, compatiblePatch]);
   const responses = chunks.join("").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
-  assert.equal(responses.length, 8);
+  assert.equal(responses.length, 11);
   assert.deepEqual(responses[0], { jsonrpc: "2.0", id: 1, result: { files: ["out.ts"], warnings: ["note"] } });
   assert.equal(responses[1]!.id, 2);
   assert.equal(responses[1]!.error.code, -32601);
@@ -81,9 +109,12 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   }
   assert.equal(responses[6]!.id, 3);
   assert.equal(responses[6]!.error.code, -32600);
-  assert.equal(responses[7]!.id, 4);
-  assert.equal(responses[7]!.error.code, -32602);
-  assert.match(responses[7]!.error.message, /expected "preview"/);
+  for (const [idx, reqId] of [[7, 4], [8, 5], [9, 6]] as const) {
+    assert.equal(responses[idx]!.id, reqId);
+    assert.equal(responses[idx]!.error.code, -32602);
+    assert.ok(responses[idx]!.error.message.includes(`expected ${expectedRange}`), responses[idx]!.error.message);
+  }
+  assert.deepEqual(responses[10], { jsonrpc: "2.0", id: 8, result: { files: ["out.ts"], warnings: ["note"] } });
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];
@@ -91,7 +122,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     () => {
       throw new Error("cannot write");
     },
-    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: "preview" } }) + "\n"]),
+    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: REYLO_VERSION } }) + "\n"]),
     new Writable({
       write(chunk, _enc, cb) {
         errChunks.push(chunk.toString());
@@ -101,6 +132,36 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   );
   const errResp = JSON.parse(errChunks.join("").trim()) as { id: number; error: { code: number; message: string } };
   assert.deepEqual(errResp, { jsonrpc: "2.0", id: 7, error: { code: -32000, message: "cannot write" } });
+});
+
+test("bundled third-party generator preserves Reylo's version regardless of its own package.json", async () => {
+  const pkgDir = mkdtempSync(join(tmpdir(), "reylo-gen-bundled-"));
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "my-custom-gen", version: "9.9.9", type: "module" }));
+  const entry = join(pkgDir, "entry.ts");
+  const out = join(pkgDir, "dist", "index.mjs");
+  writeFileSync(
+    entry,
+    `import { defineGenerator } from ${JSON.stringify(join(import.meta.dirname, "..", "src", "generator.ts"))};
+defineGenerator((params) => ({ files: [params.version] }));
+`,
+  );
+  await esbuild({ entryPoints: [entry], outfile: out, bundle: true, platform: "node", format: "esm" });
+  const req = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "generate",
+    params: {
+      version: REYLO_VERSION,
+      dialect: { name: "sqlite", version: "3.53.0" },
+      root: pkgDir,
+      schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] },
+      queries: [],
+    },
+  });
+  const res = spawnSync(process.execPath, [out], { cwd: pkgDir, input: `${req}\n`, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const parsed = JSON.parse(res.stdout.trim()) as { id: number; result?: { files: string[] }; error?: { message: string } };
+  assert.deepEqual(parsed, { jsonrpc: "2.0", id: 1, result: { files: [REYLO_VERSION] } });
 });
 
 test("reylo generate runs configured SQLite generators with schema, queries, -g selection, scoping and error guards", () => {
@@ -184,7 +245,8 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
 
   const payloadA = JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams;
   const payloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
-  assert.equal(payloadA.version, "preview");
+  assert.equal(payloadA.version, REYLO_VERSION);
+  assert.equal("reylo_version" in payloadA, false);
   assert.equal(payloadA.dialect.name, "sqlite");
   assert.equal(payloadA.scoped, undefined);
   assert.equal(payloadB.dialect.name, "sqlite");
@@ -396,7 +458,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(run.status, 0, run.err + run.out);
     const payload = JSON.parse(readFileSync(join(root, "pg-out.json"), "utf8")) as GenerateParams;
 
-    assert.equal(payload.version, "preview");
+    assert.equal(payload.version, REYLO_VERSION);
     assert.equal(payload.dialect.name, "postgres");
     assert.equal(payload.schema.default_schema, "public");
     assert.ok(payload.schema.schemas?.includes("pgboss"));
@@ -417,7 +479,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(idCol.type.kind, "integer");
     const emailCol = users.columns.find((c) => c.name === "email")!;
     assert.equal(emailCol.comment, "Verified email");
-    assert.equal(emailCol.type.kind, "text");
+    assert.equal(emailCol.type.kind, "string");
     const roleCol = users.columns.find((c) => c.name === "role")!;
     assert.equal(roleCol.type.kind, "enum");
     const ageCol = users.columns.find((c) => c.name === "age")!;
@@ -500,7 +562,7 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     const users = payload.schema.tables.find((t) => t.name === "users")!;
     assert.equal(users.columns.find((c) => c.name === "id")?.generated, "auto_increment");
     assert.equal(users.columns.find((c) => c.name === "status")?.type.kind, "enum");
-    assert.equal(users.columns.find((c) => c.name === "secret_code")?.type.kind, "text");
+    assert.equal(users.columns.find((c) => c.name === "secret_code")?.type.kind, "string");
     const posts = payload.schema.tables.find((t) => t.name === "posts")!;
     assert.equal(posts.foreign_keys?.[0]?.on_delete, "cascade");
     const scoreChk = posts.checks?.find((c) => c.name === "posts_score_chk");
@@ -625,7 +687,7 @@ defineGenerator((params) => {
   };
   assert.deepEqual(unscopedData.argv, []);
   assert.equal(realpathSync(unscopedData.cwd), realpathSync(root));
-  assert.equal(unscopedData.params.version, "preview");
+  assert.equal(unscopedData.params.version, REYLO_VERSION);
   assert.equal(unscopedData.params.scoped, undefined);
   assert.equal("options" in unscopedData.params, false);
   assert.equal(unscopedData.params.schema.tables.map((t) => t.name).join(","), "accounts");

@@ -7,14 +7,14 @@ insert_select_aggregate.sql: one () -> { id: INTEGER }
 insert_select_conflict.sql: one (id: unknown) -> { id: INTEGER }
 insert_select_filtered.sql: at_most_one (id: unknown) -> { id: INTEGER }
 insert_select_ignore.sql: at_most_one (id: int64) -> { id: INTEGER }
-insert_select_joined.sql: at_most_one (id: int64, n: text(UTF-8, ill-formed)?, acct: int64) -> { id: INTEGER }
+insert_select_joined.sql: at_most_one (id: int64, n: string(UTF-8, ill-formed)?, acct: int64) -> { id: INTEGER }
 insert_select_keyed.sql: at_most_one (id: int64) -> { id: INTEGER }
 insert_select_limit.sql: at_most_one () -> { id: INTEGER }
 insert_select_no_from.sql: one (id: int64) -> { id: INTEGER }
 insert_select_nothing.sql: at_most_one (id: unknown) -> { id: INTEGER }
 insert_select_random.sql: many () -> { id: INTEGER }
 insert_select_table.sql: many () -> { id: INTEGER }
-insert_select_trigger.sql: at_most_one (id: int64, n: text(UTF-8, ill-formed)) -> { id: INTEGER }
+insert_select_trigger.sql: at_most_one (id: int64, n: string(UTF-8, ill-formed)) -> { id: INTEGER }
 insert_select_union.sql: many (a: int64, b: int64) -> { id: INTEGER }
 insert_select_where.sql: at_most_one (id: int64, ok: int64) -> { id: INTEGER }
 insert_select_with.sql: one (id: unknown) -> { id: INTEGER }

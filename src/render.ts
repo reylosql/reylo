@@ -7,7 +7,7 @@
 // or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, bareName, isMysqlSet, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
+import { admitsArray, asList, bareName, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
 import { columnKind, holdsDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -71,6 +71,8 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
     // An enum's labels, a CHECK's list, or a literal.
     case "enum":
       return enumLiteral(t, renderType(t.type, dialect, codecs));
+    case "literal":
+      return renderType(asList(t), dialect, codecs);
     case "tuple":
       return tupleOf(t, (e) => renderType(e, dialect, codecs));
     case "array": {
@@ -92,7 +94,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // A Postgres row value, and a geometric type, is an object of its fields, each as a column
       // of its type is (src/values.ts), and so is a ClickHouse tuple whose elements have names. Of
       // two fields of one name the object keeps the last, as the decoder does.
-      if (dialect === "postgres" || dialect === "clickhouse") return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
+      if (dialect === "postgres" || dialect === "clickhouse") return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
       break;
     // A JSON value: the JSON its schema describes, what a statement built as its database writes
     // it or what a CHECK admits, or any JSON.
@@ -427,7 +429,7 @@ function enumLiteral(t: Extract<EngineType, { kind: "enum" }>, base: string): st
     case "float":
       if (base === "number") return values.join(" | ");
       break;
-    case "text":
+    case "string":
       if (base === "string") return values.map((v) => JSON.stringify(v)).join(" | ");
       break;
   }
@@ -500,7 +502,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     if (t.kind === "array") {
       return `${grouped(slot(t.element))}[]`;
     }
-    if (t.kind === "struct") return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${slot(f)}`).join("; ")} }` : "Record<never, never>";
+    if (t.kind === "struct") return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${slot(f)}`).join("; ")} }` : "Record<never, never>";
     if (t.kind === "tuple") return `[${t.elements.map(slot).join(", ")}]`;
     if (kind === "int8") return "number | bigint";
   }
@@ -514,7 +516,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   if (members !== undefined) {
     const record = t.kind === "struct" ? t : t.kind === "array" && t.element.type.kind === "struct" ? t.element.type : undefined;
     if (record !== undefined) {
-      const fields = record.fields.map((f) => {
+      const fields = namedFields(record).map((f) => {
         // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
         const element = f.type.kind === "array" && dialect === "postgres" && columnKind(f.type, dialect) === "json[]" && f.type.element.type.kind === "json" ? f.type.element.type : undefined;
         const type = element ? `(Exclude<${renderParamType(element, dialect, true, undefined, codecs)}, readonly unknown[]> | null)[]` : renderParamType(f.type, dialect, true, undefined, codecs);
@@ -532,7 +534,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // takes it, null where the field may be; a geometric type the object it returns.
   if (dialect === "postgres" && t.kind === "struct" && members === undefined && kind !== "text") {
     if (!isRowKind(kind)) return renderType(t, dialect, codecs);
-    return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
+    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
   }
   if (dialect !== "sqlite") {
     if (kind === "int8") return "number | bigint | string";

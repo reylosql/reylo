@@ -31,7 +31,7 @@ test("a row value with two fields of one name is an object of the last, as .run(
   const twice = record([field("a", pg("int4")), field("a", pg("text"))]);
   assert.equal(renderType(twice, "postgres"), "{ a: string }");
   assert.equal(renderParamType(twice, "postgres"), "{ a: string }");
-  const tuple = record([field("a", { kind: "integer", bits: 32 }), field("a", { kind: "text" })]);
+  const tuple = record([field("a", { kind: "integer", bits: 32 }), field("a", { kind: "string" })]);
   assert.equal(renderType(tuple, "clickhouse"), "{ a: string }");
   assert.equal(renderParamType(tuple, "clickhouse"), "{ a: string }");
 });
@@ -83,12 +83,12 @@ test("a union is either", () => {
   // A ClickHouse Variant is whichever of its types its value has, each as a column of that type
   // is, an array among them; one member of no known type leaves any value.
   const bytes = array({ kind: "integer", bits: 8, unsigned: true }, false);
-  assert.equal(renderType(oneOf(bytes, { kind: "text" }), "clickhouse"), "number[] | string");
+  assert.equal(renderType(oneOf(bytes, { kind: "string" }), "clickhouse"), "number[] | string");
   assert.equal(renderType(oneOf(bytes, { kind: "unknown" }), "clickhouse"), "unknown");
   // A codec reaches a Variant whose members are all of its family, and no member of any other.
   const decimal = (precision: number): EngineType => ({ kind: "decimal", precision, min_scale: 2, max_scale: 2 });
   assert.equal(renderType(oneOf(decimal(9), decimal(18)), "clickhouse", { decimal: "number" }), "number");
-  assert.equal(renderType(oneOf(array(decimal(9), false), { kind: "text" }), "clickhouse", { decimal: "number" }), "string[] | string");
+  assert.equal(renderType(oneOf(array(decimal(9), false), { kind: "string" }), "clickhouse", { decimal: "number" }), "string[] | string");
 });
 
 test("pgvector's vector and halfvec are arrays of numbers, as columns and as parameters; inside a document their text", () => {
@@ -459,6 +459,6 @@ test("a JSON column a CHECK holds to a JSON Schema is the type of the values the
 });
 
 test("a tagged union is { tag, value } as a value", () => {
-  const choice = { kind: "tagged_union", alternatives: [{ tag: "num", type: { kind: "integer", bits: 64 }, nullable: true }, { tag: "str", type: { kind: "text" }, nullable: true }], label: "union" } as unknown as EngineType;
+  const choice = { kind: "tagged_union", alternatives: [{ tag: "num", type: { kind: "integer", bits: 64 }, nullable: true }, { tag: "str", type: { kind: "string" }, nullable: true }], label: "union" } as unknown as EngineType;
   assert.equal(renderType(choice), `{ tag: "num"; value: bigint | null } | { tag: "str"; value: string | null }`);
 });

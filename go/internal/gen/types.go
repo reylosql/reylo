@@ -125,7 +125,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		bits := t.Bits
-		if bits > 64 {
+		// An integer of no stated width, or past 64 bits, has no Go integer.
+		if bits > 64 || bits == 0 {
 			break
 		}
 		switch {
@@ -150,7 +151,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			return "float32", nil
 		}
 		return "float64", nil
-	case "text":
+	case "string":
 		return "string", nil
 	case "bytes":
 		return "[]byte", nil
@@ -161,7 +162,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		m.file.imports["time"] = true
 		return "time.Time", nil
 	case "enum":
-		if t.Of != nil && t.Of.Kind != "text" {
+		if t.Of != nil && t.Of.Kind != "string" {
 			// Constants of a number or a boolean, `select 1 as one`: the value is its kind's, which no
 			// driver reads into a string type.
 			return m.goType(t.Of, at)
@@ -249,7 +250,7 @@ func docForm(dialect string, t *Type) string {
 			return "number"
 		case "boolean":
 			return "boolean"
-		case "text":
+		case "string":
 			return "string"
 		case "enum", "array", "tuple", "struct", "json", "table", "intersection", "tagged_union", "null", "unknown":
 			return ""
@@ -289,7 +290,7 @@ func docForm(dialect string, t *Type) string {
 		return "boolean"
 	case "integer", "float", "decimal":
 		return "number"
-	case "text", "uuid", "bytes", "date", "instant", "datetime", "zoned_datetime", "time", "duration", "range", "multirange", "xml":
+	case "string", "uuid", "bytes", "date", "instant", "datetime", "zoned_datetime", "time", "duration", "range", "multirange", "xml":
 		return "string"
 	case "array", "struct", "enum", "json":
 		return ""
@@ -374,7 +375,7 @@ func (m *mapper) unread(t *Type, at place) string {
 // valueKind is the type a value of t has: an enum's own kind where its values are a number, a
 // date or the like, which every reader and writer then treats as that kind.
 func valueKind(t *Type) *Type {
-	if t != nil && t.Kind == "enum" && t.Of != nil && t.Of.Kind != "text" {
+	if t != nil && t.Kind == "enum" && t.Of != nil && t.Of.Kind != "string" {
 		return t.Of
 	}
 	return t
@@ -440,6 +441,9 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
+		if f.Pattern != nil {
+			return "", fmt.Errorf("%s has a field for every key %q matches, which no Go struct field names", at.where, *f.Pattern)
+		}
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {
 			return "", fmt.Errorf("%s has the keys %q and %q, which are both the Go field %s", at.where, other, f.Name, field)

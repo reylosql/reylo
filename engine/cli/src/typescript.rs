@@ -10,7 +10,7 @@
 use crate::ts_module::{plan_holds_decimal, union_plan};
 use regex::Regex;
 use reylo_engine_core::dialect::Dialect;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -53,6 +53,20 @@ pub fn printed(analysis: &Value, dialect: Dialect, codecs: &Value, allow_nested_
 
 // ---------------------------------------------------------------------------------------------
 // The descriptor's parts (src/engine-type.ts).
+
+/// A literal as the enum of its one value, by which every reader reads it (src/engine-type.ts, `asList`).
+fn as_list(t: &Value) -> Value {
+    let mut list = t.clone();
+    if let Some(m) = list.as_object_mut() {
+        let mut one = json!({ "value": m.remove("value").unwrap_or(Value::Null) });
+        if let Some(name) = m.remove("name") {
+            one["name"] = name;
+        }
+        m.insert("kind".into(), json!("enum"));
+        m.insert("values".into(), json!([one]));
+    }
+    list
+}
 
 pub(crate) fn kind(t: &Value) -> &str {
     t["kind"].as_str().unwrap_or_default()
@@ -116,7 +130,7 @@ pub(crate) fn with_bases(t: &Value, domains: &Map<String, Value>) -> Value {
         }
     };
     match kind(&t).to_string().as_str() {
-        "enum" => t["type"] = with_bases(&t["type"], domains),
+        "enum" | "literal" => t["type"] = with_bases(&t["type"], domains),
         "array" => slot(&mut t["element"]),
         "struct" => {
             each(&mut t["fields"], &slot);
@@ -385,7 +399,8 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             if dialect == Dialect::Mysql && name == "tinyint(1)" {
                 return "bool".into();
             }
-            if t["bits"].as_f64().unwrap_or(0.0) > 32.0 { "int8" } else { "int" }.into()
+            // An integer of no stated width may be past 32 bits.
+            if t["bits"].as_f64().is_none_or(|bits| bits > 32.0) { "int8" } else { "int" }.into()
         }
         "float" => "float".into(),
         "decimal" => "decimal".into(),
@@ -447,7 +462,7 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             if let Some(l) = label(t) {
                 parts.push(js_string(l));
             }
-            for f in items(&t["fields"]) {
+            for f in items(&t["fields"]).iter().filter(|f| f.get("name").is_some()) {
                 let kind = column_kind(&f["type"], dialect);
                 let delim = if self::kind(&f["type"]) == "array" && kind.ends_with("[]") { delimiter_of(&f["type"]["element"]["type"]) } else { None };
                 let name = f["name"].clone();
@@ -461,10 +476,11 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             }
             format!("({})", parts.join(","))
         }
-        "text" => "text".into(),
+        "string" => "text".into(),
+        "literal" => column_kind(&as_list(t), dialect),
         "enum" => {
             let labels = items(&t["values"]);
-            if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "text" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
+            if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "string" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
                 "enum".into()
             } else {
                 column_kind(&t["type"], dialect)
@@ -670,6 +686,7 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
     }
     match kind(t) {
         "enum" => return enum_literal(t, &render_type(&t["type"], dialect, codecs)),
+        "literal" => return render_type(&as_list(t), dialect, codecs),
         "tuple" => return tuple_of(t, &|e| render_type(e, dialect, codecs)),
         "array" => {
             // A SET is a Set of its members on MySQL, and its text on another database.
@@ -689,11 +706,11 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
         }
         "struct" => {
             if dialect == Dialect::Postgres || dialect == Dialect::Clickhouse {
-                let fields = items(&t["fields"]);
+                let fields = last_of_each_name(items(&t["fields"]));
                 if fields.is_empty() {
                     return "Record<never, never>".into();
                 }
-                let each: Vec<String> = last_of_each_name(fields)
+                let each: Vec<String> = fields
                     .into_iter()
                     .map(|f| {
                         let ty = render_type(&f["type"], dialect, codecs);
@@ -976,7 +993,7 @@ fn enum_literal(t: &Value, base: &str) -> String {
     match (kind(&t["type"]), base) {
         ("boolean", "boolean") | ("integer", "number") | ("float", "number") => values.join(" | "),
         ("integer", "bigint") => values.iter().map(|v| format!("{v}n")).collect::<Vec<_>>().join(" | "),
-        ("text", "string") => values.iter().map(|v| js_string(v)).collect::<Vec<_>>().join(" | "),
+        ("string", "string") => values.iter().map(|v| js_string(v)).collect::<Vec<_>>().join(" | "),
         _ => base.into(),
     }
 }
@@ -1024,10 +1041,12 @@ fn grouped(ts: &str) -> String {
     ts.into()
 }
 
-/// The last of each name, as an object keeps the last of two keys of one name.
-pub(crate) fn last_of_each_name(items: &[Value]) -> Vec<&Value> {
+/// The last of each name, as an object keeps the last of two keys of one name. A pattern field,
+/// which names no key, is left out, as `namedFields` leaves it out in src/engine-type.ts.
+pub(crate) fn last_of_each_name<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let items: Vec<&Value> = items.into_iter().filter(|item| item.get("name").is_some()).collect();
     let last: HashMap<String, usize> = items.iter().enumerate().map(|(i, item)| (item["name"].to_string(), i)).collect();
-    items.iter().enumerate().filter(|(i, item)| last[&item["name"].to_string()] == *i).map(|(_, item)| item).collect()
+    items.iter().enumerate().filter(|(i, item)| last[&item["name"].to_string()] == *i).map(|(_, item)| *item).collect()
 }
 
 /// The type a parameter accepts (src/render.ts, `renderParamType`).
@@ -1050,11 +1069,11 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         match self::kind(t) {
             "array" => return format!("{}[]", grouped(&slot(&t["element"]))),
             "struct" => {
-                let fields = items(&t["fields"]);
+                let fields = last_of_each_name(items(&t["fields"]));
                 if fields.is_empty() {
                     return "Record<never, never>".into();
                 }
-                let each: Vec<String> = last_of_each_name(fields).into_iter().map(|f| format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), slot(f))).collect();
+                let each: Vec<String> = fields.into_iter().map(|f| format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), slot(f))).collect();
                 return format!("{{ {} }}", each.join("; "));
             }
             "tuple" => return format!("[{}]", items(&t["elements"]).iter().map(slot).collect::<Vec<_>>().join(", ")),
@@ -1079,6 +1098,7 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         if let Some(record) = record {
             let fields: Vec<String> = items(&record["fields"])
                 .iter()
+                .filter(|f| f.get("name").is_some())
                 .map(|f| {
                     // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
                     let json_array = dialect == Dialect::Postgres && column_kind(&f["type"], dialect) == "json[]" && self::kind(&f["type"]["element"]["type"]) == "json";
@@ -1098,11 +1118,11 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         if !is_row_kind(&kind) {
             return render_type(t, dialect, codecs);
         }
-        let fields = items(&t["fields"]);
+        let fields = last_of_each_name(items(&t["fields"]));
         if fields.is_empty() {
             return "Record<never, never>".into();
         }
-        let each: Vec<String> = last_of_each_name(fields)
+        let each: Vec<String> = fields
             .into_iter()
             .map(|f| {
                 let ty = render_param_type(&f["type"], dialect, true, None, codecs);
@@ -2267,7 +2287,7 @@ mod tests {
     #[test]
     fn a_row_and_its_parameters_read_as_the_module_declares_them() {
         let a = analysis(
-            json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }, { "name": "bio", "type": { "kind": "text", "label": "text" }, "nullable": true }]),
+            json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }, { "name": "bio", "type": { "kind": "string", "label": "text" }, "nullable": true }]),
             json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }]),
             "at_most_one",
         );
@@ -2340,7 +2360,7 @@ mod tests {
         let a = analysis(
             json!([
                 { "name": "identifier", "type": { "kind": "integer", "bits": 32, "label": "int4" }, "comment": "The user's id" },
-                { "name": "email_address", "type": { "kind": "text", "label": "text" } },
+                { "name": "email_address", "type": { "kind": "string", "label": "text" } },
             ]),
             json!([]),
             "many",
@@ -2368,7 +2388,7 @@ mod tests {
         let bytes = json!({ "kind": "array", "element": { "type": { "kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8" } } });
         let a = analysis(
             json!([
-                { "name": "v", "nullable": true, "type": { "kind": "union", "members": [bytes.clone(), { "kind": "text", "label": "String" }] } },
+                { "name": "v", "nullable": true, "type": { "kind": "union", "members": [bytes.clone(), { "kind": "string", "label": "String" }] } },
                 { "name": "w", "nullable": true, "type": { "kind": "union", "members": [bytes, { "kind": "unknown" }] } },
             ]),
             json!([]),
@@ -2447,7 +2467,7 @@ mod tests {
             ]
         });
         assert_eq!(column_kind(&row, Dialect::Postgres), r#"("public.users",["id","int"],["boxes","box[]",";"])"#);
-        let unlabeled = json!({ "kind": "struct", "fields": [{ "name": "a", "type": { "kind": "text" } }] });
+        let unlabeled = json!({ "kind": "struct", "fields": [{ "name": "a", "type": { "kind": "string" } }] });
         assert_eq!(column_kind(&unlabeled, Dialect::Postgres), r#"(["a","text"])"#);
     }
 

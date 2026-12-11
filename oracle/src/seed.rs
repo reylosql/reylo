@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, StringType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -1067,7 +1067,7 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
     match &ty.kind {
         // A type modifier's length, in code points: `varchar(20)` at most, `char(5)` exactly, as
         // it pads what it stores.
-        Kind::Text(TextType { size: Some(size), ill_formed: false, .. }) if size.unit.is_none() => {
+        Kind::String(StringType { size: Some(size), ill_formed: false, .. }) if size.unit.is_none() => {
             let size = if ty.label.as_deref() == Some("bpchar") { size.clone() } else { Size { exact: None, ..size.clone() } };
             length_contradiction(&size, text.chars().count() as u64, "code points")
         }
@@ -1078,9 +1078,9 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
             _ => None,
         },
         Kind::Decimal(decimal) => decimal_contradiction(decimal, text),
-        Kind::Time(time) => fraction_contradiction(&time.tick, text),
-        Kind::DateTime(dt) => fraction_contradiction(&dt.tick, text),
-        Kind::Instant(instant) => fraction_contradiction(&instant.tick, text),
+        Kind::Time(time) => fraction_contradiction(time.tick.as_deref()?, text),
+        Kind::DateTime(dt) => fraction_contradiction(dt.tick.as_deref()?, text),
+        Kind::Instant(instant) => fraction_contradiction(instant.tick.as_deref()?, text),
         Kind::Duration(duration) => interval_contradiction(duration, text),
         // A bit string's length is its bits (`bit(7)`, `varbit(5)`), and a vector's its elements.
         Kind::Array(ArrayType { size: Some(size), .. }) if matches!(ty.label.as_deref(), Some("bit" | "varbit")) => length_contradiction(size, text.chars().count() as u64, "bits"),
@@ -1185,7 +1185,7 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
 /// compares (`1.50` is the decimal 1.5) and Postgres prints it (`t`, `1e+21`): a string as it is,
 /// and any other value of a kind written as text by its text.
 pub(crate) fn literal_contradiction(ty: &Type, text: &str) -> Option<String> {
-    let Kind::Enum(e) = &ty.kind else { return None };
+    let Some(e) = ty.list() else { return None };
     let values: Vec<&str> = e.texts().collect();
     let none_of = || format!("typed as one of {values:?} holds {text:?}");
     match &e.ty.kind {
@@ -1251,7 +1251,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
             (!holds).then(|| format!("typed as a UUID of version {versions:?} holds {text}"))
         }
         // An I-Regexp, which matches the whole value, as the expression it maps to.
-        Kind::Text(TextType { pattern: Some(pattern), .. }) => {
+        Kind::String(StringType { pattern: Some(pattern), .. }) => {
             let compiled = regex::Regex::new(&reylo_engine_core::schema::ecma_pattern(pattern)).ok()?;
             (!compiled.is_match(text)).then(|| format!("typed as /{pattern}/ holds {text:?}"))
         }
@@ -1264,16 +1264,14 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
 /// holds anything.
 fn width_contradiction(i: &reylo_engine_core::types::IntegerType, text: &str) -> Option<String> {
     use std::cmp::Ordering::{Greater, Less};
-    if i.bits == 0 || i.bits > 128 {
-        return None;
-    }
+    let bits = i.bits.filter(|bits| (1..=128).contains(bits))?;
     let (min, max) = if i.unsigned {
-        ("0".to_string(), (u128::MAX >> (128 - i.bits)).to_string())
+        ("0".to_string(), (u128::MAX >> (128 - bits)).to_string())
     } else {
-        ((i128::MIN >> (128 - i.bits)).to_string(), (i128::MAX >> (128 - i.bits)).to_string())
+        ((i128::MIN >> (128 - bits)).to_string(), (i128::MAX >> (128 - bits)).to_string())
     };
     let signed = if i.unsigned { "an unsigned" } else { "a signed" };
-    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {}-bit integer holds {text}", i.bits))
+    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {bits}-bit integer holds {text}"))
 }
 
 /// Two plain decimals in text compared exactly; `None` where either is not one, as a non-finite
@@ -1379,7 +1377,8 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
 
 /// Why an interval's text has a part its type leaves out, or is finer than its tick, if it does.
 fn interval_contradiction(duration: &DurationType, text: &str) -> Option<String> {
-    let has_days = duration.max.split('T').next().is_some_and(|date| date.contains('D'));
+    // A duration of no stated max may carry any part, at any step.
+    let has_days = duration.max.as_deref().is_none_or(|max| max.split('T').next().is_some_and(|date| date.contains('D')));
     if !has_days && text.contains("day") {
         return Some(format!("typed without days holds {text}"));
     }
@@ -1388,7 +1387,7 @@ fn interval_contradiction(duration: &DurationType, text: &str) -> Option<String>
     let zero = hours.trim_start_matches('-').chars().all(|c| c == '0') && minutes == "00" && seconds.chars().all(|c| c == '0' || c == '.');
     // A duration has a tick exactly when it has a time part.
     let Some(tick) = &duration.tick else {
-        return (!zero).then(|| format!("typed without a time holds {text}"));
+        return (duration.max.is_some() && !zero).then(|| format!("typed without a time holds {text}"));
     };
     let fraction = seconds.split_once('.').map_or(0, |(_, f)| f.len());
     let whole_seconds = seconds.split('.').next().unwrap_or("");
@@ -1951,7 +1950,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         _ => unreachable!(),
                                     };
                                     let why = serde_json::from_value::<Type>(col["type"].clone()).ok().and_then(|ty| match &ty.kind {
-                                        Kind::Enum(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
+                                        Kind::Enum(e) | Kind::Literal(e) if matches!(e.ty.kind, Kind::String(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
                                         _ => literal_contradiction(&ty, &number).or_else(|| fact_contradiction(&ty, &number)),
                                     });
                                     if let Some(why) = why {
@@ -2128,7 +2127,7 @@ fn sqlite_declared(ty: &Value) -> String {
         (Kind::Integer(_), Some("BIGINT")) => "int8",
         (Kind::Integer(_), _) => "integer",
         (Kind::Float(_), _) => "real",
-        (Kind::Text(_), _) => "text",
+        (Kind::String(_), _) => "text",
         (Kind::Bytes(_), _) => "blob",
         (Kind::Boolean(_), _) => "bool",
         (Kind::Union(_), Some(name)) => return name.to_string(),
@@ -2447,7 +2446,7 @@ mod tests {
 
     #[test]
     fn a_blob_contradicts_a_type_that_admits_no_bytes() {
-        let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
+        let utf8 = json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true});
         assert!(!admits_bytes(&utf8));
         assert!(!admits_bytes(&json!({"kind": "integer", "bits": 64})));
         assert!(admits_bytes(&json!({"kind": "bytes"})));
@@ -2464,7 +2463,7 @@ mod tests {
     #[test]
     fn built_json_is_held_to_its_schema_down_to_each_value() {
         let text = |s: &str| rusqlite::types::Value::Text(s.into());
-        let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
+        let utf8 = json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true});
         let ty = written(json!({"kind": "struct", "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}},
             {"name": "r", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true}, "nullable": true},

@@ -18,7 +18,7 @@ const geometric: Record<string, EngineType> = {
 };
 
 /** Postgres's text, which holds every character but NUL. */
-const pgText: EngineType = { kind: "text", code_points: [[1, 1114111]] };
+const pgText: EngineType = { kind: "string", code_points: [[1, 1114111]] };
 
 /** A network address: an IPv4 or an IPv6 address, and its prefix's length (engine/postgres `pgtypes.rs`). */
 const address = (bytes: number, max: number): EngineType => ({ kind: "struct", fields: [{ name: "address", type: { kind: "bytes", size: { exact: bytes } }, nullable: false }, { name: "prefix", type: { kind: "integer", bits: 8, unsigned: true, max: String(max) }, nullable: false }] } as unknown as EngineType);
@@ -78,7 +78,7 @@ export function my(name: string, length?: number): EngineType {
   const known: Record<string, EngineType> = {
     tinyint: { kind: "integer", bits: 8 }, "tinyint(1)": { kind: "integer", bits: 8 }, smallint: { kind: "integer", bits: 16 }, int: { kind: "integer", bits: 32 }, bigint: { kind: "integer", bits: 64 },
     float: float(8, 23, false), double: float(11, 52, false), decimal: { kind: "decimal" },
-    varchar: { kind: "text" }, char: { kind: "text" }, text: { kind: "text" },
+    varchar: { kind: "string" }, char: { kind: "string" }, text: { kind: "string" },
     varbinary: { kind: "bytes" }, blob: { kind: "bytes" },
     bit: { kind: "array", ...(length === undefined ? {} : { size: { exact: length } }), element: { type: { kind: "boolean" } } },
     date: { kind: "date", min: "0000-01-01" },
@@ -86,14 +86,14 @@ export function my(name: string, length?: number): EngineType {
     timestamp: { kind: "instant", tick: "1/1000000", min: "1970-01-01T00:00:01Z", max: "2038-01-19T03:14:07.999999Z" },
     time: { kind: "duration", max: "PT838H59M59S", tick: "1/1000000" },
     json: { kind: "json" },
-    set: { kind: "array", distinct: true, element: { type: { kind: "text" } } },
+    set: { kind: "array", distinct: true, element: { type: { kind: "string" } } },
   };
   return { ...known[name]!, label: name } as EngineType;
 }
 
 /** A SQLite value by the analysis's affinity name for it, as the engine hands it on (engine/sqlite `descriptor`): a computed storage class, a column declared BIGINT's or BOOLEAN's under that name, a NUMERIC's union under its own. */
 export function lite(name: string): EngineType {
-  const text: EngineType = { kind: "text", encoding: "UTF-8", ill_formed: true };
+  const text: EngineType = { kind: "string", encoding: "UTF-8", ill_formed: true };
   const stored = (n: string): EngineType => ({ kind: "union", label: n, members: [{ kind: "integer", bits: 64 }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }, text, { kind: "bytes" }] });
   switch (name) {
     case "integer": return { kind: "integer", bits: 64 };
@@ -113,7 +113,7 @@ export function lite(name: string): EngineType {
 export const array = (element: EngineType, nullable = true, name?: string): EngineType => ({ kind: "array", element: { type: element, ...(nullable ? { nullable: true } : {}) }, ...(name === undefined ? {} : { label: name }) });
 
 /** Text that is one of `labels`: an enum, or a column a CHECK keeps to them. */
-export const enumOf = (name: string, labels: string[]): EngineType => ({ kind: "enum", type: { kind: "text" }, values: labels.map((value) => ({ value })), label: name });
+export const enumOf = (name: string, labels: string[]): EngineType => ({ kind: "enum", type: { kind: "string" }, values: labels.map((value) => ({ value })), label: name });
 
 export const field = (name: string, type: EngineType, nullable = false, optional = false): Field => ({ name, type, ...(nullable ? { nullable: true } : {}), ...(optional ? { optional: true } : {}) });
 

@@ -6,7 +6,7 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { holdsWholeArrays, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./execute.ts";
 import { validate, withDefaults } from "./json-schema.ts";
 import { columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
@@ -24,7 +24,7 @@ export type RowsType = { one: boolean; fields: RowField[] };
 /** A structured parameter's rows from its type, a record or an array of records, and its members as written. */
 export function rowsOf(type: EngineType, members: Members): RowsType {
   const record = type.kind === "struct" ? type : type.kind === "array" && type.element.type.kind === "struct" ? type.element.type : undefined;
-  const fields = (record?.fields ?? []).map((f, k) => ({ name: f.name, type: f.type, written: members[k]?.written ?? "", nullable: f.nullable === true, optional: f.optional === true, ...(members[k]?.schema === undefined ? {} : { schema: members[k]!.schema }) }));
+  const fields = (record ? namedFields(record) : []).map((f, k) => ({ name: f.name, type: f.type, written: members[k]?.written ?? "", nullable: f.nullable === true, optional: f.optional === true, ...(members[k]?.schema === undefined ? {} : { schema: members[k]!.schema }) }));
   return { one: type.kind === "struct", fields };
 }
 
@@ -179,8 +179,10 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
         fail(`is ${written}, which holds a JSON value: ${thrown(e)}.`);
       }
       return v;
+    case "literal":
+      return check(asList(type), written, v, dialect, fail);
     case "enum":
-      if (type.type.kind === "text") {
+      if (type.type.kind === "string") {
         const labels = type.values.map((l) => l.value);
         if (typeof v === "string" && labels.includes(v)) return v;
         return fail(`is the enum ${type.label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
@@ -230,8 +232,8 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
 
 /** A whole number's range: two's complement in its bits, or from 0 where it is unsigned; SQLite's INTEGER 64 bits whatever it is declared. */
 function integerRange(type: EngineType, dialect: Dialect): readonly [bigint, bigint] | undefined {
-  if (type.kind !== "integer") return undefined;
-  const bits = BigInt(dialect === "sqlite" ? 64 : type.bits);
+  if (type.kind !== "integer" || (dialect !== "sqlite" && type.bits === undefined)) return undefined;
+  const bits = BigInt(dialect === "sqlite" ? 64 : type.bits!);
   return type.unsigned ? [BigInt(0), BigInt(2) ** bits - BigInt(1)] : [-(BigInt(2) ** (bits - BigInt(1))), BigInt(2) ** (bits - BigInt(1)) - BigInt(1)];
 }
 
@@ -283,7 +285,7 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
       if (typeof v === "boolean") return v;
       return fail(`is ${written}, true or false; got ${describe(v)}.`);
     case "text": {
-      if (type.kind !== "text") break;
+      if (type.kind !== "string") break;
       if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
       const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
       // A length counts characters (code points), as Postgres and MySQL count them.

@@ -54,6 +54,31 @@ const DOCUMENTED: Record<string, string> = {
   "durable-sqlite": "Durable Objects",
 };
 
+/**
+ * Every SQLite column drizzle-orm builds, by its class: the builders that make it, each named in the
+ * first column of the Drizzle guide's SQLite table, or why the table needs no row, since Drizzle
+ * returns what Reylo infers for the type it declares. A column a new drizzle-orm adds fails a test
+ * below until it is one of them.
+ */
+const COLUMNS: Record<string, string | [builder: string, make: (core: any) => unknown][]> = {
+  SQLiteInteger: "an INTEGER column, a number in Drizzle and in Reylo",
+  SQLiteBoolean: [[`integer({ mode: "boolean" })`, (c) => c.integer({ mode: "boolean" })]],
+  SQLiteTimestamp: [
+    [`integer({ mode: "timestamp" })`, (c) => c.integer({ mode: "timestamp" })],
+    [`integer({ mode: "timestamp_ms" })`, (c) => c.integer({ mode: "timestamp_ms" })],
+  ],
+  SQLiteReal: "a REAL column, a number in Drizzle and in Reylo",
+  SQLiteText: [[`text({ enum: [...] })`, (c) => c.text({ enum: ["a"] })]],
+  SQLiteTextJson: [[`text({ mode: "json" })`, (c) => c.text({ mode: "json" })]],
+  SQLiteBlobJson: [[`blob({ mode: "json" })`, (c) => c.blob({ mode: "json" })]],
+  SQLiteBigInt: [[`blob({ mode: "bigint" })`, (c) => c.blob({ mode: "bigint" })]],
+  SQLiteBlobBuffer: "a BLOB column, a Buffer in Drizzle and a Uint8Array, which a Buffer is, in Reylo",
+  SQLiteNumeric: [[`numeric()`, (c) => c.numeric()]],
+  SQLiteNumericNumber: [[`numeric({ mode: "number" })`, (c) => c.numeric({ mode: "number" })]],
+  SQLiteNumericBigInt: [[`numeric({ mode: "bigint" })`, (c) => c.numeric({ mode: "bigint" })]],
+  SQLiteCustomColumn: "customType(), whose values the app's own code maps",
+};
+
 const SETUP = "create table t (id integer primary key, name text not null); insert into t values (1, 'ada')";
 const get = defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", "sqlite">({ dialect: "sqlite", ...handWritten("select id, name from t where id = :id", "sqlite", ["id"]), cardinality: "maybeOne" });
 const add = defineQuery<{ id: number; name: string }, { id: number }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("insert into t (id, name) values (:id, :name) returning id", "sqlite", ["id", "name"]), cardinality: "one" });
@@ -222,4 +247,29 @@ test("SQLite: the Drizzle guide lists every driver a Drizzle database runs on", 
   const row = /^\| \[SQLite\]\(\/docs\/sqlite#drizzle\) \| (.+?) \|/m.exec(page)?.[1];
   assert.ok(row, "the guide's driver table has no SQLite row");
   assert.deepEqual(row.split(", "), Object.values(DOCUMENTED));
+});
+
+test("SQLite: the Drizzle guide's SQLite table names every column drizzle-orm builds, or this file says why it needs no row", { skip }, () => {
+  const core = driver("drizzle-orm/sqlite-core");
+  const { entityKind } = driver("drizzle-orm");
+  // A column is a class whose chain reaches SQLiteColumn; SQLiteBaseInteger is the base of the integer modes, which none builds itself.
+  const built = Object.values(core).flatMap((value: any) => {
+    const chain: string[] = [];
+    for (let c = value; typeof c === "function" && Object.hasOwn(c, entityKind); c = Object.getPrototypeOf(c)) chain.push(c[entityKind]);
+    return chain.length > 1 && chain.includes("SQLiteColumn") && !["SQLiteColumn", "SQLiteBaseInteger"].includes(chain[0]!) ? [chain[0]!] : [];
+  });
+  assert.deepEqual([...new Set(built)].sort(), Object.keys(COLUMNS).sort(), "a column drizzle-orm builds, named here");
+
+  // A checkout on Windows can hold the page with CRLF line endings, which the section's pattern reads as LF.
+  const page = readFileSync(join(ROOT, "site/content/docs/drizzle.mdx"), "utf8").replaceAll("\r\n", "\n");
+  const section = /^### SQLite\n([\s\S]*?)^#/m.exec(page)?.[1] ?? "";
+  const cells = [...section.matchAll(/^\| (.+?) \|/gm)].map((m) => m[1]!.replaceAll("`", ""));
+  for (const [kind, builders] of Object.entries(COLUMNS)) {
+    if (typeof builders === "string") continue;
+    for (const [builder, make] of builders) {
+      const column = core.getTableConfig(core.sqliteTable("t", { x: make(core) })).columns[0];
+      assert.equal(column.constructor[entityKind], kind, `${builder} builds ${kind}`);
+      assert.ok(cells.some((cell) => cell.includes(builder)), `the guide's SQLite table has a row for ${builder}`);
+    }
+  }
 });

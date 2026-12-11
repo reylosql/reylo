@@ -1,14 +1,14 @@
-delete_mixed.sql: at_most_one (id: int64) -> { ISBN: TEXT(text(UTF-8, ill-formed) | bytes)? }
-insert_upper.sql: one (title: text(UTF-8, ill-formed), note: text(UTF-8, ill-formed)?) -> { id: INTEGER, note: TEXT(text(UTF-8, ill-formed) | bytes)? }
-json_each_upper.sql: many (ids: text(UTF-8, ill-formed)) -> { value: unknown? }
-non_ascii_exact.sql: at_most_one (id: int64) -> { v: TEXT(text(UTF-8, ill-formed) | bytes)? }
+delete_mixed.sql: at_most_one (id: int64) -> { ISBN: TEXT(string(UTF-8, ill-formed) | bytes)? }
+insert_upper.sql: one (title: string(UTF-8, ill-formed), note: string(UTF-8, ill-formed)?) -> { id: INTEGER, note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+json_each_upper.sql: many (ids: string(UTF-8, ill-formed)) -> { value: unknown? }
+non_ascii_exact.sql: at_most_one (id: int64) -> { v: TEXT(string(UTF-8, ill-formed) | bytes)? }
 non_ascii_folded.sql: many (id: unknown) -> {  } !! reylo6: no such table: été
-qualified_join.sql: at_most_one (id: int64) -> { Title: TEXT(text(UTF-8, ill-formed) | bytes) }
-quoted.sql: at_most_one (isbn: text(UTF-8, ill-formed)) -> { Title: TEXT(text(UTF-8, ill-formed) | bytes), note: TEXT(text(UTF-8, ill-formed) | bytes)? }
-rowid_alias_upper.sql: at_most_one (r: int64) -> { v: TEXT(text(UTF-8, ill-formed) | bytes)? }
-rowid_column_upper.sql: many (r: int64) -> { v: TEXT(text(UTF-8, ill-formed) | bytes)? }
-table_lower.sql: at_most_one (id: int64) -> { id: INTEGER, Title: TEXT(text(UTF-8, ill-formed) | bytes), ISBN: TEXT(text(UTF-8, ill-formed) | bytes)?, note: TEXT(text(UTF-8, ill-formed) | bytes)? }
-table_upper.sql: at_most_one (id: int64) -> { Title: TEXT(text(UTF-8, ill-formed) | bytes) }
-trigger_quoted_table.sql: at_most_one (v: text(UTF-8, ill-formed)?) -> { id: INTEGER }
-update_mixed.sql: at_most_one (title: text(UTF-8, ill-formed), isbn: text(UTF-8, ill-formed)) -> { Title: TEXT(text(UTF-8, ill-formed) | bytes) }
-without_rowid.sql: at_most_one (k: text(UTF-8, ill-formed)) -> { v: TEXT(text(UTF-8, ill-formed) | bytes)? }
+qualified_join.sql: at_most_one (id: int64) -> { Title: TEXT(string(UTF-8, ill-formed) | bytes) }
+quoted.sql: at_most_one (isbn: string(UTF-8, ill-formed)) -> { Title: TEXT(string(UTF-8, ill-formed) | bytes), note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+rowid_alias_upper.sql: at_most_one (r: int64) -> { v: TEXT(string(UTF-8, ill-formed) | bytes)? }
+rowid_column_upper.sql: many (r: int64) -> { v: TEXT(string(UTF-8, ill-formed) | bytes)? }
+table_lower.sql: at_most_one (id: int64) -> { id: INTEGER, Title: TEXT(string(UTF-8, ill-formed) | bytes), ISBN: TEXT(string(UTF-8, ill-formed) | bytes)?, note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+table_upper.sql: at_most_one (id: int64) -> { Title: TEXT(string(UTF-8, ill-formed) | bytes) }
+trigger_quoted_table.sql: at_most_one (v: string(UTF-8, ill-formed)?) -> { id: INTEGER }
+update_mixed.sql: at_most_one (title: string(UTF-8, ill-formed), isbn: string(UTF-8, ill-formed)) -> { Title: TEXT(string(UTF-8, ill-formed) | bytes) }
+without_rowid.sql: at_most_one (k: string(UTF-8, ill-formed)) -> { v: TEXT(string(UTF-8, ill-formed) | bytes)? }

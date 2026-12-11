@@ -17,7 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, TextType, TupleType, Type};
+use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, StringType, TupleType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -835,7 +835,7 @@ fn real() -> Type {
     Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..FloatType::default() }))
 }
 fn text() -> Type {
-    Type::new(Kind::Text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: Some("UTF-8".into()), ill_formed: true, ..StringType::default() }))
 }
 
 /// What a column of an affinity holds outside a STRICT table: an INTEGER or NUMERIC one any
@@ -939,7 +939,7 @@ fn content(ty: &Ty) -> Type {
         Ty::Record { values } => {
             let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
-            Type::new(Kind::Struct(StructType { fields: Vec::new(), extra: Some(Box::new(rest)) }))
+            Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(rest)) }))
         }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
@@ -5387,13 +5387,13 @@ mod tests {
             let analysis = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
             analysis.columns.iter().map(|c| serde_json::to_value(&c.ty).unwrap()["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(kinds("select id, n, x, t, b, a from s"), "integer integer float text bytes unknown");
+        assert_eq!(kinds("select id, n, x, t, b, a from s"), "integer integer float string bytes unknown");
         assert_eq!(kinds("select id, n, t from loose"), "integer union union");
         assert_eq!(kinds("select a from desc_key"), "union");
         // A generated column keeps its affinity's union: SQLite before 3.51 never checks it.
         assert_eq!(kinds("select g from s"), "union");
         // Through subqueries, views and every arm of a compound, and no further.
-        assert_eq!(kinds("select n, t from (select n, t from s)"), "integer text");
+        assert_eq!(kinds("select n, t from (select n, t from s)"), "integer string");
         assert_eq!(kinds("select n from s union all select id from loose"), "integer");
         assert_eq!(kinds("select n from s union all select n from loose"), "union");
         assert_eq!(kinds("select n from s union all values (1)"), "union");
@@ -6582,12 +6582,12 @@ mod tests {
         let name = t.label.as_deref().unwrap_or("");
         match &t.kind {
             // The constants a column holds, of their type's affinity.
-            Kind::Enum(e) => affinity_of(&e.ty),
+            Kind::Enum(e) | Kind::Literal(e) => affinity_of(&e.ty),
             Kind::Boolean(_) => Some("bool"),
             Kind::Integer(_) if name == "BIGINT" => Some("int8"),
             Kind::Integer(_) => Some("integer"),
             Kind::Float(_) => Some("real"),
-            Kind::Text(_) => Some("text"),
+            Kind::String(_) => Some("text"),
             Kind::Bytes(_) => Some("blob"),
             Kind::Union(_) if is_boolean_declared(name) => Some("bool"),
             Kind::Union(_) if t.label.is_none() => Some("number"),

@@ -70,7 +70,7 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, StringType, Type};
 use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
@@ -797,7 +797,7 @@ fn admitted(ty: &Value) -> Vec<Js> {
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
         Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
         Some((Kind::Geometry(geometry), _)) => geometries(geometry),
-        Some((Kind::Text(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
+        Some((Kind::String(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
     }
 }
@@ -1470,7 +1470,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
     for m in ty.members() {
         out.extend(match &m.kind {
             Kind::Boolean(_) => vec!["number", "int8", "bytea"],
-            Kind::Integer(i) if i.bits >= 64 => vec!["int8"],
+            Kind::Integer(i) if i.bits.is_none_or(|bits| bits >= 64) => vec!["int8"],
             Kind::Integer(_) | Kind::Float(_) => vec!["number"],
             Kind::Decimal(_) => vec!["numeric"],
             Kind::DateTime(_) | Kind::Instant(_) => vec!["timestamp"],
@@ -1479,7 +1479,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
             Kind::Json(_) => vec!["json"],
             Kind::Array(_) if m.label.as_deref() == Some("bit") => vec!["bytea"],
             Kind::Bytes(_) => vec!["bytea"],
-            Kind::Text(_) => vec!["text"],
+            Kind::String(_) => vec!["text"],
             Kind::Array(a) if a.distinct => vec!["text"],
             _ => return None,
         });
@@ -1544,16 +1544,16 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         return Some(why);
     }
     match (&ty.kind, value) {
-        (Kind::Text(TextType { size: Some(size), .. }), My::Bytes(_)) => {
+        (Kind::String(StringType { size: Some(size), .. }), My::Bytes(_)) => {
             let (n, unit) = text_length(size, text()?);
             length_contradiction(size, n, unit)
         }
         (Kind::Bytes(BytesType { size: Some(size), .. }), My::Bytes(bytes)) => length_contradiction(size, bytes.len() as u64, "bytes"),
         (Kind::Array(ArrayType { size: Some(Size { exact: Some(n), .. }), .. }), My::Bytes(bytes)) if ty.label.as_deref() == Some("bit") => (bytes.len() as u64 != n.div_ceil(8)).then(|| format!("typed a BIT of {n} bits holds {} bytes", bytes.len())),
         (Kind::Decimal(decimal), My::Bytes(_)) => decimal_contradiction(decimal, text()?),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
+        (Kind::DateTime(DateTimeType { tick: Some(tick), .. }) | Kind::Instant(InstantType { tick: Some(tick), .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::Duration(DurationType { tick: Some(tick), .. }), My::Time(.., micros)) => micros_contradiction(tick, *micros),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
+        (Kind::DateTime(DateTimeType { tick: Some(tick), .. }) | Kind::Instant(InstantType { tick: Some(tick), .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
         // MySQL sends a geometry as its SRID in four bytes, least significant first, then its WKB.
         (Kind::Geometry(geometry), My::Bytes(bytes)) => {
             let srid = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(bound(&Js::Number(1.0), Some((8, false)), false).value, My::Double(1.0));
         let all = bindings(&int, Some((8, false)));
         assert!(all.iter().any(|b| b.value == My::Int(1)) && all.iter().any(|b| b.value == My::Double(1.0)), "{all:?}");
-        assert_eq!(bindings(&json!({ "kind": "text", "label": "varchar" }), Some((253, false)))[0], Bound { value: My::Bytes(b"a".to_vec()), literal: "'a'".into(), shown: "'a'".into() });
+        assert_eq!(bindings(&json!({ "kind": "string", "label": "varchar" }), Some((253, false)))[0], Bound { value: My::Bytes(b"a".to_vec()), literal: "'a'".into(), shown: "'a'".into() });
         // What a driver that binds nothing writes into the text.
         let literal = |js: Js| bound(&js, None, true).literal;
         assert_eq!(literal(Js::Number(1.0)), "1");
@@ -1716,7 +1716,7 @@ mod tests {
         assert_eq!(type_contradiction(&int, 3, 63), None);
         assert_eq!(type_contradiction(&int, 5, 63), None);
         assert_eq!(type_contradiction(&bigint, 5, 63).as_deref(), Some("typed int8 came back as number (protocol type 5)"));
-        assert_eq!(type_contradiction(&json!({ "kind": "text", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
+        assert_eq!(type_contradiction(&json!({ "kind": "string", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
         assert_eq!(type_contradiction(&date, 12, 63).as_deref(), Some("typed date came back as timestamp (protocol type 12)"));
         assert_eq!(type_contradiction(&json!({ "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object" } }), 245, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "json" }), 251, 63).as_deref(), Some("typed json came back as bytea (protocol type 251)"));
@@ -1762,10 +1762,10 @@ mod tests {
     fn a_value_is_held_against_its_length_digits_and_tick() {
         let ty = |json: Value| serde_json::from_value::<Type>(json).unwrap();
         let bytes = |text: &str| My::Bytes(text.as_bytes().to_vec());
-        let varchar = ty(json!({ "kind": "text", "size": { "max": 2 }, "label": "varchar" }));
+        let varchar = ty(json!({ "kind": "string", "size": { "max": 2 }, "label": "varchar" }));
         assert_eq!(value_contradiction(&varchar, &bytes("😀😀")), None);
         assert!(value_contradiction(&varchar, &bytes("abc")).is_some());
-        let text = ty(json!({ "kind": "text", "size": { "unit": "byte", "encoding": "UTF-8", "max": 4 }, "label": "text" }));
+        let text = ty(json!({ "kind": "string", "size": { "unit": "byte", "encoding": "UTF-8", "max": 4 }, "label": "text" }));
         assert_eq!(value_contradiction(&text, &bytes("😀")), None);
         assert!(value_contradiction(&text, &bytes("ááa")).is_some());
         let binary = ty(json!({ "kind": "bytes", "size": { "exact": 3 }, "label": "binary" }));
@@ -1815,7 +1815,7 @@ mod tests {
         let shape = written(json!({ "kind": "struct", "fields": [
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" } },
             { "name": "ok", "type": { "kind": "boolean" }, "nullable": true },
-            { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "varchar" } } } },
+            { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "string", "label": "varchar" } } } },
         ] }));
         let check = |document: Value| json_contradiction(&shape, &document, false, "");
         assert_eq!(check(json!({ "id": 1, "ok": null, "tags": ["a"] })), None);

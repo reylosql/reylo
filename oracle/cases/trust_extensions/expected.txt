@@ -2,7 +2,7 @@ arithmetic.sql: many () -> { a1: int4, a2: int4, a3: int4, neg: int4, s: numeric
 check_values.sql: many () -> { status: text(¬NUL, 'active' | 'banned') }
 comparisons.sql: many () -> { gt: bool, eq: bool, ne: bool, le: bool, vc: bool, l: bool, nested: bool }
 concatenation.sql: many () -> { e: text(¬NUL), n: text(¬NUL)?, c: text(¬NUL) }
-extension_concat.sql: many () -> { merged: public.hstore(text(¬NUL) => text(¬NUL)?)?, longer: public.ltree? }
+extension_concat.sql: many () -> { merged: public.hstore(string(¬NUL) => string(¬NUL)?)?, longer: public.ltree? }
 extension_params.sql: many (h: public.citext(¬NUL)) -> { handle: public.citext(¬NUL)? }
 extension_types.sql: many () -> { h: bool?, has: bool?, inside: bool?, anc: bool?, lt: bool?, left: bool?, m: public.citext(¬NUL)? }
 grouped.sql: many () -> { s: int8, m: text(¬NUL), n: int8 }

@@ -85,7 +85,7 @@ test("the format's JSON Schema is a valid 2020-12 schema, whose $id names its pu
   assert.equal(schema.$defs.StatementDescriptor.properties.$schema.const, schema.$id);
 });
 
-test("the shape refuses an integer's exclusive bound, a UUID version outside 1 to 8, a union of one member, an enum of none and a count that is no whole number", () => {
+test("the shape refuses an integer's exclusive bound, a UUID version outside 1 to 8, a union of one member, an enum of fewer than two values and a count that is no whole number", () => {
   const ajv = new Ajv2020({ strict: false, allErrors: true });
   ajv.addSchema(schema);
   const type = ajv.getSchema(`${schema.$id}#/$defs/Type`)!;
@@ -94,8 +94,9 @@ test("the shape refuses an integer's exclusive bound, a UUID version outside 1 t
     { kind: "float", exponent_bits: 11, mantissa_bits: 52, exclusive_min: "0" },
     { kind: "decimal", exclusive_max: "1e126" },
     { kind: "uuid", versions: [4, 7] },
-    { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }] },
-    { kind: "union", members: [{ kind: "text" }, { kind: "bytes" }] },
+    { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] },
+    { kind: "literal", type: { kind: "string" }, value: "a", name: "A" },
+    { kind: "union", members: [{ kind: "string" }, { kind: "bytes" }] },
   ]) assert.ok(type(t), `${JSON.stringify(t)}: ${ajv.errorsText(type.errors)}`);
   for (const t of [
     { kind: "integer", bits: 32, exclusive_min: "0" },
@@ -105,17 +106,19 @@ test("the shape refuses an integer's exclusive bound, a UUID version outside 1 t
     { kind: "uuid", versions: [4.5] },
     { kind: "uuid", versions: [] },
     { kind: "uuid", versions: [7, 7] },
-    { kind: "enum", type: { kind: "text" }, values: [] },
-    { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "a" }] },
-    { kind: "union", members: [{ kind: "text" }] },
+    { kind: "enum", type: { kind: "string" }, values: [] },
+    { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }] },
+    { kind: "literal", type: { kind: "string" }, values: [{ value: "a" }] },
+    { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "a" }] },
+    { kind: "union", members: [{ kind: "string" }] },
     { kind: "intersection", members: [] },
     // A count is a whole number, as the Rust types read it: never a fraction, and never below zero where it is unsigned.
     { kind: "integer", bits: 32.5 },
     { kind: "integer", bits: -8 },
     { kind: "float", exponent_bits: 8, mantissa_bits: 23.5 },
     { kind: "decimal", precision: 10, min_scale: 0.5 },
-    { kind: "text", size: { max: 2.5 } },
-    { kind: "text", code_points: [[1, 1114111.5]] },
+    { kind: "string", size: { max: 2.5 } },
+    { kind: "string", code_points: [[1, 1114111.5]] },
     { kind: "geometry", srid: 4326.5 },
   ]) assert.ok(!type(t), JSON.stringify(t));
 });
