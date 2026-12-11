@@ -2925,11 +2925,11 @@ mod tests {
         // A list whose values are of several types is a union of one enum or literal of each:
         // [200, "404"], [1, 2, "a"], and an int4 1 beside an int8 2, which a driver reads apart.
         let literal = |kind: &str, value: &str| json!({"kind": "literal", "type": {"kind": kind}, "value": value});
-        let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("text", "404")]});
+        let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("string", "404")]});
         round(mixed.clone());
         read(mixed).check().unwrap();
-        read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("text", "a")]})).check().unwrap();
-        assert!(read(json!({"kind": "union", "members": [literal("text", "a"), literal("text", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
+        read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("string", "a")]})).check().unwrap();
+        assert!(read(json!({"kind": "union", "members": [literal("string", "a"), literal("string", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
         let int = |bits: u32, value: &str| json!({"kind": "literal", "type": {"kind": "integer", "bits": bits}, "value": value});
         read(json!({"kind": "union", "members": [int(32, "1"), int(64, "2")]})).check().unwrap();
         // An intersection's lists are its own.
