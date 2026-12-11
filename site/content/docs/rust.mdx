@@ -50,7 +50,11 @@ reylo = { version = "0.11", features = [
   "chrono",        # dates and times as chrono's types; or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
-  "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later
+  "ipnetwork",     # inet and cidr as ipnetwork::IpNetwork; or "ipnet"
+  "mac_address",   # macaddr as mac_address::MacAddress
+  "bit-vec",       # bit and varbit as bit_vec::BitVec
+  "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later,
+                   # and halfvec as its HalfVector, with that crate's "halfvec" feature
   "migrate",       # the default; reylo::migrate!(), which runs your migrations
 ] }
 ```
@@ -174,6 +178,26 @@ pub mod posts_of {}
 let everyone = posts_of::Query { user_id: None }.run(&pool).await?;
 let ada_s = posts_of::Query { user_id: Some(1) }.run(&pool).await?;
 ```
+
+To pass a type of your own, declare its field in `Params`. Its value converts into the parameter's type with `Into`:
+
+```rust
+#[derive(Clone)]
+pub struct UserId(pub i32);
+
+impl From<UserId> for i32 {
+    fn from(id: UserId) -> i32 { id.0 }
+}
+
+#[reylo::query("select id, title from posts where user_id = :user_id::int order by id")]
+pub mod posts_by {
+    pub struct Params { pub user_id: crate::UserId }
+}
+
+let ada_s = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
+```
+
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
 
 ### Results
 

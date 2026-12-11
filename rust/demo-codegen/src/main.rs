@@ -29,5 +29,17 @@ async fn main() -> Result<(), sqlx::Error> {
     let same: reports::Mood = bob;
     let sad = reports::sad_users::Query { mood: same }.run(&pool).await?;
     println!("4. shared enum   {moods:?} {sad:?}");
+
+    // ipnet's type, as the crate's reylo feature picks, which a build script reads from Cargo.
+    use reylo::sqlx::types::ipnet::IpNet;
+    let within: IpNet = "10.0.0.0/8".parse().expect("a network");
+    let hosts: Vec<reports::networks::Row> = reports::networks::Query { within }.run(&pool).await?;
+    let (addr, net): (IpNet, Option<IpNet>) = (hosts[0].addr, hosts[0].net);
+    assert_eq!((hosts.len(), addr.to_string(), net.map(|n| n.to_string())), (1, "10.0.0.5/8".into(), Some("10.0.0.0/8".into())));
+    let found = reports::hosts_in_net::Query { net: within }.run(&pool).await?;
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+    // A cidr parameter with bits set past its prefix is refused, not matched as 10.0.0.0/8.
+    assert!(reports::hosts_in_net::Query { net: addr }.run(&pool).await.is_err());
+    println!("5. ipnet         {}", reylo::serde_json::to_string(&hosts).expect("json"));
     Ok(())
 }

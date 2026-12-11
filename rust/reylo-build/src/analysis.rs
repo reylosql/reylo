@@ -228,6 +228,8 @@ struct Located {
     /// What to say where no URL is set.
     missing: String,
     /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
+    /// Only SQLite's analysis falls back on entries recorded for another database.
+    #[cfg(feature = "sqlite")]
     given: bool,
 }
 
@@ -252,7 +254,15 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
         None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
-    let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url(), given: given.is_some() };
+    let located = Located {
+        root: project.root.clone(),
+        cache,
+        url,
+        source,
+        missing: project.missing_url(),
+        #[cfg(feature = "sqlite")]
+        given: given.is_some(),
+    };
     if given.is_some() {
         return Ok(located);
     }

@@ -231,3 +231,145 @@ pub mod nearest_item_by_values {
         pub near: Vec<f32>,
     }
 }
+
+/// Network and MAC addresses and bit strings, each sqlx's own type, behind reylo's feature for it.
+#[reylo::query("select id, addr, net, mac, flags, mask, nets from hosts where id = :id")]
+pub mod get_host {}
+
+/// An inet, a macaddr and a bit string bound.
+#[reylo::query("select id from hosts where addr <<= :within and mac = :mac and flags = :flags")]
+pub mod hosts_matching {}
+
+/// A cidr parameter, and an array of them, each bound as a cidr: one with bits set past its prefix
+/// is refused, where the server would zero them in a value bound as an inet.
+#[reylo::query("update hosts set net = :net, nets = :nets where id = :id")]
+pub mod set_networks {}
+
+/// A cidr parameter the crate declares itself, bound as a cidr too.
+#[reylo::query("select :net::cidr::text as shown")]
+pub mod cidr_text {
+    pub struct Params {
+        pub net: reylo::sqlx::types::ipnetwork::IpNetwork,
+    }
+}
+
+/// A MAC address beside columns that serde can write: the row derives `Serialize`.
+#[reylo::query("select id, mac from hosts order by id")]
+pub mod macs {}
+
+/// pgvector's `halfvec`, read and bound as the crate's own `pgvector::HalfVector`.
+#[reylo::query("select id, half from halves order by half <-> :near limit 1")]
+pub mod nearest_half {}
+
+/// A halfvec parameter the crate declares itself, bound through the same codec.
+#[reylo::query("select :near::halfvec::text as shown")]
+pub mod halfvec_text {
+    pub struct Params {
+        pub near: pgvector::HalfVector,
+    }
+}
+
+/// A nullable array of halfvecs, each bound through the codec.
+#[reylo::query("select :near::nullable(halfvec[])::text as shown")]
+pub mod halfvecs_text {}
+
+/// A halfvec parameter declared as text, bound as it is.
+#[reylo::query("select :v::halfvec::text as shown")]
+pub mod halfvec_from_text {
+    pub struct Params {
+        pub v: String,
+    }
+}
+
+/// A domain over each of them, read as its base type.
+#[reylo::query("select addr, net, mac, flags, mask, half, embedding from domained where id = :id")]
+pub mod get_domained {}
+
+/// A domain over each of them, bound as its base type: the cidr one declared a cidr.
+#[reylo::query("update domained set addr = :addr, net = :net, mac = :mac, flags = :flags, mask = :mask, half = :half, embedding = :embedding where id = :id")]
+pub mod set_domained {}
+
+/// Arrays of each domain, read by their elements' base types.
+#[reylo::query("select addrs, nets, macs, flags, masks, halves, embeddings from domain_arrays where id = :id")]
+pub mod get_domain_arrays {}
+
+/// Arrays of each domain, bound as arrays of their base types: the cidr one declared a cidr[].
+#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, masks = :masks, halves = :halves, embeddings = :embeddings where id = :id")]
+pub mod set_domain_arrays {}
+
+/// A key of the crate's own, which converts into the parameter's type.
+#[derive(Clone, Copy)]
+pub struct UserId(pub i32);
+
+impl From<UserId> for i64 {
+    fn from(id: UserId) -> i64 {
+        i64::from(id.0)
+    }
+}
+
+/// A bigint parameter, the type the module writes.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_id {}
+
+/// The same statement, its parameter declared as the crate's own key: bound as the bigint it converts into.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_user_id {
+    pub struct Params {
+        pub id: crate::queries::UserId,
+    }
+}
+
+/// The same statement, its parameter declared as a narrower integer, which converts too.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_small_id {
+    pub struct Params {
+        pub id: i16,
+    }
+}
+
+/// A JSON parameter, the type the module writes.
+#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+pub mod doc_name {}
+
+/// The same statement, its parameter declared as a struct of the crate's own, bound as the JSON serde writes.
+#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+pub mod user_doc_name {
+    pub struct Params {
+        pub doc: crate::queries::Profile,
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct Profile {
+    pub name: String,
+}
+
+/// Aliases the crate declares parameters as, which bind as the shape the analysis gives the parameter.
+pub type Ids = Vec<i32>;
+pub type MaybeName = Option<String>;
+
+/// An array parameter declared as an alias of a `Vec`.
+#[reylo::query("select id from users where id = any(:ids::int[]) order by id")]
+pub mod users_in {
+    pub struct Params {
+        pub ids: crate::queries::Ids,
+    }
+}
+
+/// A nullable parameter declared as an alias of an `Option`, on the text `set_nickname` runs.
+#[reylo::query("update users set nickname = :nickname where id = :id")]
+pub mod rename_nickname {
+    pub struct Params {
+        pub nickname: crate::queries::MaybeName,
+    }
+}
+
+/// An alias of an array of the crate's own enum, for an array of the Postgres enum type.
+pub type Moods = Vec<crate::queries::Mood>;
+
+#[reylo::query("select id from users where mood = any(:moods) order by id")]
+pub mod users_by_moods {
+    pub struct Params {
+        pub moods: crate::queries::Moods,
+    }
+}
