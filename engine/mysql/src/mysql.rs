@@ -4964,7 +4964,7 @@ mod tests {
         assert_eq!(types("select -:x as c, abs(:y) as d", &[5, 5], &[5, 5]), "bigint | double | decimal bigint | double | decimal");
         // A string for a DECIMAL makes the product a DOUBLE where it is written into the text,
         // and is the value itself where nothing computes with it.
-        assert_eq!(types("select id * :rate as c, coalesce(:fallback, price) as d, +:plus as e, round(:rounded) as f from users", &[246, 246, 246, 246], &[246, 246, 246, 246]), "bigint | double | decimal bigint | double | decimal | text bigint | double | decimal | text bigint | double | decimal");
+        assert_eq!(types("select id * :rate as c, coalesce(:fallback, price) as d, +:plus as e, round(:rounded) as f from users", &[246, 246, 246, 246], &[246, 246, 246, 246]), "bigint | double | decimal bigint | double | decimal | string bigint | double | decimal | string bigint | double | decimal");
         assert_eq!(types("select length(:s) as c, year(:d) as d, app.pick(:t) as e", &[8, 8, 8], &[253, 10, 253]), "bigint bigint bigint");
         // A comparison and a cast are their own types whatever the value is, and so is a column
         // beside the placeholder: a comparison is a truth value.
