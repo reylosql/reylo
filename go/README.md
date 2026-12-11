@@ -20,7 +20,7 @@ go get -tool github.com/reylosql/reylo/go/cmd/reylo
 
 Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
-The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. Put `.reylo.yaml` and `.env` beside `go.mod`. A module with neither uses the nearest parent `go.mod`, `package.json`, or `Cargo.toml` that has one.
+The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. Put `.reylo.yaml`, `.env.local`, or `.env` beside `go.mod`. A module without any of them uses the nearest parent `go.mod`, `package.json`, or `Cargo.toml` that has one.
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |

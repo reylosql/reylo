@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. If that package has no `.reylo.yaml`, `.env.local`, or `.env`, Reylo uses the nearest parent package that has one for its config, env files, and `reylo/` directory. A workspace package with any of those files stays its own project instead of merging with the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
+Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. If that package has no `.reylo.yaml`, `.env.local`, `.env`, or migration files (`reylo/schema.sql`, `reylo/migrations/`, or `reylo/reylo.lock`), Reylo uses the nearest parent package that has any of them for its config, env files, and `reylo/` directory. A workspace package with any of those files stays its own project instead of merging with the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
 
 ## `direct_url`
 
