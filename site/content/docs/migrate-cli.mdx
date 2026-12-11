@@ -145,29 +145,89 @@ grant delete, insert, maintain, references, trigger, truncate, update on table p
 
 ### `new`
 
-Writes the next migration, from your change to `schema.sql`.
+Writes the next migration by diffing `reylo/schema.sql` against your existing migrations. Edit `schema.sql`:
 
-- It replays your migrations on a shadow database and writes the difference to `schema.sql`. It never reads your database's schema.
-- It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
-- With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
-- Edit the file freely, and add any data changes.
-- In a project with no migrations yet, it also writes an empty `reylo.lock` for `reylo migrate dev` to fill.
-- On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a deferrable key, need `--blocking`. So do a table rewrite and an identity added to a column no index serves. A statement gives up a busy lock after half a second, and its migration runs again from the start.
-- On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
-- On Postgres, a changed index or key is built beside the old one, then takes its place.
-- On Postgres, a new enum value the change also uses gets a migration of its own, before its first use. Postgres can't use a value in the transaction that adds it.
-- On MySQL, a change that copies its table while it blocks writes needs `--blocking`. That's most column type changes, a removed enum value and a table partitioned anew.
-- On MySQL, a trigger that changes is dropped and made again in one migration, under `lock tables`. No write to its table runs without it.
-- On MySQL, a partition added at the end of a range or list table is added in place. No row is copied.
-- On MySQL, a partition taken out of a table drops its rows, as on Postgres. It's refused until `--drop` names it, as `--drop measurements.p2026`.
+```sql title="reylo/schema.sql"
+create table users (
+  id integer primary key,
+  email text not null -- [!code --]
+  email text not null, -- [!code ++]
+  bio text -- [!code ++]
+);
+```
 
-A change it could read two ways is refused until you answer with a flag ([Drops](/docs/migrate/usage#drops) and [renames](/docs/migrate/usage#column-renames)):
+Generate the migration:
+
+```terminal
+$ reylo migrate new add_bio
+✓ Wrote reylo/migrations/20261104140347_add_bio.sql
+  + added column users.bio
+```
+
+The file is plain SQL you can edit freely to add data changes:
+
+```sql title="reylo/migrations/20261104140347_add_bio.sql"
+alter table users add column bio text;
+```
+
+How `new` plans and guards your files:
+
+- **Shadow diff:** Replays your migrations on a shadow database and writes the diff to `schema.sql`. Without `schema.sql`, it diffs your development database in [schemaless mode](/docs/migrate/usage#schemaless-mode).
+- **Dev sync check:** Refuses to run if your development database ran an edited or deleted migration, such as one from another branch. Settle that with `reylo migrate dev` first.
+- **First migration:** Creates an empty `reylo.lock` for `reylo migrate dev` to fill.
+
+Pass a flag to confirm [drops](/docs/migrate/usage#drops), [renames](/docs/migrate/usage#column-renames), or [blocking rewrites](/docs/migrate/usage#table-rewrites):
+
+| Flag | Allows |
+| --- | --- |
+| `--drop <names>` | Dropping named tables, columns, or partitions, or a lossy type change |
+| `--rename <old>=<new>` | Marking a table or column as renamed so rows are kept |
+| `--blocking` | Statements that block writes while scanning or copying every row |
+| `--no-strict-checks` | Skipping the Postgres row pre-check before split `CHECK` and `SET NOT NULL` constraints |
+
+Confirm each change on the command line:
 
 ```terminal
 $ reylo migrate new drop_bio --drop users.bio
 $ reylo migrate new rename_title --rename posts.title=heading
 $ reylo migrate new widen_amount --blocking
 ```
+
+<DialectRule dialects="Postgres,MySQL,SQLite,SQL Server">
+<Dialect value="Postgres">
+
+New indexes and constraints never block writes while scanning rows:
+
+- **Concurrent indexes:** New indexes build with `concurrently`. Changed indexes build beside the old one before [swapping in](/docs/migrate/postgres#concurrent-indexes).
+- **Split constraints:** New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints split into two migrations: `NOT VALID` first, then `VALIDATE`.
+- **Strict checks:** Split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks) to skip it, and pass `--strict-checks` to re-enable it.
+- **Blocking changes:** Table rewrites, exclusion constraints, and deferrable keys require `--blocking`. Adding an identity to an unindexed column does too.
+- **Lock retries and enums:** Statements release a busy lock after half a second and retry from the start. A new enum value used in the same change gets its own file first. Postgres can't use an enum value in the transaction that adds it.
+
+</Dialect>
+<Dialect value="MySQL">
+
+MySQL probes table copies on a shadow database before writing the file:
+
+- **Blocking copies:** Changes that copy a table while blocking writes require `--blocking`. That includes most type changes, removed enum values, and [re-partitioned tables](/docs/migrate/mysql#locks-table-copies-and-ddl-commits).
+- **Triggers:** Modified triggers drop and recreate in one migration under `lock tables`, so no write runs without the trigger.
+- **Partitions:** Adding a partition at the end of a range or list table runs in place without copying rows. Removing a partition drops its rows and requires `--drop`, such as `--drop measurements.p2026`.
+
+</Dialect>
+<Dialect value="SQLite">
+
+SQLite handles unsupported `ALTER TABLE` edits with automatic rebuilds:
+
+- **Table rebuilds:** Unsupported table changes generate a foreign-key-safe [table rebuild](/docs/migrate/sqlite#table-rebuilds). Rows, `rowid`, and dependent objects stay intact.
+- **Single-transaction deploys:** Migrations run inside a `BEGIN IMMEDIATE` write transaction, so `--blocking` isn't needed.
+
+</Dialect>
+<Dialect value="SQL Server">
+
+SQL Server support is in preview. Generated migrations run schema edits and `GO`-separated batches inside a single transaction alongside the history row.
+
+</Dialect>
+</DialectRule>
 
 ### `dev`
 
@@ -232,7 +292,7 @@ When nothing changed since its last run, it skips the shadow databases.
 
 ### `deploy`
 
-Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On Postgres and MySQL, session settings reset between files, so every migration starts with the session's own settings, except a custom Postgres setting such as `myapp.tenant`. On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
+Runs the lock's pending migrations in order, each in one transaction with its history row and with no shadow database:
 
 ```terminal
 $ reylo migrate deploy
@@ -241,11 +301,33 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
-On MySQL, a table's change runs in strict mode, whatever the server's `sql_mode`. A value its new type can't hold fails the migration, and the row is kept. A column made `AUTO_INCREMENT` keeps the 0s it holds, rather than renumbering them, and a NULL in it fails the migration.
+<DialectRule dialects="Postgres,MySQL,SQLite,SQL Server">
+<Dialect value="Postgres">
 
-On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration that changes a column's type. Type changes drop that column's planner statistics, and `analyze` refreshes them without blocking reads or writes.
+- **Session reset:** Session settings reset between files, except custom settings such as `myapp.tenant`.
+- **Planner statistics:** Runs `analyze <table> (<columns>)` after any migration that changes a column's type. Type changes drop column statistics, and `analyze` refreshes them without blocking reads or writes.
 
-It needs no shadow database. It refuses to run:
+</Dialect>
+<Dialect value="MySQL">
+
+- **Session reset and strict mode:** Session and user variables reset between files. Table changes run in strict mode regardless of `sql_mode`, failing on values that don't fit the new type. New `AUTO_INCREMENT` columns keep existing `0`s and fail on `NULL`.
+- **Implicit commits and comments:** Because MySQL commits DDL implicitly, each migration holds one schema change. Executable comments (`/*!50001 … */`) run as written and are checked both with and without their text.
+- **Interrupted runs:** A deploy cut off mid-migration never re-runs it automatically. If an invisible change like `truncate` didn't run, run it with `reylo run --file`, then settle history with `reylo migrate history push`.
+
+</Dialect>
+<Dialect value="SQLite">
+
+Each migration runs with its history row inside a `BEGIN IMMEDIATE` write transaction. The same deploy engine also runs in-process via WebAssembly ([programmatic API](/docs/migrate/sqlite#programmatic-api)).
+
+</Dialect>
+<Dialect value="SQL Server">
+
+Each migration runs in one transaction with its history row, including `GO`-separated batches.
+
+</Dialect>
+</DialectRule>
+
+It refuses to run in two cases:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
 - **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index.
@@ -383,9 +465,7 @@ Applying to postgres://db.example.com/app
     reylo migrate dev
 ```
 
-A deploy cut off between migrations resumes once it confirms the schema hasn't changed. If that check fails or can't run (as on MySQL), run `reylo migrate history push` to store the fingerprint again. That command needs a shadow database.
-
-A deploy cut off during a MySQL migration never runs it again by itself, since MySQL commits the change before the history row. If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first with `reylo run --file`. Then settle it with `reylo migrate history push`. It records the migration where its change is in place or can't be seen, and takes it out to run again where it never ran.
+A deploy cut off between migrations resumes once it confirms the schema hasn't changed. If that check fails or can't run, run `reylo migrate history push` to store the fingerprint again. That command needs a shadow database.
 
 Migrations and app builds go live at different times, so old builds fail on renamed or dropped columns. Rename in two steps. To rename `users.email` to `contact`, add `contact`, copy values, and deploy code that reads `contact` and writes both:
 
@@ -700,17 +780,38 @@ Most commands use shadow databases: throwaway databases where Reylo Migrate repl
 | `reylo db reset` | |
 | `reylo db introspect` | |
 
-Each database makes them its own way:
+How shadow databases are created depends on your database:
 
-- **Postgres:** on your database's server, with `create database`, so your role needs `CREATEDB`. A local superuser has it, and so do Neon's and Supabase's roles. Reylo Migrate keeps up to 32 as a cache, so a run replays only new migrations. Each shadow is copied from `template0` with the target's encoding and locale. Reylo then adds the target's extensions and settings, plus its default privileges and grants on `public` and extension schemas. Objects added to `template1` by hand aren't copied into shadows. List them under [`migrate.exclude`](/docs/configuration#migrateexclude) if `reylo migrate dev` or `deploy --dry-run` reports them as changes outside the migrations. If a non-trusted extension requires a superuser, point `shadow_url` at a server where your role can create it. On Azure, list each extension your migrations create in the server's `azure.extensions` parameter. Timescale Cloud refuses `create database`, so point `shadow_url` at the `timescale/timescaledb-ha` image. On Supabase, each shadow gets Supabase's schemas too, so a migration can reference `auth.users`, and what every new Supabase database has, such as the `supabase_realtime` publication. To create pg_cron, a shadow takes the name `contrib_regression` for a moment, the one database pg_cron allows besides the one `cron.database_name` names. That needs a connection with no pooler, such as Supabase's direct connection.
-- **Aurora DSQL:** each a cluster of its own, made in your cluster's region and deleted when the command ends ([Aurora DSQL](/docs/aurora-dsql#shadow-clusters)).
-- **MySQL:** on your database's server, with `create database`, so your user needs the `CREATE` privilege on every database. PlanetScale refuses `create database`, so point `shadow_url` at a plain MySQL 8.4 server.
-- **SQLite:** in memory, with nothing to grant. [Turso Cloud](/docs/turso#migrations) and projects using libSQL-only SQL run shadows on libSQL's engine. Local files using Turso's own engine SQL (such as a `using fts` index) run shadows through the project's `@tursodatabase/database`.
-- **SQL Server (preview):** on your database's server, with `create database`, so your login needs the `CREATE ANY DATABASE` permission, which the `dbcreator` role holds.
+<DialectRule dialects="Postgres,MySQL,SQLite,SQL Server">
+<Dialect value="Postgres">
+
+- **Creation and caching:** Created on your server with `create database`, so your role needs `CREATEDB`. Local superusers, Neon, and Supabase roles have it. Reylo caches up to 32 shadows, so runs replay only new migrations.
+- **Template and grants:** Each shadow copies `template0` with your target's encoding, locale, and extensions, along with its settings and grants. Objects added to `template1` by hand aren't copied; list them under [`migrate.exclude`](/docs/configuration#migrateexclude) if commands flag them.
+- **Hosted servers and extensions:** Point `shadow_url` at another server if a non-trusted extension needs a superuser. Do the same where your host refuses `create database`, such as Timescale Cloud with `timescale/timescaledb-ha`. On Azure, add each extension to `azure.extensions`. On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), each shadow is an ephemeral cluster in your region.
+- **Supabase and `pg_cron`:** Supabase shadows include platform schemas (so migrations can reference `auth.users`) and defaults like `supabase_realtime`. Creating `pg_cron` briefly names the shadow `contrib_regression`, which needs a direct connection with no pooler.
+
+</Dialect>
+<Dialect value="MySQL">
+
+- **Creation:** Created on your server with `create database`, so your user needs the global `CREATE` privilege. PlanetScale refuses `create database`, so point `shadow_url` at a plain MySQL 8.4 server.
+- **Cross-database statements:** Shadow replays parse statements as the server reads them. Unless `shadow_url` names another server, Reylo refuses writes and unparseable non-read statements targeting another database. Point `shadow_url` at a separate server, or re-baseline with `reylo migrate init` and `reylo migrate history push --url <db>`.
+
+</Dialect>
+<Dialect value="SQLite">
+
+Shadows run in memory with no privileges required. [Turso Cloud](/docs/turso#migrations) and projects using libSQL-only SQL run shadows on libSQL's engine. Local files using Turso's engine SQL (such as a `using fts` index) run shadows through `@tursodatabase/database`.
+
+</Dialect>
+<Dialect value="SQL Server">
+
+Created on your server with `create database`. Your login needs the `CREATE ANY DATABASE` permission from the `dbcreator` role.
+
+</Dialect>
+</DialectRule>
 
 Every command refuses a migration that would reach past its shadow, `deploy` and `status` included. A `schema.sql` that would is refused by `status` and by every command that loads it into a shadow. That's one with a statement that:
 
-- changes a role, a database, a tablespace or a server setting
+- changes a role, a database, a tablespace, or a server setting
 - on MySQL, names a database, as in `app.users`
 
 Make roles with your server's setup, outside the migrations. Reylo doesn't inspect `do` blocks, so every shadow runs them on your database's server unless `shadow_url` names another.
@@ -721,7 +822,5 @@ Where your role can't create a database, point `shadow_url` at a server that can
 # a local Postgres 18, for a hosted Postgres 18
 shadow_url: postgres://localhost:5433/postgres
 ```
-
-On MySQL, shadow replays parse each statement as the server reads it. Unless `shadow_url` names a separate server, Reylo refuses writes to another database on that server. It also refuses unparseable non-read statements that name another database. Point `shadow_url` at another MySQL server, or re-baseline with `reylo migrate init` and `reylo migrate history push --url <db>`.
 
 Every setting, for migrations and the rest of Reylo, is in the [`.reylo.yaml` reference](/docs/configuration).

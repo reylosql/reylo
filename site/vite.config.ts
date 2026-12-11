@@ -67,6 +67,7 @@ const routes = (command: 'build' | 'serve') => {
   route('docs/reylo/cli', 'routes/page.tsx', { id: 'docs-reylo-cli' }),
   route('docs/migrate/usage', 'routes/page.tsx', { id: 'docs-migrate-usage' }),
   route('docs/migrate/dialects', 'routes/page.tsx', { id: 'docs-migrate-dialects' }),
+  route('docs/migrate/deployment', 'routes/page.tsx', { id: 'docs-migrate-deployment' }),
   route('docs/migrate/postgres', 'routes/page.tsx', { id: 'docs-migrate-postgres' }),
   route('docs/migrate/mysql', 'routes/page.tsx', { id: 'docs-migrate-mysql' }),
   route('docs/migrate/sqlite', 'routes/page.tsx', { id: 'docs-migrate-sqlite' }),

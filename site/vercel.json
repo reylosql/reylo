@@ -156,7 +156,7 @@
       }
     },
     {
-      "src": "^/docs/migrate/(usage|dialects|postgres|mysql|sqlite|cli|compare)/?$",
+      "src": "^/docs/migrate/(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)/?$",
       "has": [
         {
           "type": "header",
@@ -576,7 +576,7 @@
       ]
     },
     {
-      "source": "/docs/migrate/:sub(usage|dialects|postgres|mysql|sqlite|cli|compare)",
+      "source": "/docs/migrate/:sub(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)",
       "headers": [
         {
           "key": "Vary",
@@ -585,7 +585,7 @@
       ]
     },
     {
-      "source": "/docs/migrate/:sub(usage|dialects|postgres|mysql|sqlite|cli|compare)/",
+      "source": "/docs/migrate/:sub(usage|dialects|deployment|postgres|mysql|sqlite|cli|compare)/",
       "headers": [
         {
           "key": "Vary",
