@@ -151,28 +151,32 @@ export class Session {
   }
 
   /**
-   * The session for the project a file or directory belongs to: one per project (and connection),
-   * process and `idle`, the milliseconds it keeps an unused connection open, which a build step keeps
-   * briefly and the type check through an editor's pauses. `url` names a database to read in place of
-   * the project's.
+   * The build steps' session for the project a file or directory belongs to: one per project (and
+   * connection) and process. `url` names a database to read in place of the project's.
    */
-  static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string, idle = BUILD_IDLE): Promise<Session> {
+  static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string): Promise<Session> {
     // From the package's directory, so that a message names a file as the project sees it, and from
     // the file's own, where a project file below the manifest is refused as every host refuses it.
     const dir = packageDir(from, env);
     const { project, engine } = await openProject(dir, env, url, from);
-    // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
-    // cache) is part of the key, so a change to it in the project file reaches a running watch process.
-    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null, idle]);
+    // The whole project as resolved is the key, every setting a build step reads from it (`js.codecs`,
+    // `sqlcommenter`, `dir`, which places the cache, and the rest) included, so a change to any of them in
+    // the project file or an env file reaches a running watch process. Its `refreshUrl`, a function, is
+    // no part of the key.
+    const key = JSON.stringify([project, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, idle, dir, env, url, from)));
+    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
     return session;
   }
 
-  /** A session of its own, for a caller that must not share one (a test); it keeps its connection until closed. */
-  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity): Promise<Session> {
-    const { project, engine } = await openProject(from, env);
-    return new Session(engine, project, idle, from, env);
+  /**
+   * A session of its own, for a caller that must not share one (the type check, a test); it keeps its
+   * connection until closed. The project is resolved from `dir`, and a project file below its manifest
+   * is refused from `from`, as `for` resolves a file's project from its package's directory and its own.
+   */
+  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
+    const { project, engine } = await openProject(dir, env, undefined, from);
+    return new Session(engine, project, idle, dir, env, undefined, from);
   }
 
   /** Every build-step session this process opened, for a caller that ends them (a test). */

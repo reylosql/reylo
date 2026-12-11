@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { mapperHandlers } from "../src/mapper-server.ts";
-import { closeSessions, languageServer, ROOT } from "./helpers.ts";
+import { languageServer, ROOT } from "./helpers.ts";
 
 // The type check types each .sql file with the project of its own directory, as every build step
 // does (src/mapper-server.ts), whatever tsconfig imports it: here a SQLite package at the root, whose
@@ -110,7 +110,6 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   const pruned = await open("pruned");
   assert.ok(!pruned.watchedFiles.some((file) => file.startsWith(join(root, "gone"))), pruned.watchedFiles.join("\n"));
   await mapper.closeProject!({ projectHandle: "pruned" });
-  await closeSessions();
 });
 
 test("the language server types another package's .sql file with its project, and follows an edit to that project's .env once the file is recorded", async () => {

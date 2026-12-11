@@ -59,9 +59,6 @@ type Opened = {
 };
 const opened = new Map<string, Opened>();
 
-/** How long the type check keeps a project's unused connection open: through an editor's pauses, and then no longer, as for a project no file it types belongs to any more. */
-const IDLE = 60_000;
-
 /** The directories a record names that still exist, or undefined where there is none to read. */
 function recorded(record: string): string[] | undefined {
   try {
@@ -91,7 +88,7 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
     const key = JSON.stringify(placeOf(resolved));
     let shared = tsconfig.projects.get(key);
     if (!shared) {
-      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.for(from, process.env, undefined, IDLE) })));
+      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
       const dirs = recorded(tsconfig.record) ?? [];
       if (tsconfig.answered && !dirs.includes(from)) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...dirs, from].sort()) + "\n");
     }
@@ -291,9 +288,13 @@ export function mapperHandlers(): MapperHandlers {
       return emit(trimmedStatement(analysis.rewritten.sql), types.params, types.row, types.cardinality, types.names, types.queryError, types.columns, analysis.ordered === true, types.keys);
     },
     async closeProject(params) {
-      // The sessions are the process's, one per project and settings, which the next opening takes up
-      // again and which let their connections go once unused; a transform still running uses its own.
-      opened.delete((params as { projectHandle: string }).projectHandle);
+      const handle = (params as { projectHandle: string }).projectHandle;
+      const tsconfig = opened.get(handle);
+      opened.delete(handle);
+      if (!tsconfig) return {};
+      // A project still being opened for a transform is closed too, once it is.
+      await Promise.allSettled(tsconfig.dirs.values());
+      await Promise.all([...tsconfig.projects.values()].map(async (project) => (await (await project).session).close()));
       return {};
     },
   };

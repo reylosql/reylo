@@ -1573,7 +1573,6 @@ test("the type check names the dialect of the project a kept session recovers to
     assert.match(after.text, /Cardinality, "mysql", QueryError>/);
   } finally {
     await mapper.closeProject!({ projectHandle });
-    for (const session of Session.opened()) await session.close();
     await server.close();
   }
 });
