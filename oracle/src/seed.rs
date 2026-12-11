@@ -126,7 +126,18 @@ pub(crate) struct Tally {
     pub(crate) refused: Option<String>,
 }
 
+/// How many runs of one statement the timeout may stop before its other runs over seeded rows are
+/// skipped: a run the timeout stopped checks nothing and costs the whole timeout, so a statement too
+/// slow for its seeded rows would spend its case's time, a run per value of each parameter, on runs
+/// that check nothing. Its run over empty tables still runs.
+pub(crate) const TIMEOUTS_BEFORE_SKIPPING: usize = 4;
+
 impl Tally {
+    /// Whether the statement's next run over seeded rows is skipped ([`TIMEOUTS_BEFORE_SKIPPING`]).
+    pub(crate) fn skips_seeded(&self) -> bool {
+        self.timed_out >= TIMEOUTS_BEFORE_SKIPPING
+    }
+
     pub(crate) fn fail(&mut self, error: String) {
         self.failed += 1;
         self.first_error.get_or_insert(error.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -750,6 +761,9 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                 let named = analysis["capabilities"]["tables"].as_object().cloned();
                 let runs = if scenario == Scenario::Empty { vec![first_values(&bound.pools, &"NULL".to_string())] } else { assignments(&bound.pools, &"NULL".to_string()) };
                 for values in runs {
+                    if scenario != Scenario::Empty && tally.skips_seeded() {
+                        break;
+                    }
                     let shown = format!("{}{}", values.join(", "), scenario.shown());
                     let text = text_of(&values);
                     // The savepoint goes first on its own: a statement that does not parse fails
@@ -1893,6 +1907,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                 };
                 let runs = if scenario == Scenario::Empty { vec![first_values(&pools, &rusqlite::types::Value::Null)] } else { assignments(&pools, &rusqlite::types::Value::Null) };
                 for values in runs {
+                    if scenario != Scenario::Empty && tally.skips_seeded() {
+                        break;
+                    }
                     let bound = bind(&values);
                     let shown = format!("{}{}", bound.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(", "), scenario.shown());
                     db.run_batch("SAVEPOINT q").map_err(|e| e.to_string())?;
