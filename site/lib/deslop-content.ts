@@ -26,12 +26,14 @@ export type DeslopCategory = {
 export type CodeToken = [text: string, light: string, dark: string];
 export type CodeLine = CodeToken[];
 
+export type ExampleLang = 'sql' | 'ts' | 'sh' | 'yaml';
+
 export type HighlightedExample = {
-  lang: 'sql' | 'ts';
-  badLabel: string;
-  bad: CodeLine[];
-  goodLabel: string;
-  good: CodeLine[];
+  lang: ExampleLang;
+  avoidLabel: string;
+  avoid: CodeLine[];
+  useLabel: string;
+  use: CodeLine[];
 };
 
 export type DeslopPackGroup = 'orm' | 'driver' | 'runtime';
@@ -90,10 +92,10 @@ export type ParsedPackPage = {
   rawUrl: string;
 };
 
-export const DESLOP_PACK_GROUP_LABELS: Record<DeslopPackGroup, { title: string; singular: string }> = {
-  orm: { title: 'ORMs', singular: 'ORM stack pack' },
-  driver: { title: 'Drivers', singular: 'Driver stack pack' },
-  runtime: { title: 'Runtimes', singular: 'Runtime stack pack' },
+export const DESLOP_PACK_GROUP_LABELS: Record<DeslopPackGroup, { title: string }> = {
+  orm: { title: 'ORMs' },
+  driver: { title: 'Drivers' },
+  runtime: { title: 'Runtimes' },
 };
 
 export const DESLOP_PACK_GROUP_ORDER: readonly DeslopPackGroup[] = ['orm', 'driver', 'runtime'];
@@ -106,56 +108,56 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     label: 'Prisma',
     group: 'orm',
     file: 'orm/prisma.md',
-    scope: 'Prisma 6 / 7 · Postgres, MySQL, SQLite',
+    scope: 'Prisma 6 / 7 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'drizzle',
     label: 'Drizzle',
     group: 'orm',
     file: 'orm/drizzle.md',
-    scope: 'Drizzle ORM 0.3x–0.4x · Postgres, MySQL, SQLite',
+    scope: 'Drizzle ORM 0.3x–0.4x — Postgres, MySQL, SQLite',
   },
   {
     slug: 'kysely',
     label: 'Kysely',
     group: 'orm',
     file: 'orm/kysely.md',
-    scope: 'Kysely 0.27–0.28 · Postgres, MySQL, SQLite',
+    scope: 'Kysely 0.27–0.28 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'knex',
     label: 'Knex',
     group: 'orm',
     file: 'orm/knex.md',
-    scope: 'Knex 2–3 · Postgres, MySQL, SQLite',
+    scope: 'Knex 2–3 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'typeorm',
     label: 'TypeORM',
     group: 'orm',
     file: 'orm/typeorm.md',
-    scope: 'TypeORM 0.3 · Postgres, MySQL, SQLite',
+    scope: 'TypeORM 0.3 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'sequelize',
     label: 'Sequelize',
     group: 'orm',
     file: 'orm/sequelize.md',
-    scope: 'Sequelize 6 · Postgres, MySQL, SQLite',
+    scope: 'Sequelize 6 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'mikro-orm',
     label: 'MikroORM',
     group: 'orm',
     file: 'orm/mikro-orm.md',
-    scope: 'MikroORM 5–6 · Postgres, MySQL, SQLite',
+    scope: 'MikroORM 5–6 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'reylo',
     label: 'Reylo',
     group: 'orm',
     file: 'orm/reylo.md',
-    scope: 'Reylo .sql imports & Migrate · Postgres, MySQL, SQLite',
+    scope: 'Reylo .sql imports & Migrate — Postgres, MySQL, SQLite',
   },
   // Drivers (6)
   {
@@ -164,7 +166,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/pg.md',
-    scope: 'node-postgres 8.x · Postgres',
+    scope: 'node-postgres 8.x — Postgres',
   },
   {
     slug: 'postgres-js',
@@ -172,7 +174,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/postgres-js.md',
-    scope: 'postgres 3.x · Postgres',
+    scope: 'postgres 3.x — Postgres',
   },
   {
     slug: 'mysql2',
@@ -180,7 +182,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/mysql2.md',
-    scope: 'mysql2 3.x / mysql2/promise · MySQL',
+    scope: 'mysql2 3.x / mysql2/promise — MySQL',
   },
   {
     slug: 'better-sqlite3',
@@ -188,7 +190,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/better-sqlite3.md',
-    scope: 'better-sqlite3 13.x · SQLite',
+    scope: 'better-sqlite3 13.x — SQLite',
   },
   {
     slug: 'node-sqlite',
@@ -196,7 +198,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/node-sqlite.md',
-    scope: 'Node built-in DatabaseSync · SQLite',
+    scope: 'Node built-in DatabaseSync — SQLite',
   },
   {
     slug: 'libsql',
@@ -204,7 +206,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/libsql.md',
-    scope: '@libsql/client · Turso & libSQL',
+    scope: '@libsql/client — Turso & libSQL',
   },
   // Runtimes (1)
   {

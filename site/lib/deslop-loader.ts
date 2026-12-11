@@ -21,11 +21,7 @@ import { siteUrl } from './layout.shared';
 
 const PACK_BY_FILE = new Map(DESLOP_PACKS.map((p) => [p.file, p]));
 
-const SHORT_CATEGORY_TITLES: Record<string, string> = {
-  'Concurrency, round trips, & connections': 'Concurrency & round trips',
-  'Migrations, dev parity, & DDL': 'Migrations & DDL',
-  'Modeling, primitives, & types': 'Modeling & types',
-};
+const SHORT_CATEGORY_TITLES: Record<string, string> = {};
 
 function resolveDeslopDir(): string {
   const fromModule = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.deslop');
@@ -124,7 +120,7 @@ export type LoadedDeslopIndex = {
   skillMarkdown: string;
 };
 
-/** Parses the 6 categories and 33 rules verbatim from canonical `site/.deslop/SKILL.md`. */
+/** Parses the 5 categories and 33 rules verbatim from canonical `site/.deslop/SKILL.md`. */
 export function loadDeslopIndex(): LoadedDeslopIndex {
   const raw = readCanonicalFile('SKILL.md');
 

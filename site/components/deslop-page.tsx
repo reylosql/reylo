@@ -18,7 +18,6 @@ import {
   CopyIcon,
   copyText,
   DeslopFooter,
-  ExternalArrow,
   HighlightedLines,
   RichText,
   RightArrow,
@@ -29,23 +28,25 @@ import './deslop-page.css';
 function RuleDiff({ example }: { example: HighlightedExample }) {
   return (
     <div className="ds-diff" data-lang={example.lang}>
-      <div className="ds-diff-pane ds-diff-bad">
+      <div className="ds-diff-pane ds-diff-avoid">
         <div className="ds-diff-head">
-          <span className="ds-diff-badge ds-diff-badge-bad">Bad</span>
+          <span className="ds-diff-label">Avoid</span>
+          <span className="ds-diff-dash" aria-hidden="true">—</span>
           <span className="ds-diff-caption">
-            <RichText text={example.badLabel.replace(/^Bad\s*—\s*/, '')} />
+            <RichText text={example.avoidLabel} />
           </span>
         </div>
-        <HighlightedLines lines={example.bad} />
+        <HighlightedLines lines={example.avoid} />
       </div>
-      <div className="ds-diff-pane ds-diff-good">
+      <div className="ds-diff-pane ds-diff-use">
         <div className="ds-diff-head">
-          <span className="ds-diff-badge ds-diff-badge-good">Good</span>
+          <span className="ds-diff-label">Use</span>
+          <span className="ds-diff-dash" aria-hidden="true">—</span>
           <span className="ds-diff-caption">
-            <RichText text={example.goodLabel.replace(/^Good\s*(?:`[^`]+`\s*)?—\s*/, '')} />
+            <RichText text={example.useLabel} />
           </span>
         </div>
-        <HighlightedLines lines={example.good} />
+        <HighlightedLines lines={example.use} />
       </div>
     </div>
   );
@@ -58,7 +59,7 @@ export type DeslopPageProps = {
   examples: Record<number, HighlightedExample>;
 };
 
-export function DeslopPage({ version, categories, skillMarkdown, examples }: DeslopPageProps) {
+export function DeslopPage({ categories, skillMarkdown, examples }: DeslopPageProps) {
   const [copiedSkill, setCopiedSkill] = useState(false);
   const [copiedCli, setCopiedCli] = useState(false);
   const [activeInstallId, setActiveInstallId] = useState(DESLOP_INSTALL_TABS[0]!.id);
@@ -109,8 +110,7 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
       <header className="ds-bar">
         <div className="ds-bar-inner">
           <a className="ds-mark" href="/deslop">
-            <span className="ds-mark-sigil" aria-hidden="true">§</span>
-            <span>Database Deslop</span>
+            Database Deslop
           </a>
           <div className="ds-bar-right">
             <a className="ds-bar-link" href={DESLOP_REPO_URL} rel="noreferrer noopener" target="_blank">
@@ -130,8 +130,7 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
             <header className="ds-header">
               <h1>Database Deslop</h1>
               <p className="ds-subtitle">
-                33 rules that keep coding agents from writing broken schemas, unsafe migrations, and ORM slop — across
-                Postgres, MySQL, and SQLite. 100% pure Markdown, zero runtime code.
+                Thirty-three database rules for coding agents. Postgres, MySQL, and SQLite. Pure Markdown.
               </p>
 
               <div className="ds-actions">
@@ -150,9 +149,11 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
                   </span>
                 </button>
 
+                <span className="ds-actions-sep" aria-hidden="true" />
+
                 <button
                   type="button"
-                  className="ds-cli-chip"
+                  className="ds-cli-trigger"
                   onClick={handleCopyCli}
                   aria-label="Copy CLI install command"
                   data-copy-cli=""
@@ -162,35 +163,6 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
                   <CopyIcon done={copiedCli} className="ds-cli-icon" />
                 </button>
               </div>
-
-              <div className="ds-meta-links">
-                <a className="ds-meta-link" href={DESLOP_REPO_URL} rel="noreferrer noopener" target="_blank">
-                  <span>View on GitHub</span>
-                  <ExternalArrow className="ds-ext-icon" />
-                </a>
-                <span className="ds-meta-sep" aria-hidden="true">·</span>
-                <a className="ds-meta-link" href="/deslop.md">
-                  Raw Markdown
-                </a>
-                <span className="ds-meta-sep" aria-hidden="true">·</span>
-                <span className="ds-meta-note">v{version} · Postgres 14–18, MySQL 8+, SQLite</span>
-              </div>
-
-              <nav className="ds-jump" aria-label="Rule categories">
-                {categories.map((cat) => (
-                  <a key={cat.id} className="ds-jump-item" href={`#${cat.id}`}>
-                    <span className="ds-jump-range">{cat.range}</span>
-                    <span className="ds-jump-name">{cat.shortTitle}</span>
-                  </a>
-                ))}
-              </nav>
-
-              <p className="ds-mode-note">
-                <strong>Audit mode</strong> checks <code>[audit]</code> rules, tags findings{' '}
-                <code>(confirmed)</code> or <code>(lead)</code> with the smallest native in-stack fix, and ends with a
-                Coverage ledger. <strong>Design mode</strong> also applies <code>[design]</code> defaults and pairs each
-                invariant with accept/reject SQL fixtures on a prod-parity scratch database.
-              </p>
             </header>
 
             <BlogTocMobile items={tocItems} />
@@ -213,25 +185,16 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
                     return (
                       <li key={rule.number} id={`rule-${rule.number}`} className="ds-rule">
                         <div className="ds-rule-top">
-                          <span className="ds-rule-title-group">
-                            <a
-                              className="ds-rule-num"
-                              href={`#rule-${rule.number}`}
-                              aria-label={`Rule ${rule.number}`}
-                            >
-                              {num}
-                            </a>
-                            <span className="ds-rule-title">
-                              <RichText text={rule.title} />
-                            </span>
+                          <span className="ds-rule-title">
+                            <RichText text={rule.title} />
                           </span>
-                          <span
-                            className={
-                              rule.tag === 'design' ? 'ds-tag ds-tag-design' : 'ds-tag ds-tag-audit'
-                            }
+                          <a
+                            className="ds-rule-num"
+                            href={`#rule-${rule.number}`}
+                            aria-label={`Rule ${rule.number}`}
                           >
-                            [{rule.tag}]
-                          </span>
+                            #{num}
+                          </a>
                         </div>
                         <p className="ds-rule-text">
                           <RichText text={rule.body} />
@@ -290,12 +253,12 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
                 })}
               </div>
 
-              <p className="ds-core-guides">
-                <span className="ds-core-guides-label">Core SQL reference guides on GitHub:</span>{' '}
-                {DESLOP_CORE_GUIDES.map((guide, idx) => (
-                  <span key={guide.file}>
-                    {idx > 0 ? <span className="ds-meta-sep" aria-hidden="true"> · </span> : null}
+              <div className="ds-core-guides">
+                <span className="ds-core-guides-label">Core SQL reference guides on GitHub:</span>
+                <div className="ds-core-guides-list">
+                  {DESLOP_CORE_GUIDES.map((guide) => (
                     <a
+                      key={guide.file}
                       className="ds-core-guide-link"
                       href={guide.url}
                       rel="noreferrer noopener"
@@ -303,9 +266,9 @@ export function DeslopPage({ version, categories, skillMarkdown, examples }: Des
                     >
                       {guide.label}
                     </a>
-                  </span>
-                ))}
-              </p>
+                  ))}
+                </div>
+              </div>
             </section>
 
             <section className="ds-section" aria-labelledby="install">

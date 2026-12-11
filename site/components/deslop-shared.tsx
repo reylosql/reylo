@@ -358,11 +358,9 @@ export function DeslopFooter() {
       <a href={`${DESLOP_REPO_URL}/blob/main/LICENSE`} rel="noreferrer noopener" target="_blank">
         MIT licensed
       </a>
-      <span className="ds-meta-sep" aria-hidden="true">·</span>
       <a href={DESLOP_REPO_URL} rel="noreferrer noopener" target="_blank">
         Open source on GitHub
       </a>
-      <span className="ds-meta-sep" aria-hidden="true">·</span>
       <span>
         Maintained by <a href="https://reylo.dev">Reylo</a>
       </span>

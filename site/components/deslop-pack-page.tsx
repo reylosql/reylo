@@ -155,12 +155,6 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
         <main className="ds-main">
           <article className="ds-article">
             <header className="ds-header ds-pack-header">
-              <div className="ds-pack-eyebrow">
-                <span>{DESLOP_PACK_GROUP_LABELS[data.pack.group].singular}</span>
-                <span className="ds-meta-sep" aria-hidden="true">·</span>
-                <span className="ds-pack-eyebrow-path">references/{data.pack.file}</span>
-              </div>
-
               <h1>
                 <RichText text={data.title} />
               </h1>
@@ -187,12 +181,14 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
                   </span>
                 </button>
 
-                <a className="ds-btn-secondary ds-btn-mono" href={data.rawUrl}>
-                  <span className="ds-btn-mono-label">Raw .md</span>
+                <span className="ds-actions-sep" aria-hidden="true" />
+
+                <a className="ds-action-link ds-action-link-mono" href={data.rawUrl}>
+                  <span className="ds-action-mono-label">Raw .md</span>
                 </a>
 
                 <a
-                  className="ds-btn-secondary"
+                  className="ds-action-link"
                   href={data.githubUrl}
                   rel="noreferrer noopener"
                   target="_blank"
