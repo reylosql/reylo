@@ -560,5 +560,5 @@ test("uuid4() follows the SQLite engines package.json names, installed or not", 
   // Beside libSQL, whose SQLite can't even open this file, it's either's value.
   assert.equal(await uuid(["@tursodatabase/database", "@libsql/client"]), "unknown");
   assert.equal(await uuid(["@tursodatabase/database"], ["@tursodatabase/database"]), "bytes");
-  assert.equal(await uuid(["@libsql/client"], ["@libsql/client"]), "text");
+  assert.equal(await uuid(["@libsql/client"], ["@libsql/client"]), "string");
 });
