@@ -1165,7 +1165,10 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error::new(format!("another reylo migrate run held this database past this session's {name} ({shown}); try again once it finishes")));
+                        // The session holding it, and what it runs: a run killed during a concurrent
+                        // index build holds it in the server until the build ends.
+                        let holder = db.rows(&format!("select a.pid::text as pid, case when a.state = 'active' then ', running ' || regexp_replace(left(a.query, 80), '\\s+', ' ', 'g') else '' end as q from pg_locks l join pg_stat_activity a on a.pid = l.pid where {RUN_LOCK} limit 1")).await.ok().and_then(|rows| rows.first().map(|r| format!(" (process {}{})", r.text("pid"), r.text("q"))));
+                        return Err(Error::new(format!("another reylo migrate run{} held this database past this session's {name} ({shown}); try again once it finishes", holder.unwrap_or_default())));
                     }
                     wait = wait.min(left);
                 }
@@ -2915,32 +2918,35 @@ fn concurrent_rows(history: &[HistoryRow]) -> Vec<(&HistoryRow, ConcurrentIndex)
         .collect()
 }
 
+/// The condition for a `pg_locks l` row that is the lock a run of `reylo migrate` holds on a Postgres
+/// database ([`lock`]), held by its session.
+const RUN_LOCK: &str = "l.locktype = 'advisory' and l.granted and l.objsubid = 1 and ((l.classid::int8 << 32) | l.objid::int8) = hashtextextended('reylo_migrate', 0)";
+
 /// A cut-off concurrent index statement still running: Postgres runs a statement to its end after
 /// the process that sent it is gone, unless it notices first, so a build, a drop or a rebuild goes on
-/// once the run is killed, its table locked as it was. Nothing of its migration can run, or be
-/// recorded, until it ends.
+/// once the run is killed, in the session that holds the run's lock and its table's. A deploy waits
+/// for that lock; the dry run, which takes none, says what holds it.
 async fn still_running(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Problem>, Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
     let mut problems = Vec::new();
     for (m, found) in concurrent_rows(history) {
-        // A parallel build's workers hold its lock too, under their leader.
-        let pids = sessions_on_table("string_agg(distinct coalesce((to_jsonb(a) ->> 'leader_pid')::int, a.pid)::text, ', ')");
+        let pids = sessions_on_table(&format!("string_agg(distinct a.pid::text, ', ') filter (where exists (select 1 from pg_locks r where r.pid = a.pid and {}))", RUN_LOCK.replace("l.", "r.")));
         let filter = &found.filter;
-        for r in db.rows(&format!("select format('%I.%I', n.nspname, c.relname) as qualified, {pids} as pids from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and exists {} and {filter}", sessions_on_table("1"))).await? {
+        for r in db.rows(&format!("select * from (select format('%I.%I', n.nspname, c.relname) as qualified, {pids} as pids from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where not i.indisvalid and {filter}) x where pids is not null")).await? {
             let doing = match found.kind {
-                Concurrently::Create => "building",
+                Concurrently::Create { .. } => "building",
                 Concurrently::Drop(_) => "dropping",
                 Concurrently::Reindex => "rebuilding",
             };
             let pids = r.text("pids");
             let mut problem = Problem::new("cut-off-still-running", format!("An interrupted run of {} is still {doing} index {} (process {pids})", m.name, r.text("qualified")))
-                .note("Postgres goes on with the statement after the run that sent it is gone.")
-                .fix("Deploy again once it finishes", &["reylo migrate deploy"]);
+                .note("Postgres goes on with the statement after the run that sent it is gone, and a deploy waits for it, then records the migration.")
+                .fix("Deploy, which waits for it", &["reylo migrate deploy"]);
             if !pids.contains(',') {
                 let cancel = format!("select pg_cancel_backend({pids});");
-                problem = problem.fix("Or stop it, then deploy again", &[cancel.as_str(), "reylo migrate deploy"]);
+                problem = problem.fix("Or stop it, and deploy runs the migration again", &[cancel.as_str(), "reylo migrate deploy"]);
             }
             problems.push(problem);
         }
@@ -2949,21 +2955,27 @@ async fn still_running(db: &mut Db, history: &[HistoryRow]) -> Result<Vec<Proble
 }
 
 /// The started rows whose concurrent index statement Postgres finished after the run that sent it
-/// was gone, and the file that still reads as it: where every line by which the schema differs from
-/// `stored`, the one the last finished run left, is an index such a statement built (one the server
-/// ties to it, as [`leftovers`] are, now valid) or dropped (named as it named it, gone or left
-/// invalid), and each of them is one's. Anything else changed keeps the database's refusal.
-async fn finished_on_server(db: &mut Db, history: &[HistoryRow], files: &[Migration], live: &[String], stored: &[String]) -> Result<Vec<Migration>, Error> {
-    let (gone, came) = difference(stored, &fingerprinted(live, Dialect::Postgres));
+/// was gone, and the file that still reads as it, as the server says: a build whose index its
+/// statement names is there and valid, or a drop whose index is gone or left invalid. A build that
+/// names none took a name the server picked, which an index there before may have, so it counts only
+/// where its index is new since `stored`, the schema the last finished run left. Each is recorded
+/// where every line by which the schema differs from `stored` is the index of one of them; an index
+/// the fingerprint leaves out, as a partition's is, differs by none. Anything else changed keeps
+/// the database's refusal.
+async fn finished_on_server(db: &mut Db, history: &[HistoryRow], files: &[Migration], live: &[String], stored: Option<&[String]>) -> Result<Vec<Migration>, Error> {
+    let (gone, came) = match stored {
+        Some(stored) => difference(stored, &fingerprinted(live, Dialect::Postgres)),
+        None => (vec![], vec![]),
+    };
     let (mut gone_tied, mut came_tied) = (vec![false; gone.len()], vec![false; came.len()]);
     let mut finished = Vec::new();
     for (m, found) in concurrent_rows(history) {
         let Some(file) = files.iter().find(|f| f.name == m.name && same_statements(&f.sql, &m.sql, Dialect::Postgres)) else { continue };
-        let (lines, tied, names) = match &found.kind {
-            Concurrently::Create => {
+        let (lines, tied, names, named) = match &found.kind {
+            Concurrently::Create { named } => {
                 let filter = &found.filter;
                 let rows = db.rows(&format!("select quote_ident(n.nspname) as s, quote_ident(c.relname) as i from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where i.indisvalid and {filter}")).await?;
-                (&came, &mut came_tied, rows.iter().map(|r| (vec![r.text("s").to_string()], r.text("i").to_string())).collect::<Vec<_>>())
+                (&came, &mut came_tied, rows.iter().map(|r| (vec![r.text("s").to_string()], r.text("i").to_string())).collect::<Vec<_>>(), *named)
             }
             // A drop that named an index valid now didn't land. One it named with no schema was found
             // on the search path, as one is now.
@@ -2975,18 +2987,18 @@ async fn finished_on_server(db: &mut Db, history: &[HistoryRow], files: &[Migrat
                     Some(s) => vec![s.to_string()],
                     None => db.rows("select quote_ident(s) as s from unnest(current_schemas(true)) s").await?.iter().map(|r| r.text("s").to_string()).collect(),
                 };
-                (&gone, &mut gone_tied, vec![(schemas, r.text("i").to_string())])
+                (&gone, &mut gone_tied, vec![(schemas, r.text("i").to_string())], true)
             }
             Concurrently::Reindex => continue,
         };
-        let mut any = false;
+        let mut new = false;
         for (k, line) in lines.iter().enumerate() {
             if names.iter().any(|(schemas, index)| schemas.iter().any(|s| names_index(line, s, index))) {
                 tied[k] = true;
-                any = true;
+                new = true;
             }
         }
-        if any {
+        if new || (named && !names.is_empty()) {
             finished.push(file.clone());
         }
     }
@@ -3016,7 +3028,9 @@ fn leftover_filter(statement: &str) -> Option<String> {
 /// What a Postgres statement that builds, drops or rebuilds an index concurrently does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Concurrently {
-    Create,
+    /// Whether it names its index: one it doesn't takes a name the server picks, which may be an
+    /// index's that was there before it.
+    Create { named: bool },
     /// The index it drops, as written.
     Drop(String),
     Reindex,
@@ -3108,7 +3122,7 @@ fn concurrent_index(statement: &str) -> Option<ConcurrentIndex> {
                 Some(format!(r"{on} and c.relname ~ '_idx[0-9]*$' and (starts_with(c.relname, (select t.relname from pg_class t where t.oid = i.indrelid) || '_') or octet_length(c.relname) >= 56) and i.indisunique = {unique} and coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false) = {distinct} and i.indpred is null and i.indnkeyatts = {} and i.indexprs is null and string_to_array(i.indkey::text, ' ')::int2[] = array[{}]::int2[]", keys.len(), picked.join(", ")))
             }
         };
-        return filter.map(|filter| ConcurrentIndex { kind: Concurrently::Create, filter });
+        return filter.map(|filter| ConcurrentIndex { kind: Concurrently::Create { named: c.get(1).is_some() }, filter });
     }
     if let Some(c) = drop.captures(sql) {
         return Some(ConcurrentIndex { kind: Concurrently::Drop(c[1].to_string()), filter: format!("c.oid = to_regclass({})", literal(&c[1])) });
@@ -3207,13 +3221,17 @@ fn index_column(item: &str) -> Option<&str> {
     (!item[..end].is_empty() && !item[end..].trim_start().starts_with('(')).then(|| &item[..end])
 }
 
-/// Marks the started rows of `names` applied, as the run that started them would have, and stores
-/// the fingerprint of the schema now on the last of them.
+/// Marks the started rows of `names` applied, as the run that started them would have, each with the
+/// pending mark of the schema now, then stores its fingerprint on the last of them: a run cut off
+/// between the two leaves a mark the next one goes on from, never an applied row with nothing to
+/// compare.
 async fn record_finished(db: &mut Db, names: &[String], log: Log<'_>) -> Result<(), Error> {
     let d = db.dialect();
     let history = history_table(db).await?;
+    let stamp = SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None));
+    let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
     for name in names {
-        db.exec_with(&format!("update {history} set applied_at = {} where name = {} and applied_at is null", now_sql(d, &history), db.param(1)), &[name.as_str()]).await?;
+        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, name.as_str()]).await?;
         log(&note(format!("Recorded {name}, which Postgres finished after an interrupted run")));
     }
     match names.last() {
@@ -4069,12 +4087,14 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         None => None,
     };
     // A cut-off concurrent index statement Postgres finished after the run that sent it was gone is
-    // recorded as run, where it accounts for every change since the last finished run.
+    // recorded as run, where it accounts for every change since the last finished run: run again,
+    // a build would fail on its index or make a second one, and a drop on the index it took away.
     let finished = match (unchanged, applied.last()) {
         (Some(false), Some(last)) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => match stored_catalog(db, &last.name).await? {
-            Some(stored) => finished_on_server(db, &history, &files, &live, &stored).await?,
+            Some(stored) => finished_on_server(db, &history, &files, &live, Some(&stored)).await?,
             None => vec![],
         },
+        (Some(true), _) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
         _ => vec![],
     };
     let unchanged = if finished.is_empty() { unchanged } else { Some(true) };

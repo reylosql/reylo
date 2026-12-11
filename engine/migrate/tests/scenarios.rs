@@ -4985,6 +4985,7 @@ on!(
     an_index_left_invalid_by_a_cut_off_build_is_dropped_and_built_again,
     a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends,
     a_finished_build_is_recorded_only_where_it_accounts_for_every_change,
+    a_finished_build_on_a_partition_is_recorded,
     a_concurrent_drop_that_outlived_its_run_is_recorded,
     a_renamed_tables_sequence_keeps_counting,
     a_table_renamed_as_it_gains_a_column_keeps_its_rows_and_index,
@@ -10084,8 +10085,9 @@ mod adversarial {
     }
 
     /// The run was cut off during a concurrent build: its row marked started, and Postgres went on with
-    /// the build. While it runs, deploy names it and runs nothing; once it has finished, deploy records
-    /// the migration and goes on with the next.
+    /// the build in the session that holds the run's lock. While it runs, the dry run names it and a
+    /// deploy waits for it, saying what holds it once the session's limit runs out; once it has
+    /// finished, deploy records the migration and goes on with the next.
     pub async fn a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends(mut p: P) {
         p.schema("create table t (x int);");
         p.file("20261027100000_t.sql", "create table t (x int);");
@@ -10096,24 +10098,29 @@ mod adversarial {
         p.file("20261027120000_y.sql", "alter table t add column y int;");
         p.schema("create table t (x int, y int); create unique index on t (x);");
         p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_unique.sql', '{build}', null)")).await;
-        // The build as it runs: its index invalid, and its session holding its table's lock.
+        // The build as it runs: its index invalid, and its session holding the run's lock and its table's.
         let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
         assert!(db.script(build).await.is_err());
+        db.rows("select pg_advisory_lock(hashtextextended('reylo_migrate', 0))").await.unwrap();
         db.exec("begin").await.unwrap();
         db.exec("lock table t in share update exclusive mode").await.unwrap();
         let pid = db.rows("select pg_backend_pid()::text as p").await.unwrap()[0].text("p").to_string();
         p.output();
-        assert_eq!(p.migrate().await, 1);
-        let out = p.output();
-        assert_has!(&out, &format!(r"✗ An interrupted run of 20261027110000_unique\.sql is still building index public\.t_x_idx \(process {pid}\)\n[\s\S]*Deploy again once it finishes:\n    reylo migrate deploy\n[\s\S]*select pg_cancel_backend\({pid}\);"));
-        assert!(!out.contains("changed outside"), "{out}");
         assert_eq!(p.dry_run().await, 1);
-        assert_has!(p.output(), r"is still building index public\.t_x_idx");
+        let out = p.output();
+        assert_has!(&out, &format!(r"✗ An interrupted run of 20261027110000_unique\.sql is still building index public\.t_x_idx \(process {pid}\)\n[\s\S]*Deploy, which waits for it:\n    reylo migrate deploy\n[\s\S]*select pg_cancel_backend\({pid}\);"));
+        assert!(!out.contains("changed outside"), "{out}");
+        // A deploy waits for it, and says what holds it once its session's limit runs out.
+        let set = |v: &str| format!("do $$ begin execute format('alter database %I set lock_timeout = {v}', current_database()); end $$");
+        p.exec(&set("'1s'")).await;
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), &format!(r"another reylo migrate run \(process {pid}\) held this database past this session's lock_timeout \(1s\)"));
+        p.exec(&set("default")).await;
         // It ends, its index valid.
         db.exec("rollback").await.unwrap();
+        db.close().await;
         p.exec("delete from t where ctid = (select max(ctid) from t)").await;
         p.exec("reindex index t_x_idx").await;
-        db.close().await;
         assert_eq!(p.rows("select 1 from pg_index where indexrelid = 't_x_idx'::regclass and indisvalid").await.len(), 1);
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10122,6 +10129,26 @@ mod adversarial {
         assert_has!(&out, r"✓ 20261027120000_y\.sql +applied");
         assert!(!out.contains("✓ 20261027110000_unique"), "{out}");
         assert_eq!(p.rows("select 1 from __reylo_migrations where applied_at is not null").await.len(), 3);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// A partition's indexes are no part of the fingerprint, so a build on one that finished leaves it
+    /// as it was: the index it names, there and valid, says it ran, and it is recorded rather than run
+    /// again, which would fail on that index.
+    pub async fn a_finished_build_on_a_partition_is_recorded(mut p: P) {
+        let v = "create table m (x int) partition by range (x); create table m1 partition of m for values from (0) to (10);";
+        p.schema(v);
+        p.file("20261027100000_m.sql", v);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let build = "create index concurrently m1_x on m1 (x);";
+        p.file("20261027110000_index.sql", build);
+        p.schema(&format!("{v} create index m1_x on m1 (x);"));
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_index\.sql, which Postgres finished after an interrupted run");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_has!(p.output(), "Up to date");
     }
