@@ -80,11 +80,23 @@ pub async fn reach(server: &Server, preference: IpPreference, every_address: boo
                 (None, Some(instance)) => browse(host, instance, BROWSER_PORT, preference).await?,
                 (None, None) => 1433,
             };
-            let stream = tcp(host, port, preference, every_address).await?;
+            let stream = tcp(host, port, preference, every_address).await.map_err(|e| local_hint(host, e))?;
             Ok(Reached { stream: Stream::Tcp(stream), host: host.clone(), port })
         }
         Server::Pipe(path) => pipe(path).await,
         Server::LocalDb(instance) => local_db(instance).await,
+    }
+}
+
+/// A failure to reach this machine's own server, with what a Windows developer's SQL Server
+/// usually lacks: SQL Server Express and Developer edition install with TCP/IP off, taking
+/// connections over shared memory alone, which only Microsoft's own drivers speak.
+fn local_hint(host: &str, failure: String) -> String {
+    let local = ["localhost", "127.0.0.1", "::1"].iter().any(|l| host.eq_ignore_ascii_case(l));
+    if cfg!(windows) && local {
+        format!("{failure}: SQL Server Express and Developer edition take no TCP connection until TCP/IP is enabled for the instance in SQL Server Configuration Manager; Reylo connects over TCP or a named pipe, as np:.")
+    } else {
+        failure
     }
 }
 

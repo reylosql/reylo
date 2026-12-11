@@ -173,6 +173,10 @@ impl Dialect {
 /// there, the first one after it is taken for the login's, as a password that holds a `?` or a `#`
 /// would leave it: hiding too much shows no secret.
 pub fn redact(url: &str) -> String {
+    // A SQL Server connection, in either spelling, as the engine shows it.
+    if reylo_engine_core::dialect::Dialect::of_url(url) == Some(reylo_engine_core::dialect::Dialect::Sqlserver) {
+        return reylo_engine_core::url::sqlserver::shown(url);
+    }
     let url = &without_query_password(url).0;
     let Some(s) = url.find("://") else { return url.to_string() };
     let host = s + 3;

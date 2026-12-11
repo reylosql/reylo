@@ -150,7 +150,17 @@ pub enum IpPreference {
 pub fn is_connection_string(text: &str) -> bool {
     let first = text.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
     let Some((key, _)) = first.split_once('=') else { return false };
-    scheme(text).is_none() && key.starts_with(|c: char| c.is_ascii_alphabetic()) && key.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '_')
+    scheme(text).is_none() && key.starts_with(|c: char| c.is_ascii_alphabetic()) && key.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '_') && !settings_line(text)
+}
+
+/// Whether `text` is libpq's `key=value key=value` line, settings parted by spaces with no `;`:
+/// no connection string of SQL Server's, which parts them by `;`.
+fn settings_line(text: &str) -> bool {
+    let word = |s: &str| s.find('=').filter(|n| *n > 0 && s[..*n].chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let first = text.trim_start();
+    let Some(n) = word(first) else { return false };
+    let rest = &first[n + 1..];
+    !text.contains(';') && rest.find(char::is_whitespace).is_some_and(|at| word(rest[at..].trim_start()).is_some())
 }
 
 /// A URL's scheme: letters, digits, `+`, `.` and `-` before the first `:`, a letter first.
@@ -270,19 +280,23 @@ fn redacted(text: &str) -> String {
         let Ok(pairs) = pairs(text) else { return "the connection string".to_string() };
         let mut out = vec![];
         for (name, k) in [("Server", Keyword::DataSource), ("Database", Keyword::InitialCatalog), ("User ID", Keyword::UserId)] {
-            if let Some(pair) = pairs.iter().rev().find(|p| keyword(&p.key) == Some(k)) {
+            // A value with a space or an `=` in it may run on into the next setting, a password
+            // included, where a `;` is missing: it is left out.
+            if let Some(pair) = pairs.iter().rev().find(|p| keyword(&p.key) == Some(k)).filter(|p| !p.value.contains(|c: char| c == '=' || c.is_whitespace())) {
                 out.push(format!("{name}={}", quoted(&pair.value)));
             }
         }
         return if out.is_empty() { "the connection string".to_string() } else { out.join(";") };
     }
     let Some((scheme, rest)) = text.split_once("://") else { return "the URL".to_string() };
-    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-    // A `;key=value` list may hold a user with an `@` in it, and a password may hold a `;`: with
-    // both, which `@` ends the login can't be told, so nothing past the scheme is shown.
-    if rest.contains(';') && rest.contains('@') {
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    // A password may hold a raw `?` or `#`, so an `@` past either may end the login; and a `;key=value`
+    // list may hold a user with an `@` in it, beside a password holding a `;`. Where which `@` ends
+    // the login can't be told, nothing past the scheme is shown.
+    if rest[end..].contains('@') || (rest[..end].contains(';') && rest[..end].contains('@')) {
         return format!("{scheme}://…");
     }
+    let rest = &rest[..end];
     let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     format!("{scheme}://{}", &host[..host.find(['/', ';']).unwrap_or(host.len())])
 }
@@ -358,6 +372,9 @@ fn pairs(text: &str) -> Result<Vec<Pair>, String> {
     let offset = |i: usize| chars.get(i).map_or(text.len(), |(o, _)| *o);
     let mut out = vec![];
     let mut i = 0;
+    // A message names a setting by its place, never by its text, which may be a password's tail
+    // where a value holding a `;` went unquoted.
+    let place = |n: usize| format!("setting {n} of the connection string");
     loop {
         while at(i).is_some_and(|c| c == ';' || c.is_whitespace()) {
             i += 1;
@@ -367,7 +384,7 @@ fn pairs(text: &str) -> Result<Vec<Pair>, String> {
         let mut key = String::new();
         loop {
             match at(i) {
-                None | Some(';') => return Err(format!("the connection string's \"{}\" has no =: write each setting as keyword=value, separated by ;", key.trim())),
+                None | Some(';') => return Err(format!("{} has no =: write each setting as keyword=value, separated by ;, and quote a value that holds a ;, as Password=\"a;b\"", place(out.len() + 1))),
                 Some('=') if at(i + 1) == Some('=') => {
                     key.push('=');
                     i += 2;
@@ -392,7 +409,7 @@ fn pairs(text: &str) -> Result<Vec<Pair>, String> {
                 i += 1;
                 loop {
                     match at(i) {
-                        None => return Err(format!("the connection string's {key} opens a {quote} and never closes it")),
+                        None => return Err(format!("{} opens a {quote} and never closes it", place(out.len() + 1))),
                         Some(c) if c == quote && at(i + 1) == Some(quote) => {
                             value.push(quote);
                             i += 2;
@@ -411,7 +428,7 @@ fn pairs(text: &str) -> Result<Vec<Pair>, String> {
                     i += 1;
                 }
                 if at(i).is_some_and(|c| c != ';') {
-                    return Err(format!("the connection string's {key} has more after its closing quote: end it with ;"));
+                    return Err(format!("{} has more after its closing quote: end it with ;", place(out.len() + 1)));
                 }
             }
             _ => {
@@ -423,7 +440,7 @@ fn pairs(text: &str) -> Result<Vec<Pair>, String> {
             }
         }
         if key.is_empty() {
-            return Err("the connection string has a setting with no keyword before its =".to_string());
+            return Err(format!("{} has no keyword before its =", place(out.len() + 1)));
         }
         out.push(Pair { key, value, span: (offset(start), offset(i)) });
     }
@@ -552,8 +569,13 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
     let pairs = pairs(text)?;
     // The last of a keyword written twice, under any of its names, as SqlClient reads it.
     let mut settings: Vec<(Keyword, &Pair)> = vec![];
-    for pair in &pairs {
+    for (n, pair) in pairs.iter().enumerate() {
         let Some(k) = keyword(&pair.key) else {
+            // After a password, what reads as a keyword may be the password's own tail, where a `;`
+            // in it went unquoted: it is never shown.
+            if n > 0 && keyword(&pairs[n - 1].key) == Some(K::Password) {
+                return Err("the setting after the password is no keyword of SQL Server's connection strings: quote a password that holds a ;, as Password=\"a;b\"".to_string());
+            }
             return Err(format!(
                 "{} is not a keyword of SQL Server's connection strings, so Reylo can't read {}: an ADO.NET connection string is SQL Server's, and every other database is named by its URL",
                 pair.key,
@@ -677,6 +699,11 @@ fn entra(method: &str) -> Result<Option<Entra>, String> {
 /// are this machine.
 fn data_source(text: &str) -> Result<Server, String> {
     let written = text.trim();
+    // No server name holds either, and a password may follow one where a `;` is missing: the value
+    // is never shown.
+    if written.contains(|c: char| c == '=' || c.is_whitespace()) {
+        return Err("Server= holds a space or an =, which no server's name does: separate each setting with ;".to_string());
+    }
     let bad = |why: &str| format!("Server={written} {why}");
     let (protocol, rest) = match written.split_once(':') {
         Some((p, rest)) if ["tcp", "np", "lpc", "admin"].iter().any(|k| p.trim().eq_ignore_ascii_case(k)) => (Some(p.trim().to_ascii_lowercase()), rest.trim()),
@@ -720,6 +747,7 @@ fn data_source(text: &str) -> Result<Server, String> {
     // An IPv6 address's colons are its own; one in brackets is too.
     let (host, after) = match rest.strip_prefix('[') {
         Some(inner) => match inner.split_once(']') {
+            Some((_, after)) if !after.is_empty() && !after.starts_with([',', '\\']) => return Err(bad("has more after its ]: write a port as [address],port")),
             Some((h, after)) => (h, after),
             None => return Err(bad("opens a [ and never closes it")),
         },
@@ -777,6 +805,7 @@ fn from_url(url: &str) -> Result<Connection, String> {
     // A bracketed host is an IPv6 address, whose colons are its own.
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
+            Some((_, p)) if !p.is_empty() && !p.starts_with(':') => return Err(format!("{} has more after its ]: write a port as [address]:port", redacted(url))),
             Some((h, p)) => (h, p.strip_prefix(':')),
             None => (rest, None),
         },
@@ -938,10 +967,24 @@ mod tests {
         assert_eq!(refused("Database=app;User ID=sa"), "Database=app;User ID=sa names no server: add Server=host, Server=host,port or Server=host\\instance");
         assert!(refused("Server=h,0;User ID=sa").contains("no number from 1 to 65535"));
         assert!(refused("Server=h;User ID='sa;Password=x").contains("never closes"));
-        assert!(refused("Server=h;User ID;Password=x").contains("has no ="));
-        // No message holds the password.
-        for text in ["Server=h;Database=app;Password=S3cret", "Server=h;Password=S3cret;Bogus=1", "Server=h;Password='S3cret"] {
-            assert!(!refused(text).contains("S3cret"), "{}", refused(text));
+        assert_eq!(refused("Server=h;User ID;Password=x"), "setting 2 of the connection string has no =: write each setting as keyword=value, separated by ;, and quote a value that holds a ;, as Password=\"a;b\"");
+        assert!(refused("Server=[::1]:14330;User ID=sa").contains("has more after its ]"));
+        assert!(refused("sqlserver://sa:x@[::1]junk/app").contains("has more after its ]"));
+        // No message holds the password, nor any of its tail where a `;` in it went unquoted.
+        for text in [
+            "Server=h;Database=app;Password=S3cret",
+            "Server=h;Password=S3cret;Bogus=1",
+            "Server=h;Password='S3cret",
+            "Server=h;User ID=sa;Password=correct;horse S3cret staple",
+            "Driver={ODBC Driver 18};Server=h;UID=sa;PWD={Tr0ub;S3cret}",
+            "Server=h S3cret=x;Integrated Security=true",
+            "Server=h;User ID=sa;Password=a;S3cret=b",
+            "sqlserver://sa:2026?S3cret@db/app",
+            "sqlserver://sa:x#S3cret@db/app",
+        ] {
+            let message = Connection::parse(text).err().unwrap_or_else(|| shown(text));
+            assert!(!message.contains("S3cret"), "{message}");
+            assert!(!shown(text).contains("S3cret"), "{}", shown(text));
         }
     }
 
@@ -1006,6 +1049,10 @@ mod tests {
         assert!(!is_connection_string("file:./a=b.db"));
         assert!(!is_connection_string("./app.db"));
         assert!(!is_connection_string("./a=b.db"));
+        // libpq's settings line, parted by spaces, is not SQL Server's.
+        assert!(!is_connection_string("user=app password=S3cret host=db dbname=app"));
+        assert!(is_connection_string("Data Source=(localdb)\\MSSQLLocalDB"));
+        assert!(is_connection_string("Server=localhost"));
         assert!(is_connection_string(" ; trusted_connection=yes;server=."));
     }
 }

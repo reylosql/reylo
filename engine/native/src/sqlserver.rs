@@ -290,7 +290,18 @@ fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resu
             let reached = net::reach(&setting.server, setting.ip_preference, setting.multi_subnet_failover).await.map_err(|message| json!({ "status": "unreachable", "message": message }))?;
             config.host(&reached.host);
             config.port(reached.port);
-            Client::connect(config, reached.stream.compat_write()).await.map_err(|e| failure(&e))
+            match Client::connect(config.clone(), reached.stream.compat_write()).await {
+                // The server sends the connection on to another, as an availability group routes a
+                // read-only session and Azure SQL redirects one: it is opened there, once.
+                Err(tiberius::error::Error::Routing { host, port }) => {
+                    let to = Server::Tcp { host: host.clone(), port: Some(port), instance: None };
+                    let reached = net::reach(&to, setting.ip_preference, setting.multi_subnet_failover).await.map_err(|message| json!({ "status": "unreachable", "message": message }))?;
+                    config.host(&host);
+                    config.port(port);
+                    Client::connect(config, reached.stream.compat_write()).await.map_err(|e| failure(&e))
+                }
+                other => other.map_err(|e| failure(&e)),
+            }
         };
         // `Connect Timeout=0` waits as long as the connection takes, as SqlClient's does.
         let limit = setting.connect_timeout.map_or(CONNECT_TIMEOUT, |seconds| Duration::from_secs(u64::from(seconds)));
@@ -318,6 +329,7 @@ fn failure(e: &tiberius::error::Error) -> Value {
         tiberius::error::Error::Server(t) if t.code() == LOGIN_FAILED => json!({ "status": "refused", "message": t.message() }),
         tiberius::error::Error::Server(t) => json!({ "status": "error", "message": t.message() }),
         tiberius::error::Error::Io { message, .. } => json!({ "status": "unreachable", "message": message }),
+        tiberius::error::Error::Tls(message) => json!({ "status": "error", "message": format!("{message}: where this machine doesn't trust the server's certificate, add TrustServerCertificate=true, or trustServerCertificate=true in a URL") }),
         other => json!({ "status": "error", "message": other.to_string() }),
     }
 }
@@ -377,7 +389,7 @@ mod tests {
         let config = |text: &str| configure(&Setting::parse(text).unwrap());
         assert!(config("sqlserver://sa:p%40ss@db.example:14330/app?encrypt=false&trustServerCertificate=true").is_ok());
         assert!(config("Server=tcp:db.example,14330;Database=app;User ID=sa;Password=x;Encrypt=Strict;ApplicationIntent=ReadOnly;Packet Size=8000").is_ok());
-        assert_eq!(config("Server=h;Authentication=ActiveDirectoryDefault").unwrap().1, Some(crate::entra::Entra::Default));
+        assert_eq!(config("Server=h;Authentication=ActiveDirectoryDefault").unwrap().1, Some(crate::entra::Entra::Default(None)));
         let integrated = config("Server=.\\SQLEXPRESS;Integrated Security=true");
         if cfg!(windows) {
             assert!(integrated.is_ok());

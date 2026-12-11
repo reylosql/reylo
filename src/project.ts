@@ -199,12 +199,13 @@ function cachedDialects(cache: string): Dialect[] {
 /**
  * The dialect a connection setting names: its URL's scheme's, or SQL Server's for an ADO.NET
  * connection string, which has no scheme and opens with a keyword of letters, spaces and `_` before
- * a `=` (`Dialect::of_url` in engine/core/src/dialect.rs; both are held to
+ * a `=`, and is no libpq line of `key=value` settings parted by spaces with no `;`
+ * (`Dialect::of_url` in engine/core/src/dialect.rs; both are held to
  * engine/native/src/url-dialect-cases.json). Undefined for a scheme reylo does not read.
  */
 export function dialectOf(url: string): Dialect | undefined {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
-  if (scheme === undefined) return /^[\s;]*[a-z][a-z _]*=/i.test(url) ? "sqlserver" : undefined;
+  if (scheme === undefined) return /^[\s;]*[a-z][a-z _]*=/i.test(url) && (url.includes(";") || !/^\s*\w+=\S*\s+\w+=/.test(url)) ? "sqlserver" : undefined;
   if (scheme === "postgres" || scheme === "postgresql") return "postgres";
   if (scheme === "mysql" || scheme === "mariadb") return "mysql";
   if (scheme === "file" || scheme === "sqlite") return "sqlite";
