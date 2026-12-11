@@ -103,12 +103,15 @@ export declare namespace StandardWatchV1 {
     readonly input: StandardTypedV1.InferInput<Q>;
     readonly output: StandardTypedV1.InferOutput<Q>;
     readonly cardinality: CardinalityOf<Q>;
-    readonly isList: QueryOf<Q> extends { readonly cardinality: infer C } ? ([C] extends ["many"] ? true : [C] extends ["one" | "maybeOne" | "none"] ? false : boolean) : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]] ? true : false;
+    readonly isList: QueryOf<Q> extends { readonly cardinality: infer C } ? ([C] extends ["many"] ? true : [C] extends ["one" | "maybeOne" | "none"] ? false : boolean) : OutputIsList<StandardTypedV1.InferOutput<Q>>;
     readonly ordered: QueryOf<Q> extends { readonly ordered: true } ? true : false;
   };
 
   /** A client's types, `Types` where it declares none. */
-  type TypesOf<W extends StandardWatchV1> = W["~standard"]["watch"] extends { readonly types?: infer T } ? (NonNullable<T> extends Types ? NonNullable<T> : Types) : Types;
+  type TypesOf<W extends StandardWatchV1> = W["~standard"]["watch"] extends { readonly types?: infer T } ? ([NonNullable<T>] extends [never] ? Types : NonNullable<T> extends Types ? NonNullable<T> : Types) : Types;
+
+  /** Whether an output is a list: `true` where it is an array, `boolean` where it may be one. */
+  type OutputIsList<O> = [Extract<O, readonly unknown[]>] extends [never] ? false : [O] extends [readonly unknown[]] ? true : boolean;
 
   /** A query's `~standard.query`, where it is a Standard Query. */
   type QueryOf<Q> = Q extends { readonly "~standard": { readonly query: infer M } } ? M : {};
