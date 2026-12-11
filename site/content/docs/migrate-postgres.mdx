@@ -145,6 +145,12 @@ create index concurrently orders_email on orders (email);
 
 Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one.
 
+If a deploy is killed during a concurrent build or drop, Postgres keeps running it in the background:
+
+- **Still running:** The next `reylo migrate deploy` waits behind the session's lock, then records the migration and continues. A role's `lock_timeout` or `statement_timeout` stops the wait and names the process. Running `--dry-run` reports the index and process with a `pg_cancel_backend()` query to stop it.
+- **Finished:** Once Postgres completes the build or drop, the next deploy records the migration without running it again and continues.
+- **Failed or cancelled:** An unfinished build leaves the index invalid, so the next deploy drops it and builds it again. An unfinished drop is finished and recorded.
+
 ### Strict checks and split constraints [#strict-checks]
 
 Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Using `not valid` skips that scan, yet creates a trap: Postgres enforces it on every later `update`, even one that only touches another column:
