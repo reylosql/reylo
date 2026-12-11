@@ -6,3 +6,4 @@ nullif_literal.sql: one (a: int64) -> { v: int64? }
 real_literal.sql: one (x: float(11,52)) -> { v: float(11,52) }
 text_literal.sql: one (x: string(UTF-8, ill-formed)) -> { v: string(UTF-8, ill-formed) }
 two_params.sql: one (a: string(UTF-8, ill-formed), b: string(UTF-8, ill-formed)) -> { v: string(UTF-8, ill-formed) }
+untyped_param.sql: one (x: unknown, y: float(11,52)) -> { v: unknown }

@@ -1047,15 +1047,15 @@ fn others_type(args: &[Fact], i: usize) -> Ty {
 }
 
 /// The values of a call that hands back one of its arguments (`coalesce`, `ifnull`, `nullif`), a
-/// parameter's of the type it is bound as, the one the others give it ([`others_type`]):
-/// `coalesce(:x, 'none')` is text, though `'none'` is never reached where `:x` is never NULL. Beside
-/// a 64-bit column's value the parameter stays of no type: its number may be bound as a REAL, which
-/// that value, a BigInt, does not hold.
-fn handed(n: &Node, args: &[Fact]) -> Vec<Fact> {
+/// parameter still being typed ([`Analyzer::typing`]) of the type it will be bound as, the one the
+/// others give it ([`others_type`]): `coalesce(:x, 'none')` is text, though `'none'` is never reached
+/// where `:x` is never NULL. Beside a 64-bit column's value the parameter stays of no type: its
+/// number may be bound as a REAL, which that value, a BigInt, does not hold.
+fn handed(n: &Node, args: &[Fact], typing: &dyn Fn(&Node) -> bool) -> Vec<Fact> {
     args.iter()
         .enumerate()
         .map(|(i, a)| match others_type(args, i) {
-            ty if matches!(a.ty, Ty::Unknown) && n.args.get(i).is_some_and(|x| x.op == "variable") && !matches!(ty, Ty::Unknown) && scalar_name(&ty) != Some("int8") => Fact { ty: bound_as(&ty), non_null: a.non_null },
+            ty if matches!(a.ty, Ty::Unknown) && n.args.get(i).is_some_and(typing) && !matches!(ty, Ty::Unknown) && scalar_name(&ty) != Some("int8") => Fact { ty: bound_as(&ty), non_null: a.non_null },
             _ => a.clone(),
         })
         .collect()
@@ -1126,13 +1126,13 @@ fn reached(args: &[Fact]) -> &[Fact] {
 }
 
 /// The type of a value SQLite hands back from one of `values` (a compound's arms, `CASE`'s results,
-/// `coalesce`'s arguments): the type [`shared`] finds over them. A value of no known type that is no
-/// parameter, such as a column declared without a type or `json_extract`, may be of any storage
-/// class, so the result is unknown too; a parameter takes the others' type, and a NULL literal says
-/// nothing of the type.
-fn values_type(values: &[(&Node, &Fact)]) -> Ty {
+/// `coalesce`'s arguments): the type [`shared`] finds over them. A value of no known type, such as
+/// a column declared without a type, `json_extract` or a parameter nothing gave a type, may be of
+/// any storage class, so the result is unknown too; a parameter still being typed
+/// ([`Analyzer::typing`]) takes the others' type, and a NULL literal says nothing of the type.
+fn values_type(values: &[(&Node, &Fact)], typing: &dyn Fn(&Node) -> bool) -> Ty {
     let valued: Vec<&Fact> = values.iter().filter(|(e, _)| e.op != "null").map(|(_, f)| *f).collect();
-    if values.iter().any(|(e, f)| matches!(f.ty, Ty::Unknown) && e.op != "null" && e.op != "variable") {
+    if values.iter().any(|(e, f)| matches!(f.ty, Ty::Unknown) && e.op != "null" && !typing(e)) {
         return Ty::Unknown;
     }
     shared(&valued)
@@ -1310,7 +1310,8 @@ struct Analyzer<'a> {
     /// Each SELECT's [`Analyzer::output_keys`], by its node.
     keys: std::cell::RefCell<HashMap<usize, Vec<Vec<i64>>>>,
     /// Each parameter's (`?n`) type as it is bound ([`Analyzer::params`]), which is what its value
-    /// is wherever the statement hands it back; empty while the parameters are being typed.
+    /// is wherever the statement hands it back, unknown for one nothing gave a type; empty while the
+    /// parameters are being typed.
     bound: std::cell::RefCell<HashMap<String, Ty>>,
 }
 
@@ -1916,7 +1917,7 @@ impl Analyzer<'_> {
         let values: Option<Vec<(&Node, &Fact)>> = facts.iter().map(|(e, f)| Some(((*e)?, f))).collect();
         let ty = match values {
             _ if facts.iter().all(|(_, f)| f.ty == first.ty) => first.ty.clone(),
-            Some(values) => values_type(&values),
+            Some(values) => values_type(&values, &|e| self.typing(e)),
             None => Ty::Unknown,
         };
         Fact { ty, non_null: facts.iter().all(|(_, f)| f.non_null) }
@@ -2199,7 +2200,7 @@ impl Analyzer<'_> {
                     all.push(o);
                 }
                 let values: Vec<(&Node, &Fact)> = all.iter().map(|(e, f)| (*e, f)).collect();
-                Fact { ty: values_type(&values), non_null: otherwise.is_some() && all.iter().all(|(_, f)| f.non_null) }
+                Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: otherwise.is_some() && all.iter().all(|(_, f)| f.non_null) }
             }
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
@@ -2247,7 +2248,7 @@ impl Analyzer<'_> {
                 "sum" => typed(as_number(&first.ty), Nulls::Always),
                 "avg" => done("real", Nulls::Always),
                 // `lag` and `lead` hand back their default where the row they read is missing.
-                "lag" | "lead" if args.len() >= 3 => typed(values_type(&[(&n.args[0], &args[0]), (&n.args[2], &args[2])]), Nulls::Always),
+                "lag" | "lead" if args.len() >= 3 => typed(values_type(&[(&n.args[0], &args[0]), (&n.args[2], &args[2])], &|e| self.typing(e)), Nulls::Always),
                 "min" | "max" => typed(first.ty.clone(), if has_a_row { Nulls::IfArgs } else { Nulls::Always }),
                 "lag" | "lead" | "first_value" | "last_value" | "nth_value" => typed(first.ty.clone(), Nulls::Always),
                 "group_concat" | "string_agg" => done("text", Nulls::Always),
@@ -2283,16 +2284,16 @@ impl Analyzer<'_> {
         match name {
             // An argument after one that is never NULL is never reached: `coalesce((select
             // json_group_array(…) …), '[]')` is the array.
-            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args))).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) },
-            "nullif" => Fact { ty: handed(n, args).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
+            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args, &|e| self.typing(e)))).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: args.iter().any(|a| a.non_null) },
+            "nullif" => Fact { ty: handed(n, args, &|e| self.typing(e)).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
             // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
             // an even count of arguments.
             "iif" | "if" => {
                 let values = iif_values(args.len());
                 let arms: Vec<(&Node, &Fact)> = values.iter().filter_map(|i| Some((n.args.get(*i)?, args.get(*i)?))).collect();
-                Fact { ty: values_type(&arms), non_null: args.len() >= 3 && args.len() % 2 == 1 && arms.iter().all(|(_, a)| a.non_null) }
+                Fact { ty: values_type(&arms, &|e| self.typing(e)), non_null: args.len() >= 3 && args.len() % 2 == 1 && arms.iter().all(|(_, a)| a.non_null) }
             }
-            "min" | "max" => Fact { ty: values_type(&n.args.iter().zip(args).collect::<Vec<_>>()), non_null: all_non_null },
+            "min" | "max" => Fact { ty: values_type(&n.args.iter().zip(args).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: all_non_null },
             // `abs` of the least integer is an error, not NULL. It converts no value to a number
             // first: text gives a REAL (`abs('-5')` is 5.0), and an INTEGER stays one, as it may
             // be in a column declared BLOB outside a STRICT table.
@@ -2320,7 +2321,7 @@ impl Analyzer<'_> {
             // non-null only over text. A parameter there is typed text ([`Analyzer::argument`]).
             "substr" | "substring" => {
                 let blob = matches!(scalar_name(&first.ty), Some("blob"));
-                let any = matches!(first.ty, Ty::Unknown) && n.args.first().is_some_and(|a| a.op != "variable");
+                let any = matches!(first.ty, Ty::Unknown) && n.args.first().is_some_and(|a| !self.typing(a));
                 let ty = if blob { first.ty.clone() } else if any { Ty::Unknown } else { Ty::Scalar { name: "text".into() } };
                 Fact { ty, non_null: all_non_null && !blob && !any }
             }
@@ -3037,6 +3038,13 @@ impl Analyzer<'_> {
             })
             .collect();
         (params, refused, bound)
+    }
+
+    /// Whether a node is a parameter still being typed ([`Analyzer::params`]): there it takes the type
+    /// the values beside it give it, which it is then bound as. Once typed, it is the type it is bound
+    /// as, and one nothing gave a type may be any value.
+    fn typing(&self, e: &Node) -> bool {
+        e.op == "variable" && e.name.as_ref().is_none_or(|name| !self.bound.borrow().contains_key(name))
     }
 
     /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`). A view
@@ -5832,6 +5840,19 @@ mod tests {
         assert_eq!(a.columns[0].ty.label.as_deref(), Some("NUMERIC"), "{:?}", a.columns[0].ty);
         // With no parameter, what comes after a value never NULL is never reached.
         let b = analyzed("select coalesce(1.5 + null, 2.5, cast(:q as numeric)) as c from users");
+        assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
+    }
+
+    #[test]
+    fn a_column_that_hands_back_a_parameter_nothing_typed_may_be_any_value() {
+        // Nothing types `:p`: the coalesce beside it has a type only once `:q` has one. Where untyped
+        // parameters are allowed it may be bound as any value, which coalesce hands back, an INTEGER
+        // or a TEXT as much as the REAL its other argument is.
+        let a = analyzed("select coalesce(:p, coalesce(coalesce(null, :q), 1.5)) as c from users");
+        assert_eq!((a.params[0].ty.clone(), a.params[1].ty.kind.clone()), (Type::unknown(), analyzed("select :q + 0.5 as c").params[0].ty.kind.clone()));
+        assert_eq!(a.columns[0].ty, Type::unknown());
+        // A parameter typed beside it is the type it is bound as.
+        let b = analyzed("select coalesce(:p, coalesce(:q, 1.5)) as c from users");
         assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
     }
 

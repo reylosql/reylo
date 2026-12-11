@@ -585,7 +585,7 @@ async fn sweep_batch(servers: &mut Servers, o: &Options, setup: &str, k: usize, 
         Ok(c) => c,
         Err(e) => {
             // A failure, and the run goes on to the next case, where the server still answers.
-            println!("FAILED {} --sweep --case {k}: the run failed before its checks: {e}", target.name());
+            println!("FAILED {} --sweep --case {k}: the run failed: {e}", target.name());
             sums.broken += 1;
             if !servers.answers(target).await {
                 println!("stopped: the server answers no connection since --sweep --case {k}, which it may have crashed on");
