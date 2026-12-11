@@ -446,9 +446,10 @@ function pairing(fields: readonly Field[], columns: Columns | undefined, rename:
     return { inPlace: false, columns: none, declared: none, changed: [], byModule: [] };
   }
   // A driver's renaming (postgres.js's `transform.column`) may read names that change between
-  // calls, so a result renamed by one is paired anew each time.
-  const last = rename === undefined ? pairings.get(columns) : undefined;
-  if (last !== undefined && last.named === named && sameFields(last.fields, fields)) return last.pairing;
+  // calls, so a result renamed by one is paired anew, once: every reader of the result gets its one
+  // array of fields.
+  const last = rename === undefined ? pairings.get(columns) : renamedPairings.get(fields);
+  if (last !== undefined && last.columns === columns && last.rename === rename && last.named === named && (rename !== undefined || sameFields(last.fields, fields))) return last.pairing;
   const paired = pairedAnew(fields, columns, rename, named);
   const declared = paired.columns.map((c, i) => (c !== undefined && fits(fields[i]!, c) ? c : undefined));
   // Of the fields a name repeats, the last, whose value the row keeps.
@@ -462,10 +463,15 @@ function pairing(fields: readonly Field[], columns: Columns | undefined, rename:
     return c && byModule(c[1]) ? [[name, c[1], c[2]] as const] : [];
   });
   const pairing: Pairing = { inPlace: paired.inPlace, columns: paired.columns, declared, changed, byModule: byModuleFields };
-  if (rename === undefined) pairings.set(columns, { fields: fields.map((f) => ({ name: f.name, oid: f.oid })), named, pairing });
+  if (rename === undefined) pairings.set(columns, { columns, fields: fields.map((f) => ({ name: f.name, oid: f.oid })), rename, named, pairing });
+  else renamedPairings.set(fields, { columns, fields, rename, named, pairing });
   return pairing;
 }
-const pairings = new WeakMap<Columns, { readonly fields: readonly Field[]; readonly named: boolean; readonly pairing: Pairing }>();
+type Kept = { readonly columns: Columns; readonly fields: readonly Field[]; readonly rename: ((name: string) => string) | undefined; readonly named: boolean; readonly pairing: Pairing };
+/** By the module's columns, its last result's pairing. */
+const pairings = new WeakMap<Columns, Kept>();
+/** By a result's array of fields, its pairing under a driver's renaming. */
+const renamedPairings = new WeakMap<readonly Field[], Kept>();
 
 const sameFields = (a: readonly Field[], b: readonly Field[]): boolean => {
   if (a.length !== b.length) return false;
