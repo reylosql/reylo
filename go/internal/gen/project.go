@@ -18,9 +18,12 @@ var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 
-// ownConfig are the files that give a package configuration of its own: a project file, or an env
-// file a project reads by default.
-var ownConfig = append(append([]string{}, projectFiles...), ".env.local", ".env")
+// ownConfig are the files that give a package configuration of its own: a project file, an env file
+// a project reads by default, or the schema, migrations or lock of a Reylo directory, reylo/ where no
+// project file names another. Its cache alone is not one, as a type check that found no URL writes
+// it. The engine (OWN_CONFIG in engine/native/src/project.rs) and the type check (OWN_CONFIG in
+// src/project.ts) keep the same list.
+var ownConfig = append(append([]string{}, projectFiles...), ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock")
 
 // projects finds the project a directory belongs to as the engine does (engine/native/src/project.rs),
 // to tell its Reylo directory: reylo/, or the one the project file's dir names, which holds the
@@ -92,7 +95,7 @@ func configured(d string) bool {
 	for _, m := range manifests {
 		if exists(filepath.Join(d, m)) {
 			for _, name := range ownConfig {
-				if exists(filepath.Join(d, name)) {
+				if exists(filepath.Join(d, filepath.FromSlash(name))) {
 					return true
 				}
 			}
@@ -103,8 +106,9 @@ func configured(d string) bool {
 }
 
 // projectDir is the package whose project the package at or above from belongs to: the nearest
-// package at or above it that holds a project file or an env file of its own, so that a workspace
-// package with neither takes its repository's; else the nearest package itself; "" outside any
+// package at or above it that holds configuration of its own (ownConfig), so that a workspace
+// package with none takes its repository's, though never past a node_modules, since a dependency is
+// no part of the app's project; else the nearest package itself; "" outside any
 // package. The engine (project_package in engine/native/src/project.rs) and the type check
 // (projectPackage in src/project.ts) find the same one.
 func (p *projects) projectDir(from string) string {
@@ -113,6 +117,9 @@ func (p *projects) projectDir(from string) string {
 		return ""
 	}
 	for _, d := range p.ancestors(own) {
+		if filepath.Base(d) == "node_modules" {
+			break
+		}
 		if configured(d) {
 			return d
 		}

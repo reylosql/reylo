@@ -88,14 +88,15 @@ pub(crate) enum Session {
 }
 
 impl Session {
-    /// `base` is the directory a relative SQLite path is read from.
-    pub(crate) async fn open(dialect: Dialect, url: &str, base: &Path) -> Result<Session, Failure> {
+    /// `base` is the directory a relative SQLite path is read from, and `app` the package whose
+    /// `package.json` names the SQLite engines the app runs ([`project::sqlite_engines`]).
+    pub(crate) async fn open(dialect: Dialect, url: &str, base: &Path, app: &Path) -> Result<Session, Failure> {
         Ok(match dialect {
             Dialect::Postgres => Session::Postgres(reylo_engine::postgres::Session::open(url).await?),
             Dialect::Mysql => Session::Mysql(reylo_engine::mysql::Session::open(url).await?),
             Dialect::Clickhouse => Session::Clickhouse(reylo_engine::clickhouse::Session::open(url)?),
             Dialect::Sqlserver => Session::Sqlserver(reylo_engine::sqlserver::Session::open(url).await?),
-            Dialect::Sqlite => Session::Sqlite(reylo_engine::sqlite::Session::open(&project::sqlite_target(url, base).map_err(|why| Failure::Error(format!("Cannot read the SQLite URL {url}: {why}.")))?, base)?),
+            Dialect::Sqlite => Session::Sqlite(reylo_engine::sqlite::Session::open(&project::sqlite_target(url, base).map_err(|why| Failure::Error(format!("Cannot read the SQLite URL {url}: {why}.")))?, app)?),
         })
     }
 
@@ -299,7 +300,7 @@ impl Target {
                             self.project_files.push(path);
                         }
                     }
-                    let at = match self.databases.iter().position(|d| d.project.root == project.root && d.project.file == project.file) {
+                    let at = match self.databases.iter().position(|d| d.project.root == project.root && d.project.file == project.file && d.project.package == project.package) {
                         Some(at) => at,
                         None => {
                             self.databases.push(Database::of(project, self.url.clone(), &self.cwd)?);
@@ -352,10 +353,10 @@ impl Database {
     /// A session on the database. A command in `direct_url` that makes a short-lived token is run
     /// again once the token is refused, as the type check runs it again.
     pub(crate) async fn open(&self) -> Result<Session, String> {
-        match Session::open(self.dialect, &self.url, &self.base).await {
+        match Session::open(self.dialect, &self.url, &self.base, &self.project.package).await {
             Ok(session) => Ok(session),
             Err(Failure::Refused(_)) if !self.given && self.project.url_runs_command() => match self.project.analysis_url() {
-                Ok(Some((fresh, _))) => Session::open(self.dialect, &fresh, &self.base).await.map_err(|f| f.to_string()),
+                Ok(Some((fresh, _))) => Session::open(self.dialect, &fresh, &self.base, &self.project.package).await.map_err(|f| f.to_string()),
                 Ok(None) => Err(self.project.missing_url()),
                 Err(message) => Err(message),
             },

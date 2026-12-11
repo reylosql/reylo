@@ -206,12 +206,16 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
     if scoped && !given {
         for path in &sql_paths {
             if let Some(dir) = path.parent() {
-                if let Some(other_file) = project::find(dir, &cwd, &env) {
-                    if project.file.as_ref() != Some(&other_file) {
+                // Another project's file, or another package's project with no file, as an env file of
+                // its own makes one.
+                let other_file = project::find(dir, &cwd, &env);
+                if other_file.is_some() || project::project_package(dir, &env).is_some() {
+                    let other_root = crate::ts_drivers::normalize_path(&cwd.join(project::project_root(dir, &cwd, &env)));
+                    if project.file != other_file || crate::ts_drivers::normalize_path(&project.root) != other_root {
                         eprintln!(
                             "reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url",
                             shown(&cwd, path),
-                            shown(&cwd, &other_file)
+                            shown(&cwd, other_file.as_deref().unwrap_or(&other_root))
                         );
                         return 2;
                     }
@@ -284,10 +288,10 @@ pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, d
 }
 
 async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
-    match Session::open(dialect, url, base).await {
+    match Session::open(dialect, url, base, &project.package).await {
         Ok(session) => Ok(session),
         Err(Failure::Refused(_)) if !given && project.url_runs_command() => match project.analysis_url() {
-            Ok(Some((fresh, _))) => Session::open(dialect, &fresh, base).await.map_err(|f| f.to_string()),
+            Ok(Some((fresh, _))) => Session::open(dialect, &fresh, base, &project.package).await.map_err(|f| f.to_string()),
             Ok(None) => Err(project.missing_url()),
             Err(message) => Err(message),
         },

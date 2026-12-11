@@ -42,6 +42,10 @@ pub struct Project {
     /// The directory a relative path in the project resolves against: the project file's, else its
     /// project's package's ([`project_package`]), else the working directory.
     pub root: PathBuf,
+    /// The package the project was resolved for, whose `package.json` names the SQLite engines the
+    /// app runs ([`sqlite_engines`]): the nearest one at or above its directory, which a workspace
+    /// package that takes its repository's project keeps; else `root`.
+    pub package: PathBuf,
     /// The working directory, which paths in messages are written from.
     cwd: PathBuf,
     pub config: config::Project,
@@ -78,20 +82,33 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// Whether the package `dir` holds configuration of its own: a project file, or an env file a
-/// project reads by default.
+/// The files that give a package configuration of its own: a project file, an env file a project
+/// reads by default, or the schema, migrations or lock of a Reylo directory, `reylo/` where no
+/// project file names another. Its cache alone is not one, as a type check that found no URL writes
+/// it. The type check keeps the same list (`OWN_CONFIG` in src/project.ts), as does the Go module's
+/// search (`ownConfig` in go/internal/gen/project.go).
+const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+
+/// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
 fn configured(dir: &Path) -> bool {
-    is_package(dir) && PROJECT_FILES.iter().chain(DEFAULT_ENV_FILES).any(|name| dir.join(name).exists())
+    is_package(dir) && OWN_CONFIG.iter().any(|name| dir.join(name).exists())
+}
+
+/// The directories a package's project is looked for in: `own` and those above it, below the home
+/// directory, up to a `node_modules`, since a dependency is no part of the app's project.
+fn project_ancestors<'a>(own: &'a Path, env: &'a HashMap<String, String>) -> impl Iterator<Item = &'a Path> {
+    ancestors(own, env).take_while(|d| d.file_name() != Some(std::ffi::OsStr::new("node_modules")))
 }
 
 /// The package whose project the package at or above `from` belongs to: the nearest package at or
-/// above it that holds a project file or an env file of its own, so that a workspace package with
-/// neither takes its repository's; else the nearest package itself; `None` outside any package. The
+/// above it that holds configuration of its own ([`OWN_CONFIG`]), so that a workspace package with
+/// none takes its repository's, though never past a `node_modules`; else the nearest package itself; `None` outside any package. The
 /// type check (`projectPackage` in src/project.ts) and the Go module's search (`projectDir` in
 /// go/internal/gen/project.go) find the same one, all three held to project-cases.json.
 pub fn project_package(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     let own = package_dir(from, env)?;
-    Some(ancestors(&own, env).find(|d| configured(d)).map(Path::to_path_buf).unwrap_or(own))
+    let found = project_ancestors(&own, env).find(|d| configured(d)).map(Path::to_path_buf);
+    Some(found.unwrap_or(own))
 }
 
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
@@ -132,6 +149,12 @@ pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
         Some(dir) => beside(&dir),
         None => ancestors(from, env).find_map(beside),
     }
+}
+
+/// The root of the project of the directory `from`: its project file's directory ([`find`]), else
+/// its project's package ([`project_package`]), else `from`.
+pub fn project_root(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> PathBuf {
+    find(from, cwd, env).as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, env)).unwrap_or_else(|| from.to_path_buf())
 }
 
 /// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
@@ -278,17 +301,18 @@ impl Project {
         let mut nearer = Vec::new();
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some(own) = package_dir(from, &env) {
-                for dir in ancestors(&own, &env) {
+                for dir in project_ancestors(&own, &env) {
                     if dir == root && configured(dir) {
                         break;
                     }
                     if dir != root && is_package(dir) {
-                        nearer.extend(PROJECT_FILES.iter().chain(DEFAULT_ENV_FILES).map(|name| dir.join(name)));
+                        nearer.extend(OWN_CONFIG.iter().map(|name| dir.join(name)));
                     }
                 }
             }
         }
-        Ok(Project { file, root, cwd: cwd.to_path_buf(), config, env_files, nearer, env })
+        let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, nearer, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.

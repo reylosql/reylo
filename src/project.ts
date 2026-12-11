@@ -16,7 +16,7 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
 import { nativeBinary } from "./native.ts";
@@ -48,6 +48,8 @@ export type ResolvedProject = {
   file: string | undefined;
   /** The directory a relative path in the project resolves against: the package's. */
   root: string;
+  /** The package the project was resolved for, whose `package.json` names the app's SQLite drivers and engines: the nearest one at or above its directory, which a workspace package that takes its repository's project keeps; else `root`. */
+  package: string;
   /** The cache the type check and the build steps share: `.cache/` in the project's `reylo/` directory. */
   cache: string;
   dialect: Dialect;
@@ -74,6 +76,8 @@ export type ResolvedProject = {
   refreshUrl: (() => string | undefined) | undefined;
   /** The files a change to which changes the project: the project file and the `.env` files. */
   watched: string[];
+  /** The files that, created, would make another package the project (among `watched`): configuration of its own in a package nearer than the project's, or, where no package has any, in one above. */
+  nearer: string[];
   /** Why the project cannot be used, already placed (`.reylo.yaml:3:1: ...`); every transform reports it. */
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
@@ -123,8 +127,8 @@ export function packageDir(from: string, env: Record<string, string | undefined>
   return manifestDir(from, env) ?? resolve(from);
 }
 
-/** The files that give a package configuration of its own: a project file, or an env file a project reads by default. */
-const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES];
+/** The files that give a package configuration of its own: a project file, an env file a project reads by default, or the schema, migrations or lock of a Reylo directory, `reylo/` where no project file names another. Its cache alone is not one, as a type check that found no URL writes it. */
+const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /** Whether the package `dir` holds configuration of its own (`OWN_CONFIG`). */
 function configured(dir: string): boolean {
@@ -133,8 +137,9 @@ function configured(dir: string): boolean {
 
 /**
  * The package whose project the package at or above `from` belongs to: the nearest package at or
- * above it that holds a project file or an env file of its own, so that a workspace package with
- * neither takes its repository's; else the nearest package itself; undefined outside any package.
+ * above it that holds configuration of its own (`OWN_CONFIG`), so that a workspace package with none
+ * takes its repository's, though never past a `node_modules`, since a dependency is no part of the
+ * app's project; else the nearest package itself; undefined outside any package.
  * The engine (`project_package` in engine/native/src/project.rs) and the Go module's search
  * (`projectDir` in go/internal/gen/project.go) find the same one, all three held to
  * engine/native/src/project-cases.json.
@@ -142,7 +147,10 @@ function configured(dir: string): boolean {
 function projectPackage(from: string, env: Record<string, string | undefined>): string | undefined {
   const own = manifestDir(from, env);
   if (own === undefined) return undefined;
-  for (const dir of ancestors(own, env)) if (configured(dir)) return dir;
+  for (const dir of ancestors(own, env)) {
+    if (basename(dir) === "node_modules") break;
+    if (configured(dir)) return dir;
+  }
   return own;
 }
 
@@ -613,14 +621,14 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // So does configuration of its own appearing in a package nearer than the project's, which makes it
   // the project, or, where no package has any, in one above.
   const nearer: string[] = [];
-  const own = env.REYLO_CONFIG ? undefined : manifestDir(projectDir, env);
-  if (own !== undefined) {
+  const own = manifestDir(projectDir, env);
+  if (own !== undefined && !env.REYLO_CONFIG) {
     for (const dir of ancestors(own, env)) {
-      if (dir === root && configured(dir)) break;
+      if (basename(dir) === "node_modules" || (dir === root && configured(dir))) break;
       if (dir !== root && isPackage(dir)) nearer.push(...OWN_CONFIG.map((name) => join(dir, name)));
     }
   }
-  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...nearer]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(packageDir(root), f)) : [])];
+  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...nearer]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
@@ -640,7 +648,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  return { file, root, package: own ?? root, cache, nearer, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */

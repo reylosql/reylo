@@ -126,9 +126,9 @@ struct Runner {
     given_url: Option<String>,
     projects: HashMap<PathBuf, Result<Project, String>>,
     /// Keyed by `(dialect, url, base)` so every query on one database shares one connection and `AnswerCache`.
-    sessions: HashMap<(Dialect, String, PathBuf), Result<Session, Failure>>,
+    sessions: HashMap<(Dialect, String, PathBuf, PathBuf), Result<Session, Failure>>,
     /// Cached live schema fingerprint + stamp per `(dialect, url, base)`, trusted for `SCHEMA_TTL`.
-    schemas: HashMap<(Dialect, String, PathBuf), (Option<reylo_engine::Schema>, Instant)>,
+    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, Instant)>,
     warned_unverified: HashSet<String>,
 }
 
@@ -258,6 +258,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 
     // Extract project settings we need before mutably borrowing `runner.sessions`.
     let project_root = project.root.clone();
+    let package = project.package.clone();
     let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project_root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
@@ -312,12 +313,12 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     return Err(vec![format!("{where_file}: {problem}")]);
                 }
             }
-            let session_key = (dialect, url.clone(), url_base.clone());
+            let session_key = (dialect, url.clone(), url_base.clone(), package.clone());
             if !runner.sessions.contains_key(&session_key) {
-                let mut opened = Session::open(dialect, &url, &url_base).await;
+                let mut opened = Session::open(dialect, &url, &url_base, &package).await;
                 if matches!(opened, Err(Failure::Refused(_))) && !given && url_runs_command {
                     if let Ok(Some((fresh, _))) = runner.projects.get(dir).and_then(|r| r.as_ref().ok()).map(Project::analysis_url).transpose().map(|o| o.flatten()) {
-                        opened = Session::open(dialect, &fresh, &url_base).await;
+                        opened = Session::open(dialect, &fresh, &url_base, &package).await;
                     }
                 }
                 runner.sessions.insert(session_key.clone(), opened);

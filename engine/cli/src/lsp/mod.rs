@@ -389,7 +389,7 @@ impl Analyzer {
         let Some(place) = self.places.get_mut(&key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
         if place.session.is_none() {
-            let opened = runtime.block_on(async { tokio::time::timeout(TIMEOUT, Session::open(name, &url, &place.base)).await });
+            let opened = runtime.block_on(async { tokio::time::timeout(TIMEOUT, Session::open(name, &url, &place.base, place.project.as_ref().map_or(&place.base, |p| &p.package))).await });
             match opened {
                 Ok(Ok(mut session)) => match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.for_an_editor(LOCK_WAIT_SECONDS)).await }) {
                     Ok(Ok(())) => place.session = Some(session),

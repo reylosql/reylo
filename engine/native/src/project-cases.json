@@ -148,6 +148,35 @@
       "error": ".reylo.yaml is not read: Reylo reads the project file beside ../package.json; move it there, or name it in REYLO_CONFIG."
     },
     {
+      "case": "a workspace package with migrations of its own is a project of its own",
+      "tree": { "package.json": "{}", ".env": "DATABASE_URL=postgres://h/repo\n", "packages/a/package.json": "{}", "packages/a/reylo/migrations/20260101000000_users.sql": "create table users (id int);\n", "packages/a/q.sql": "select 1" },
+      "from": "packages/a",
+      "package": "packages/a",
+      "file": null,
+      "root": "packages/a",
+      "source": null,
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+    },
+    {
+      "case": "a workspace package whose Reylo directory holds only a cache takes the repository's project",
+      "tree": { "package.json": "{}", ".env": "DATABASE_URL=postgres://h/repo\n", "packages/a/package.json": "{}", "packages/a/reylo/.cache/.gitignore": "*\n", "packages/a/q.sql": "select 1" },
+      "from": "packages/a",
+      "package": "packages/a",
+      "file": null,
+      "root": "",
+      "source": "DATABASE_URL in ../../.env"
+    },
+    {
+      "case": "a dependency in node_modules never takes the app's project",
+      "tree": { "package.json": "{}", ".env": "DATABASE_URL=postgres://h/app\n", "node_modules/@scope/lib/package.json": "{}", "node_modules/@scope/lib/q.sql": "select 1" },
+      "from": "node_modules/@scope/lib",
+      "package": "node_modules/@scope/lib",
+      "file": null,
+      "root": "node_modules/@scope/lib",
+      "source": null,
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+    },
+    {
       "case": "outside any manifest, the nearest project file at or above",
       "tree": { "x/.reylo.yaml": "direct_url: postgres://h/x\n", "x/db/q.sql": "select 1" },
       "from": "x/db",
