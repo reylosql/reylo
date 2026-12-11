@@ -254,10 +254,10 @@ result:
     - name: id
       type: { kind: integer, bits: 64, label: int8 }
     - name: email
-      type: { kind: text, code_points: [[1, 1114111]], size: { max: 255 }, label: varchar }
+      type: { kind: string, code_points: [[1, 1114111]], size: { max: 255 }, label: varchar }
     - name: bio
       nullable: true
-      type: { kind: text, code_points: [[1, 1114111]], label: text }
+      type: { kind: string, code_points: [[1, 1114111]], label: text }
       comment: Shown on the profile page
 diagnostics: []
 "#
@@ -282,7 +282,7 @@ diagnostics: []
         let values: Vec<String> = (0..30).map(|n| format!("value{n}")).collect();
         let value = json!({ "type": { "kind": "string", "enum": values, "label": "public.mood" }, "unique": [["id"], ["email"]], "order": [{ "column": "at", "nulls": "last" }] });
         let text = document(&value);
-        assert!(text.starts_with("type:\n  kind: text\n  enum:\n    - value0\n"), "{text}");
+        assert!(text.starts_with("type:\n  kind: string\n  enum:\n    - value0\n"), "{text}");
         assert!(text.contains("unique: [[id], [email]]\n") && text.contains("order:\n  - { column: at, nulls: last }\n"), "{text}");
         assert_eq!(read_back(&value), value);
     }
