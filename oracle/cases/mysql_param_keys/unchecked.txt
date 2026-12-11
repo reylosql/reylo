@@ -1,0 +1,1 @@
+in_subquery.sql: the engine refused it: reylo6: MySQL's prepare may send no definition for a parameter alone in the ORDER BY of an aggregate or a subquery, so the statement is not typed: order by :s sorts every row by the same value, since a parameter is a value and not a column's name; choose the column with case :s when 'name' then name end

@@ -1,0 +1,5 @@
+-- A parameter alone as a sort key orders every row by the same value, and is refused. As a key of an ORDER BY inside an aggregate or a parenthesized query it refuses the statement before the prepare, which types nothing: MySQL's prepare counts it and, where the aggregate resolves its keys first or the query is merged into the one around it, sends no definition for it (every release from 8.0 to 26.7), so a client that reads the reply by the count waits without end.
+-- alone.sql, in_parentheses.sql and in_a_subquery.sql (--generate mysql --seed 48632435659 --case 29, which waited without end), wrapped.sql, derived.sql and with_query.sql: refused before the prepare, as derived_limited.sql is too, whose LIMIT keeps it from being merged.
+-- select_order.sql: refused after the prepare, which describes a SELECT's own ORDER BY. in_an_expression.sql: a key that only holds a parameter, typed.
+create table t0 (id int primary key, vc varchar(10));
+insert into t0 values (1, 'b'), (2, 'a'), (3, null);
