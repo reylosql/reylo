@@ -17,7 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, TextType, TupleType, Type};
+use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, StringType, TupleType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -835,7 +835,7 @@ fn real() -> Type {
     Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..FloatType::default() }))
 }
 fn text() -> Type {
-    Type::new(Kind::Text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: Some("UTF-8".into()), ill_formed: true, ..StringType::default() }))
 }
 
 /// What a column of an affinity holds outside a STRICT table: an INTEGER or NUMERIC one any
@@ -6566,7 +6566,7 @@ mod tests {
             Kind::Integer(_) if name == "BIGINT" => Some("int8"),
             Kind::Integer(_) => Some("integer"),
             Kind::Float(_) => Some("real"),
-            Kind::Text(_) => Some("text"),
+            Kind::String(_) => Some("text"),
             Kind::Bytes(_) => Some("blob"),
             Kind::Union(_) if is_boolean_declared(name) => Some("bool"),
             Kind::Union(_) if t.label.is_none() => Some("number"),

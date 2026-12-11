@@ -272,7 +272,7 @@ diagnostics: []
             "a\nb", "a\nb\n", "a\nb\n\n", "a\n\nb", " a\nb", "\na", "a\n  b", "a\n \nb", "a\r\nb", "a\n\tb", "\n", "a\n---\nb", "a\n#b",
         ];
         for s in strings {
-            let value = json!({ "s": s, "in": [s], "type": { "kind": "enum", "type": { "kind": "text" }, "values": [s, "x"] } });
+            let value = json!({ "s": s, "in": [s], "type": { "kind": "enum", "type": { "kind": "string" }, "values": [s, "x"] } });
             assert_eq!(read_back(&value), value, "{s:?}\n{}", document(&value));
         }
     }
@@ -280,7 +280,7 @@ diagnostics: []
     #[test]
     fn a_type_too_wide_for_a_line_is_written_as_a_block() {
         let values: Vec<String> = (0..30).map(|n| format!("value{n}")).collect();
-        let value = json!({ "type": { "kind": "text", "enum": values, "label": "public.mood" }, "unique": [["id"], ["email"]], "order": [{ "column": "at", "nulls": "last" }] });
+        let value = json!({ "type": { "kind": "string", "enum": values, "label": "public.mood" }, "unique": [["id"], ["email"]], "order": [{ "column": "at", "nulls": "last" }] });
         let text = document(&value);
         assert!(text.starts_with("type:\n  kind: text\n  enum:\n    - value0\n"), "{text}");
         assert!(text.contains("unique: [[id], [email]]\n") && text.contains("order:\n  - { column: at, nulls: last }\n"), "{text}");

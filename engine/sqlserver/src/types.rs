@@ -6,7 +6,7 @@
 //! `smalldatetime` one of tick 60, `datetimeoffset` a zoned date and time of offsets alone, and
 //! `hierarchyid`, `sql_variant` and the spatial types opaque.
 
-use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, TextType, TimeType, Type, XmlType, ZonedDateTimeType};
+use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
 /// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision, scale, and
@@ -85,7 +85,7 @@ fn bytes(size: Option<Size>) -> Type {
 fn utf16_text(d: &Described, fixed: bool) -> Type {
     let units = (d.max_length > 0).then(|| d.max_length as u64 / 2);
     let size = units.map(|n| Size { unit: Some(SizeUnit::CodeUnit), exact: fixed.then_some(n), max: (!fixed).then_some(n), min: None });
-    Type::new(Kind::Text(TextType { encoding: Some("UTF-16".into()), ill_formed: true, size, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: Some("UTF-16".into()), ill_formed: true, size, ..StringType::default() }))
 }
 
 /// `char`, `varchar` and `text`: bytes in the collation's code page, UTF-8 for a `_UTF8`
@@ -99,7 +99,7 @@ fn code_page_text(d: &Described, fixed: bool) -> Type {
         let n = d.max_length as u64;
         Size { unit: Some(SizeUnit::Byte), exact: fixed.then_some(n), max: (!fixed).then_some(n), min: None }
     });
-    Type::new(Kind::Text(TextType { encoding: encoding.map(String::from), ill_formed: encoding == Some("UTF-8"), size, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: encoding.map(String::from), ill_formed: encoding == Some("UTF-8"), size, ..StringType::default() }))
 }
 
 /// The character set of a collation's code page, by the collation's name: a `_UTF8` collation is
@@ -130,10 +130,10 @@ mod tests {
         assert_eq!(typed("tinyint", 1, 3, 0, None), json!({"kind": "integer", "bits": 8, "unsigned": true, "label": "tinyint"}));
         assert_eq!(typed("decimal(10,2)", 9, 10, 2, None), json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}));
         assert_eq!(typed("money", 8, 19, 4, None), json!({"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "min": "-922337203685477.5808", "max": "922337203685477.5807", "label": "money"}));
-        assert_eq!(typed("nvarchar(10)", 20, 0, 0, Some("SQL_Latin1_General_CP1_CI_AS")), json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}));
-        assert_eq!(typed("nvarchar(max)", -1, 0, 0, None), json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "label": "nvarchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Latin1_General_100_CI_AS_SC_UTF8")), json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Japanese_CI_AS")), json!({"kind": "text", "label": "varchar"}));
+        assert_eq!(typed("nvarchar(10)", 20, 0, 0, Some("SQL_Latin1_General_CP1_CI_AS")), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}));
+        assert_eq!(typed("nvarchar(max)", -1, 0, 0, None), json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "label": "nvarchar"}));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Latin1_General_100_CI_AS_SC_UTF8")), json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Japanese_CI_AS")), json!({"kind": "string", "label": "varchar"}));
         assert_eq!(typed("datetime2(3)", 7, 23, 3, None), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
         assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, None), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
         assert_eq!(typed("time(0)", 3, 8, 0, None), json!({"kind": "time", "tick": "1", "label": "time"}));

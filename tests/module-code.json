@@ -331,7 +331,7 @@
           {
            "name": "name",
            "type": {
-            "kind": "text",
+            "kind": "string",
             "code_points": [
              [
               1,
@@ -344,7 +344,7 @@
           {
            "name": "role",
            "type": {
-            "kind": "text",
+            "kind": "string",
             "code_points": [
              [
               1,
@@ -462,7 +462,7 @@
        "kind": "array",
        "element": {
         "type": {
-         "kind": "text",
+         "kind": "string",
          "code_points": [
           [
            1,
@@ -542,14 +542,14 @@
           {
            "name": "name",
            "type": {
-            "kind": "text",
+            "kind": "string",
             "label": "varchar"
            }
           },
           {
            "name": "role",
            "type": {
-            "kind": "text",
+            "kind": "string",
             "label": "varchar"
            },
            "optional": true
@@ -826,7 +826,7 @@
        "kind": "union",
        "members": [
         {
-         "kind": "text",
+         "kind": "string",
          "encoding": "UTF-8",
          "ill_formed": true
         },

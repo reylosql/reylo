@@ -70,7 +70,7 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, StringType, Type};
 use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
@@ -797,7 +797,7 @@ fn admitted(ty: &Value) -> Vec<Js> {
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
         Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
         Some((Kind::Geometry(geometry), _)) => geometries(geometry),
-        Some((Kind::Text(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
+        Some((Kind::String(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
     }
 }
@@ -1479,7 +1479,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
             Kind::Json(_) => vec!["json"],
             Kind::Array(_) if m.label.as_deref() == Some("bit") => vec!["bytea"],
             Kind::Bytes(_) => vec!["bytea"],
-            Kind::Text(_) => vec!["text"],
+            Kind::String(_) => vec!["text"],
             Kind::Array(a) if a.distinct => vec!["text"],
             _ => return None,
         });
@@ -1544,7 +1544,7 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         return Some(why);
     }
     match (&ty.kind, value) {
-        (Kind::Text(TextType { size: Some(size), .. }), My::Bytes(_)) => {
+        (Kind::String(StringType { size: Some(size), .. }), My::Bytes(_)) => {
             let (n, unit) = text_length(size, text()?);
             length_contradiction(size, n, unit)
         }

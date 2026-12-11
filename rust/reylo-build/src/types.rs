@@ -324,7 +324,7 @@ impl Types {
     /// Whether the type's values are text, so that a parameter of it takes a `&str`.
     fn is_string(&self, t: &Type) -> bool {
         match (&t.kind, self.dialect) {
-            (Kind::Text(_), _) => true,
+            (Kind::String(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
             (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_text_list(&e.ty),
             (Kind::Union(_), Dialect::Sqlite) => t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Text),
@@ -373,7 +373,7 @@ impl Types {
     /// Whether a list's values are text, which a Rust enum can stand for.
     fn is_text_list(&self, base: &Type) -> bool {
         match &base.kind {
-            Kind::Text(_) => true,
+            Kind::String(_) => true,
             Kind::Enum(e) | Kind::Literal(e) => self.is_text_list(&e.ty),
             Kind::Union(_) => self.dialect == Dialect::Sqlite && self.is_string(base),
             _ => false,
@@ -429,7 +429,7 @@ impl Types {
             Kind::Decimal(_) => (self.decimal(label)?, true),
             // A list of values of another type than text: its base type's values.
             Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, label)?,
-            Kind::Text(_) => (quote!(::std::string::String), false),
+            Kind::String(_) => (quote!(::std::string::String), false),
             Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), false),
             Kind::Uuid(_) => (self.uuid(label)?, false),
             Kind::Json(j) => (self.json_column(j, label)?, false),
@@ -467,7 +467,7 @@ impl Types {
             // Every SQLite integer is 64 bits wide.
             Kind::Integer(_) => (quote!(i64), false),
             Kind::Float(_) => (quote!(f64), false),
-            Kind::Text(_) => (quote!(::std::string::String), false),
+            Kind::String(_) => (quote!(::std::string::String), false),
             Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
             Kind::Json(j) => (self.json_column(j, label)?, false),
@@ -518,7 +518,7 @@ impl Types {
             Kind::Decimal(_) => (self.decimal(label)?, false),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
-            Kind::Text(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), true),
+            Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), true),
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), true),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
             // A BIT(1) is a truth value, and a wider BIT its bits, as sqlx reads them.
@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(column(Dialect::Postgres, Type::opaque("void")), Ok(("()".into(), true)));
         let map = |label: &str| {
             use reylo_engine_core::types::{MapType, Slot};
-            Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None })).named(label)
+            Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::string())), value: Box::new(Slot::nullable(Type::string())), size: None })).named(label)
         };
         assert_eq!(column(Dialect::Postgres, map("extensions.hstore")), Ok(("::reylo::sqlx::postgres::types::PgHstore".into(), false)));
         assert!(column(Dialect::Postgres, Type::opaque("public.ltree")).unwrap_err().contains("no Rust type for public.ltree"));
@@ -1285,7 +1285,7 @@ mod tests {
 
     #[test]
     fn a_quoted_enum_type_is_named_and_found_unquoted() {
-        let t = Type::text_of(vec!["MOVIE".into(), "BOOK".into()]).named("public.\"ResourceKind\"");
+        let t = Type::string_of(vec!["MOVIE".into(), "BOOK".into()]).named("public.\"ResourceKind\"");
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
         let shape = types.column(&t, false, "kind").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -1326,7 +1326,7 @@ mod tests {
 
     #[test]
     fn a_sqlite_date_is_cast_to_text_not_real() {
-        let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::text()]).named(name);
+        let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
         assert!(column(Dialect::Sqlite, declared("DATE")).unwrap_err().contains("as `cast(c as text)`"));
         assert!(column(Dialect::Sqlite, declared("DATETIME")).unwrap_err().contains("as `cast(c as text)`"));
         assert!(column(Dialect::Sqlite, declared("NUMERIC")).unwrap_err().contains("as `cast(c as real)`"));

@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, StringType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -1067,7 +1067,7 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
     match &ty.kind {
         // A type modifier's length, in code points: `varchar(20)` at most, `char(5)` exactly, as
         // it pads what it stores.
-        Kind::Text(TextType { size: Some(size), ill_formed: false, .. }) if size.unit.is_none() => {
+        Kind::String(StringType { size: Some(size), ill_formed: false, .. }) if size.unit.is_none() => {
             let size = if ty.label.as_deref() == Some("bpchar") { size.clone() } else { Size { exact: None, ..size.clone() } };
             length_contradiction(&size, text.chars().count() as u64, "code points")
         }
@@ -1251,7 +1251,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
             (!holds).then(|| format!("typed as a UUID of version {versions:?} holds {text}"))
         }
         // An I-Regexp, which matches the whole value, as the expression it maps to.
-        Kind::Text(TextType { pattern: Some(pattern), .. }) => {
+        Kind::String(StringType { pattern: Some(pattern), .. }) => {
             let compiled = regex::Regex::new(&reylo_engine_core::schema::ecma_pattern(pattern)).ok()?;
             (!compiled.is_match(text)).then(|| format!("typed as /{pattern}/ holds {text:?}"))
         }
@@ -1950,7 +1950,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         _ => unreachable!(),
                                     };
                                     let why = serde_json::from_value::<Type>(col["type"].clone()).ok().and_then(|ty| match &ty.kind {
-                                        Kind::Enum(e) | Kind::Literal(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
+                                        Kind::Enum(e) | Kind::Literal(e) if matches!(e.ty.kind, Kind::String(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
                                         _ => literal_contradiction(&ty, &number).or_else(|| fact_contradiction(&ty, &number)),
                                     });
                                     if let Some(why) = why {
@@ -2127,7 +2127,7 @@ fn sqlite_declared(ty: &Value) -> String {
         (Kind::Integer(_), Some("BIGINT")) => "int8",
         (Kind::Integer(_), _) => "integer",
         (Kind::Float(_), _) => "real",
-        (Kind::Text(_), _) => "text",
+        (Kind::String(_), _) => "text",
         (Kind::Bytes(_), _) => "blob",
         (Kind::Boolean(_), _) => "bool",
         (Kind::Union(_), Some(name)) => return name.to_string(),

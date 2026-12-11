@@ -308,7 +308,7 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         // tiberius reads money as a float; the run time's driver reads it as a decimal.
         (Kind::Decimal(_), F64(_)) => matches!(label, "money" | "smallmoney"),
         (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric"),
-        (Kind::Text(_), String(_)) => true,
+        (Kind::String(_), String(_)) => true,
         (Kind::Bytes(_), Binary(_)) => true,
         (Kind::Uuid(_), Guid(_)) => true,
         (Kind::Date(_), Date(_)) => true,
@@ -353,7 +353,7 @@ fn variant_name(value: &ColumnData<'_>) -> &'static str {
 /// UTF-16 code units or bytes, binary's length, and a zoned time's tick.
 fn sized_contradiction(ty: &Type, value: &ColumnData<'_>, text: &str) -> Option<String> {
     match (&ty.base().kind, value) {
-        (Kind::Text(t), ColumnData::String(Some(s))) => {
+        (Kind::String(t), ColumnData::String(Some(s))) => {
             let size = t.size.as_ref()?;
             match size.unit {
                 Some(SizeUnit::CodeUnit) => length_contradiction(size, s.encode_utf16().count() as u64, "UTF-16 code units"),
@@ -667,7 +667,7 @@ async fn seeded_session(url: &str, tables: &[Table], scenario: Scenario, refused
 fn declaration(ty: &Type) -> String {
     let label = ty.label.as_deref().unwrap_or("sql_variant");
     let size = match &ty.base().kind {
-        Kind::Text(t) => t.size.as_ref().and_then(|s| s.exact.or(s.max)),
+        Kind::String(t) => t.size.as_ref().and_then(|s| s.exact.or(s.max)),
         Kind::Bytes(b) => b.size.as_ref().and_then(|s| s.exact.or(s.max)),
         _ => None,
     };
@@ -705,7 +705,7 @@ fn parameter_pool(param: &Value, scenario: Scenario) -> Vec<String> {
     let label = ty.label.clone().unwrap_or_default();
     let (precision, scale, length) = match &ty.base().kind {
         Kind::Decimal(d) => (d.precision.unwrap_or(18), d.max_scale.unwrap_or(0).max(0) as u32, 0),
-        Kind::Text(t) => (0, 0, t.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| if label.starts_with('n') { n as i64 * 2 } else { n as i64 })),
+        Kind::String(t) => (0, 0, t.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| if label.starts_with('n') { n as i64 * 2 } else { n as i64 })),
         Kind::Bytes(b) => (0, 0, b.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| n as i64)),
         _ => (0, 0, 0),
     };

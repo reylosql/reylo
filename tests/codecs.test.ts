@@ -69,8 +69,8 @@ test("each family reaches the values that hold its kind, on every database, and 
     DateTime: { kind: "instant", tick: "1", min: "1970-01-01T00:00:00Z", max: "2106-02-07T06:28:15Z", label: "DateTime" },
     DateTime64: { kind: "instant", tick: "1/1000", label: "DateTime64" },
     Int64: { kind: "integer", bits: 64, label: "Int64" },
-    FixedString: { kind: "text", encoding: "UTF-8", ill_formed: true, size: { unit: "byte", exact: 4 }, label: "FixedString" },
-    IPv4: { kind: "text", format: "ipv4", label: "IPv4" },
+    FixedString: { kind: "string", encoding: "UTF-8", ill_formed: true, size: { unit: "byte", exact: 4 }, label: "FixedString" },
+    IPv4: { kind: "string", format: "ipv4", label: "IPv4" },
   };
   assert.deepEqual(Object.values(ch).map(onCh), ["decimal:number", "date", "date", "instant", "instant", undefined, undefined, undefined]);
   // SQL Server's datetime2 and its kin are wall-clock times; a datetimeoffset keeps its offset, which a Temporal.Instant would lose.
@@ -118,7 +118,7 @@ test("a codec position is declared its codec's type, through every part Reylo de
   assert.equal(renderType(array(pg("numeric"), false), "postgres", every), "number[]");
   // A SET's array is of its members' type.
   assert.equal(renderType(my("set"), "mysql", every), "string[]");
-  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
+  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
   // Inside JSON the database writes the value, which keeps JSON's type.
   assert.equal(renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), "string");
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
@@ -565,7 +565,7 @@ test("a vector is its typed array at every position outside JSON, and nothing bu
 test("ClickHouse: a codec reaches a tuple's elements, by name and by place, an array's and a map's pairs", () => {
   const codecs: Codecs = { decimal: "number" };
   const decimal = { kind: "decimal", precision: 19, min_scale: 2, max_scale: 2, label: "Decimal" } as EngineType;
-  const text = { kind: "text", encoding: "UTF-8", ill_formed: true, label: "String" } as EngineType;
+  const text = { kind: "string", encoding: "UTF-8", ill_formed: true, label: "String" } as EngineType;
   const named = { kind: "struct", fields: [{ name: "price", type: decimal }, { name: "label", type: text }] } as EngineType;
   const unnamed = { kind: "tuple", elements: [{ type: text }, { type: decimal, nullable: true }] } as EngineType;
   const pairs = { kind: "array", element: { type: unnamed } } as EngineType;

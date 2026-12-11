@@ -6,7 +6,7 @@
 //! module says what they are as values of the type the server describes the column as, or that
 //! one of them is no value it holds unchanged, which leaves the type as it was.
 
-use crate::types::{DecimalType, EnumType, IntegerType, Kind, SizeUnit, TextType, Type};
+use crate::types::{DecimalType, EnumType, IntegerType, Kind, SizeUnit, StringType, Type};
 
 /// A constant as the statement writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     let mut values: Vec<String> = Vec::new();
     for l in literals {
         let value = match (&base.kind, l) {
-            (Kind::Text(t), Literal::Text(s)) if fits_text(s, t) => s.clone(),
+            (Kind::String(t), Literal::Text(s)) if fits_text(s, t) => s.clone(),
             (Kind::Integer(i), Literal::Number(n)) => canonical_number(n).filter(|n| !n.contains('.') && fits_integer(n, i))?,
             (Kind::Decimal(d), Literal::Number(n)) => canonical_number(n).filter(|n| fits_decimal(n, d))?,
             (Kind::Float(f), Literal::Number(n)) if f.exponent_bits == 11 && f.mantissa_bits == 52 => {
@@ -118,7 +118,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
 /// Whether a text type holds a string as written: every character one its code points and its
 /// encoding hold, no longer than its size, in the unit the size counts, and never in a type that
 /// pads every value to one length.
-fn fits_text(s: &str, t: &TextType) -> bool {
+fn fits_text(s: &str, t: &StringType) -> bool {
     if t.code_points.as_ref().is_some_and(|ranges| s.chars().any(|c| !ranges.iter().any(|[lo, hi]| (*lo..=*hi).contains(&(c as u32))))) {
         return false;
     }
@@ -241,26 +241,26 @@ mod tests {
         let float4 = Type::new(Kind::Float(FloatType { exponent_bits: 8, mantissa_bits: 23, ..FloatType::default() }));
         assert_eq!(narrow(&float4, &[number("0.5")]), None);
 
-        let text = Type::text().named("text");
+        let text = Type::string().named("text");
         assert_eq!(narrow(&text, &[Literal::Text("user".into()), Literal::Text("org".into())]).unwrap().short(), "text('user' | 'org')");
         assert_eq!(narrow(&text, &[number("1")]), None);
         // A string longer than the type's size, or any in a type that pads, is no value as written.
-        let varchar = |size: Size| Type::new(Kind::Text(TextType { size: Some(size), ..TextType::default() }));
+        let varchar = |size: Size| Type::new(Kind::String(StringType { size: Some(size), ..StringType::default() }));
         assert!(narrow(&varchar(Size { max: Some(3), ..Size::default() }), &[Literal::Text("abc".into())]).is_some());
         assert_eq!(narrow(&varchar(Size { max: Some(2), ..Size::default() }), &[Literal::Text("abc".into())]), None);
         assert_eq!(narrow(&varchar(Size { exact: Some(3), ..Size::default() }), &[Literal::Text("abc".into())]), None);
         // A string outside the type's code points is none of its values.
-        let no_nul = Type::new(Kind::Text(TextType { code_points: Some(vec![[1, 0x10FFFF]]), ..TextType::default() }));
+        let no_nul = Type::new(Kind::String(StringType { code_points: Some(vec![[1, 0x10FFFF]]), ..StringType::default() }));
         assert_eq!((narrow(&no_nul, &[Literal::Text("a".into())]).is_some(), narrow(&no_nul, &[Literal::Text("a\0".into())])), (true, None));
         // And one its encoding does not hold, which a server writes as something else.
-        let latin1 = |e: &str| Type::new(Kind::Text(TextType { encoding: Some(e.into()), ..TextType::default() }));
+        let latin1 = |e: &str| Type::new(Kind::String(StringType { encoding: Some(e.into()), ..StringType::default() }));
         assert_eq!((narrow(&latin1("ISO-8859-1"), &[Literal::Text("café".into())]).is_some(), narrow(&latin1("ISO-8859-1"), &[Literal::Text("🙂".into())])), (true, None));
         assert_eq!((narrow(&latin1("windows-1252"), &[Literal::Text("a b-c".into())]).is_some(), narrow(&latin1("windows-1252"), &[Literal::Text("café".into())])), (true, None));
         assert_eq!(narrow(&latin1("SEN_850200_B"), &[Literal::Text("a[1]".into())]), None);
         // An enum's labels narrow to those written, under the enum's own name, and a string of
         // none of them is no value of it.
-        let mood = Type::text_of(vec!["happy".into(), "sad".into()]).named("public.mood");
-        assert_eq!(narrow(&mood, &[Literal::Text("sad".into())]).unwrap(), Type::text_of(vec!["sad".into()]).named("public.mood"));
+        let mood = Type::string_of(vec!["happy".into(), "sad".into()]).named("public.mood");
+        assert_eq!(narrow(&mood, &[Literal::Text("sad".into())]).unwrap(), Type::string_of(vec!["sad".into()]).named("public.mood"));
         assert_eq!(narrow(&mood, &[Literal::Text("calm".into())]), None);
         // A literal's enum carries no name of its own: its base's is the column's.
         assert_eq!(narrow(&int4, &[number("1")]).unwrap().label, None);

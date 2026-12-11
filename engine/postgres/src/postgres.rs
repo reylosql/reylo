@@ -5936,7 +5936,7 @@ mod tests {
         ] {
             assert_eq!(check_values(other, "status"), None, "{other}");
         }
-        assert_eq!(with_values(Type::text().named("text"), Some(&["a".to_string()]), true), Type::one_of(Type::text().named("text"), vec!["a".into()]));
+        assert_eq!(with_values(Type::string().named("text"), Some(&["a".to_string()]), true), Type::one_of(Type::string().named("text"), vec!["a".into()]));
     }
 
     #[test]
@@ -5990,7 +5990,7 @@ mod tests {
         // Shadowed with nothing said of its overloads, `=` proves nothing.
         let shadowed = Trust { shadowed: ["=".to_string()].into_iter().collect(), ..Default::default() };
         assert_eq!(check_values("status = 'a'::text", "status", text, &shadowed), None);
-        assert_eq!(with_values(Type::text().named("bpchar"), Some(&["a".to_string()]), false), Type::text().named("bpchar"));
+        assert_eq!(with_values(Type::string().named("bpchar"), Some(&["a".to_string()]), false), Type::string().named("bpchar"));
     }
 
     #[test]

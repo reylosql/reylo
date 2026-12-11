@@ -3,7 +3,7 @@
 
 use crate::host::{as_bool, as_strings, as_u32};
 use reylo_engine_core::types::{
-    ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, TextType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
+    ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, StringType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -652,7 +652,7 @@ impl TypeRegistry {
                 Some(base) if !base.is_unknown() => base.named(t.qualified()),
                 _ => Type::unknown(),
             },
-            TypeKind::Enum => Type::text_of(t.labels.clone()).named(t.qualified()),
+            TypeKind::Enum => Type::string_of(t.labels.clone()).named(t.qualified()),
             TypeKind::Composite if !t.fields.is_empty() => {
                 let fields = t
                     .fields
@@ -710,8 +710,8 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
     let n = (typmod - 4).max(0) as u64;
     match (builtin, t.name.as_str(), ty.kind) {
         // `char(n)` pads what it stores to exactly n code points; `varchar(n)` stores at most n.
-        (true, "varchar", Kind::Text(text)) => Type { kind: Kind::Text(TextType { size: Some(Size { max: Some(n), ..Size::default() }), ..text }), ..ty },
-        (true, "bpchar", Kind::Text(text)) => Type { kind: Kind::Text(TextType { size: Some(Size::exact(n)), ..text }), ..ty },
+        (true, "varchar", Kind::String(text)) => Type { kind: Kind::String(StringType { size: Some(Size { max: Some(n), ..Size::default() }), ..text }), ..ty },
+        (true, "bpchar", Kind::String(text)) => Type { kind: Kind::String(StringType { size: Some(Size::exact(n)), ..text }), ..ty },
         // A sized `numeric` holds NaN, never an infinity, and no bound beyond what its precision
         // and scale imply.
         (true, "numeric", Kind::Decimal(_)) if typmod >= 4 => {
@@ -835,7 +835,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
 /// two, through any domain; `bpchar` pads what it stores, so its values are not the list's.
 pub fn with_values(ty: Type, values: &[String]) -> Type {
     match ty.kind {
-        Kind::Text(_) if !values.is_empty() => Type::one_of(ty, values.to_vec()),
+        Kind::String(_) if !values.is_empty() => Type::one_of(ty, values.to_vec()),
         // An array a CHECK holds within a list of strings holds no NULL element either: `<@` finds
         // NULL in no list ([`crate::postgres::check_array_values`]).
         Kind::Array(array) if !values.is_empty() => {
@@ -848,7 +848,7 @@ pub fn with_values(ty: Type, values: &[String]) -> Type {
 
 /// Postgres's text, which holds any character but NUL, in every server encoding.
 pub fn text() -> Type {
-    Type::new(Kind::Text(TextType { code_points: Some(vec![[1, MAX_CODE_POINT]]), ..TextType::default() }))
+    Type::new(Kind::String(StringType { code_points: Some(vec![[1, MAX_CODE_POINT]]), ..StringType::default() }))
 }
 
 /// Postgres's floats, which hold infinity, -infinity and NaN.
@@ -1052,8 +1052,8 @@ mod tests {
         let registry = TypeRegistry::with_builtins();
         let json = |oid: u32, typmod: i32| serde_json::to_value(registry.render_typmod(oid, typmod)).unwrap();
         // varchar(20) and char(5): n + 4.
-        assert_eq!(json(oid::VARCHAR, 24), json!({"kind": "text", "code_points": [[1, 1114111]], "size": {"max": 20}, "label": "varchar"}));
-        assert_eq!(json(oid::BPCHAR, 9), json!({"kind": "text", "code_points": [[1, 1114111]], "size": {"exact": 5}, "label": "bpchar"}));
+        assert_eq!(json(oid::VARCHAR, 24), json!({"kind": "string", "code_points": [[1, 1114111]], "size": {"max": 20}, "label": "varchar"}));
+        assert_eq!(json(oid::BPCHAR, 9), json!({"kind": "string", "code_points": [[1, 1114111]], "size": {"exact": 5}, "label": "bpchar"}));
         // numeric(10,2), numeric(5,-2) and numeric(5): NaN and no infinity, no bound beyond the digits.
         assert_eq!(json(oid::NUMERIC, 655366), json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "nan": true, "label": "numeric"}));
         assert_eq!(json(oid::NUMERIC, 329730), json!({"kind": "decimal", "precision": 5, "min_scale": -2, "max_scale": -2, "nan": true, "label": "numeric"}));

@@ -182,7 +182,7 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
     case "literal":
       return check(asList(type), written, v, dialect, fail);
     case "enum":
-      if (type.type.kind === "text") {
+      if (type.type.kind === "string") {
         const labels = type.values.map((l) => l.value);
         if (typeof v === "string" && labels.includes(v)) return v;
         return fail(`is the enum ${type.label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
@@ -285,7 +285,7 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
       if (typeof v === "boolean") return v;
       return fail(`is ${written}, true or false; got ${describe(v)}.`);
     case "text": {
-      if (type.kind !== "text") break;
+      if (type.kind !== "string") break;
       if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
       const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
       // A length counts characters (code points), as Postgres and MySQL count them.

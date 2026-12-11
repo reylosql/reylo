@@ -27,7 +27,7 @@
                   "tag": "str",
                   "nullable": true,
                   "type": {
-                    "kind": "text",
+                    "kind": "string",
                     "label": "varchar"
                   }
                 }
@@ -62,7 +62,7 @@
                 {
                   "nullable": true,
                   "type": {
-                    "kind": "text",
+                    "kind": "string",
                     "label": "varchar"
                   }
                 }
@@ -111,7 +111,7 @@
           {
             "name": "email",
             "type": {
-              "kind": "text",
+              "kind": "string",
               "code_points": [
                 [
                   1,
@@ -128,7 +128,7 @@
             "name": "bio",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "code_points": [
                 [
                   1,
@@ -194,7 +194,7 @@
             "type": {
               "kind": "literal",
               "type": {
-                "kind": "text",
+                "kind": "string",
                 "code_points": [
                   [
                     1,
@@ -211,7 +211,7 @@
             "type": {
               "kind": "enum",
               "type": {
-                "kind": "text",
+                "kind": "string",
                 "code_points": [
                   [
                     1,
@@ -293,7 +293,7 @@
             "type": {
               "kind": "enum",
               "type": {
-                "kind": "text"
+                "kind": "string"
               },
               "values": [
                 {
@@ -319,7 +319,7 @@
             "name": "name",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "size": {
                 "max": 100
               },
@@ -330,7 +330,7 @@
             "name": "body",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "encoding": "UTF-8",
               "size": {
                 "unit": "byte",
@@ -350,7 +350,7 @@
                 "type": {
                   "kind": "enum",
                   "type": {
-                    "kind": "text"
+                    "kind": "string"
                   },
                   "values": [
                     {
@@ -416,7 +416,7 @@
                       "name": "NAME",
                       "nullable": true,
                       "type": {
-                        "kind": "text",
+                        "kind": "string",
                         "size": {
                           "min": 1,
                           "max": 20
@@ -434,7 +434,7 @@
                       "name": "NAME",
                       "nullable": true,
                       "type": {
-                        "kind": "text",
+                        "kind": "string",
                         "size": {
                           "min": 1,
                           "max": 20
@@ -568,7 +568,7 @@
             "type": {
               "kind": "enum",
               "type": {
-                "kind": "text"
+                "kind": "string"
               },
               "values": [
                 {
@@ -588,7 +588,7 @@
             "name": "e",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "code_points": [
                 [
                   1,
@@ -611,7 +611,7 @@
               "element": {
                 "nullable": true,
                 "type": {
-                  "kind": "text",
+                  "kind": "string",
                   "code_points": [
                     [
                       1,
@@ -942,7 +942,7 @@
                   "infinity": true
                 },
                 {
-                  "kind": "text",
+                  "kind": "string",
                   "encoding": "UTF-8",
                   "ill_formed": true
                 },
@@ -960,7 +960,7 @@
               "label": "TEXT",
               "members": [
                 {
-                  "kind": "text",
+                  "kind": "string",
                   "encoding": "UTF-8",
                   "ill_formed": true
                 },
@@ -1013,7 +1013,7 @@
             "name": "label",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "encoding": "UTF-16",
               "ill_formed": true,
               "size": {
@@ -1044,7 +1044,7 @@
                   {
                     "name": "kind",
                     "type": {
-                      "kind": "text",
+                      "kind": "string",
                       "code_points": [
                         [
                           1,
@@ -1098,7 +1098,7 @@
           {
             "name": "email",
             "type": {
-              "kind": "text",
+              "kind": "string",
               "code_points": [
                 [
                   1,
@@ -1112,7 +1112,7 @@
             "name": "handle",
             "nullable": true,
             "type": {
-              "kind": "text",
+              "kind": "string",
               "code_points": [
                 [
                   1,
