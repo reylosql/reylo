@@ -79,6 +79,14 @@ export const pageGroups: PageList['groups'] = [
     ],
   },
   {
+    label: 'Guides',
+    items: [
+      { title: 'Migrating from Drizzle', href: '/docs/drizzle' },
+      { title: 'Migrating from Prisma', href: '/docs/prisma' },
+      { title: 'Database per tenant', href: '/docs/database-per-tenant' },
+    ],
+  },
+  {
     label: 'Deployment',
     items: [
       // The biggest hosts first, then the rest by how many projects use them.

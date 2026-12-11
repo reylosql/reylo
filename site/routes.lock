@@ -41,6 +41,7 @@
 /docs/compare
 /docs/configuration
 /docs/d1
+/docs/database-per-tenant
 /docs/deployment
 /docs/drizzle
 /docs/durable-objects
