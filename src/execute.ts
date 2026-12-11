@@ -956,8 +956,16 @@ export function kindOf(query: QueryModule, name: string): Kind {
 
 /** `text` as Reylo sends it: with the comment naming the query's file, where the module asks for one (src/sqlcommenter.ts). */
 export function sentText(query: QueryModule, text: string): string {
-  return query.sqlcommenter && query.source ? withSqlcommenter(text, query.source, query.dialect) : text;
+  if (!query.sqlcommenter || !query.source) return text;
+  // The last text a module sent, kept: most queries send one text on every call. One alone, since
+  // SQLite writes some values into the text (`bind`), so a module's texts can be as many as its calls.
+  const last = commented.get(query);
+  if (last !== undefined && last[0] === text) return last[1];
+  const sent = withSqlcommenter(text, query.source, query.dialect);
+  commented.set(query, [text, sent]);
+  return sent;
 }
+const commented = new WeakMap<QueryModule, readonly [string, string]>();
 
 /**
  * The statement and its values in the database's raw form, which a Standard Query's `encode`

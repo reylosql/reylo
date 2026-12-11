@@ -71,8 +71,16 @@ const BOX_ARRAY = 1020;
  */
 const ROW_OIDS = new Set([2249, 2287, 71, 75, 81, 83, 1248, 2842, 2843, 4066, 6101, 210, 270, 272, 273]);
 
-/** A built-in type's kind and its array delimiter; undefined for a type the database created. */
-function builtin(oid: number): { kind: Kind; delim: string } | undefined {
+/** A built-in type's kind and its array delimiter; undefined for a type the database created. One object per oid, since every field of every result asks (`fits`). */
+function builtin(oid: number): { readonly kind: Kind; readonly delim: string } | undefined {
+  if (!(Number.isInteger(oid) && oid >= 0 && oid < FIRST_USER_OID)) return builtinOf(oid);
+  let b = builtins[oid];
+  if (b === undefined) builtins[oid] = b = builtinOf(oid) ?? null;
+  return b ?? undefined;
+}
+const builtins = new Array<{ readonly kind: Kind; readonly delim: string } | null | undefined>(FIRST_USER_OID).fill(undefined);
+
+function builtinOf(oid: number): { kind: Kind; delim: string } | undefined {
   const scalar = SCALAR_OIDS[oid];
   if (scalar) return { kind: scalar, delim: "," };
   const element = ARRAY_OIDS.get(oid);
@@ -80,16 +88,20 @@ function builtin(oid: number): { kind: Kind; delim: string } | undefined {
   return oid < FIRST_USER_OID ? { kind: "text", delim: "," } : undefined;
 }
 
-const builtinDecoders = new Map<number, Decoder>();
-const exactDecoders = new Map<number, Decoder>();
+// By oid, which every built-in type has below FIRST_USER_OID: an index rather than a hash, since
+// every field of every result looks one up.
+const builtinDecoders = new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
+const exactDecoders = new Array<Decoder | undefined>(FIRST_USER_OID).fill(undefined);
 /** A built-in type's decoder by its oid; `exact`, whether JSON is read with its numbers' texts (`exactJson`). */
 function builtinDecoder(oid: number, exact = false): Decoder | undefined {
   const cache = exact ? exactDecoders : builtinDecoders;
-  let d = cache.get(oid);
+  const cached = Number.isInteger(oid) && oid >= 0 && oid < FIRST_USER_OID;
+  let d = cached ? cache[oid] : undefined;
   if (d === undefined) {
     const b = builtin(oid);
     if (!b) return undefined;
-    cache.set(oid, (d = textDecoder(b.kind, b.delim, exact)));
+    d = textDecoder(b.kind, b.delim, exact);
+    if (cached) cache[oid] = d;
   }
   return d;
 }
@@ -345,8 +357,8 @@ async function liveKindsOf(kinds: readonly (Kind | undefined)[], key: object, lo
  * undefined: such a field, or one no column matches, is read by its type where the catalog says it,
  * else as its text, never by a guess.
  */
-function declaredColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): (Columns[number] | undefined)[] {
-  return pairedColumns(fields, columns, rename, named).columns.map((c, i) => (c !== undefined && fits(fields[i]!, c) ? c : undefined));
+function declaredColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): readonly (Columns[number] | undefined)[] {
+  return pairing(fields, columns, rename, named).declared;
 }
 
 /**
@@ -363,7 +375,11 @@ function declaredColumn(fields: readonly Field[], columns: Columns | undefined, 
  * version keeps no options), a result whose every field pairs by name is paired so, and one whose
  * names the module doesn't have, which a renaming gave them, is in its places where it is as wide.
  */
-function pairedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): { inPlace: boolean; columns: (Columns[number] | undefined)[] } {
+function pairedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): { readonly inPlace: boolean; readonly columns: readonly (Columns[number] | undefined)[] } {
+  return pairing(fields, columns, rename, named);
+}
+
+function pairedAnew(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): { inPlace: boolean; columns: (Columns[number] | undefined)[] } {
   if (!columns?.length) return { inPlace: false, columns: fields.map(() => undefined) };
   const declared = columns.map(([name]) => (rename ? rename(name) : name));
   const result = fields.map((f) => f.name);
@@ -390,22 +406,78 @@ function fits(f: Field, c: Columns[number]): boolean {
   return b === undefined || rankless(b.kind) === rankless(c[1]);
 }
 
-const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
+const rankless = (kind: Kind): Kind => {
+  let r = ranklessKinds.get(kind);
+  if (r === undefined) ranklessKinds.set(kind, (r = kind.replace(/(?:\[\])+$/, "[]")));
+  return r;
+};
+const ranklessKinds = new Map<Kind, Kind>();
 
 /**
  * The module's columns the result has under another built-in type than the one the query was built
  * against (`fits`): a column a migration retyped since the build. A column the result adds, as one a
  * migration added under `select *`, is none of them.
  */
-function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): Retyped[] {
-  const paired = pairedColumns(fields, columns, rename, named).columns;
-  // Of the fields a name repeats, the last, whose value the row keeps.
-  const last = new Map(fields.map((f, i) => [f.name, i]));
-  return fields.flatMap((f, i) => {
-    const c = paired[i];
-    return c !== undefined && last.get(f.name) === i && !fits(f, c) ? [[c[0], c[1], builtin(f.oid)!.kind] as Retyped] : [];
-  });
+function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): readonly Retyped[] {
+  return pairing(fields, columns, rename, named).changed;
 }
+
+/** How a result's fields pair with a module's columns: `pairedColumns`, then `declaredColumn` and `retypedColumns`, which read it. */
+type Pairing = {
+  readonly inPlace: boolean;
+  readonly columns: readonly (Columns[number] | undefined)[];
+  readonly declared: readonly (Columns[number] | undefined)[];
+  readonly changed: readonly Retyped[];
+  /** The fields the module's column decodes rather than their oid (`byModule`), the last of each name: each one's name, kind and delimiter. */
+  readonly byModule: readonly (readonly [string, Kind, string | undefined])[];
+};
+
+/**
+ * The pairing of a result's fields with a module's columns (`pairedColumns`), kept for the module's
+ * last result: it reads the fields' names and types alone, so a result with the same names and types
+ * in the same order, as every run of a statement has until a migration changes its table, pairs as
+ * the last one did. A migration that retyped, renamed, added, dropped or moved a column changes a
+ * name or a type, and the result is paired again.
+ */
+function pairing(fields: readonly Field[], columns: Columns | undefined, rename: ((name: string) => string) | undefined, named: boolean): Pairing {
+  // A module that declares no columns pairs none of the result's fields.
+  if (!columns?.length) {
+    const none = fields.map(() => undefined);
+    return { inPlace: false, columns: none, declared: none, changed: [], byModule: [] };
+  }
+  // A driver's renaming (postgres.js's `transform.column`) may read names that change between
+  // calls, so a result renamed by one is paired anew, once: every reader of the result gets its one
+  // array of fields.
+  const last = rename === undefined ? pairings.get(columns) : renamedPairings.get(fields);
+  if (last !== undefined && last.columns === columns && last.rename === rename && last.named === named && (rename !== undefined || sameFields(last.fields, fields))) return last.pairing;
+  const paired = pairedAnew(fields, columns, rename, named);
+  const declared = paired.columns.map((c, i) => (c !== undefined && fits(fields[i]!, c) ? c : undefined));
+  // Of the fields a name repeats, the last, whose value the row keeps.
+  const lastOf = new Map(fields.map((f, i) => [f.name, i]));
+  const changed = fields.flatMap((f, i) => {
+    const c = paired.columns[i];
+    return c !== undefined && lastOf.get(f.name) === i && !fits(f, c) ? [[c[0], c[1], builtin(f.oid)!.kind] as Retyped] : [];
+  });
+  const byModuleFields = lastOfEach(fields.map((f, i) => [f.name, i] as const)).flatMap(([name, i]) => {
+    const c = declared[i];
+    return c && byModule(c[1]) ? [[name, c[1], c[2]] as const] : [];
+  });
+  const pairing: Pairing = { inPlace: paired.inPlace, columns: paired.columns, declared, changed, byModule: byModuleFields };
+  if (rename === undefined) pairings.set(columns, { columns, fields: fields.map((f) => ({ name: f.name, oid: f.oid })), rename, named, pairing });
+  else renamedPairings.set(fields, { columns, fields, rename, named, pairing });
+  return pairing;
+}
+type Kept = { readonly columns: Columns; readonly fields: readonly Field[]; readonly rename: ((name: string) => string) | undefined; readonly named: boolean; readonly pairing: Pairing };
+/** By the module's columns, its last result's pairing. */
+const pairings = new WeakMap<Columns, Kept>();
+/** By a result's array of fields, its pairing under a driver's renaming. */
+const renamedPairings = new WeakMap<readonly Field[], Kept>();
+
+const sameFields = (a: readonly Field[], b: readonly Field[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i]!.name !== b[i]!.name || a[i]!.oid !== b[i]!.oid) return false;
+  return true;
+};
 
 // ---------------------------------------------------------------------------------------------
 // pg and everything built on it: a per-query table that answers every oid.
@@ -475,17 +547,12 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
   // Where the result names its fields, each is the module's column only as `declaredColumn` matches it
   // (a column a migration retyped is read by its type).
   const resultFields = !Array.isArray(result) && result.fields ? result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID })) : undefined;
-  const changed = resultFields && retypedColumns(resultFields, columns);
+  const paired = resultFields && pairing(resultFields, columns, undefined, true);
+  const changed = paired?.changed;
   markRetyped(rows, changed);
   // What decoding the rows throws carries the columns a migration retyped, which are often why.
   try {
-    const declared = resultFields && declaredColumn(resultFields, columns);
-    const moduleColumns = resultFields && declared
-      ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
-          const c = declared[i];
-          return c && byModule(c[1]) ? [[resultFields[i]!.name, c[1], c[2]] as const] : [];
-        })
-      : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
+    const moduleColumns = paired ? paired.byModule : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
     if (moduleColumns?.length) {
       // A row value's named row types in their live order (`liveKindsOf`).
       const kinds = rows.length ? await liveKindsOf(moduleColumns.map(([, kind]) => kind), key, load) : [];
@@ -754,13 +821,16 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
 // the app set up (`types`, `int8`, `temporal`, `jsonBigints`), and `debug` names each column's type.
 
 /** Whether `c` is an instance of one of the driver's classes, each of which carries a global symbol, so a method another driver's client happens to have never matches. */
-const isDrizzleClass = (c: AnyClient, ...classes: string[]) => classes.some((name) => (c as Record<symbol, unknown>)[Symbol.for(`@drizzle/postgres:${name}`)] === true);
+const isDrizzleClass = (c: AnyClient, classes: readonly symbol[]) => classes.some((brand) => (c as Record<symbol, unknown>)[brand] === true);
+const drizzleBrands = (...classes: string[]) => classes.map((name) => Symbol.for(`@drizzle/postgres:${name}`));
 
 /** Drizzle's Pool and its Connection, on every runtime it connects from: a transaction's and an acquired connection are Connections too. */
-const isDrizzlePostgres = (c: AnyClient) => isDrizzleClass(c, "Pool", "Connection");
+const DRIZZLE_POSTGRES = drizzleBrands("Pool", "Connection");
+const isDrizzlePostgres = (c: AnyClient) => isDrizzleClass(c, DRIZZLE_POSTGRES);
 
 /** Drizzle's HTTP clients, and an Aurora transaction, which inherits from its client. Their results name no column's type. */
-const isDrizzleHttp = (c: AnyClient) => isDrizzleClass(c, "NeonHttpClient", "HttpClient", "AuroraClient");
+const DRIZZLE_HTTP = drizzleBrands("NeonHttpClient", "HttpClient", "AuroraClient");
+const isDrizzleHttp = (c: AnyClient) => isDrizzleClass(c, DRIZZLE_HTTP);
 
 const refuseDrizzleHttp = () =>
   new TypeError("Reylo cannot read the results of Drizzle's HTTP clients (neon-http, http and aurora), which name no column's type. Pass Drizzle's Pool or a Connection, from neon-ws for Neon.");
@@ -1456,8 +1526,6 @@ function postgresDecoder(name: string, kind: Kind, delim: string | undefined, in
   return (v) => hold(numbers(v), kind, name, undefined, nestedArrays === true);
 }
 
-/** The statements that take a Postgres `money` parameter, anywhere in its value: the first such parameter's name, else null. */
-const moneyParams = new WeakMap<object, string | null>();
 
 /** Whether `t` holds a Postgres `money`, itself or in an array's elements or a structured parameter's fields. */
 function holdsMoney(t: EngineType): boolean {
@@ -1469,14 +1537,20 @@ function holdsMoney(t: EngineType): boolean {
 
 /** Before the statement runs: Postgres's rarer types where it reads them, and, before a statement with a `money` parameter, the check that its session writes one in the C locale's form (src/postgres-types.ts, `checkMoney`). */
 async function beforePostgres(c: Client, query: QueryModule<"postgres">): Promise<void> {
+  let needs = beforeNeeds.get(query);
+  if (needs === undefined) {
+    const rare = query.columns?.find(([, kind]) => holdsRareKind(kind))?.[1] ?? null;
+    const money = Object.entries(query.inputs ?? {}).find(([, input]) => holdsMoney(input.type))?.[0] ?? null;
+    beforeNeeds.set(query, (needs = { rare, money }));
+  }
   // A column of Postgres's rarer types is refused before the statement runs, not after a write it
   // returns from has committed, where its module passes none (one an earlier reylo wrote).
-  const rare = query.columns?.find(([, kind]) => holdsRareKind(kind));
-  if (rare) postgresTypesFor(rare[1], query.source);
-  let name = moneyParams.get(query);
-  if (name === undefined) moneyParams.set(query, (name = Object.entries(query.inputs ?? {}).find(([, input]) => holdsMoney(input.type))?.[0] ?? null));
-  if (name !== null) await postgresTypesFor("money", query.source).checkMoney(c, query, name);
+  if (needs.rare !== null) postgresTypesFor(needs.rare, query.source);
+  if (needs.money !== null) await postgresTypesFor("money", query.source).checkMoney(c, query, needs.money);
 }
+
+/** What `beforePostgres` reads off a module, worked out on its first call: the kind of its first column of Postgres's rarer types, and its first `money` parameter. A module's columns and inputs never change. */
+const beforeNeeds = new WeakMap<object, { readonly rare: Kind | null; readonly money: string | null }>();
 
 // What `.run()` returns goes back in as Postgres reads it (the round-trip rule, src/render.ts): a date
 // or time with an extended or BC year in Postgres's own form, which refuses `+010000` and `0000`, a
@@ -1520,13 +1594,16 @@ function postgresValue(type: EngineType, kind: Kind, v: unknown, name: string): 
 /** The rows as `.run()` returns them: an array column holds the dimensions its type declares and no more (src/values.ts, `withinDimensions`), unless the project lets it nest. */
 function postgresRows(query: QueryModule<"postgres">, rows: unknown[]): unknown[] {
   // The last column of each name, whose value the row holds; under allow_nested_arrays an array of
-  // JSON alone, whose value can't tell a level from a JSON array.
-  const arrays = lastOfEach(query.columns ?? []).filter(([, kind]) => (query.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)));
+  // JSON alone, whose value can't tell a level from a JSON array. Worked out once per module, whose columns never change.
+  let arrays = arrayColumns.get(query);
+  if (arrays === undefined) arrayColumns.set(query, (arrays = lastOfEach(query.columns ?? []).filter(([, kind]) => (query.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)))));
   if (!arrays.length) return rows;
   const hold = query.dimensions ?? missingDimensions(query.source);
   for (const row of rows as Record<string, unknown>[]) for (const [name, kind] of arrays) hold(row[name], kind, name, undefined, query.nestedArrays === true);
   return rows;
 }
+
+const arrayColumns = new WeakMap<QueryModule<"postgres">, Columns>();
 
 /** The refusal of a module that holds an array column and doesn't pass `arrayDimensions` (src/values.ts, `withinDimensions`), which every build step passes where a column holds one. */
 const missingDimensions = (source?: string): never => {

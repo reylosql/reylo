@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import type { QueryTrace } from "../src/index.ts";
-import { closeSessions, driver, MODULE, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
+import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
@@ -403,6 +403,83 @@ test("postgres: a column a migration retyped since the build is read by its type
     await lite.close();
     await admin.end();
     await closeSessions();
+    await own.drop();
+  }
+});
+
+// The run time keeps how a module's last result paired with its columns, and reuses it while a
+// result has the same names and types (src/decode.ts, `pairing`; src/decode-mysql.ts,
+// `resultColumns`): a migration between two runs of one module on one client is seen on the second.
+test("postgres: a migration between two runs of a module on one client is read on the second, on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
+  const postgres = driver("postgres");
+  const pg = driver("pg");
+  const { PGlite } = driver("@electric-sql/pglite");
+  const setup = `create table things (id int primary key, code text not null, label text not null); insert into things values (1, '42', 'a')`;
+  const migration = `alter table things alter column code type int using code::int, drop column label, add column extra int`;
+  const own = await postgresDatabase("reylo_drift_between", setup);
+  const root = mkdtempSync(join(tmpdir(), "reylo-drift-between-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  writeFileSync(join(root, "things.sql"), "select * from things order by id");
+  const { code } = await sqlModule(join(root, "things.sql"), "select * from things order by id");
+  writeFileSync(join(root, "things.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+  const things = (await import(pathToFileURL(join(root, "things.mjs")).href)).default;
+  const changed: (readonly string[] | undefined)[] = [];
+  const channel = tracingChannel<any>("reylo:query");
+  const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
+  channel.subscribe(handlers);
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  const js = postgres(own.url, { max: 1 });
+  const lite = new PGlite();
+  await lite.exec(setup);
+  try {
+    for (const db of [client, js, lite]) {
+      for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(db), [{ id: 1, code: "42", label: "a" }]);
+    }
+    await own.sql.unsafe(migration);
+    await lite.exec(migration);
+    for (const db of [client, js, lite]) {
+      for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(db), [{ id: 1, code: 42, extra: null }]);
+    }
+    // Back to the build's shape: read by the module's kinds again.
+    const back = `alter table things alter column code type text, drop column extra, add column label text not null default 'a'`;
+    await own.sql.unsafe(back);
+    await lite.exec(back);
+    for (const db of [client, js, lite]) assert.deepEqual(await things.run(db), [{ id: 1, code: "42", label: "a" }]);
+    // A column retyped in its place, every name where it was: its type alone says, and each run names it.
+    const retype = `alter table things alter column code type int using code::int`;
+    await own.sql.unsafe(retype);
+    await lite.exec(retype);
+    changed.length = 0;
+    for (const db of [client, js, lite]) assert.deepEqual(await things.run(db), [{ id: 1, code: 42, label: "a" }]);
+    assert.deepEqual(changed, [["code"], ["code"], ["code"]]);
+  } finally {
+    channel.unsubscribe(handlers);
+    await client.end();
+    await js.end();
+    await lite.close();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("mysql: a migration between two runs of a module on one client is read on the second, on mysql2", { skip: mysqlLive, timeout: 60_000 }, async () => {
+  const own = await mysqlDatabase("reylo_drift_between", "create table things (id int primary key, flag tinyint(1) not null, label text not null); insert into things values (1, 1, 'a')");
+  const root = mkdtempSync(join(tmpdir(), "reylo-drift-between-mysql-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  writeFileSync(join(root, "things.sql"), "select * from things order by id");
+  const { code } = await sqlModule(join(root, "things.sql"), "select * from things order by id");
+  writeFileSync(join(root, "things.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+  const things = (await import(pathToFileURL(join(root, "things.mjs")).href)).default;
+  try {
+    for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(own.db), [{ id: 1, flag: true, label: "a" }]);
+    // The truth value moves to the end, behind a column the module doesn't declare: it is still its
+    // own kind's by name, and the new column the server's value.
+    await own.db.query("alter table things drop column flag, add column extra int, add column flag tinyint(1) not null default 0");
+    for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(own.db), [{ id: 1, label: "a", extra: null, flag: false }]);
+  } finally {
     await own.drop();
   }
 });
