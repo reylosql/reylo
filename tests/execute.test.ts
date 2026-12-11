@@ -49,6 +49,19 @@ test("a parameter left out binds NULL whatever its name: what every object answe
   assert.deepEqual(calls, [["Senna", null, null, null], ["Prost", null, null, null], ["Senna", "McLaren", "s", "p"]]);
 });
 
+// The run time works out what a query's columns and JSON numbers call for once (src/execute.ts,
+// `jsonPlans`; src/decode.ts, `pairing`), so defineQuery keeps its own copy of them.
+test("defineQuery keeps its own copy of the columns and JSON numbers it is given: a later change to the caller's arrays changes no run", async () => {
+  const db = pgPool(async () => ({ rows: [{ doc: { a: 1.25 } }], rowCount: 1 }));
+  const columns: [string, "json"][] = [["doc", "json"]];
+  const nonFinite: (object | null)[] = [null];
+  const q = defineQuery({ dialect: "postgres", sql: "select doc from t", params: [], columns, nonFinite } as never);
+  // A decimal at /a, which a document read as numbers would hold rounded, and the run would refuse.
+  nonFinite[0] = { keys: [["a", "decimal"]] };
+  columns[0] = ["doc", "text"] as never;
+  for (let i = 0; i < 2; i++) assert.deepEqual(await (q as { run(c: unknown): Promise<unknown> }).run(db), [{ doc: { a: 1.25 } }]);
+});
+
 test("postgres: a query() that resolves to the rows, as Neon's neon() from 1.0 and pg-promise do", async () => {
   const neon = neonSql(() => Promise.reject(new Error("not a template")), {
     query: async () => [row],
