@@ -63,6 +63,7 @@
 /docs/planetscale
 /docs/postgres
 /docs/prisma
+/docs/prisma-postgres
 /docs/protocol
 /docs/railway
 /docs/render

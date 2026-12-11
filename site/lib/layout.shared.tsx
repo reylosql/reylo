@@ -86,6 +86,7 @@ export const pageGroups: PageList['groups'] = [
       { title: 'Supabase', href: '/docs/supabase' },
       { title: 'Durable Objects', href: '/docs/durable-objects' },
       { title: 'PlanetScale', href: '/docs/planetscale' },
+      { title: 'Prisma Postgres', href: '/docs/prisma-postgres' },
       { title: 'Cloudflare D1', href: '/docs/d1' },
       { title: 'Turso', href: '/docs/turso' },
       { title: 'Aurora DSQL', href: '/docs/aurora-dsql', badge: 'Preview' },
