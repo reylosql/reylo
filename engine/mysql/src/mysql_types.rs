@@ -31,7 +31,7 @@ pub(crate) fn set() -> Type {
 
 /// MySQL's `ENUM`: one of its labels, where they are known, else text.
 pub(crate) fn enumeration(labels: Option<Vec<String>>) -> Type {
-    labels.map_or_else(Type::text, Type::text_of).named("enum")
+    labels.map_or_else(Type::string, Type::string_of).named("enum")
 }
 
 /// A spatial column's type as `information_schema.columns` declares it, which the prepare leaves
@@ -55,7 +55,7 @@ pub(crate) fn spatial(data_type: &str, srid: Option<i64>) -> Option<Type> {
 
 /// MySQL's `SET`: each of its members once, one of its labels where they are known.
 pub(crate) fn set_of(labels: Option<Vec<String>>) -> Type {
-    let member = labels.map_or_else(Type::text, Type::text_of);
+    let member = labels.map_or_else(Type::string, Type::string_of);
     Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(member)) })).named("set")
 }
 
