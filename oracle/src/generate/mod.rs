@@ -166,10 +166,15 @@ impl Servers {
     async fn check(&mut self, target: Target, case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<Checked, String> {
         match tokio::time::timeout(CASE_LIMIT, self.checked(target, case, statements, timeout_ms)).await {
             Ok(checked) => checked,
-            // The connection the case had may be in the middle of a reply: the next case makes one
-            // anew, as after a run that lost it.
+            // The connection the case had may be in the middle of a reply: it is dropped, and the
+            // next check opens one anew.
             Err(_) => {
-                self.answers(target).await;
+                match target.dialect {
+                    Dialect::Postgres => self.postgres = None,
+                    Dialect::Mysql => self.mysql = None,
+                    Dialect::Clickhouse => self.clickhouse = None,
+                    Dialect::Sqlite => {}
+                }
                 Err(format!("its checks did not finish within {} minutes", CASE_LIMIT.as_secs() / 60))
             }
         }
