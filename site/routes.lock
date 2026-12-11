@@ -28,6 +28,7 @@
 /deslop/mysql2
 /deslop/node-sqlite
 /deslop/pg
+/deslop/planetscale
 /deslop/postgres-js
 /deslop/prisma
 /deslop/reylo

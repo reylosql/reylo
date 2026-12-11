@@ -66,7 +66,7 @@ function stripInlineFormatting(text: string): string {
 /**
  * Rewrites relative `references/...` links in canonical `SKILL.md` so standalone `/deslop.md` and
  * `Copy for your agent` point straight to canonical `https://reylo.dev/deslop/<slug>.md` URLs
- * for the 18 stack packs and GitHub URLs for the 6 core SQL guides.
+ * for the 19 stack packs and GitHub URLs for the 6 core SQL guides.
  */
 function rewriteSkillLinks(raw: string): string {
   return raw.replace(/\]\(references\/([^)#\s]+)(#[^)\s]+)?\)/g, (_match, rel: string, hash: string | undefined) => {
