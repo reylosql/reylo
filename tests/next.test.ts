@@ -137,14 +137,29 @@ test("on a first build the type check runs next typegen, which writes next-env.d
   assert.equal(readFileSync(join(root, "next-env.d.ts"), "utf8"), `// typegen ${root}\n`);
 });
 
-test("the type check refuses a TypeScript older than 7.1, which has no content mappers", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-next-"));
-  writeFileSync(join(root, "package.json"), "{}");
-  mkdirSync(join(root, "node_modules", "typescript"), { recursive: true });
-  writeFileSync(join(root, "node_modules", "typescript", "package.json"), `{ "name": "typescript", "version": "6.0.3" }`);
-  await assert.rejects(
-    afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
-    /needs TypeScript 7\.1 or later, whose content mappers type \.sql imports; the project has TypeScript 6\.0\.3/,
-  );
-  assert.equal(existsSync(join(root, "next-env.d.ts")), false);
-});
+// 7.0 has no content mappers, and 7.1 builds before the 2026-11-12 nightly refuse a tsconfig entry
+// that names only the package.
+for (const version of ["6.0.3", "7.0.2", "7.1.0-beta", "7.1.0-dev.20261111.1"]) {
+  test(`the type check refuses TypeScript ${version}, which does not load Reylo's tsconfig entry`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-next-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    mkdirSync(join(root, "node_modules", "typescript"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "typescript", "package.json"), JSON.stringify({ name: "typescript", version }));
+    await assert.rejects(
+      afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
+      new RegExp(`needs TypeScript 7\\.1\\.1-rc or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\.$`),
+    );
+    assert.equal(existsSync(join(root, "next-env.d.ts")), false);
+  });
+}
+
+// Each loads it, so the check goes on to `next typegen`, which this project has no Next.js for.
+for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.2.0-dev.20261211.1", "8.0.0"]) {
+  test(`the type check takes TypeScript ${version}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-next-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    mkdirSync(join(root, "node_modules", "typescript"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "typescript", "package.json"), JSON.stringify({ name: "typescript", version }));
+    await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), (error: Error) => !/needs TypeScript/.test(error.message));
+  });
+}

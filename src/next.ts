@@ -81,12 +81,11 @@ async function typeCheck(dir: string, tsconfig: string): Promise<void> {
   try {
     manifest = require.resolve("typescript/package.json");
   } catch {
-    throw stackless("Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports, and the project has no TypeScript.");
+    throw stackless(`Reylo's type check needs TypeScript ${TYPESCRIPT} or later, whose content mappers type .sql imports, and the project has no TypeScript.`);
   }
   const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
-  const [major = 0, minor = 0] = version.split(".").map(Number);
-  if (major < 7 || (major === 7 && minor < 1)) {
-    throw stackless(`Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports; the project has TypeScript ${version}.`);
+  if (!loadsReylo(version)) {
+    throw stackless(`Reylo's type check needs TypeScript ${TYPESCRIPT} or later, whose content mappers type .sql imports; the project has TypeScript ${version}.`);
   }
   // Next writes next-env.d.ts after this hook; `next typegen` writes it on a first build, for a
   // project that declares an image import through it.
@@ -102,6 +101,22 @@ async function typeCheck(dir: string, tsconfig: string): Promise<void> {
   // Next's spinner pauses for console output, and not for a write to stdout.
   if (output.trim()) console.log(output.trimEnd());
   if (code !== 0) throw stackless("Failed to type check (tsc --runExternalCode).");
+}
+
+// The first TypeScript release that loads Reylo from a tsconfig entry naming only the package.
+const TYPESCRIPT = "7.1.1-rc";
+
+// Whether a TypeScript version loads that entry: 7.1's content mappers read the entry's extensions
+// from the package's manifest from the 2026-11-12 nightly on. An earlier build, 7.1.0-beta among
+// them, refuses the entry (TS5024, `contentMapper.extensions`) and resolves no .sql import (TS2307).
+function loadsReylo(version: string): boolean {
+  const [core = "", prerelease] = version.split(/-(.*)/s);
+  const [major = 0, minor = 0, patch = 0] = core.split(".").map(Number);
+  if (major !== 7) return major > 7;
+  if (minor !== 1) return minor > 1;
+  if (patch > 0 || !prerelease) return true;
+  const nightly = /^dev\.(\d{8})\./.exec(prerelease);
+  return nightly !== null && Number(nightly[1]) >= 20261112;
 }
 
 // A child Node process's exit code and its output, stdout and stderr in the order they came. A
