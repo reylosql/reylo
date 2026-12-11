@@ -147,9 +147,9 @@ Changing an existing index, primary key, or unique constraint builds the replace
 
 If a deploy is killed during a concurrent build or drop, Postgres keeps running it in the background:
 
-- **Still running:** The next `reylo migrate deploy` refuses and names the index and Postgres backend process, with a `pg_cancel_backend()` query to stop it.
+- **Still running:** The next `reylo migrate deploy` waits behind the session's lock, then records the migration and continues. A role's `lock_timeout` or `statement_timeout` stops the wait and names the process. Running `--dry-run` reports the index and process with a `pg_cancel_backend()` query to stop it.
 - **Finished:** Once Postgres completes the build or drop, the next deploy records the migration without running it again and continues.
-- **Failed or cancelled:** An unfinished build leaves the index invalid, so the next deploy drops it and builds it again.
+- **Failed or cancelled:** An unfinished build leaves the index invalid, so the next deploy drops it and builds it again. An unfinished drop is finished and recorded.
 
 ### Strict checks and split constraints [#strict-checks]
 
