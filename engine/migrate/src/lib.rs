@@ -178,9 +178,13 @@ pub fn redact(url: &str) -> String {
         return reylo_engine_core::url::sqlserver::shown(url);
     }
     let url = &without_query_password(url).0;
-    // Settings with no scheme, a connection string's of another database's, may hold a password anywhere.
-    if !url.contains("://") && url.contains('=') {
-        return "the connection settings".to_string();
+    // Anything but a URL or a file's path, as a connection string or a driver's own DSN
+    // (`root:p@tcp(h)/app`), may hold a password anywhere: nothing of it is shown.
+    let lower = url.to_ascii_lowercase();
+    let is_url = reylo_engine_core::url::sqlserver::scheme(url).is_some_and(|scheme| url[scheme.len()..].starts_with("://"));
+    let is_file = lower.starts_with("file:") || lower.starts_with("sqlite:") || lower == ":memory:" || url.as_bytes().get(1) == Some(&b':') || !url.contains([':', '=', '@']);
+    if !is_url {
+        return if is_file { url.to_string() } else { "the connection settings".to_string() };
     }
     let Some(s) = url.find("://") else { return url.to_string() };
     let host = s + 3;
@@ -285,6 +289,13 @@ mod tests {
         assert_eq!(redact("mysql://u:pa/ss@h:3306/db?charset=utf8mb4"), "mysql://…@h:3306/db?charset=utf8mb4");
         assert_eq!(redact("mysql://u:pa?ss@h:3306/db"), "mysql://…@h:3306/db");
         assert_eq!(redact("sqlite://app.db"), "sqlite://app.db");
+        // Neither a URL nor a file: nothing of it is shown.
+        assert_eq!(redact("root:S3cret@tcp(127.0.0.1:3306)/app"), "the connection settings");
+        assert_eq!(redact("dbname=app user=me password=pa://ss host=db"), "the connection settings");
+        assert_eq!(redact("Server=db;User ID=sa;Password=S3cret"), "Server=db;User ID=sa");
+        for file in ["./dev.db", "C:\\app.db", ":memory:", "file:./dev.db"] {
+            assert_eq!(redact(file), file);
+        }
         // A password the query names is left out too.
         assert_eq!(redact("postgres://u@h/db?sslmode=require&password=s3cret"), "postgres://…@h/db?sslmode=require");
         // In a Postgres URL a `#` is part of a value, as libpq reads it, so a password after one still goes.

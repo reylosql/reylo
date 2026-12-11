@@ -297,6 +297,12 @@ fn redacted(text: &str) -> String {
         return format!("{scheme}://…");
     }
     let rest = &rest[..end];
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    // With no `@`, a `user:password` whose host was left out reads as a host and a port: one that
+    // is no number is not shown.
+    if !rest.contains('@') && authority.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit())) && !authority.starts_with('[') {
+        return format!("{scheme}://…");
+    }
     let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
     format!("{scheme}://{}", &host[..host.find(['/', ';']).unwrap_or(host.len())])
 }
@@ -575,8 +581,11 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
     let mut settings: Vec<(Keyword, usize)> = vec![];
     for (n, pair) in pairs.iter().enumerate() {
         let Some(k) = keyword(&pair.key) else {
-            if after_password(n) {
-                return Err(hidden.to_string());
+            // A key is named only where it reads as one, after a value that didn't run on: a
+            // missing `;` or an unquoted one can make any text a key, a password's included.
+            let ran_on = n > 0 && pairs[n - 1].value.contains(|c: char| c == '=' || c.is_whitespace());
+            if after_password(n) || ran_on || !pair.key.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '_') {
+                return Err(hidden.replace("the setting after the password", "a setting of the connection string"));
             }
             return Err(format!(
                 "{} is not a keyword of SQL Server's connection strings, so Reylo can't read {}: an ADO.NET connection string is SQL Server's, and every other database is named by its URL",
@@ -708,7 +717,8 @@ fn data_source(text: &str) -> Result<Server, String> {
     let written = text.trim();
     // No server name holds either, and a password may follow one where a `;` is missing: the value
     // is never shown.
-    if written.contains(|c: char| c == '=' || c.is_whitespace()) {
+    // SqlClient trims the spaces around a `,`, a `\\` and a `:`, as in `localhost, 1433`.
+    if written.contains('=') || written.split([',', '\\', ':']).any(|token| token.trim().contains(char::is_whitespace)) {
         return Err("Server= holds a space or an =, which no server's name does: separate each setting with ;".to_string());
     }
     let bad = |why: &str| format!("Server={written} {why}");
@@ -801,6 +811,11 @@ fn from_url(url: &str) -> Result<Connection, String> {
     // A `#` is a password's or a database's, as the `mssql` package's URLs and Reylo's have read
     // it: a SQL Server URL has no fragment.
     let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // A `/` between two `@`s leaves it unknown which `@` ends the login: a password's `/` or a
+    // database's `@` unencoded. Taking either would send the password to a host it wasn't meant for.
+    if base.find('@').zip(base.rfind('@')).is_some_and(|(first, last)| base[first..last].contains('/')) {
+        return Err(format!("{} holds an @ on both sides of a /: percent-encode a / in the password as %2F, or an @ in the database as %40", redacted(url)));
+    }
     let host_start = base.rfind('@').map_or(0, |at| at + 1);
     let (authority, path) = base[host_start..].split_once('/').map_or((&base[host_start..], ""), |(a, p)| (a, p));
     let credentials = &base[..host_start.saturating_sub(1)];
@@ -977,6 +992,12 @@ mod tests {
         assert!(refused("Server=h;User ID='sa;Password=x").contains("never closes"));
         assert_eq!(refused("Server=h;User ID;Password=x"), "setting 2 of the connection string has no =: write each setting as keyword=value, separated by ;, and quote a value that holds a ;, as Password=\"a;b\"");
         assert!(refused("Server=[::1]:14330;User ID=sa").contains("has more after its ]"));
+        // Spaces around a separator are SqlClient's to trim.
+        assert_eq!(Connection::parse("Server=tcp: db.example , 1433;User ID=sa").unwrap().server, tcp("db.example", Some(1433), None));
+        assert_eq!(Connection::parse("Data Source=(localdb)\\ MSSQLLocalDB;Integrated Security=true").unwrap().server, Server::LocalDb("MSSQLLocalDB".into()));
+        assert!(refused("sqlserver://sa:p@db/reports@2026").contains("an @ on both sides of a /"));
+        // A password's `/`, with the database's name after it, reads as written.
+        assert_eq!(Connection::parse("sqlserver://sa:p/w@db/app").unwrap().login, Login::SqlServer { user: "sa".into(), password: "p/w".into() });
         assert!(refused("sqlserver://sa:x@[::1]junk/app").contains("has more after its ]"));
         // No message holds the password, nor any of its tail where a `;` in it went unquoted.
         for text in [
@@ -991,6 +1012,10 @@ mod tests {
             "Server=h;User ID=sa;Password=p;net=S3cret",
             "Server=h;User ID=sa;Password=p;Encrypt=S3cret",
             "Server=h;User ID=sa;Password=p;Server=S3cret x",
+            "user=app password=Tr0ub;S3cret host=db dbname=app",
+            "Server=h;User ID=sa Password=Tr0ub;S3cret=x",
+            "sqlserver://sa:S3cret/app",
+            "sqlserver://sa:S3cret@db.internal/reports@2026?trustServerCertificate=true",
             "sqlserver://sa:2026?S3cret@db/app",
             "sqlserver://sa:x#S3cret@db/app",
         ] {
