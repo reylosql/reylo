@@ -599,8 +599,8 @@ test("postgres.js: a client that adds members of its own to postgres.js's, a que
   const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :n::int8 as n", params: ["n"], columns: [["n", "int8"]] };
   try {
     const client = Object.assign(own.sql, { query: () => assert.fail("Reylo runs the statement through unsafe()") });
-    assert.deepEqual(plain(await execute(client, q, { n: 1 })), [{ n: 1n }]);
-    assert.deepEqual(await client.begin(async (tx: never) => plain(await execute(tx, q, { n: 2 }))), [{ n: 2n }]);
+    assert.deepEqual(plain((await execute(client, q, { n: 1 })) as object[]), [{ n: 1n }]);
+    assert.deepEqual(await client.begin(async (tx: never) => plain((await execute(tx, q, { n: 2 })) as object[])), [{ n: 2n }]);
   } finally {
     await own.drop();
   }

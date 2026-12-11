@@ -12,7 +12,11 @@
 import type { StandardQueryV1 } from "./standard-query.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 
-/** The Standard Watch interface: a client that keeps a Standard Query's result live. */
+/**
+ * The Standard Watch interface: a client that keeps a Standard Query's result live.
+ *
+ * @preview A new release may change it.
+ */
 export interface StandardWatchV1<D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect, T extends StandardWatchV1.Types = StandardWatchV1.Types> {
   /** The Standard properties. */
   readonly "~standard": StandardWatchV1.Props<D, T>;

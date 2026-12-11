@@ -173,6 +173,8 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * `~standard.watch`): the parameters as `.run()` takes them, then the client's own options, and
    * it returns what the client returns. The client's types say what it takes and gives for this
    * query, and which queries it refuses.
+   *
+   * @preview A new release may change it.
    */
   watch<W extends StandardWatchV1<D>>(client: W & StandardWatchV1.InferRequires<W, this>, ...args: WatchArgs<Params, StandardWatchV1.InferOptions<W, this>>): StandardWatchV1.InferResult<W, this>;
   /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. On a client that watches queries, `get.watch({ id: 1 })` watches it too. */
