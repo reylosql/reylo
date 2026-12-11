@@ -440,8 +440,15 @@ type Pairing = {
  * name or a type, and the result is paired again.
  */
 function pairing(fields: readonly Field[], columns: Columns | undefined, rename: ((name: string) => string) | undefined, named: boolean): Pairing {
-  const last = columns === undefined ? undefined : pairings.get(columns);
-  if (last !== undefined && last.rename === rename && last.named === named && sameFields(last.fields, fields)) return last.pairing;
+  // A module that declares no columns pairs none of the result's fields.
+  if (!columns?.length) {
+    const none = fields.map(() => undefined);
+    return { inPlace: false, columns: none, declared: none, changed: [], byModule: [] };
+  }
+  // A driver's renaming (postgres.js's `transform.column`) may read names that change between
+  // calls, so a result renamed by one is paired anew each time.
+  const last = rename === undefined ? pairings.get(columns) : undefined;
+  if (last !== undefined && last.named === named && sameFields(last.fields, fields)) return last.pairing;
   const paired = pairedAnew(fields, columns, rename, named);
   const declared = paired.columns.map((c, i) => (c !== undefined && fits(fields[i]!, c) ? c : undefined));
   // Of the fields a name repeats, the last, whose value the row keeps.
@@ -455,10 +462,10 @@ function pairing(fields: readonly Field[], columns: Columns | undefined, rename:
     return c && byModule(c[1]) ? [[name, c[1], c[2]] as const] : [];
   });
   const pairing: Pairing = { inPlace: paired.inPlace, columns: paired.columns, declared, changed, byModule: byModuleFields };
-  if (columns !== undefined) pairings.set(columns, { fields: fields.map((f) => ({ name: f.name, oid: f.oid })), rename, named, pairing });
+  if (rename === undefined) pairings.set(columns, { fields: fields.map((f) => ({ name: f.name, oid: f.oid })), named, pairing });
   return pairing;
 }
-const pairings = new WeakMap<Columns, { readonly fields: readonly Field[]; readonly rename: ((name: string) => string) | undefined; readonly named: boolean; readonly pairing: Pairing }>();
+const pairings = new WeakMap<Columns, { readonly fields: readonly Field[]; readonly named: boolean; readonly pairing: Pairing }>();
 
 const sameFields = (a: readonly Field[], b: readonly Field[]): boolean => {
   if (a.length !== b.length) return false;
