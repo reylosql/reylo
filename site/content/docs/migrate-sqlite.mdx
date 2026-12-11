@@ -5,7 +5,7 @@ description: SQL-first SQLite migrations with foreign-key-safe 12-step table reb
 
 <p className="dk-subheader">SQL-first migrations for SQLite</p>
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your SQLite `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your SQLite `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
 
 <MigrationsDiagram />
 
@@ -20,7 +20,7 @@ Supported setups:
 
 | | |
 | --- | --- |
-| Install | Standalone native binary; works with any language or stack, no Node required |
+| Install | Standalone native binary (Homebrew, curl, PowerShell, Scoop, or npm) |
 | SQLite engine | Bundled SQLite 3.54; libSQL for Turso Cloud, and Turso's own engine |
 | Connection | A `sqlite:./app.db` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), or `libsql://…` for Turso Cloud |
 | Shadow databases | In memory, needing no extra servers or permissions |

@@ -1,13 +1,11 @@
 ---
 title: Migrating from Drizzle
-description: Move a Drizzle project to Reylo one query at a time. Covers sharing your Drizzle connection, converting queries, moving schema rules into SQL, switching from Drizzle Kit to Reylo Migrate and deployment.
+description: Move a Drizzle project's queries, schema, and migrations to Reylo. Covers sharing your Drizzle connection, converting queries, SQL schema rules, Reylo Migrate, and deployment.
 ---
 
-<p className="dk-subheader">Move a Drizzle project to Reylo one query at a time</p>
+<p className="dk-subheader">Move your queries, schema, and migrations from Drizzle to Reylo</p>
 
-You can migrate from Drizzle to [Reylo](/) one query at a time without replacing your database client.
-
-Pass your Drizzle `db`, `tx` or nested savepoint straight to `.run()`, as an interim step or long-term:
+Pass your Drizzle `db`, `tx`, or nested savepoint straight to `.run()` to adopt [Reylo](/) incrementally without replacing your database client:
 
 ```ts twoslash tab="main.ts"
 // @filename: schema.ts

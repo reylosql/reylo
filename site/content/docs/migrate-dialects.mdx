@@ -31,7 +31,7 @@ Catch write-blocking table copies early and keep implicit-commit DDL safe on dep
 
 ## SQLite
 
-Automate foreign-key-safe table rebuilds and test every change against instant in-memory shadows ([SQLite guide](/docs/migrate/sqlite)):
+Generate foreign-key-safe table rebuilds and test changes against in-memory shadow databases ([SQLite guide](/docs/migrate/sqlite)):
 
 - **Safe table rebuilds:** Rebuilds tables and referencing tables together while keeping rows, `rowid`, and dependent objects intact.
 - **SQLite-native DDL:** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns, partial indexes, and FTS5 virtual tables.

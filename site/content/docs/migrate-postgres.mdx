@@ -5,7 +5,7 @@ description: SQL-first Postgres migrations with concurrent indexes, strict check
 
 <p className="dk-subheader">SQL-first migrations for Postgres</p>
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
 
 <MigrationsDiagram />
 
@@ -13,14 +13,14 @@ What it handles for Postgres (see the [tool comparison](/docs/migrate/compare)):
 
 - **Concurrent indexes and non-blocking constraints.** Generates `CREATE INDEX CONCURRENTLY` and splits `NOT VALID` constraints across files. Deploy locks cap at 500 ms with automatic retries.
 - **Strict checks and live-row dry runs.** Prepends non-blocking pre-checks to catch bad rows before DDL runs. Dry runs check live rows and print copyable `SELECT` queries for violations.
-- **RLS, triggers, and views.** Tracks RLS policies, triggers, and views alongside materialized views and functions. Partitions, enums, and domains are diffed alongside exclusion constraints and extensions.
+- **RLS, triggers, and views.** Diffs RLS policies, triggers, views, materialized views, functions, partitions, enums, domains, exclusion constraints, and extensions.
 - **Explicit drops, renames, and drift checks.** Refuses silent drops and lossy casts until named with `--drop` or `--rename`. Shadow checks catch schema drift before deploy.
 
 Supported setups:
 
 | | |
 | --- | --- |
-| Install | Standalone native binary; works with any language or stack, no Node required |
+| Install | Standalone native binary (Homebrew, curl, PowerShell, Scoop, or npm) |
 | Postgres versions | 14 to 19 |
 | Connection | Direct Postgres URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), never a transaction pooler |
 | Shadow databases | `CREATE DATABASE` on your server (cached up to 32), or [`shadow_url`](/docs/configuration#shadow_url) |
@@ -147,9 +147,9 @@ Changing an existing index, primary key, or unique constraint builds the replace
 
 ### Strict checks and split constraints [#strict-checks]
 
-Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Using `not valid` skips that scan, yet creates a trap: Postgres enforces it on every later `update`, even one that only touches another column:
+Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Adding it `not valid` skips that scan, but Postgres still checks it on every later `update`, even one that touches another column:
 
-```sql title="The NOT VALID trap on products (price >= 0, with row (1, 'Free sample', 0))"
+```sql title="NOT VALID check on products (price >= 0, with row (1, 'Free sample', 0))"
 -- NOT VALID skips existing rows during ALTER TABLE
 alter table products add constraint products_price_positive check (price > 0) not valid;
 
@@ -190,7 +190,7 @@ alter table products add constraint products_price_check check (price > 0) not v
 alter table products validate constraint products_price_check;
 ```
 
-With a `price = 0` row in the table, `reylo migrate deploy` stops on file 1 before touching the catalog. The old check stays intact, unrelated updates keep working, and deploy prints the query to inspect failing rows:
+With a `price = 0` row in the table, `reylo migrate deploy` fails on file 1 before altering the table, keeping the existing check and printing a query to list violating rows:
 
 ```terminal
 $ reylo migrate deploy
@@ -374,7 +374,7 @@ create domain email as text check (value like '%@%');
 
 ### Generated and identity columns [#generated-columns]
 
-Use `generated always as identity` and `generated always as (…) stored` columns without workarounds:
+Declare `generated always as identity` and `generated always as (…) stored` columns in `schema.sql`:
 
 ```sql
 create table line_items (
