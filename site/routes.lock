@@ -24,6 +24,7 @@
 /deslop/kysely
 /deslop/libsql
 /deslop/mikro-orm
+/deslop/mysql
 /deslop/mysql2
 /deslop/node-sqlite
 /deslop/pg
@@ -32,6 +33,7 @@
 /deslop/reylo
 /deslop/runtimes
 /deslop/sequelize
+/deslop/sqlite
 /deslop/typeorm
 /details
 /docs

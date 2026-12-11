@@ -218,7 +218,7 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
                 <span className="ds-switcher-title">Stack packs</span>
                 <a className="ds-switcher-all" href="/deslop">
                   <BackArrow className="ds-switcher-back-icon" />
-                  <span>All 33 rules</span>
+                  <span>All 37 rules</span>
                 </a>
               </div>
 

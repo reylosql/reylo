@@ -66,7 +66,7 @@ function stripInlineFormatting(text: string): string {
 /**
  * Rewrites relative `references/...` links in canonical `SKILL.md` so standalone `/deslop.md` and
  * `Copy for your agent` point straight to canonical `https://reylo.dev/deslop/<slug>.md` URLs
- * for the 15 stack packs and GitHub URLs for the 4 core SQL guides.
+ * for the 17 stack packs and GitHub URLs for the 6 core SQL guides.
  */
 function rewriteSkillLinks(raw: string): string {
   return raw.replace(/\]\(references\/([^)#\s]+)(#[^)\s]+)?\)/g, (_match, rel: string, hash: string | undefined) => {
@@ -120,7 +120,7 @@ export type LoadedDeslopIndex = {
   skillMarkdown: string;
 };
 
-/** Parses the 5 categories and 33 rules verbatim from canonical `site/.deslop/SKILL.md`. */
+/** Parses the 5 categories and 37 rules verbatim from canonical `site/.deslop/SKILL.md`. */
 export function loadDeslopIndex(): LoadedDeslopIndex {
   const raw = readCanonicalFile('SKILL.md');
 

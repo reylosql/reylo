@@ -10,6 +10,10 @@ export async function loader({ params }: Route.LoaderArgs) {
   return { data };
 }
 
+const ogImage = `${siteUrl}/og/deslop.png`;
+const ogImageAlt =
+  'Database Deslop — red-penned SQL proof flagging an unindexed foreign key, a redundant boolean flag, and a nullable unique constraint';
+
 export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const { data } = loaderData;
@@ -26,9 +30,16 @@ export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaD
     { property: 'og:url', content: url },
     { property: 'og:site_name', content: 'Database Deslop' },
     { property: 'og:type', content: 'article' },
-    { name: 'twitter:card', content: 'summary' },
+    { property: 'og:image', content: ogImage },
+    { property: 'og:image:type', content: 'image/png' },
+    { property: 'og:image:width', content: '1200' },
+    { property: 'og:image:height', content: '630' },
+    { property: 'og:image:alt', content: ogImageAlt },
+    { name: 'twitter:card', content: 'summary_large_image' },
     { name: 'twitter:title', content: title },
     { name: 'twitter:description', content: description },
+    { name: 'twitter:image', content: ogImage },
+    { name: 'twitter:image:alt', content: ogImageAlt },
   ];
 }
 

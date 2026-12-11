@@ -130,7 +130,7 @@ export function DeslopPage({ categories, skillMarkdown, examples }: DeslopPagePr
             <header className="ds-header">
               <h1>Database Deslop</h1>
               <p className="ds-subtitle">
-                Thirty-three database rules for coding agents. Postgres, MySQL, and SQLite. Pure Markdown.
+                Thirty-seven database rules for coding agents. Postgres, MySQL, and SQLite. Pure Markdown.
               </p>
 
               <div className="ds-actions">
@@ -218,7 +218,7 @@ export function DeslopPage({ categories, skillMarkdown, examples }: DeslopPagePr
               </div>
 
               <p className="ds-section-intro">
-                Each ORM, driver, and runtime pack lives on its own page and <code>.md</code> endpoint so agents load
+                Each ORM, driver, dialect, and runtime pack lives on its own page and <code>.md</code> endpoint so agents load
                 only the checklists matching the repository’s dependencies.
               </p>
 
