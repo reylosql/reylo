@@ -185,7 +185,8 @@ test("a workspace package with no configuration of its own is typed, built and g
   assert.deepEqual(readdirSync(db).filter((name) => name === "reylo"), []);
   // A bundler run from the package builds it with the same project.
   const built = await build({ absWorkingDir: db, entryPoints: ["main.ts"], bundle: true, format: "esm", platform: "node", write: false, external: ["reylo", "reylo/*"], plugins: [reylo()], logLevel: "silent" });
-  assert.match(built.outputFiles[0]!.text, /select id from users where id = /);
+  // Its queries are named from the repository's root, the project's.
+  assert.match(built.outputFiles[0]!.text, /packages\/db\/q\/get_user\.sql/);
   // `reylo generate` from the package reads it too.
   const generated = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate", "q/get_user.sql", "-g", "typescript", "--out", "queries.ts"], { cwd: db, encoding: "utf8", env: { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) } });
   assert.equal(generated.status, 0, generated.stderr);

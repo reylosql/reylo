@@ -1,5 +1,6 @@
 {
   "manifests": ["package.json", "Cargo.toml", "go.mod"],
+  "own_config": [".reylo.yaml", ".reylo.yml", ".env.local", ".env"],
   "cases": [
     {
       "case": "a Go module's root holds its .env, read from a directory below it",
@@ -8,7 +9,8 @@
       "package": "mod",
       "file": null,
       "root": "mod",
-      "source": "DATABASE_URL in ../.env"
+      "source": "DATABASE_URL in ../.env",
+      "nearer": []
     },
     {
       "case": "a Go module's project file sits beside go.mod",
@@ -17,7 +19,8 @@
       "package": "mod",
       "file": "mod/.reylo.yaml",
       "root": "mod",
-      "source": "\"direct_url\" in ../.reylo.yaml"
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "nearer": []
     },
     {
       "case": "a go.mod beside a package.json makes one project",
@@ -26,7 +29,8 @@
       "package": "app",
       "file": "app/.reylo.yaml",
       "root": "app",
-      "source": "\"direct_url\" in ../.reylo.yaml"
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "nearer": []
     },
     {
       "case": "a Go module with no project file or env file of its own takes its repository's project",
@@ -35,7 +39,8 @@
       "package": "services/api",
       "file": ".reylo.yaml",
       "root": "",
-      "source": "\"direct_url\" in ../../../.reylo.yaml"
+      "source": "\"direct_url\" in ../../../.reylo.yaml",
+      "nearer": ["services/api/.reylo.yaml", "services/api/.reylo.yml", "services/api/.env.local", "services/api/.env"]
     },
     {
       "case": "a crate with an env file of its own is a project of its own, which the repository's project file does not reach",
@@ -44,7 +49,8 @@
       "package": "crates/q",
       "file": null,
       "root": "crates/q",
-      "source": "DATABASE_URL in ../.env"
+      "source": "DATABASE_URL in ../.env",
+      "nearer": []
     },
     {
       "case": "the project file's env files are the ones a missing URL names",
@@ -54,7 +60,8 @@
       "file": "mod/.reylo.yaml",
       "root": "mod",
       "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, ../config/.env or ../.env, or \"direct_url\" in ../.reylo.yaml."
+      "missing": "No database URL: set DATABASE_URL in the environment, ../config/.env or ../.env, or \"direct_url\" in ../.reylo.yaml.",
+      "nearer": []
     },
     {
       "case": "a project file below its project's manifest is refused, since it would never be read",
@@ -71,7 +78,8 @@
       "package": "packages/db",
       "file": null,
       "root": "",
-      "source": "DATABASE_URL in ../../.env"
+      "source": "DATABASE_URL in ../../.env",
+      "nearer": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/.env.local", "packages/db/.env"]
     },
     {
       "case": "a workspace package takes the repository's project file, and the env files it names",
@@ -80,7 +88,8 @@
       "package": "packages/db",
       "file": ".reylo.yaml",
       "root": "",
-      "source": "DATABASE_URL in ../../../config/.env"
+      "source": "DATABASE_URL in ../../../config/.env",
+      "nearer": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/.env.local", "packages/db/.env"]
     },
     {
       "case": "a crate with no configuration of its own takes its repository's too",
@@ -89,7 +98,8 @@
       "package": "crates/q",
       "file": null,
       "root": "",
-      "source": "DATABASE_URL in ../../../.env"
+      "source": "DATABASE_URL in ../../../.env",
+      "nearer": ["crates/q/.reylo.yaml", "crates/q/.reylo.yml", "crates/q/.env.local", "crates/q/.env"]
     },
     {
       "case": "a workspace package's own .env.local makes it a project of its own",
@@ -98,7 +108,8 @@
       "package": "packages/db",
       "file": null,
       "root": "packages/db",
-      "source": "DATABASE_URL in .env.local"
+      "source": "DATABASE_URL in .env.local",
+      "nearer": []
     },
     {
       "case": "the nearest package with configuration of its own is the project",
@@ -107,7 +118,8 @@
       "package": "apps/web/db",
       "file": "apps/web/.reylo.yaml",
       "root": "apps/web",
-      "source": "\"direct_url\" in ../.reylo.yaml"
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "nearer": ["apps/web/db/.reylo.yaml", "apps/web/db/.reylo.yml", "apps/web/db/.env.local", "apps/web/db/.env"]
     },
     {
       "case": "an inherited project with no URL names its files, from the package",
@@ -117,7 +129,8 @@
       "file": null,
       "root": "",
       "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, ../../.env.local or ../../.env, or \"direct_url\" in ../../.reylo.yaml."
+      "missing": "No database URL: set DATABASE_URL in the environment, ../../.env.local or ../../.env, or \"direct_url\" in ../../.reylo.yaml.",
+      "nearer": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/.env.local", "packages/db/.env"]
     },
     {
       "case": "where no package has configuration of its own, the nearest package is the project",
@@ -127,7 +140,8 @@
       "file": null,
       "root": "packages/db",
       "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
+      "nearer": [".reylo.yaml", ".reylo.yml", ".env.local", ".env"]
     },
     {
       "case": "a project file in a directory with no manifest is not taken by a package below it",
@@ -137,7 +151,8 @@
       "file": null,
       "root": "mod",
       "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
+      "nearer": []
     },
     {
       "case": "a project file below a workspace package's manifest is refused, though the package takes its repository's project",
@@ -148,14 +163,12 @@
       "error": ".reylo.yaml is not read: Reylo reads the project file beside ../package.json; move it there, or name it in REYLO_CONFIG."
     },
     {
-      "case": "a workspace package with migrations of its own is a project of its own",
+      "case": "a workspace package with migrations of its own but no configuration is refused, since its project would never read them",
       "tree": { "package.json": "{}", ".env": "DATABASE_URL=postgres://h/repo\n", "packages/a/package.json": "{}", "packages/a/reylo/migrations/20260101000000_users.sql": "create table users (id int);\n", "packages/a/q.sql": "select 1" },
       "from": "packages/a",
       "package": "packages/a",
       "file": null,
-      "root": "packages/a",
-      "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+      "error": "reylo is not read: its package has no .reylo.yaml, .reylo.yml, .env.local or .env of its own, so its project is the one beside ../../package.json; give it one, or name its project file in REYLO_CONFIG."
     },
     {
       "case": "a workspace package whose Reylo directory holds only a cache takes the repository's project",
@@ -164,7 +177,8 @@
       "package": "packages/a",
       "file": null,
       "root": "",
-      "source": "DATABASE_URL in ../../.env"
+      "source": "DATABASE_URL in ../../.env",
+      "nearer": ["packages/a/.reylo.yaml", "packages/a/.reylo.yml", "packages/a/.env.local", "packages/a/.env"]
     },
     {
       "case": "a dependency in node_modules never takes the app's project",
@@ -174,7 +188,8 @@
       "file": null,
       "root": "node_modules/@scope/lib",
       "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml."
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
+      "nearer": []
     },
     {
       "case": "outside any manifest, the nearest project file at or above",
@@ -183,7 +198,8 @@
       "package": null,
       "file": "x/.reylo.yaml",
       "root": "x",
-      "source": "\"direct_url\" in ../.reylo.yaml"
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "nearer": []
     }
   ]
 }

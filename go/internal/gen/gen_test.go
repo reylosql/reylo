@@ -290,6 +290,7 @@ func TestProjectCases(t *testing.T) {
 	}
 	var table struct {
 		Manifests []string `json:"manifests"`
+		OwnConfig []string `json:"own_config"`
 		Cases     []struct {
 			Case    string            `json:"case"`
 			Tree    map[string]string `json:"tree"`
@@ -304,6 +305,9 @@ func TestProjectCases(t *testing.T) {
 	}
 	if !slices.Equal(manifests, table.Manifests) {
 		t.Fatalf("manifests are %v, and project-cases.json says %v", manifests, table.Manifests)
+	}
+	if !slices.Equal(ownConfig, table.OwnConfig) {
+		t.Fatalf("ownConfig is %v, and project-cases.json says %v", ownConfig, table.OwnConfig)
 	}
 	p := &projects{of: map[string]string{}}
 	at := func(root string, rel *string) string {
@@ -323,6 +327,8 @@ func TestProjectCases(t *testing.T) {
 	}
 	for _, c := range table.Cases {
 		root := t.TempDir()
+		// The search stops at the tree, as at a home directory, so nothing above it is read.
+		p.stops = []string{filepath.Dir(root)}
 		for f, body := range c.Tree {
 			path := filepath.Join(root, filepath.FromSlash(f))
 			os.MkdirAll(filepath.Dir(path), 0o755)

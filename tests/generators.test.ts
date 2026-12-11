@@ -383,6 +383,13 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
   const cross = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
   assert.equal(cross.status, 2);
   assert.match(cross.err, /belongs to a different project/);
+  // So does one whose package is its own project through an .env alone, while a package with neither takes this project.
+  unlinkSync(join(root, "other-pkg", ".reylo.yaml"));
+  writeFileSync(join(root, "other-pkg", ".env"), "DATABASE_URL=file:./other.db\n");
+  assert.match(reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]).err, /belongs to a different project \(other-pkg\)/);
+  unlinkSync(join(root, "other-pkg", ".env"));
+  const taken = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
+  assert.doesNotMatch(taken.err, /belongs to a different project/);
 
   // 6. Legacy `{ command, options }` mapping in `.reylo.yaml` produces a targeted migration error.
   writeFileSync(

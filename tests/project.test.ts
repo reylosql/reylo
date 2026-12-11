@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, MANIFESTS, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -64,9 +64,10 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
 
 test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
   // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
-  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; error?: string };
-  const table: { manifests: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; nearer?: string[]; error?: string };
+  const table: { manifests: string[]; own_config: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
   assert.deepEqual([...MANIFESTS], table.manifests);
+  assert.deepEqual(OWN_CONFIG, table.own_config);
   // Each manifest makes the directory holding it a project's root.
   for (const manifest of MANIFESTS) {
     const root = tree({ [manifest]: "", "db/q.sql": "select 1" });
@@ -76,13 +77,17 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
   for (const c of table.cases) {
     const root = tree(c.tree);
     const from = join(root, c.from);
+    // The search stops at the tree, as at a home directory, so nothing above it is read.
+    const env = process.platform === "win32" ? { USERPROFILE: dirname(root) } : { HOME: dirname(root) };
     // Outside any package, the package directory is the directory itself.
-    assert.equal(packageDir(from, {}), c.package === null ? from : join(root, c.package), c.case);
-    assert.equal(findProjectFile(from, {}), c.file === null ? undefined : join(root, c.file), c.case);
-    const project = resolveProject(e, from, {});
+    assert.equal(packageDir(from, env), c.package === null ? from : join(root, c.package), c.case);
+    assert.equal(findProjectFile(from, env), c.file === null ? undefined : join(root, c.file), c.case);
+    const project = resolveProject(e, from, env);
     assert.equal(project.error, c.error, c.case);
     if (c.error !== undefined) continue;
     assert.equal(project.root, join(root, c.root!), c.case);
+    assert.equal(project.package, c.package === null ? project.root : join(root, c.package), c.case);
+    assert.deepEqual(project.nearer, c.nearer!.map((path) => join(root, path)), c.case);
     assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
     if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }
@@ -168,7 +173,7 @@ test("the project file sits beside package.json, and its direct_url, env files a
   assert.deepEqual([inherited.file, inherited.root, inherited.url, inherited.urlSource], [join(nested, ".reylo.yaml"), nested, "file:./a.db", '"direct_url" in ../../.reylo.yaml']);
   // Its app's SQLite drivers are still its own package's.
   assert.equal(inherited.package, web);
-  for (const name of [".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/migrations"]) assert.ok(inherited.watched.includes(join(web, name)), name);
+  for (const name of [".reylo.yaml", ".reylo.yml", ".env.local", ".env"]) assert.ok(inherited.watched.includes(join(web, name)), name);
   writeFileSync(join(web, ".env.local"), "DATABASE_URL=file:./web.db\n");
   assert.equal(findProjectFile(web, {}), undefined);
   assert.deepEqual([resolveProject(e, web, {}).root, resolveProject(e, web, {}).urlSource], [web, "DATABASE_URL in .env.local"]);

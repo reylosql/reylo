@@ -127,31 +127,58 @@ export function packageDir(from: string, env: Record<string, string | undefined>
   return manifestDir(from, env) ?? resolve(from);
 }
 
-/** The files that give a package configuration of its own: a project file, an env file a project reads by default, or the schema, migrations or lock of a Reylo directory, `reylo/` where no project file names another. Its cache alone is not one, as a type check that found no URL writes it. */
-const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+/** The files that give a package configuration of its own: a project file, or an env file a project reads by default. The engine (`OWN_CONFIG` in engine/native/src/project.rs) and the Go module's search (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to engine/native/src/project-cases.json. */
+export const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES];
 
 /** Whether the package `dir` holds configuration of its own (`OWN_CONFIG`). */
 function configured(dir: string): boolean {
   return isPackage(dir) && OWN_CONFIG.some((name) => existsSync(join(dir, name)));
 }
 
+/** The directories a package's project is looked for in: `own` and those above it, below the home directory, up to a `node_modules`, since a dependency is no part of the app's project. */
+function* projectAncestors(own: string, env: Record<string, string | undefined>): Generator<string> {
+  for (const dir of ancestors(own, env)) {
+    if (basename(dir) === "node_modules") return;
+    yield dir;
+  }
+}
+
 /**
  * The package whose project the package at or above `from` belongs to: the nearest package at or
  * above it that holds configuration of its own (`OWN_CONFIG`), so that a workspace package with none
- * takes its repository's, though never past a `node_modules`, since a dependency is no part of the
- * app's project; else the nearest package itself; undefined outside any package.
- * The engine (`project_package` in engine/native/src/project.rs) and the Go module's search
+ * takes its repository's; else the nearest package itself; undefined outside any package. The
+ * engine (`project_package` in engine/native/src/project.rs) and the Go module's search
  * (`projectDir` in go/internal/gen/project.go) find the same one, all three held to
  * engine/native/src/project-cases.json.
  */
 function projectPackage(from: string, env: Record<string, string | undefined>): string | undefined {
   const own = manifestDir(from, env);
   if (own === undefined) return undefined;
-  for (const dir of ancestors(own, env)) {
-    if (basename(dir) === "node_modules") break;
-    if (configured(dir)) return dir;
-  }
+  for (const dir of projectAncestors(own, env)) if (configured(dir)) return dir;
   return own;
+}
+
+/** The root of the project of the directory `from`: its project file's directory, else its project's package, else `from`, as the engine finds it (`project_root` in engine/native/src/project.rs). */
+export function projectRoot(from: string, env: Record<string, string | undefined> = process.env): string {
+  const file = findProjectFile(from, env);
+  return file ? dirname(file) : (projectPackage(from, env) ?? resolve(from));
+}
+
+/** What Reylo Migrate keeps in a Reylo directory: its schema, its migrations and its lock. */
+const REYLO_DIR_FILES = ["schema.sql", "migrations", "reylo.lock"];
+
+/**
+ * The Reylo directory of the package at or above `from` where that package takes another's project,
+ * which then never reads it, and that project's manifest: a package with migrations of its own but
+ * no project file or env file would otherwise run its project's migrations without a word.
+ */
+function stranded(from: string, env: Record<string, string | undefined>): { dir: string; manifest: string } | undefined {
+  const own = manifestDir(from, env);
+  const project = projectPackage(from, env);
+  if (own === undefined || project === undefined || project === own) return undefined;
+  const dir = join(own, "reylo");
+  if (!REYLO_DIR_FILES.some((name) => existsSync(join(dir, name)))) return undefined;
+  return { dir, manifest: MANIFESTS.map((name) => join(project, name)).find((path) => existsSync(path))! };
 }
 
 /** The project file in `dir`, if any. */
@@ -184,9 +211,7 @@ function realOr(path: string): string {
  * package's), written with `/`: the query's `source`, and the file its sqlcommenter comment names.
  */
 export function sourceName(path: string, env: Record<string, string | undefined> = process.env): string {
-  const dir = dirname(path);
-  const file = findProjectFile(dir, env);
-  return relative(file ? dirname(file) : (projectPackage(dir, env) ?? resolve(dir)), path).split(sep).join("/");
+  return relative(projectRoot(dirname(path), env), path).split(sep).join("/");
 }
 
 /** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the manifest of its project's package (`projectPackage`), else, outside any package, the nearest one at or above it, below the home directory, as the engine finds it (`find` in engine/native/src/project.rs). */
@@ -484,7 +509,7 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
 export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
   const file = findProjectFile(projectDir, env);
-  const root = file ? dirname(file) : (projectPackage(projectDir, env) ?? resolve(projectDir));
+  const root = projectRoot(projectDir, env);
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
   let config: ProjectFile = {};
   let error: string | undefined;
@@ -514,6 +539,9 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
   const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
+  // So is a Reylo directory of a package that takes another's project, as the engine says it.
+  const left = env.REYLO_CONFIG || below ? undefined : stranded(projectDir, env);
+  if (left) error = `${shown(left.dir)} is not read: its package has no ${OWN_CONFIG.slice(0, -1).join(", ")} or ${OWN_CONFIG.at(-1)} of its own, so its project is the one beside ${shown(left.manifest)}; give it one, or name its project file in REYLO_CONFIG.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.
@@ -623,8 +651,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const nearer: string[] = [];
   const own = manifestDir(projectDir, env);
   if (own !== undefined && !env.REYLO_CONFIG) {
-    for (const dir of ancestors(own, env)) {
-      if (basename(dir) === "node_modules" || (dir === root && configured(dir))) break;
+    for (const dir of projectAncestors(own, env)) {
+      if (dir === root && configured(dir)) break;
       if (dir !== root && isPackage(dir)) nearer.push(...OWN_CONFIG.map((name) => join(dir, name)));
     }
   }

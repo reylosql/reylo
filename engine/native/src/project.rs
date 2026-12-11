@@ -82,12 +82,11 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// The files that give a package configuration of its own: a project file, an env file a project
-/// reads by default, or the schema, migrations or lock of a Reylo directory, `reylo/` where no
-/// project file names another. Its cache alone is not one, as a type check that found no URL writes
-/// it. The type check keeps the same list (`OWN_CONFIG` in src/project.ts), as does the Go module's
-/// search (`ownConfig` in go/internal/gen/project.go).
-const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+/// The files that give a package configuration of its own: a project file, or an env file a project
+/// reads by default. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
+/// (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to
+/// project-cases.json.
+pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env"];
 
 /// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
 fn configured(dir: &Path) -> bool {
@@ -102,7 +101,7 @@ fn project_ancestors<'a>(own: &'a Path, env: &'a HashMap<String, String>) -> imp
 
 /// The package whose project the package at or above `from` belongs to: the nearest package at or
 /// above it that holds configuration of its own ([`OWN_CONFIG`]), so that a workspace package with
-/// none takes its repository's, though never past a `node_modules`; else the nearest package itself; `None` outside any package. The
+/// none takes its repository's; else the nearest package itself; `None` outside any package. The
 /// type check (`projectPackage` in src/project.ts) and the Go module's search (`projectDir` in
 /// go/internal/gen/project.go) find the same one, all three held to project-cases.json.
 pub fn project_package(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
@@ -155,6 +154,22 @@ pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
 /// its project's package ([`project_package`]), else `from`.
 pub fn project_root(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> PathBuf {
     find(from, cwd, env).as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, env)).unwrap_or_else(|| from.to_path_buf())
+}
+
+/// What Reylo Migrate keeps in a Reylo directory: its schema, its migrations and its lock.
+const REYLO_DIR_FILES: &[&str] = &["schema.sql", "migrations", "reylo.lock"];
+
+/// The Reylo directory of the package at or above `from` where that package takes another's project,
+/// which then never reads it, and that project's manifest: a package with migrations of its own but
+/// no project file or env file would otherwise run its project's migrations without a word.
+fn stranded(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, PathBuf)> {
+    let own = package_dir(from, env)?;
+    let project = project_package(from, env).filter(|p| *p != own)?;
+    let dir = own.join("reylo");
+    if !REYLO_DIR_FILES.iter().any(|name| dir.join(name).exists()) {
+        return None;
+    }
+    Some((dir, MANIFESTS.iter().map(|m| project.join(m)).find(|m| m.exists())?))
 }
 
 /// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
@@ -278,8 +293,12 @@ impl Project {
             if let Some((unread, manifest)) = misplaced(from, &env) {
                 return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
             }
+            if let Some((dir, manifest)) = stranded(from, &env) {
+                let (last, rest) = OWN_CONFIG.split_last().expect("names");
+                return Err(format!("{} is not read: its package has no {} or {last} of its own, so its project is the one beside {}; give it one, or name its project file in REYLO_CONFIG.", shown(cwd, &dir), rest.join(", "), shown(cwd, &manifest)));
+            }
         }
-        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, &env)).unwrap_or_else(|| from.to_path_buf());
+        let root = project_root(from, cwd, &env);
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
         // REYLO_CONFIG names no file, as `find` reads it.
@@ -966,6 +985,8 @@ mod tests {
         let table: serde_json::Value = serde_json::from_str(include_str!("project-cases.json")).unwrap();
         let manifests: Vec<&str> = table["manifests"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
         assert_eq!(MANIFESTS, manifests.as_slice());
+        let own_config: Vec<&str> = table["own_config"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(OWN_CONFIG, own_config.as_slice());
         let base = std::env::temp_dir().join(format!("reylo-project-cases-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // Each manifest makes the directory holding it a project's root.
@@ -983,15 +1004,20 @@ mod tests {
                 std::fs::write(root.join(path), text.as_str().unwrap()).unwrap();
             }
             let from = root.join(case["from"].as_str().unwrap());
-            assert_eq!(package_dir(&from, &HashMap::new()), case["package"].as_str().map(|p| root.join(p)), "{name}");
-            assert_eq!(find(&from, &from, &HashMap::new()), case["file"].as_str().map(|f| root.join(f)), "{name}");
-            let resolved = Project::resolve(&from, HashMap::new());
+            // The search stops at the tree, as at a home directory, so nothing above it is read.
+            let env = HashMap::from([(if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_string(), base.display().to_string())]);
+            assert_eq!(package_dir(&from, &env), case["package"].as_str().map(|p| root.join(p)), "{name}");
+            assert_eq!(find(&from, &from, &env), case["file"].as_str().map(|f| root.join(f)), "{name}");
+            let resolved = Project::resolve(&from, env);
             if let Some(expected) = case["error"].as_str() {
                 assert_eq!(resolved.err().as_deref(), Some(expected), "{name}");
                 continue;
             }
             let project = resolved.unwrap();
             assert_eq!(project.root, root.join(case["root"].as_str().unwrap()), "{name}");
+            assert_eq!(project.package, case["package"].as_str().map_or_else(|| project.root.clone(), |p| root.join(p)), "{name}");
+            let nearer: Vec<PathBuf> = case["nearer"].as_array().unwrap().iter().map(|p| root.join(p.as_str().unwrap())).collect();
+            assert_eq!(project.nearer(), nearer.as_slice(), "{name}");
             let found = project.type_check_url().unwrap();
             assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
             if let Some(missing) = case["missing"].as_str() {
