@@ -282,8 +282,13 @@ struct EnumForm<T, V> {
     #[serde(rename = "type")]
     ty: T,
     values: V,
-    #[serde(default, skip_serializing)]
-    value: Option<serde::de::IgnoredAny>,
+    #[serde(default, skip_serializing, deserialize_with = "present")]
+    value: bool,
+}
+
+/// That a key is written, whatever it holds, `null` among them.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| true)
 }
 
 /// A literal as the format writes it: its type, its one `value` and that value's `name`, and never
@@ -295,18 +300,18 @@ struct LiteralForm<T, S> {
     value: S,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<S>,
-    #[serde(default, skip_serializing)]
-    values: Option<serde::de::IgnoredAny>,
+    #[serde(default, skip_serializing, deserialize_with = "present")]
+    values: bool,
 }
 
 mod enum_form {
     use super::*;
     pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
-        EnumForm { ty: &e.ty, values: &e.values, value: None }.serialize(s)
+        EnumForm { ty: &e.ty, values: &e.values, value: false }.serialize(s)
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
         let form = EnumForm::<Box<Type>, Vec<EnumValue>>::deserialize(d)?;
-        if form.value.is_some() {
+        if form.value {
             return Err(serde::de::Error::custom("an enum lists its `values`, and one `value` is a literal's"));
         }
         Ok(EnumType { ty: form.ty, values: form.values })
@@ -317,11 +322,11 @@ mod literal_form {
     use super::*;
     pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
         let one = e.values.first();
-        LiteralForm { ty: &e.ty, value: one.map_or("", |v| v.value.as_str()), name: one.and_then(|v| v.name.as_deref()), values: None }.serialize(s)
+        LiteralForm { ty: &e.ty, value: one.map_or("", |v| v.value.as_str()), name: one.and_then(|v| v.name.as_deref()), values: false }.serialize(s)
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
         let form = LiteralForm::<Box<Type>, String>::deserialize(d)?;
-        if form.values.is_some() {
+        if form.values {
             return Err(serde::de::Error::custom("a literal holds one `value`, and `values` are an enum's"));
         }
         Ok(EnumType { ty: form.ty, values: vec![EnumValue { value: form.value, name: form.name }] })
@@ -2915,6 +2920,7 @@ mod tests {
         assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "value": "a"})).is_err());
         assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": [{"value": "b"}]})).is_err());
         assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}], "value": "a"})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": null})).is_err());
         assert_eq!(Type::one_of(Type::text(), vec!["user".into()]).kind.name(), "literal");
         // A list whose values are of several types is a union of one enum or literal of each:
         // [200, "404"], [1, 2, "a"], and an int4 1 beside an int8 2, which a driver reads apart.
