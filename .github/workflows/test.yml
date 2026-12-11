@@ -278,6 +278,7 @@ jobs:
       # image's own snake-oil certificate serves, since the test checks no certificate.
       - name: Start a Postgres over TLS
         run: |
+          .github/scripts/docker-pull.sh postgres:18
           docker run -d --name reylo-pg-tls -p 25434:5432 -e POSTGRES_PASSWORD=reylo postgres:18 \
             -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
           for _ in $(seq 60); do docker exec reylo-pg-tls pg_isready -h 127.0.0.1 -U postgres > /dev/null && exit 0; sleep 1; done
