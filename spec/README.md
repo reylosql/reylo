@@ -12,9 +12,9 @@ The spec is a living document, and every part of it was weighed against the data
 
 One kind per class every language has, as Temporal draws them: a date, a time of day, a wall-clock date and time, an instant, a date and time with its zone, and a duration. Each but the time of day may hold infinity and -infinity too, as Postgres's do. Wall-clock time is never an instant: a time with no zone cannot be read as UTC. An `instant` is the moment alone, so a `timestamptz`, which keeps no offset, is one; a `zoned_datetime` keeps the zone each value was written in, a region or an offset, as SQL Server's `datetimeoffset` keeps its offset. `tick` is the smallest step, in seconds, in lowest terms: `"1/1000000"` (microseconds), `"1/300"` (SQL Server `datetime`), `"60"` (`smalldatetime`). A date-bearing kind's range is 0001-01-01 to 9999-12-31, and a time's 00:00:00 up to 24:00:00, unless its bounds say otherwise.
 
-## Text
+## Strings
 
-Text with no `encoding` is any valid Unicode text. An `encoding` is one of a closed list of character sets, and each name stands for one mapping table, so that its characters are a fixed set:
+A `string` with no `encoding` is any valid Unicode text. An `encoding` is one of a closed list of character sets, and each name stands for one mapping table, so that its characters are a fixed set:
 
 | Names | Characters |
 | --- | --- |
@@ -97,7 +97,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 What an implementation needs, and the format does not state on every node.
 
-What a SQLite column that is not STRICT holds, by its declared type's affinity: an `INTEGER` or `NUMERIC` column any of an integer, a float, text and bytes; a `REAL` column a float, text or bytes; a `TEXT` column text or bytes. A column with no declared type is `unknown`. A STRICT column holds its declared type alone.
+What a SQLite column that is not STRICT holds, by its declared type's affinity: an `INTEGER` or `NUMERIC` column any of an integer, a float, a string and bytes; a `REAL` column a float, a string or bytes; a `TEXT` column a string or bytes. A column with no declared type is `unknown`. A STRICT column holds its declared type alone.
 
 Which types hold infinities and NaN: Postgres's floats (both), `numeric` (NaN, and with no size the infinities), `date`, `timestamp`, `timestamptz` and, from version 17, `interval`; SQLite's `REAL` holds the infinities and stores a NaN as NULL. MySQL has none, refusing NaN and the infinities even in `FLOAT` and `DOUBLE`.
 

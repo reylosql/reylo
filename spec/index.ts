@@ -206,7 +206,7 @@ export interface UuidType extends Base {
 /** Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, a string, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
@@ -311,7 +311,7 @@ export interface StructType extends Base {
   kind: "struct";
   /** Its named fields first, then its pattern fields. */
   fields: (Field | PatternField)[];
-  /** Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text. */
+  /** Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is a string. */
   extra?: Slot;
 }
 
@@ -357,7 +357,7 @@ export interface UnionType extends Base {
   members: Type[];
 }
 
-/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with text keys, is written as that struct. */
+/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with string keys, is written as that struct. */
 export interface IntersectionType extends Base {
   kind: "intersection";
   members: Type[];

@@ -525,7 +525,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, a string, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
           "$ref": "#/$defs/Type"
         },
         "values": {
@@ -873,7 +873,7 @@
           "description": "Its named fields first, then its pattern fields."
         },
         "extra": {
-          "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text.",
+          "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is a string.",
           "$ref": "#/$defs/Slot",
           "type": "object",
           "unevaluatedProperties": false
@@ -1055,7 +1055,7 @@
       "unevaluatedProperties": false
     },
     "IntersectionType": {
-      "description": "Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with text keys, is written as that struct.",
+      "description": "Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with string keys, is written as that struct.",
       "type": "object",
       "allOf": [
         {
