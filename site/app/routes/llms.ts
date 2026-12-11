@@ -5,8 +5,7 @@ import { markdownOf } from '@/lib/markdown';
 
 // Every page as Markdown, for a coding agent or a language model (https://llmstxt.org): a concise
 // page index at the top (so an agent can fetch a single page's .md file directly), followed by the
-// full Markdown of every page in sidebar order, plus unlisted guides (Prisma, Drizzle) and the
-// playground's API (/play/api.md). Written to build/client/llms.txt at build time.
+// full Markdown of every page in sidebar order, plus the playground's API (/play/api.md). Written to build/client/llms.txt at build time.
 
 /** Map a sidebar href back to its content/docs slug ('' for index.mdx). */
 function slugOf(href: string): string {
@@ -16,15 +15,7 @@ function slugOf(href: string): string {
   return href.replace(/^\/docs\//, '');
 }
 
-const EXTRA_GUIDES: readonly { title: string; slug: string }[] = [
-  { title: 'Migrating from Prisma', slug: 'prisma' },
-  { title: 'Migrating from Drizzle', slug: 'drizzle' },
-];
-
-const PAGES: readonly string[] = [
-  ...allPageItems().map((item) => slugOf(item.href)),
-  ...EXTRA_GUIDES.map((g) => g.slug),
-];
+const PAGES: readonly string[] = allPageItems().map((item) => slugOf(item.href));
 
 /** First blockquote line of a rendered page Markdown (its frontmatter description). */
 function summaryOf(md: string): string {
@@ -58,11 +49,7 @@ export async function loader() {
     }
     indexLines.push('');
   }
-  indexLines.push('## Guides and tools', '');
-  for (const guide of EXTRA_GUIDES) {
-    const summary = summaryOf(bySlug.get(guide.slug) ?? '');
-    indexLines.push(`- [${guide.title}](${siteUrl}${markdownPath(guide.slug)})${summary ? `: ${summary}` : ''}`);
-  }
+  indexLines.push('## Tools', '');
   indexLines.push(`- [Playground API](${siteUrl}/play/api.md): Analyze a Postgres query over HTTP without a local database.`, '');
   indexLines.push('## Blog', '');
   for (const post of posts) {
