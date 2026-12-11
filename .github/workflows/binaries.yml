@@ -217,6 +217,7 @@ jobs:
           fi
           for image in $(jq -r '.[]' <<< "$IMAGES"); do
             echo "::group::$image"
+            .github/scripts/docker-pull.sh "$image"
             docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w "$image" .github/scripts/with-node.sh node .github/scripts/install-check.ts packages "$PLATFORM"
             echo "::endgroup::"
           done

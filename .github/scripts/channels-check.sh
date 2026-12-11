@@ -19,6 +19,7 @@ assets="$(cd "${2:?usage: channels-check.sh <platform> <assets> <version> [<imag
 version="${3:?usage: channels-check.sh <platform> <assets> <version> [<images>]}"
 images="${4:-null}"
 smoke="$PWD/.github/scripts/channels-smoke.sh"
+pull="$PWD/.github/scripts/docker-pull.sh"
 work="$(mktemp -d)"
 [ -n "${REYLO_DOWNLOAD_URL:-}" ] || export REYLO_VERSION="$version"
 
@@ -123,6 +124,7 @@ case "$platform" in
     # 127.0.0.1 is reachable.
     for image in $(jq -r '.[]' <<< "$images"); do
       step "install.sh in $image"
+      "$pull" "$image"
       docker run --rm --network host -v "$PWD:/w" -w /w -e REYLO_VERSION -e REYLO_DOWNLOAD_URL -e notices="$notices" "$image" sh -c '
         set -e
         if ! command -v curl > /dev/null && ! command -v wget > /dev/null; then
