@@ -206,9 +206,6 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
-    // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
-    // the tables a parameter is written to.
-    let raw = host.describe(&rewritten.sql);
     // The text the engine reads the statement by: a table it names with the session's own
     // database reads as its bare name ([`crate::mysql_names::within_own_database`]). The session's
     // database is asked once a session, and only where the statement names a database; until it is
@@ -247,6 +244,20 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
     };
     let (read, past_bounds) = read_as(&dialect);
+    // A parameter as a whole key of an aggregate's ORDER BY refuses the statement before the
+    // prepare: MySQL's counts it and sends no definition for it (from 8.0 to 26.7), so a client that
+    // reads the reply by the count, as the engine's does, waits for one more definition without end.
+    let keys = read.as_ref().map(|statement| constant_keys(sql, statement, &rewritten)).unwrap_or_default();
+    if keys.iter().any(|&(_, aggregate)| aggregate) {
+        let unprepared = |(d, aggregate): (Diagnostic, bool)| match aggregate {
+            true => Diagnostic { message: format!("MySQL's prepare sends no definition for a parameter in an aggregate's ORDER BY, so the statement is not typed: {}", d.message), code: 6, ..d },
+            false => d,
+        };
+        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, keys.into_iter().map(unprepared).collect()));
+    }
+    // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
+    // the tables a parameter is written to.
+    let raw = host.describe(&rewritten.sql);
     let names = crate::mysql_params::names(&rewritten);
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
@@ -381,7 +392,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // shows is known of its columns (below).
     let unread = parsed.is_none() && !matches!(&read, Some(statement) if !matches!(statement, Statement::Query(_)));
     // A parameter as a whole sort or group key is an error; the rest is typed all the same.
-    let mut diagnostics = parsed.as_ref().map(|statement| constant_keys(sql, statement, &rewritten)).unwrap_or_default();
+    let mut diagnostics: Vec<Diagnostic> = parsed.as_ref().map(|statement| constant_keys(sql, statement, &rewritten).into_iter().map(|(d, _)| d).collect()).unwrap_or_default();
     // The parameters the caller may pass null for, which the prepare does not say: each one cast
     // to `nullable(…)`, and the rest by the rules of Postgres and SQLite, read off the tree
     // (`mysql_params`).
@@ -2192,10 +2203,12 @@ const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 /// ORDER BY (a statement's, a window's, an aggregate's, an UPDATE's or a DELETE's), a GROUP BY or a
 /// window's PARTITION BY, in the statement, its WITH queries, its derived tables and the subqueries
 /// of its expressions, at the placeholder as the author wrote it. A key that only holds a parameter
-/// (`case :sort when 'name' then name end`) is none.
-fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -> Vec<Diagnostic> {
+/// (`case :sort when 'name' then name end`) is none. Beside each, whether it is a key of an
+/// aggregate's ORDER BY (`group_concat(name order by :o)`), whose statement MySQL's prepare counts the
+/// parameter of and sends no definition for.
+fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -> Vec<(Diagnostic, bool)> {
     use crate::analysis::KeyClause;
-    type Found = Vec<((u64, u64), KeyClause, bool)>;
+    type Found = Vec<((u64, u64), KeyClause, bool, bool)>;
     fn param(e: &Expr) -> Option<(u64, u64)> {
         match e {
             Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => Some((v.span.start.line, v.span.start.column)),
@@ -2203,18 +2216,18 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
             _ => None,
         }
     }
-    fn keys<'e>(list: impl ExactSizeIterator<Item = &'e Expr>, clause: KeyClause, out: &mut Found) {
+    fn keys<'e>(list: impl ExactSizeIterator<Item = &'e Expr>, clause: KeyClause, aggregate: bool, out: &mut Found) {
         let alone = list.len() == 1;
-        out.extend(list.filter_map(param).map(|p| (p, clause, alone)));
+        out.extend(list.filter_map(param).map(|p| (p, clause, alone, aggregate)));
     }
-    fn order(list: &[ast::OrderByExpr], out: &mut Found) {
-        keys(list.iter().map(|k| &k.expr), KeyClause::OrderBy, out);
+    fn order(list: &[ast::OrderByExpr], aggregate: bool, out: &mut Found) {
+        keys(list.iter().map(|k| &k.expr), KeyClause::OrderBy, aggregate, out);
         list.iter().for_each(|k| expr(&k.expr, out));
     }
     fn window(spec: &ast::WindowSpec, out: &mut Found) {
-        keys(spec.partition_by.iter(), KeyClause::PartitionBy, out);
+        keys(spec.partition_by.iter(), KeyClause::PartitionBy, false, out);
         spec.partition_by.iter().for_each(|e| expr(e, out));
-        order(&spec.order_by, out);
+        order(&spec.order_by, false, out);
     }
     fn query(q: &Query, out: &mut Found) {
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
@@ -2222,7 +2235,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
         }
         set(&q.body, out);
         if let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(list), .. }) = &q.order_by {
-            order(list, out);
+            order(list, false, out);
         }
     }
     fn set(body: &SetExpr, out: &mut Found) {
@@ -2245,7 +2258,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
         s.from.iter().for_each(|t| from(t, out));
         s.selection.iter().chain(&s.having).for_each(|e| expr(e, out));
         if let GroupByExpr::Expressions(list, _) = &s.group_by {
-            keys(list.iter(), KeyClause::GroupBy, out);
+            keys(list.iter(), KeyClause::GroupBy, false, out);
             list.iter().for_each(|e| expr(e, out));
         }
         for ast::NamedWindowDefinition(_, w) in &s.named_window {
@@ -2290,14 +2303,14 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
                     }
                     for clause in &list.clauses {
                         if let ast::FunctionArgumentClause::OrderBy(keys) = clause {
-                            order(keys, out);
+                            order(keys, true, out);
                         }
                     }
                 }
                 if let ast::FunctionArguments::Subquery(q) = &f.args {
                     query(q, out);
                 }
-                order(&f.within_group, out);
+                order(&f.within_group, true, out);
                 if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
                     window(spec, out);
                 }
@@ -2326,11 +2339,11 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
         Statement::Update(update) => {
             from(&update.table, &mut found);
             update.assignments.iter().map(|a| &a.value).chain(&update.selection).for_each(|e| expr(e, &mut found));
-            order(&update.order_by, &mut found);
+            order(&update.order_by, false, &mut found);
         }
         Statement::Delete(delete) => {
             delete.selection.iter().for_each(|e| expr(e, &mut found));
-            order(&delete.order_by, &mut found);
+            order(&delete.order_by, false, &mut found);
         }
         _ => {}
     }
@@ -2343,9 +2356,9 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
         let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
         at.insert((line, column), (start, end));
     }
-    let mut out: Vec<Diagnostic> = found.into_iter().filter_map(|(p, clause, alone)| at.get(&p).map(|&(start, end)| crate::analysis::constant_key(sql, start, end, clause, alone))).collect();
-    out.sort_by_key(|d| d.start);
-    out.dedup_by_key(|d| d.start);
+    let mut out: Vec<(Diagnostic, bool)> = found.into_iter().filter_map(|(p, clause, alone, aggregate)| at.get(&p).map(|&(start, end)| (crate::analysis::constant_key(sql, start, end, clause, alone), aggregate))).collect();
+    out.sort_by_key(|(d, _)| d.start);
+    out.dedup_by_key(|(d, _)| d.start);
     out
 }
 
@@ -4731,12 +4744,13 @@ mod tests {
         // GROUP BY, alone and beside another key.
         assert_eq!(keys("select count(*) as n from users group by :g")[0].2, "group by :g puts every row in one group, since a parameter is a value and not a column's name; choose the column with case :g when 'name' then name end");
         assert!(keys("select count(*) as n from users group by name, :g")[0].2.starts_with("group by :g groups every row by the same value"));
-        // A window's keys, a named window's, an aggregate's ORDER BY, and a write's.
+        // A window's keys, a named window's, and a write's.
         let sql = "select row_number() over (partition by :p order by :o) as n from users";
         let found = keys(sql);
         assert_eq!(found.iter().map(|(s, _, m)| (*s, m.split(',').next().unwrap().to_string())).collect::<Vec<_>>(), [(at(sql, ":p"), "partition by :p puts every row in one partition".to_string()), (at(sql, ":o"), "order by :o sorts every row by the same value".to_string())]);
         assert_eq!(keys("select row_number() over w as n from users window w as (partition by :p)").len(), 1);
-        assert_eq!(keys("select group_concat(name order by :o separator ',') as names from users").len(), 1);
+        // An aggregate's ORDER BY refuses the statement before the prepare, which MySQL can't answer.
+        assert_eq!(full("select group_concat(name order by :o separator ',') as names from users").diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [6]);
         assert_eq!(keys("delete from users order by :o limit 10").len(), 1);
         // In a subquery, a WITH query and a set operation's ORDER BY.
         assert_eq!(keys("select id from (select id from users order by :s limit 3) t").len(), 1);
@@ -5261,6 +5275,38 @@ mod tests {
             }
         }
         panic!("the analysis never settled")
+    }
+
+    #[test]
+    fn a_parameter_as_a_whole_key_of_an_aggregate_s_order_by_is_refused_before_the_prepare() {
+        // MySQL's prepare counts it and sends no definition for it, which leaves a client that
+        // reads the reply by the count waiting without end, so nothing is prepared.
+        for sql in [
+            "select group_concat(title order by :p) as t from posts",
+            "select group_concat(title order by ((:p))) as t from posts",
+            "select group_concat(distinct title order by title, :p desc separator ';') as t from posts",
+            "select (select group_concat(title order by :p) from posts) as t",
+        ] {
+            let a = analyzed_by(sql, &|_| panic!("{sql} was prepared"));
+            assert_eq!(a.diagnostics.iter().map(|d| (d.code, &sql[d.start..d.start + d.length])).collect::<Vec<_>>(), [(6, ":p")], "{sql}");
+            assert!(a.diagnostics[0].message.starts_with("MySQL's prepare sends no definition for a parameter in an aggregate's ORDER BY, so the statement is not typed: order by :p sorts every row by the same value"), "{}", a.diagnostics[0].message);
+        }
+        // One inside an expression there is no whole key, and one in any other ORDER BY is refused
+        // after the prepare, which describes it.
+        for sql in [
+            "select group_concat(title order by :p + 0) as t from posts",
+            "select group_concat(title order by -:p) as t from posts",
+            "select group_concat(:p) as t from posts",
+            "select title from posts order by :p",
+            "select row_number() over (order by :p) as t from posts",
+        ] {
+            let prepared = std::cell::Cell::new(false);
+            analyzed_by(sql, &|_| {
+                prepared.set(true);
+                json!({ "columns": [{ "name": "t", "type": 253, "flags": 0 }], "params": [{ "type": 253 }] })
+            });
+            assert!(prepared.get(), "{sql}");
+        }
     }
 
     #[test]
