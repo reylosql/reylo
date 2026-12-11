@@ -376,9 +376,16 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
   const drivers = def.drivers ?? DRIVERS[def.dialect];
   const postgres = def.dialect === "postgres" ? { postgresTypes: def.postgresTypes ?? postgresTypes, readers: def.readers ?? allReaders } : {};
   if (def.dialect === "postgres") installReaders(postgres.readers!);
+  // What describes the query's result is fixed when it is defined: the run time works out what its
+  // columns and JSON numbers call for once, so a copy of each is kept, which no later change to the
+  // caller's own arrays reaches. A module a build step writes passes literals no one else holds.
   const inputs = withKinds(def.inputs, def.dialect);
-  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, dimensions: def.dimensions ?? withinDimensions, ...(drivers ? { drivers } : {}), ...postgres });
+  const fixed = { ...(def.columns ? { columns: copied(def.columns) } : {}), ...(def.nonFinite ? { nonFinite: copied(def.nonFinite) } : {}) };
+  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...fixed, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, dimensions: def.dimensions ?? withinDimensions, ...(drivers ? { drivers } : {}), ...postgres });
 }
+
+/** A deep copy of a query's columns or JSON numbers, which are data alone; typed here rather than by the DOM's or Node's lib, which a project that type-checks Reylo's sources may leave out. */
+const copied = <T>(value: T): T => (globalThis as unknown as { structuredClone<V>(value: V): V }).structuredClone(value);
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
 export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> & QueryColumns<Row> {

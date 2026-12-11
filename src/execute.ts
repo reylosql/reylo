@@ -660,9 +660,14 @@ function refuseBatch(query: QueryModule): TypeError {
  * statement builds, JSON.parse rounds an integer past 2^53 - 1, whichever driver reads it, and a
  * decimal, whose every digit only the document's text keeps.
  */
-function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers])[] {
-  return query.nonFinite !== undefined && query.columns !== undefined ? rowMasks(query.columns, query.nonFinite) : [];
+function jsonPlans(query: QueryModule): readonly (readonly [name: string, at: JsonNumbers])[] {
+  if (query.nonFinite === undefined || query.columns === undefined) return [];
+  // Worked out once per module, whose columns never change.
+  let plans = jsonPlansOf.get(query);
+  if (plans === undefined) jsonPlansOf.set(query, (plans = rowMasks(query.columns, query.nonFinite)));
+  return plans;
 }
+const jsonPlansOf = new WeakMap<QueryModule, readonly (readonly [name: string, at: JsonNumbers])[]>();
 
 /** The rows with what each JSON column's plan reads inside its document read there. */
 function inJson(query: QueryModule, rows: unknown[], plans: readonly (readonly [name: string, at: JsonNumbers])[]): unknown[] {
