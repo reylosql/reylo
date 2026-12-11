@@ -157,7 +157,7 @@ impl Size {
     }
 }
 
-/// What a text's size counts other than code points: the encoding's code units, or its bytes.
+/// What a string's size counts other than code points: the encoding's code units, or its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SizeUnit {
@@ -213,7 +213,7 @@ pub struct DecimalType {
     pub multiple_of: Option<String>,
 }
 
-/// The character sets a text's `encoding` names, by their IANA names (spec/README.md pins each to
+/// The character sets a string's `encoding` names, by their IANA names (spec/README.md pins each to
 /// one mapping table), matched without regard to case.
 pub const CHARSETS: &[&str] = &[
     "UTF-8", "UTF-16", "UTF-32", "CESU-8", "GB18030", "US-ASCII", "ISO-8859-1", "ISO-8859-2", "ISO-8859-3", "ISO-8859-4", "ISO-8859-5", "ISO-8859-6", "ISO-8859-7", "ISO-8859-8", "ISO-8859-9", "ISO-8859-10", "ISO-8859-13", "ISO-8859-14",
@@ -1552,10 +1552,10 @@ impl Type {
     /// its name (else its kind), then what narrows it in parentheses: an enum's values
     /// (`varchar('a' | 'b')`, `int4(1)`), a size (`varchar(≤255)`, `bytes(=6)`), a decimal's
     /// precision and scale (`numeric(10,2)`), a number's bounds (`int16(0..2155)`, `numeric(>0..<1)`)
-    /// and divisor (`int4(×5)`), a uuid's versions (`uuid(v7)`), a text's encoding, code points and
-    /// format (`text(email)`). A map is its key and value, then how many keys it holds (`map(text => int4, ≤64)`).
-    /// An array is its element and `[]`, `?` after an element that may be null (`text?[]`), and a
-    /// set its element in braces (`set{text}`, and `{int4}` for one a Postgres array type or no name names); a struct is its fields (`point{ x: float8, y: float8 }`,
+    /// and divisor (`int4(×5)`), a uuid's versions (`uuid(v7)`), a string's encoding, code points and
+    /// format (`string(email)`). A map is its key and value, then how many keys it holds (`map(string => int4, ≤64)`).
+    /// An array is its element and `[]`, `?` after an element that may be null (`string?[]`), and a
+    /// set its element in braces (`set{string}`, and `{int4}` for one a Postgres array type or no name names); a struct is its fields (`point{ x: float8, y: float8 }`,
     /// `?` after a field that may be null and before one that may be absent); a table its cardinality
     /// and columns (`many{ id: int8 }`); JSON a statement built is its content after its name
     /// (`json { id: int4 }`), and JSON a schema holds to the schema; a union is its members between `|`,
@@ -1865,7 +1865,7 @@ impl Type {
         };
         let unsized_ = |size: &Option<Size>| -> Result<(), String> {
             match size {
-                Some(s) if s.unit.is_some() => Err(format!("{here}: only a text's size names a unit")),
+                Some(s) if s.unit.is_some() => Err(format!("{here}: only a string's size names a unit")),
                 Some(s) => check_size(s).or_else(fail),
                 None => Ok(()),
             }

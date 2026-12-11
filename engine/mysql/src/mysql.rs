@@ -4975,9 +4975,9 @@ mod tests {
         assert_eq!(types("select (select max(:n + p.id) from posts p) as c from users", &[8], &[8]), "bigint | double | decimal");
         assert_eq!(types("select id from users where id = :n union all select :m + 1", &[8], &[8, 8]), "bigint | double | decimal");
         // A `Date` bound for a DATE makes the sum a DATETIME, and a string written into the text a string.
-        assert_eq!(types("select :day + interval 1 day as c, addtime(:t, '1') as d", &[10, 11], &[10, 11]), "text | date | datetime | time unknown");
+        assert_eq!(types("select :day + interval 1 day as c, addtime(:t, '1') as d", &[10, 11], &[10, 11]), "string | date | datetime | time unknown");
         assert_eq!(types("select created + interval :n day as c from users", &[10], &[8]), "date");
-        assert_eq!(types("select adddate(created, :n) as c, addtime(:t, '1') as d from users", &[10, 11], &[8, 11]), "text | date | datetime | time unknown");
+        assert_eq!(types("select adddate(created, :n) as c, addtime(:t, '1') as d from users", &[10, 11], &[8, 11]), "string | date | datetime | time unknown");
         // A bit operation is a number or a string of bytes by what it is given, and a form the
         // walk does not read may be anything.
         assert_eq!(types("select ~:a as c, :b | 1 as d, bit_count(:c) as e, id | 1 as f from users", &[253, 8, 8, 8], &[253, 8, 253]), "unknown unknown unknown bigint");

@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(bound(&Js::Number(1.0), Some((8, false)), false).value, My::Double(1.0));
         let all = bindings(&int, Some((8, false)));
         assert!(all.iter().any(|b| b.value == My::Int(1)) && all.iter().any(|b| b.value == My::Double(1.0)), "{all:?}");
-        assert_eq!(bindings(&json!({ "kind": "text", "label": "varchar" }), Some((253, false)))[0], Bound { value: My::Bytes(b"a".to_vec()), literal: "'a'".into(), shown: "'a'".into() });
+        assert_eq!(bindings(&json!({ "kind": "string", "label": "varchar" }), Some((253, false)))[0], Bound { value: My::Bytes(b"a".to_vec()), literal: "'a'".into(), shown: "'a'".into() });
         // What a driver that binds nothing writes into the text.
         let literal = |js: Js| bound(&js, None, true).literal;
         assert_eq!(literal(Js::Number(1.0)), "1");
@@ -1716,7 +1716,7 @@ mod tests {
         assert_eq!(type_contradiction(&int, 3, 63), None);
         assert_eq!(type_contradiction(&int, 5, 63), None);
         assert_eq!(type_contradiction(&bigint, 5, 63).as_deref(), Some("typed int8 came back as number (protocol type 5)"));
-        assert_eq!(type_contradiction(&json!({ "kind": "text", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
+        assert_eq!(type_contradiction(&json!({ "kind": "string", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
         assert_eq!(type_contradiction(&date, 12, 63).as_deref(), Some("typed date came back as timestamp (protocol type 12)"));
         assert_eq!(type_contradiction(&json!({ "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object" } }), 245, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "json" }), 251, 63).as_deref(), Some("typed json came back as bytea (protocol type 251)"));
@@ -1762,10 +1762,10 @@ mod tests {
     fn a_value_is_held_against_its_length_digits_and_tick() {
         let ty = |json: Value| serde_json::from_value::<Type>(json).unwrap();
         let bytes = |text: &str| My::Bytes(text.as_bytes().to_vec());
-        let varchar = ty(json!({ "kind": "text", "size": { "max": 2 }, "label": "varchar" }));
+        let varchar = ty(json!({ "kind": "string", "size": { "max": 2 }, "label": "varchar" }));
         assert_eq!(value_contradiction(&varchar, &bytes("😀😀")), None);
         assert!(value_contradiction(&varchar, &bytes("abc")).is_some());
-        let text = ty(json!({ "kind": "text", "size": { "unit": "byte", "encoding": "UTF-8", "max": 4 }, "label": "text" }));
+        let text = ty(json!({ "kind": "string", "size": { "unit": "byte", "encoding": "UTF-8", "max": 4 }, "label": "text" }));
         assert_eq!(value_contradiction(&text, &bytes("😀")), None);
         assert!(value_contradiction(&text, &bytes("ááa")).is_some());
         let binary = ty(json!({ "kind": "bytes", "size": { "exact": 3 }, "label": "binary" }));
@@ -1815,7 +1815,7 @@ mod tests {
         let shape = written(json!({ "kind": "struct", "fields": [
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" } },
             { "name": "ok", "type": { "kind": "boolean" }, "nullable": true },
-            { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "varchar" } } } },
+            { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "string", "label": "varchar" } } } },
         ] }));
         let check = |document: Value| json_contradiction(&shape, &document, false, "");
         assert_eq!(check(json!({ "id": 1, "ok": null, "tags": ["a"] })), None);

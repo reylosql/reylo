@@ -421,7 +421,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(idCol.type.kind, "integer");
     const emailCol = users.columns.find((c) => c.name === "email")!;
     assert.equal(emailCol.comment, "Verified email");
-    assert.equal(emailCol.type.kind, "text");
+    assert.equal(emailCol.type.kind, "string");
     const roleCol = users.columns.find((c) => c.name === "role")!;
     assert.equal(roleCol.type.kind, "enum");
     const ageCol = users.columns.find((c) => c.name === "age")!;
@@ -504,7 +504,7 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     const users = payload.schema.tables.find((t) => t.name === "users")!;
     assert.equal(users.columns.find((c) => c.name === "id")?.generated, "auto_increment");
     assert.equal(users.columns.find((c) => c.name === "status")?.type.kind, "enum");
-    assert.equal(users.columns.find((c) => c.name === "secret_code")?.type.kind, "text");
+    assert.equal(users.columns.find((c) => c.name === "secret_code")?.type.kind, "string");
     const posts = payload.schema.tables.find((t) => t.name === "posts")!;
     assert.equal(posts.foreign_keys?.[0]?.on_delete, "cascade");
     const scoreChk = posts.checks?.find((c) => c.name === "posts_score_chk");

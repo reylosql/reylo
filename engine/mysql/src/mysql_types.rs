@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(of(1, 0, 0, Some(4)).short(), "tinyint");
         assert_eq!(of(13, 0, 0, None).short(), "year");
         assert_eq!(of(254, ENUM, 255, None).short(), "enum");
-        assert_eq!(of(254, SET, 255, None).short(), "set{text}");
+        assert_eq!(of(254, SET, 255, None).short(), "set{string}");
         assert_eq!(serde_json::to_value(enumeration(labels("enum('x','y')"))).unwrap(), serde_json::json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "x"}, {"value": "y"}], "label": "enum"}));
         assert_eq!(serde_json::to_value(set_of(labels("set('a','b')"))).unwrap(), serde_json::json!({"kind": "array", "distinct": true, "element": {"type": {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "b"}]}}, "label": "set"}));
         assert_eq!(of(253, 0, BINARY, None).short(), "varbinary");
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(serde_json::to_value(of(10, 0, 0, None)).unwrap(), serde_json::json!({"kind": "date", "min": "0000-01-01", "label": "date"}));
         assert_eq!(serde_json::to_value(of(12, 0, 0, None)).unwrap()["min"], "0000-01-01T00:00:00");
         assert_eq!(of(247, 0, 255, None).short(), "enum");
-        assert_eq!(of(248, 0, 255, None).short(), "set{text}");
+        assert_eq!(of(248, 0, 255, None).short(), "set{string}");
         assert_eq!(of(247, 0, BINARY, None).short(), "varbinary");
         assert_eq!(of(248, 0, BINARY, None).short(), "varbinary");
         assert_eq!(of(254, ENUM, BINARY, None).short(), "varbinary");
@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn a_placeholder_widens_a_number_to_what_the_execution_binds() {
         assert_eq!(widened(&of(3, 0, 0, None), false).unwrap().short(), "int | bigint | double | decimal");
-        assert_eq!(widened(&bigint(), true).unwrap().short(), "bigint | double | decimal | text");
-        assert_eq!(widened(&date(), false).unwrap().short(), "text | date | datetime | time");
+        assert_eq!(widened(&bigint(), true).unwrap().short(), "bigint | double | decimal | string");
+        assert_eq!(widened(&date(), false).unwrap().short(), "string | date | datetime | time");
         assert!(widened(&Type::string(), false).is_none());
     }
 

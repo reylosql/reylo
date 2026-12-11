@@ -928,8 +928,8 @@ mod tests {
     fn declares_parameters_as_the_run_time_does() {
         let ty = |v: Value| serde_json::from_value::<Type>(v).unwrap();
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}))), "decimal(10, 2)");
-        assert_eq!(declaration(&ty(serde_json::json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}))), "nvarchar(10)");
-        assert_eq!(declaration(&ty(serde_json::json!({"kind": "text", "label": "varchar"}))), "varchar(max)");
+        assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}))), "nvarchar(10)");
+        assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "label": "varchar"}))), "varchar(max)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}))), "datetime2(3)");
         assert_eq!(run_text("select @p_1 as a", &["@p_1 int".into()], &["1".into()]), "exec sp_executesql N'select @p_1 as a', N'@p_1 int', @p_1 = 1");
     }

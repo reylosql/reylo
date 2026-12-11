@@ -2446,7 +2446,7 @@ mod tests {
 
     #[test]
     fn a_blob_contradicts_a_type_that_admits_no_bytes() {
-        let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
+        let utf8 = json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true});
         assert!(!admits_bytes(&utf8));
         assert!(!admits_bytes(&json!({"kind": "integer", "bits": 64})));
         assert!(admits_bytes(&json!({"kind": "bytes"})));
@@ -2463,7 +2463,7 @@ mod tests {
     #[test]
     fn built_json_is_held_to_its_schema_down_to_each_value() {
         let text = |s: &str| rusqlite::types::Value::Text(s.into());
-        let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
+        let utf8 = json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true});
         let ty = written(json!({"kind": "struct", "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}},
             {"name": "r", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true}, "nullable": true},

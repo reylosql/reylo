@@ -1132,7 +1132,7 @@ mod tests {
         registry.insert_rows(&[row(90001, "vector", "b", 0, 0, ",", "extensions", 0), row(90002, "hstore", "b", 0, 0, ",", "public", 0), row(90003, "ltree", "b", 0, 0, ",", "public", 0), row(90004, "Odd Range", "r", 0, 0, ",", "My Schema", 23)]);
         assert_eq!(registry.render(90001).short(), "extensions.vector(float(8,23)[])");
         assert_eq!(serde_json::to_value(registry.render(90001)).unwrap(), json!({"kind": "array", "element": {"type": {"kind": "float", "exponent_bits": 8, "mantissa_bits": 23}}, "label": "extensions.vector"}));
-        assert_eq!(registry.render(90002).short(), "public.hstore(text(¬NUL) => text(¬NUL)?)");
+        assert_eq!(registry.render(90002).short(), "public.hstore(string(¬NUL) => string(¬NUL)?)");
         assert_eq!(registry.render(90003), Type::opaque("public.ltree"));
         assert_eq!(registry.render(90004).label.as_deref(), Some("\"My Schema\".\"Odd Range\""));
     }
