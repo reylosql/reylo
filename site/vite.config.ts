@@ -4,6 +4,7 @@ import { darjeeling, frontmatterSchema } from 'darjeeling/vite';
 import { defineConfig } from 'vite';
 import { builtContentPlugin } from './lib/built-content.ts';
 import { compareCards } from './lib/compare-cards.ts';
+import { DESLOP_PACK_SLUGS } from './lib/deslop-content.ts';
 import { homeExamples } from './lib/home-examples.ts';
 import { live } from './lib/live/plugin.ts';
 import { playground } from './lib/playground-plugin.ts';
@@ -73,6 +74,14 @@ const routes = (command: 'build' | 'serve') => {
   route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
   route('migrate', 'routes/migrate.tsx'),
+  // Database Deslop: copyable memo at /deslop, 15 dedicated stack packs at /deslop/<slug>,
+  // and standalone Markdown mirrors at /deslop.md and /deslop/<slug>.md.
+  route('deslop', 'routes/deslop.tsx'),
+  route('deslop/:slug', 'routes/deslop-pack.tsx', { prerender: DESLOP_PACK_SLUGS.map((slug) => `/deslop/${slug}`) }),
+  route('deslop.md', 'routes/deslop-markdown.ts', { id: 'markdown/deslop.md' }),
+  ...DESLOP_PACK_SLUGS.map((slug) =>
+    route(`deslop/${slug}.md`, 'routes/deslop-pack-markdown.ts', { id: `markdown/deslop/${slug}.md` }),
+  ),
   // The blog: its list of posts, and each post (content/blog, lib/blog.ts), plus Markdown mirrors.
   route('blog', 'routes/blog.tsx'),
   route('blog/:slug', 'routes/blog-post.tsx', { prerender: blogPosts.map((name) => `/blog/${name}`) }),
