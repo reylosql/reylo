@@ -379,10 +379,13 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
   // What describes the query is fixed when it is defined: the run time works out what it needs from
   // a query's columns, JSON numbers and inputs once, so a copy is kept, which no later change to the
   // caller's own arrays reaches. A module a build step writes passes literals no one else holds.
-  const inputs = withKinds(def.inputs && structuredClone(def.inputs), def.dialect);
-  const fixed = { ...(def.columns ? { columns: structuredClone(def.columns) } : {}), ...(def.nonFinite ? { nonFinite: structuredClone(def.nonFinite) } : {}) };
+  const inputs = withKinds(def.inputs && copied(def.inputs), def.dialect);
+  const fixed = { ...(def.columns ? { columns: copied(def.columns) } : {}), ...(def.nonFinite ? { nonFinite: copied(def.nonFinite) } : {}) };
   return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...fixed, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, dimensions: def.dimensions ?? withinDimensions, ...(drivers ? { drivers } : {}), ...postgres });
 }
+
+/** A deep copy of a query's description, which is data alone; typed here rather than by the DOM's or Node's lib, which a project that type-checks Reylo's sources may leave out. */
+const copied = <T>(value: T): T => (globalThis as unknown as { structuredClone<V>(value: V): V }).structuredClone(value);
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
 export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> & QueryColumns<Row> {
