@@ -131,7 +131,7 @@ export interface StringType extends Base {
   format?: string;
 }
 
-/** A text's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
+/** A string's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
 export interface TextSize extends Size {
   unit?: "code_unit" | "byte";
 }
