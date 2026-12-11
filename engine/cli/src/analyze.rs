@@ -294,7 +294,7 @@ impl Target {
                         Some(file) => vec![file.clone()],
                         None => vec![project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")],
                     };
-                    for path in file.into_iter().chain(project.env_files().iter().cloned()) {
+                    for path in file.into_iter().chain(project.env_files().iter().cloned()).chain(project.nearer().iter().cloned()) {
                         if !self.project_files.contains(&path) {
                             self.project_files.push(path);
                         }

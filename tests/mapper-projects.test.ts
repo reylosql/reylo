@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import reylo from "../src/esbuild.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
 import { languageServer, ROOT } from "./helpers.ts";
 
@@ -144,4 +146,53 @@ test("the language server types another package's .sql file with its project, an
   } finally {
     await lsp.close();
   }
+});
+
+// A workspace package with no project file or env file of its own takes its repository's: here the
+// root's .env names a SQLite database that types `users.id` as an integer, and packages/db, which
+// holds the queries, its own tsconfig and its own package.json, has neither.
+function workspace(): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-workspace-")));
+  const files: Record<string, string> = {
+    "package.json": `{ "type": "module", "workspaces": ["packages/*"] }`,
+    ".env": "DATABASE_URL=file:./app.db\n",
+    "packages/db/package.json": `{ "name": "db", "type": "module" }`,
+    "packages/db/q/get_user.sql": "select id from users where id = :id\n",
+    "packages/db/main.ts": [`import getUser, { type Row } from "./q/get_user.sql";`, `declare const row: Row;`, `export const id: number = row.id;`, `export { getUser };`, ``].join("\n"),
+  };
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(join(root, name, ".."), { recursive: true });
+    writeFileSync(join(root, name), text);
+  }
+  mkdirSync(join(root, "packages/db/node_modules"));
+  symlinkSync(ROOT, join(root, "packages/db/node_modules/reylo"));
+  const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
+  writeFileSync(join(root, "packages/db/tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
+  for (const [db, type] of [["app.db", "integer"], ["packages/db/own.db", "text"]]) {
+    const handle = new DatabaseSync(join(root, db!));
+    handle.exec(`create table users (id ${type} primary key)`);
+    handle.close();
+  }
+  return root;
+}
+
+test("a workspace package with no configuration of its own is typed, built and generated with its repository's project, until it has an .env of its own", async () => {
+  const root = workspace();
+  const db = join(root, "packages/db");
+  assert.deepEqual(tsc(db), []);
+  // The project is the repository's, so its cache is too.
+  assert.deepEqual(readdirSync(root).filter((name) => name === "reylo"), ["reylo"]);
+  assert.deepEqual(readdirSync(db).filter((name) => name === "reylo"), []);
+  // A bundler run from the package builds it with the same project.
+  const built = await build({ absWorkingDir: db, entryPoints: ["main.ts"], bundle: true, format: "esm", platform: "node", write: false, external: ["reylo", "reylo/*"], plugins: [reylo()], logLevel: "silent" });
+  assert.match(built.outputFiles[0]!.text, /select id from users where id = /);
+  // `reylo generate` from the package reads it too.
+  const generated = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate", "q/get_user.sql", "-g", "typescript", "--out", "queries.ts"], { cwd: db, encoding: "utf8", env: { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) } });
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.match(readFileSync(join(db, "queries.ts"), "utf8"), /id: number/);
+  // An .env of its own makes the package a project of its own, whose database types `id` as text.
+  writeFileSync(join(db, ".env"), "DATABASE_URL=file:./own.db\n");
+  const own = tsc(db);
+  assert.equal(own.length, 1, own.join("\n"));
+  assert.match(own[0]!, /^main\.ts\(3,14\): error TS2322: Type 'string' is not assignable to type 'number'\.$/);
 });

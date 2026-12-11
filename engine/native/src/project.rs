@@ -1,7 +1,8 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
 //! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
-//! working directory; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
+//! working directory, or, where that package has no project file or env file of its own, beside the
+//! nearest manifest above it that has; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
 //! comes from the process environment, then the `.env` files the project file names under `env`
 //! (`.env.local`, then `.env`, beside it, by default); a `$(command)` in `direct_url` is replaced by
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
@@ -38,13 +39,15 @@ fn types_key(text: &str) -> Option<usize> {
 
 pub struct Project {
     pub file: Option<PathBuf>,
-    /// The directory a relative path in the project resolves against: the project file's, else the
-    /// package's, else the working directory.
+    /// The directory a relative path in the project resolves against: the project file's, else its
+    /// project's package's ([`project_package`]), else the working directory.
     pub root: PathBuf,
     /// The working directory, which paths in messages are written from.
     cwd: PathBuf,
     pub config: config::Project,
     env_files: Vec<PathBuf>,
+    /// The files that, created, would make another package the project (`watched` in src/project.ts).
+    nearer: Vec<PathBuf>,
     env: HashMap<String, String>,
 }
 
@@ -75,6 +78,22 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
+/// Whether the package `dir` holds configuration of its own: a project file, or an env file a
+/// project reads by default.
+fn configured(dir: &Path) -> bool {
+    is_package(dir) && PROJECT_FILES.iter().chain(DEFAULT_ENV_FILES).any(|name| dir.join(name).exists())
+}
+
+/// The package whose project the package at or above `from` belongs to: the nearest package at or
+/// above it that holds a project file or an env file of its own, so that a workspace package with
+/// neither takes its repository's; else the nearest package itself; `None` outside any package. The
+/// type check (`projectPackage` in src/project.ts) and the Go module's search (`projectDir` in
+/// go/internal/gen/project.go) find the same one, all three held to project-cases.json.
+pub fn project_package(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    let own = package_dir(from, env)?;
+    Some(ancestors(&own, env).find(|d| configured(d)).map(Path::to_path_buf).unwrap_or(own))
+}
+
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
 /// its nearest `package.json` name them (`dependencies`, `devDependencies` and
 /// `optionalDependencies`, the drivers src/sqlite-drivers.ts checks each statement on). They answer
@@ -102,14 +121,14 @@ pub fn sqlite_engines(from: &Path, env: &HashMap<String, String>) -> SqliteEngin
 }
 
 /// The project file for the directory `from`: `REYLO_CONFIG`, from the working directory `cwd`,
-/// else the one beside the nearest manifest ([`package_dir`]), else, outside any package, the
-/// nearest one at or above it, below the home directory.
+/// else the one beside the manifest of its project's package ([`project_package`]), else, outside
+/// any package, the nearest one at or above it, below the home directory.
 pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(file) = env.get("REYLO_CONFIG").filter(|f| !f.is_empty()) {
         return Some(cwd.join(file));
     }
     let beside = |d: &Path| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists());
-    match package_dir(from, env) {
+    match project_package(from, env) {
         Some(dir) => beside(&dir),
         None => ancestors(from, env).find_map(beside),
     }
@@ -237,7 +256,7 @@ impl Project {
                 return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
             }
         }
-        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(from, &env)).unwrap_or_else(|| from.to_path_buf());
+        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, &env)).unwrap_or_else(|| from.to_path_buf());
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
         // REYLO_CONFIG names no file, as `find` reads it.
@@ -254,12 +273,33 @@ impl Project {
             config = config::parse(&text).map_err(|e| format!("{}:{}: {}", shown(cwd, path), place(&text, e.start), e.message))?;
         }
         let env_files = config.env.clone().unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect();
-        Ok(Project { file, root, cwd: cwd.to_path_buf(), config, env_files, env })
+        // Configuration of its own appearing in a package nearer than the project's makes it the
+        // project, and so, where no package has any, does it appearing in one above.
+        let mut nearer = Vec::new();
+        if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
+            if let Some(own) = package_dir(from, &env) {
+                for dir in ancestors(&own, &env) {
+                    if dir == root && configured(dir) {
+                        break;
+                    }
+                    if dir != root && is_package(dir) {
+                        nearer.extend(PROJECT_FILES.iter().chain(DEFAULT_ENV_FILES).map(|name| dir.join(name)));
+                    }
+                }
+            }
+        }
+        Ok(Project { file, root, cwd: cwd.to_path_buf(), config, env_files, nearer, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
     pub fn env_files(&self) -> &[PathBuf] {
         &self.env_files
+    }
+
+    /// The files that, created, would make another package the project: a project file or a default
+    /// env file in a package nearer than the project's, or, where no package has any, in one above.
+    pub fn nearer(&self) -> &[PathBuf] {
+        &self.nearer
     }
 
     /// Whether a parameter the statement does not type is an error: unless the file says `allow_untyped_params: true`.
@@ -810,7 +850,8 @@ mod tests {
         // A package below it is found from any depth, as without a home directory.
         std::fs::write(home.join("scratch/package.json"), "{}").unwrap();
         assert_eq!(Project::resolve(&app, env).unwrap().root, home.join("scratch"));
-        assert_eq!(Project::resolve(&home.join("scratch"), HashMap::new()).unwrap().root, home.join("scratch"));
+        // Without one, a package with no configuration of its own takes the project above it.
+        assert_eq!(Project::resolve(&home.join("scratch"), HashMap::new()).unwrap().root, home);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -926,6 +967,7 @@ mod tests {
                 continue;
             }
             let project = resolved.unwrap();
+            assert_eq!(project.root, root.join(case["root"].as_str().unwrap()), "{name}");
             let found = project.type_check_url().unwrap();
             assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
             if let Some(missing) = case["missing"].as_str() {

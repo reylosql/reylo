@@ -296,6 +296,7 @@ func TestProjectCases(t *testing.T) {
 			From    string            `json:"from"`
 			Package *string           `json:"package"`
 			File    *string           `json:"file"`
+			Root    *string           `json:"root"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(text, &table); err != nil {
@@ -331,8 +332,14 @@ func TestProjectCases(t *testing.T) {
 		if got, want := p.packageDir(from), at(root, c.Package); got != want {
 			t.Errorf("%s: the package directory is %q, want %q", c.Case, got, want)
 		}
-		if got, want := p.find(from), at(root, c.File); got != want {
-			t.Errorf("%s: the project file is %q, want %q", c.Case, got, want)
+		file := p.find(from)
+		if want := at(root, c.File); file != want {
+			t.Errorf("%s: the project file is %q, want %q", c.Case, file, want)
+		}
+		if c.Root != nil {
+			if got, want := p.root(from, file), at(root, c.Root); got != want {
+				t.Errorf("%s: the project's root is %q, want %q", c.Case, got, want)
+			}
 		}
 	}
 }

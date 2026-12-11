@@ -64,7 +64,7 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
 
 test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
   // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
-  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; source?: string | null; missing?: string; error?: string };
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; error?: string };
   const table: { manifests: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
   assert.deepEqual([...MANIFESTS], table.manifests);
   // Each manifest makes the directory holding it a project's root.
@@ -82,6 +82,7 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
     const project = resolveProject(e, from, {});
     assert.equal(project.error, c.error, c.case);
     if (c.error !== undefined) continue;
+    assert.equal(project.root, join(root, c.root!), c.case);
     assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
     if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }
@@ -159,9 +160,16 @@ test("the project file sits beside package.json, and its direct_url, env files a
   // A file that sets both has named Reylo's connection: nothing to say.
   assert.equal(r.notice, undefined);
   assert.ok(r.watched.includes(join(root, "secrets.env")));
-  // A package of its own below does not see the file above it.
+  // A package below with no project file or env file of its own takes the file above it, and watches
+  // for its own, which would make it a project of its own.
   const nested = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./a.db\n", "packages/web/package.json": "{}" });
-  assert.equal(findProjectFile(join(nested, "packages/web"), {}), undefined);
+  const web = join(nested, "packages/web");
+  const inherited = resolveProject(e, web, {});
+  assert.deepEqual([inherited.file, inherited.root, inherited.url, inherited.urlSource], [join(nested, ".reylo.yaml"), nested, "file:./a.db", '"direct_url" in ../../.reylo.yaml']);
+  for (const name of [".reylo.yaml", ".reylo.yml", ".env.local", ".env"]) assert.ok(inherited.watched.includes(join(web, name)), name);
+  writeFileSync(join(web, ".env.local"), "DATABASE_URL=file:./web.db\n");
+  assert.equal(findProjectFile(web, {}), undefined);
+  assert.deepEqual([resolveProject(e, web, {}).root, resolveProject(e, web, {}).urlSource], [web, "DATABASE_URL in .env.local"]);
   // REYLO_CONFIG names the file instead.
   const other = tree({ "elsewhere.yaml": "direct_url: file:./dev.db\n" });
   assert.equal(resolveProject(e, join(root, "src/db"), { REYLO_CONFIG: join(other, "elsewhere.yaml") }).dialect, "sqlite");
@@ -179,6 +187,9 @@ test("the package is looked for below the home directory, never in it", () => {
   // A package below it is found from any depth.
   writeFileSync(join(home, "scratch/package.json"), "{}");
   assert.equal(packageDir(app, env), join(home, "scratch"));
+  // And a package with no configuration of its own never takes the home directory's.
+  assert.equal(findProjectFile(app, env), undefined);
+  assert.equal(findProjectFile(app, {}), join(home, ".reylo.yaml"));
 });
 
 test("the project file may be named .reylo.yml, and both names beside one package.json are an error", async () => {
