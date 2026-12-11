@@ -154,9 +154,23 @@ impl Target {
     }
 }
 
+/// How long a case's checks may take. A server answers each analysis in seconds and each run within
+/// the run's timeout, so a case past this waits on an answer that will not come, as a client does
+/// on a reply it misreads, which no run's timeout cuts short: it is the case's failure, and the run
+/// goes on to the next case. SQLite's checks and ClickHouse's run in this thread, so the limit
+/// cannot stop theirs.
+const CASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
 impl Servers {
-    /// A case directory's statements, checked on its dialect's server.
+    /// A case directory's statements, checked on its dialect's server, within [`CASE_LIMIT`].
     async fn check(&mut self, target: Target, case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<Checked, String> {
+        match tokio::time::timeout(CASE_LIMIT, self.checked(target, case, statements, timeout_ms)).await {
+            Ok(checked) => checked,
+            Err(_) => Err(format!("its checks did not finish within {} minutes", CASE_LIMIT.as_secs() / 60)),
+        }
+    }
+
+    async fn checked(&mut self, target: Target, case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<Checked, String> {
         match target.dialect {
             Dialect::Postgres => {
                 if self.postgres.is_none() {
@@ -415,8 +429,8 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             }
             Err(e) => {
                 tally.failures += 1;
-                println!("FAILED {} {}: the run failed before its checks: {e}", target.name(), o.replay(k));
-                kept(o, k, "case", &setup, &statements, &format!("the run failed before its checks: {e}"));
+                println!("FAILED {} {}: the run failed: {e}", target.name(), o.replay(k));
+                kept(o, k, "case", &setup, &statements, &format!("the run failed: {e}"));
                 // A server that no longer answers crashed on this case, or was stopped: every case
                 // after it would fail the same way, so none is drawn.
                 if !servers.answers(target).await {
