@@ -1361,15 +1361,20 @@
   font-weight: 500;
 }
 
-.ds-root .bl-toc-item-appendix-start {
-  margin-top: 0.5rem;
-  padding-top: 0.625rem;
-  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 60%, transparent);
+.ds-root .bl-toc-appendix-sep {
+  display: block;
+  height: 22px;
+  line-height: 0;
+  pointer-events: none;
+}
+
+.ds-root .bl-toc-appendix-sep circle {
+  fill: color-mix(in oklab, var(--color-fd-foreground) 18%, transparent);
 }
 
 .ds-root .bl-toc-item-appendix-start .bl-toc-rail {
-  top: 0.5rem;
-  height: calc(100% - 0.5rem);
+  top: 0;
+  height: 100%;
 }
 
 .ds-root .bl-toc-rail {

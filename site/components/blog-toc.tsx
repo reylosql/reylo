@@ -1,5 +1,5 @@
 'use client';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export type BlogTocItem = {
   title: ReactNode;
@@ -154,7 +154,8 @@ export function BlogToc({ items }: { items: readonly BlogTocItem[] }) {
     const raw: [top: number, bottom: number, x: number][] = [];
     const positions = new Map<string, [number, number]>();
 
-    for (const item of items) {
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index]!;
       const id = idOf(item.url);
       if (!id) continue;
       const el = container.querySelector<HTMLAnchorElement>(`a[href="${CSS.escape(item.url)}"]`);
@@ -163,9 +164,10 @@ export function BlogToc({ items }: { items: readonly BlogTocItem[] }) {
       const x = lineOffset(item.depth) + 0.5;
       const top = el.offsetTop + parseFloat(styles.paddingTop);
       const bottom = el.offsetTop + el.clientHeight - parseFloat(styles.paddingBottom);
+      const firstAppendix = Boolean(item.appendix) && index > 0 && !items[index - 1]?.appendix;
       width = Math.max(x + 8, width);
       height = Math.max(height, bottom);
-      if (raw.length === 0) {
+      if (raw.length === 0 || firstAppendix) {
         d += ` M${x} ${top} L${x} ${bottom}`;
       } else {
         const [, upperBottom, upperX] = raw[raw.length - 1]!;
@@ -233,40 +235,60 @@ export function BlogToc({ items }: { items: readonly BlogTocItem[] }) {
               const id = idOf(item.url);
               const first = index === 0;
               const last = index === items.length - 1;
-              const firstAppendix = Boolean(item.appendix) && (index === 0 || !items[index - 1]?.appendix);
+              const firstAppendix = Boolean(item.appendix) && index > 0 && !items[index - 1]?.appendix;
+              const nextIsFirstAppendix = !last && Boolean(items[index + 1]?.appendix) && !item.appendix;
               const l1 = lineOffset(item.depth);
-              const l0 = first ? l1 : lineOffset(items[index - 1]!.depth);
-              const l2 = last ? l1 : lineOffset(items[index + 1]!.depth);
+              const l0 = first || firstAppendix ? l1 : lineOffset(items[index - 1]!.depth);
+              const l2 = last || nextIsFirstAppendix ? l1 : lineOffset(items[index + 1]!.depth);
               const bend = `M ${l0 + 0.5} 0 L ${l0 + 0.5} 0 ${l1 + 0.5} 12`;
               const isActive = id !== null && id === activeId;
               return (
-                <a
-                  key={item.url}
-                  href={item.url}
-                  onClick={() => openDrawerForHash(item.url)}
-                  data-active={isActive ? 'true' : undefined}
-                  className={[
-                    'bl-toc-item',
-                    first && 'bl-toc-item-first',
-                    last && 'bl-toc-item-last',
-                    item.appendix && 'bl-toc-item-appendix',
-                    firstAppendix && 'bl-toc-item-appendix-start',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                  style={{ paddingInlineStart: itemOffset(item.depth) }}
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    className={l1 !== l2 ? 'bl-toc-rail bl-toc-rail-step' : 'bl-toc-rail'}
-                    style={{ width: Math.max(l0, l1) + 9 }}
-                    aria-hidden="true"
+                <Fragment key={item.url}>
+                  {firstAppendix ? (
+                    <div className="bl-toc-appendix-sep" aria-hidden="true">
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width={l1 + 9}
+                        height="22"
+                        viewBox={`0 0 ${l1 + 9} 22`}
+                      >
+                        <circle cx={l1 + 0.5} cy="11" r="2.75" />
+                      </svg>
+                    </div>
+                  ) : null}
+                  <a
+                    href={item.url}
+                    onClick={() => openDrawerForHash(item.url)}
+                    data-active={isActive ? 'true' : undefined}
+                    className={[
+                      'bl-toc-item',
+                      first && 'bl-toc-item-first',
+                      last && 'bl-toc-item-last',
+                      item.appendix && 'bl-toc-item-appendix',
+                      firstAppendix && 'bl-toc-item-appendix-start',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                    style={{ paddingInlineStart: itemOffset(item.depth) }}
                   >
-                    {l0 !== l1 ? <path d={bend} strokeWidth="1" fill="none" /> : null}
-                    <line x1={l1 + 0.5} y1={l0 === l1 ? '6' : '12'} x2={l1 + 0.5} y2="100%" strokeWidth="1" />
-                  </svg>
-                  {item.title}
-                </a>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      className={l1 !== l2 ? 'bl-toc-rail bl-toc-rail-step' : 'bl-toc-rail'}
+                      style={{ width: Math.max(l0, l1) + 9 }}
+                      aria-hidden="true"
+                    >
+                      {!firstAppendix && l0 !== l1 ? <path d={bend} strokeWidth="1" fill="none" /> : null}
+                      <line
+                        x1={l1 + 0.5}
+                        y1={firstAppendix ? '0' : l0 === l1 ? '6' : '12'}
+                        x2={l1 + 0.5}
+                        y2="100%"
+                        strokeWidth="1"
+                      />
+                    </svg>
+                    {item.title}
+                  </a>
+                </Fragment>
               );
             })}
           </div>
