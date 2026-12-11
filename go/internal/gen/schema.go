@@ -249,7 +249,7 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 	}
 	switch {
 	case len(texts) == len(values):
-		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "text"}, Values: texts}, at.name)
+		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: texts}, at.name)
 	case ints:
 		return "int64", nil
 	case numbers:
