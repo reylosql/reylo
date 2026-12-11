@@ -2722,6 +2722,15 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
             assert_has!(p.output(), r"✓ 20261027110000_index\.sql +applied");
         }
+    } else if landed && p.d == Dialect::Postgres {
+        // Postgres finishes a concurrent build after the run that sent it is gone: the dry run says
+        // so, and deploy records it without building it again.
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! Postgres finished 20261027110000_index\.sql after the run that started it was interrupted\n  Deploy records it without running it:\n    reylo migrate deploy");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Recorded 20261027110000_index\.sql, which Postgres finished after an interrupted run[\s\S]*Up to date");
+        assert!(!out.contains("applied"), "{out}");
     } else if landed {
         // Its change is in place, so this database isn't as Reylo's last finished run left it: deploy
         // refuses, a dry run says what happened, and history push records it.
@@ -4974,6 +4983,9 @@ on!(
     a_replaced_column_is_a_stated_drop,
     a_rename_to_a_name_that_needs_quotes,
     an_index_left_invalid_by_a_cut_off_build_is_dropped_and_built_again,
+    a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends,
+    a_finished_build_is_recorded_only_where_it_accounts_for_every_change,
+    a_concurrent_drop_that_outlived_its_run_is_recorded,
     a_renamed_tables_sequence_keeps_counting,
     a_table_renamed_as_it_gains_a_column_keeps_its_rows_and_index,
     an_enum_label_a_partition_uses_is_committed_first,
@@ -10067,6 +10079,121 @@ mod adversarial {
         assert_has!(&out, r"Dropped index public\.t_x, left invalid by an interrupted run of 20261027110000_unique\.sql");
         assert_has!(&out, r"✓ 20261027110000_unique\.sql +applied");
         assert!(p.rows("select 1 from pg_index where not indisvalid").await.is_empty());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// The run was cut off during a concurrent build: its row marked started, and Postgres went on with
+    /// the build. While it runs, deploy names it and runs nothing; once it has finished, deploy records
+    /// the migration and goes on with the next.
+    pub async fn a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends(mut p: P) {
+        p.schema("create table t (x int);");
+        p.file("20261027100000_t.sql", "create table t (x int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1), (1)").await;
+        let build = "create unique index concurrently on t (x);";
+        p.file("20261027110000_unique.sql", build);
+        p.file("20261027120000_y.sql", "alter table t add column y int;");
+        p.schema("create table t (x int, y int); create unique index on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_unique.sql', '{build}', null)")).await;
+        // The build as it runs: its index invalid, and its session holding its table's lock.
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        assert!(db.script(build).await.is_err());
+        db.exec("begin").await.unwrap();
+        db.exec("lock table t in share update exclusive mode").await.unwrap();
+        let pid = db.rows("select pg_backend_pid()::text as p").await.unwrap()[0].text("p").to_string();
+        p.output();
+        assert_eq!(p.migrate().await, 1);
+        let out = p.output();
+        assert_has!(&out, &format!(r"✗ An interrupted run of 20261027110000_unique\.sql is still building index public\.t_x_idx \(process {pid}\)\n[\s\S]*Deploy again once it finishes:\n    reylo migrate deploy\n[\s\S]*select pg_cancel_backend\({pid}\);"));
+        assert!(!out.contains("changed outside"), "{out}");
+        assert_eq!(p.dry_run().await, 1);
+        assert_has!(p.output(), r"is still building index public\.t_x_idx");
+        // It ends, its index valid.
+        db.exec("rollback").await.unwrap();
+        p.exec("delete from t where ctid = (select max(ctid) from t)").await;
+        p.exec("reindex index t_x_idx").await;
+        db.close().await;
+        assert_eq!(p.rows("select 1 from pg_index where indexrelid = 't_x_idx'::regclass and indisvalid").await.len(), 1);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Recorded 20261027110000_unique\.sql, which Postgres finished after an interrupted run");
+        assert_has!(&out, r"✓ 20261027120000_y\.sql +applied");
+        assert!(!out.contains("✓ 20261027110000_unique"), "{out}");
+        assert_eq!(p.rows("select 1 from __reylo_migrations where applied_at is not null").await.len(), 3);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+    }
+
+    /// A finished build is recorded only where it is all that changed since the last finished run,
+    /// and only as the statement its file still holds.
+    pub async fn a_finished_build_is_recorded_only_where_it_accounts_for_every_change(mut p: P) {
+        p.schema("create table t (x int, y int);");
+        p.file("20261027100000_t.sql", "create table t (x int, y int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let build = "create index concurrently t_x on t (x);";
+        p.file("20261027110000_index.sql", build);
+        p.schema("create table t (x int, y int); create index t_x on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        // Another change beside it.
+        p.exec("create index t_y on t (y)").await;
+        p.output();
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"was changed outside its migrations[\s\S]*t_y");
+        p.exec("drop index t_y").await;
+        // The file edited since the run started it.
+        p.file("20261027110000_index.sql", "create index concurrently t_x on t (x, y);");
+        p.output();
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), "was changed outside its migrations");
+        p.file("20261027110000_index.sql", build);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_index\.sql");
+    }
+
+    /// A concurrent drop goes on after its run is gone too: finished, or left invalid by a cancel, its
+    /// migration is recorded, never run again on an index it already took away.
+    pub async fn a_concurrent_drop_that_outlived_its_run_is_recorded(mut p: P) {
+        p.schema("create schema s; create table s.t (x int); create index t_x on s.t (x); create index t_x2 on s.t (x);");
+        p.file("20261027100000_t.sql", "create schema s; create table s.t (x int); create index t_x on s.t (x); create index t_x2 on s.t (x);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        // Finished: the index is gone.
+        let drop = "drop index concurrently s.t_x;";
+        p.file("20261027110000_drop.sql", drop);
+        p.schema("create schema s; create table s.t (x int); create index t_x2 on s.t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_drop.sql', '{drop}', null)")).await;
+        p.exec(drop).await;
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! Postgres finished 20261027110000_drop\.sql after the run that started it was interrupted");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Recorded 20261027110000_drop\.sql, which Postgres finished after an interrupted run");
+        // Cancelled partway: the index left invalid, which deploy drops, then records the migration.
+        let drop = "drop index concurrently s.t_x2;";
+        p.file("20261027120000_drop.sql", drop);
+        p.schema("create schema s; create table s.t (x int);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027120000_drop.sql', '{drop}', null)")).await;
+        // The drop marks the index invalid, then waits on a transaction reading the table until its
+        // timeout cancels it.
+        let mut reader = Db::connect(&p.url, &p.dir).await.unwrap();
+        reader.exec("begin").await.unwrap();
+        reader.rows("select * from s.t").await.unwrap();
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        db.exec("set statement_timeout = '500ms'").await.unwrap();
+        assert!(db.script(drop).await.is_err());
+        db.close().await;
+        reader.exec("rollback").await.unwrap();
+        reader.close().await;
+        assert_eq!(p.rows("select 1 from pg_index where indexrelid = 's.t_x2'::regclass and not indisvalid").await.len(), 1);
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"Dropped index s\.t_x2, left invalid by an interrupted run of 20261027120000_drop\.sql");
+        assert_has!(&out, r"Recorded 20261027120000_drop\.sql");
+        assert!(p.rows("select 1 from pg_class where relname = 't_x2'").await.is_empty());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_has!(p.output(), "Up to date");
     }
