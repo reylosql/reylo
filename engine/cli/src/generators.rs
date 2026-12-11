@@ -203,25 +203,18 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             return 1;
         }
     };
+    // A path named outright that belongs to another project is refused, unless --url names the
+    // database; a search leaves the files of other projects below this one's root out.
+    let mut sql_paths = sql_paths;
     if scoped && !given {
         for path in &sql_paths {
-            if let Some(dir) = path.parent() {
-                // Another project's file, or another package's project with no file, as an env file of
-                // its own makes one.
-                let other_file = project::find(dir, &cwd, &env);
-                if other_file.is_some() || project::project_package(dir, &env).is_some() {
-                    let other_root = crate::ts_drivers::normalize_path(&cwd.join(project::project_root(dir, &cwd, &env)));
-                    if project.file != other_file || crate::ts_drivers::normalize_path(&project.root) != other_root {
-                        eprintln!(
-                            "reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url",
-                            shown(&cwd, path),
-                            shown(&cwd, other_file.as_deref().unwrap_or(&other_root))
-                        );
-                        return 2;
-                    }
-                }
+            if let Some(other) = path.parent().and_then(|dir| other_project(&project, dir, &cwd, &env)) {
+                eprintln!("reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url", shown(&cwd, path), shown(&cwd, &other));
+                return 2;
             }
         }
+    } else if !scoped {
+        sql_paths.retain(|path| path.parent().is_none_or(|dir| other_project(&project, dir, &cwd, &env).is_none()));
     }
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
@@ -490,6 +483,18 @@ fn has_dynamic_mysql_rows_insert(dialect: Dialect, analysis: &Analysis) -> bool 
 
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
 /// `.sql` file a search of `project.root` finds, which leaves out the project's Reylo directory.
+/// The project file, else the root, of the project the `.sql` files in `dir` belong to, where that is
+/// not `project`: one with a project file of its own, or a package that is its own project through
+/// an env file or migrations alone.
+fn other_project(project: &Project, dir: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    let file = project::find(dir, cwd, env);
+    if file.is_none() && project::project_package(dir, env).is_none() {
+        return None;
+    }
+    let root = crate::ts_drivers::normalize_path(&cwd.join(project::project_root(dir, cwd, env)));
+    (project.file != file || crate::ts_drivers::normalize_path(&project.root) != root).then(|| file.unwrap_or(root))
+}
+
 fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
     if !paths.is_empty() {
         return reylo_build::files::gather(paths, cwd);

@@ -373,6 +373,27 @@ fn a_with_query_offers_the_columns_it_names() {
 }
 
 #[test]
+fn packages_that_take_one_project_each_run_on_their_own_sqlite_engines() {
+    // Two packages with no configuration of their own take the root's project and database; Turso's
+    // functions are the one whose package.json depends on Turso's engine, whichever opens first.
+    let project = Project::new("packages");
+    for (package, manifest) in [("plain", "{}"), ("turso", r#"{"dependencies": {"@tursodatabase/database": "*"}}"#)] {
+        std::fs::create_dir_all(project.0.join("packages").join(package)).unwrap();
+        std::fs::write(project.0.join("packages").join(package).join("package.json"), manifest).unwrap();
+    }
+    let sql = "select uuid4_str() as a, nope from users";
+    for order in [["plain", "turso"], ["turso", "plain"]] {
+        let mut client = Client::start(&project.0);
+        for package in order {
+            let uri = project.uri(&format!("packages/{package}/q.sql"));
+            client.open(&uri, sql);
+            client.wait_for(&uri, if package == "turso" { "no such column: nope" } else { "no such function: uuid4_str" });
+        }
+        client.finish();
+    }
+}
+
+#[test]
 fn a_new_database_url_takes_effect_on_the_next_edit() {
     let project = Project::new("moved");
     let mut client = Client::start(&project.0);

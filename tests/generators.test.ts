@@ -387,9 +387,18 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
   unlinkSync(join(root, "other-pkg", ".reylo.yaml"));
   writeFileSync(join(root, "other-pkg", ".env"), "DATABASE_URL=file:./other.db\n");
   assert.match(reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]).err, /belongs to a different project \(other-pkg\)/);
+  // A search leaves another project's files out, and takes those of a package that takes this project.
+  const files = () => (JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams).queries.map((q) => q.file);
+  const apart = reylo(root, ["generate", "-g", "gen-a"]);
+  assert.equal(apart.status, 0, apart.err + apart.out);
+  assert.ok(!files().includes("other-pkg/q.sql"), files().join(" "));
   unlinkSync(join(root, "other-pkg", ".env"));
   const taken = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
   assert.doesNotMatch(taken.err, /belongs to a different project/);
+  const together = reylo(root, ["generate", "-g", "gen-a"]);
+  assert.equal(together.status, 0, together.err + together.out);
+  assert.ok(files().includes("other-pkg/q.sql"), files().join(" "));
+  unlinkSync(join(root, "other-pkg", "q.sql"));
 
   // 6. Legacy `{ command, options }` mapping in `.reylo.yaml` produces a targeted migration error.
   writeFileSync(

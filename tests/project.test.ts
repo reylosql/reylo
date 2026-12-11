@@ -64,7 +64,7 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
 
 test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
   // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
-  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; nearer?: string[]; error?: string };
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; markers?: string[]; error?: string };
   const table: { manifests: string[]; own_config: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
   assert.deepEqual([...MANIFESTS], table.manifests);
   assert.deepEqual(OWN_CONFIG, table.own_config);
@@ -87,7 +87,7 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
     if (c.error !== undefined) continue;
     assert.equal(project.root, join(root, c.root!), c.case);
     assert.equal(project.package, c.package === null ? project.root : join(root, c.package), c.case);
-    assert.deepEqual(project.nearer, c.nearer!.map((path) => join(root, path)), c.case);
+    assert.deepEqual(project.markers, c.markers!.map((path) => join(root, path)), c.case);
     assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
     if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }

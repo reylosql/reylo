@@ -50,8 +50,8 @@ pub struct Project {
     cwd: PathBuf,
     pub config: config::Project,
     env_files: Vec<PathBuf>,
-    /// The files that, created, would make another package the project (`watched` in src/project.ts).
-    nearer: Vec<PathBuf>,
+    /// The files that decide which package is the project ([`Project::markers`]).
+    markers: Vec<PathBuf>,
     env: HashMap<String, String>,
 }
 
@@ -297,23 +297,23 @@ impl Project {
             config = config::parse(&text).map_err(|e| format!("{}:{}: {}", shown(cwd, path), place(&text, e.start), e.message))?;
         }
         let env_files = config.env.clone().unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect();
-        // Configuration of its own appearing in a package nearer than the project's makes it the
-        // project, and so, where no package has any, does it appearing in one above.
-        let mut nearer = Vec::new();
+        // The files that decide which package is the project: configuration of its own in each
+        // package from this one up to the project's, which one created moves, and one removed may.
+        let mut markers = Vec::new();
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some(own) = package_dir(from, &env) {
                 for dir in project_ancestors(&own, &env) {
+                    if is_package(dir) {
+                        markers.extend(OWN_CONFIG.iter().map(|name| dir.join(name)));
+                    }
                     if dir == root && configured(dir) {
                         break;
-                    }
-                    if dir != root && is_package(dir) {
-                        nearer.extend(OWN_CONFIG.iter().map(|name| dir.join(name)));
                     }
                 }
             }
         }
         let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
-        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, nearer, env })
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, markers, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
@@ -321,10 +321,11 @@ impl Project {
         &self.env_files
     }
 
-    /// The files that, created, would make another package the project: a project file or a default
-    /// env file in a package nearer than the project's, or, where no package has any, in one above.
-    pub fn nearer(&self) -> &[PathBuf] {
-        &self.nearer
+    /// The files that decide which package is the project: configuration of its own ([`OWN_CONFIG`])
+    /// in each package from the one it was resolved for up to the project's, or, where no package has
+    /// any, up to the last below the home directory (`markers` in src/project.ts).
+    pub fn markers(&self) -> &[PathBuf] {
+        &self.markers
     }
 
     /// Whether a parameter the statement does not type is an error: unless the file says `allow_untyped_params: true`.
@@ -998,8 +999,8 @@ mod tests {
             let project = resolved.unwrap();
             assert_eq!(project.root, root.join(case["root"].as_str().unwrap()), "{name}");
             assert_eq!(project.package, case["package"].as_str().map_or_else(|| project.root.clone(), |p| root.join(p)), "{name}");
-            let nearer: Vec<PathBuf> = case["nearer"].as_array().unwrap().iter().map(|p| root.join(p.as_str().unwrap())).collect();
-            assert_eq!(project.nearer(), nearer.as_slice(), "{name}");
+            let markers: Vec<PathBuf> = case["markers"].as_array().unwrap().iter().map(|p| root.join(p.as_str().unwrap())).collect();
+            assert_eq!(project.markers(), markers.as_slice(), "{name}");
             let found = project.type_check_url().unwrap();
             assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
             if let Some(missing) = case["missing"].as_str() {

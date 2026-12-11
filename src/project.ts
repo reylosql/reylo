@@ -76,8 +76,8 @@ export type ResolvedProject = {
   refreshUrl: (() => string | undefined) | undefined;
   /** The files a change to which changes the project: the project file and the `.env` files. */
   watched: string[];
-  /** The files that, created, would make another package the project (among `watched`): configuration of its own in a package nearer than the project's, or, where no package has any, in one above. */
-  nearer: string[];
+  /** The files that decide which package is the project (among `watched`): configuration of its own (`OWN_CONFIG`) in each package from the one the project was resolved for up to the project's, or, where no package has any, up to the last below the home directory. */
+  markers: string[];
   /** Why the project cannot be used, already placed (`.reylo.yaml:3:1: ...`); every transform reports it. */
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
@@ -626,17 +626,17 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // Either name, created or removed, changes the project, and so does moving a project file that is
   // refused below its manifest; on SQLite so do the package.json and pnpm-workspace.yaml that say
   // which drivers each statement is prepared on too (src/sqlite-drivers.ts).
-  // So does configuration of its own appearing in a package nearer than the project's, which makes it
-  // the project, or, where no package has any, in one above.
-  const nearer: string[] = [];
+  // So do the files that decide which package is the project: configuration of its own in each
+  // package from this one up to the project's, which one created moves, and one removed may.
+  const markers: string[] = [];
   const own = manifestDir(projectDir, env);
   if (own !== undefined && !env.REYLO_CONFIG) {
     for (const dir of projectAncestors(own, env)) {
+      if (isPackage(dir)) markers.push(...OWN_CONFIG.map((name) => join(dir, name)));
       if (dir === root && configured(dir)) break;
-      if (dir !== root && isPackage(dir)) nearer.push(...OWN_CONFIG.map((name) => join(dir, name)));
     }
   }
-  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...nearer]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
+  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...markers]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
@@ -656,7 +656,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  return { file, root, package: own ?? root, cache, nearer, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */

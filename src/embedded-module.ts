@@ -208,7 +208,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   // engine/migrate/src/commands.rs): read as no lock, it would run the migrations in name order.
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), ...project.nearer, lockPath, oldPath, schemaPath];
+  const watched = [...(project.file ? [project.file] : []), ...project.markers, lockPath, oldPath, schemaPath];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
@@ -295,7 +295,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
   const lockPath = join(dir, "reylo.lock");
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), ...project.nearer, lockPath, oldPath, schemaPath];
+  const watched = [...(project.file ? [project.file] : []), ...project.markers, lockPath, oldPath, schemaPath];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.

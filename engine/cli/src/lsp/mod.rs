@@ -297,7 +297,9 @@ impl Locator {
         let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
         let resolved = Project::resolve(dir, env);
         let project = resolved.as_ref().ok();
-        let key = project.map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
+        // A place is a package, which packages that share an inherited project are each of, as the
+        // SQLite engines its app runs on are its own package's.
+        let key = project.map_or_else(|| dir.to_path_buf(), |p| p.package.clone());
         let now = signature(project);
         let known = self.places.get(&key);
         if let Some(k) = known.filter(|k| k.signature == now && !((failed || k.url.is_none()) && k.read_at.elapsed() >= URL_RETRY)) {
