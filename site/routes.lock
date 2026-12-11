@@ -55,6 +55,7 @@
 /docs/migrate
 /docs/migrate/cli
 /docs/migrate/compare
+/docs/migrate/deployment
 /docs/migrate/dialects
 /docs/migrate/mysql
 /docs/migrate/postgres

@@ -4,7 +4,8 @@ import type { ComponentProps, ReactNode } from 'react';
 import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
 import { CompareTable } from './compare-table';
 import { Completion } from './completion';
-import { Dialect, DialectSwitch, DialectTabs } from './dialect-tabs';
+import { Dialect, DialectRule, DialectSwitch, DialectTabs } from './dialect-tabs';
+import { LinkCard, LinkCards } from './link-cards';
 import { Step, Steps } from './steps';
 import { HeroActions, HeroDemo } from './hero';
 import { HowItWorksDiagram } from './how-it-works-diagram';
@@ -45,9 +46,13 @@ export function getMDXComponents(components?: MDXComponents) {
     // each holding <Dialect value="Postgres|MySQL|SQLite"> panels, in step with the code tabs
     // marked tab-group="dialect" (components/dialect-tabs.tsx).
     DialectTabs,
+    DialectRule,
     Dialect,
     // The switch at the right end of an example's strip (lib/remark-mapper.ts writes it).
     DialectSwitch,
+    // Destination cards for overview pages such as Deployment (components/link-cards.tsx).
+    LinkCards,
+    LinkCard,
     // The inference cards: a statement and the types Reylo infers for it, in labelled
     // rows (components/inference-card.tsx; lib/remark-mapper.ts fills them).
     InferenceCard,

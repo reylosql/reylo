@@ -1,9 +1,36 @@
 ---
-title: CI
-description: Run Reylo's type check and build in CI and on your host. GitHub Actions workflows for Postgres, MySQL, SQLite and D1, plus build-before-migrate hosts.
+title: Deployment
+description: Type-check and build Reylo queries in CI, frameworks, and hosted databases. GitHub Actions workflows for Postgres, MySQL, SQLite, and D1, plus build-before-migrate hosts.
 ---
 
-<p className="dk-subheader">Type-check and build your queries in CI and on your host</p>
+<p className="dk-subheader">Type-check and build your queries in CI, frameworks, and hosted databases</p>
+
+Reylo's type check and build read your schema from a live database. Pick a framework or database host below, or start with the [GitHub Actions workflow](#github-actions).
+
+## Frameworks and runtimes
+
+Guides for wiring Reylo's build plugin into your app runtime:
+
+<LinkCards>
+  <LinkCard title="Next.js" href="/docs/nextjs" icon="nextjs" description="App Router config wrapper, server-only SQL imports, and build-time type checking." />
+  <LinkCard title="Cloudflare Hyperdrive" href="/docs/hyperdrive" icon="cloudflare" description="Pooled Postgres and MySQL connections inside Cloudflare Workers." />
+</LinkCards>
+
+## Database hosts
+
+Connection strings, drivers, and CI setup for each hosted database:
+
+<LinkCards>
+  <LinkCard title="Neon" href="/docs/neon" icon="neon" description="Direct vs. pooled URLs, serverless HTTP and WebSocket drivers, and preview branches." />
+  <LinkCard title="Supabase" href="/docs/supabase" icon="supabase" description="Session poolers, local CLI workflows, exact floats, and Row Level Security." />
+  <LinkCard title="Durable Objects" href="/docs/durable-objects" icon="cloudflare" description="Per-object synchronous SQLite queries and embedded constructor migrations." />
+  <LinkCard title="PlanetScale" href="/docs/planetscale" icon="planetscale" description="MySQL and Postgres drivers, local schema servers, and Insights." />
+  <LinkCard title="Cloudflare D1" href="/docs/d1" icon="cloudflare" description="Vite plugin, local SQLite type checking, batches, and Wrangler migrations." />
+  <LinkCard title="Turso" href="/docs/turso" icon="turso" description="libSQL client queries, local type checking, vectors, and Turso's engine." />
+  <LinkCard title="Aurora DSQL" href="/docs/aurora-dsql" icon="aws" badge="Preview" description="IAM login tokens, typing queries against a cluster, and DSQL limits." />
+</LinkCards>
+
+## CI overview
 
 Reylo's type check runs in CI as it does on your machine, against a database the job starts:
 
@@ -191,9 +218,7 @@ reylo migrate deploy --dry-run -- next build
 reylo migrate deploy
 ```
 
-The dry run replays your database's migrations and the pending ones into a shadow database. The build's type check and Reylo's plugins read that shadow, and it's dropped when the build exits. A deploy the dry run refuses fails the build before it starts.
-
-Where your database's role can't create databases, set [`shadow_url`](/docs/configuration#shadow_url).
+The dry run replays your database's migrations and the pending ones into a shadow database, which is dropped when the build exits. A deploy the dry run refuses fails the build before it starts. Where your database's role can't create databases, set [`shadow_url`](/docs/configuration#shadow_url).
 
 With another migration tool, build against a database of your own:
 

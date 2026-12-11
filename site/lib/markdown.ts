@@ -11,6 +11,21 @@ import { previewInMarkdown } from '@/lib/preview-headings';
 import { expandErrors } from '@/lib/sql-errors';
 import { DATABASE_NAMES, DATABASES } from '@/lib/typedefs';
 
+/** Each `<LinkCard>` inside `<LinkCards>` as a Markdown bullet link so `.md` and `/llms.txt` keep card links. */
+function expandLinkCards(text: string): string {
+  if (!text.includes('<LinkCard')) return text;
+  return text
+    .replace(/<LinkCard\b([^>]*?)\/>/g, (_, attrs: string) => {
+      const title = /\btitle="([^"]+)"/.exec(attrs)?.[1];
+      const href = /\bhref="([^"]+)"/.exec(attrs)?.[1];
+      const desc = /\bdescription="([^"]+)"/.exec(attrs)?.[1];
+      const badge = /\bbadge="([^"]+)"/.exec(attrs)?.[1];
+      if (!title || !href) return '';
+      return `- **[${title}](${href})**${badge ? ` (${badge.toLowerCase()})` : ''}${desc ? `: ${desc}` : ''}`;
+    })
+    .replace(/^[ \t]*<\/?LinkCards\b[^>]*>[ \t]*\n?/gm, '');
+}
+
 /** Each `<Step>` as a numbered list item, its name in bold and where it acts after it. */
 function expandSteps(text: string): string {
   return text.replace(/<Steps>\n([\s\S]*?)<\/Steps>\n/g, (_, steps: string) => {
@@ -73,7 +88,7 @@ export async function markdownOf(slug: string): Promise<string> {
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
   // Each inference card with the types the page shows for it (lib/inference-card-markdown.ts), and each
   // error example with its errors (lib/sql-errors.ts), and the comparison's marks as a table (lib/compare.ts).
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => previewInMarkdown(expandTypeDefs(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text))))))))));
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text)))))))))));
   const page = docsUrl(slug ? `/${slug}` : '/');
   // A preview page, whose title carries its pill on the page, says so in its title here.
   const entry = allPageItems().find((item) => item.href === page);

@@ -1,4 +1,5 @@
 import type { PageList } from 'darjeeling/shell';
+import type { DocsProduct } from '@/components/product-switcher';
 import { SHOW_RUST } from './languages.ts';
 
 export const githubUrl = 'https://github.com/reylosql/reylo';
@@ -42,54 +43,18 @@ export const siteTitle = 'Reylo — Import .sql files into TypeScript, fully typ
 export const docsTitle = (title: string, brand = 'Reylo') =>
   title === brand || title.startsWith(`${brand} `) ? title : `${title} — ${brand}`;
 
-/**
- * The list of pages in the left column, by group, and the links away from the docs at its foot:
- * first what holds for every language, then each language's own pages, then the reference. The Rust
- * page only while the docs show Rust (lib/languages.ts).
- */
-export const pageGroups: PageList['groups'] = [
+const reyloItems: PageList['groups'][number]['items'] = [
+  { title: 'Intro', href: introUrl },
+  { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
+  ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
+  { title: 'Inference', href: '/docs/inference' },
+  { title: 'CLI', href: '/docs/reylo/cli' },
   {
-    label: 'Reylo',
+    title: 'Deployment',
+    href: '/docs/deployment',
     items: [
-      { title: 'Intro', href: introUrl },
-      { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
-      ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
-      { title: 'Inference', href: '/docs/inference' },
-      { title: 'CLI', href: '/docs/reylo/cli' },
-      { title: 'Comparison', href: '/docs/compare' },
-      { title: 'FAQ', href: '/docs/faq' },
-    ],
-  },
-  {
-    label: 'Reylo Migrate',
-    items: [
-      { title: 'Intro', href: migrateDocsUrl },
-      { title: 'Usage', href: '/docs/migrate/usage' },
-      {
-        title: 'Dialects',
-        href: '/docs/migrate/dialects',
-        items: [
-          { title: 'Postgres', href: '/docs/migrate/postgres' },
-          { title: 'MySQL', href: '/docs/migrate/mysql' },
-          { title: 'SQLite', href: '/docs/migrate/sqlite' },
-        ],
-      },
-      { title: 'CLI', href: '/docs/migrate/cli' },
-      { title: 'Comparison', href: migrateCompareUrl },
-    ],
-  },
-  {
-    label: 'Guides',
-    items: [
-      { title: 'Migrating from Drizzle', href: '/docs/drizzle' },
-      { title: 'Migrating from Prisma', href: '/docs/prisma' },
-      { title: 'Database per tenant', href: '/docs/database-per-tenant' },
-    ],
-  },
-  {
-    label: 'Deployment',
-    items: [
-      // The biggest hosts first, then the rest by how many projects use them.
+      { title: 'Next.js', href: '/docs/nextjs' },
+      { title: 'Cloudflare Hyperdrive', href: '/docs/hyperdrive' },
       { title: 'Neon', href: '/docs/neon' },
       { title: 'Supabase', href: '/docs/supabase' },
       { title: 'Durable Objects', href: '/docs/durable-objects' },
@@ -97,30 +62,87 @@ export const pageGroups: PageList['groups'] = [
       { title: 'Cloudflare D1', href: '/docs/d1' },
       { title: 'Turso', href: '/docs/turso' },
       { title: 'Aurora DSQL', href: '/docs/aurora-dsql', badge: 'Preview' },
-      { title: 'Cloudflare Hyperdrive', href: '/docs/hyperdrive' },
-      { title: 'Vercel', href: '/docs/vercel' },
-      { title: 'Render', href: '/docs/render' },
-      { title: 'Kubernetes', href: '/docs/kubernetes' },
-      { title: 'Railway', href: '/docs/railway' },
-      { title: 'Fly.io', href: '/docs/fly' },
-      { title: 'Next.js', href: '/docs/nextjs' },
-      { title: 'CI', href: '/docs/deployment' },
+    ],
+  },
+  { title: 'Comparison', href: '/docs/compare' },
+  { title: 'FAQ', href: '/docs/faq' },
+];
+
+const migrateDeployItems = [
+  { title: 'Vercel', href: '/docs/vercel' },
+  { title: 'Render', href: '/docs/render' },
+  { title: 'Kubernetes', href: '/docs/kubernetes' },
+  { title: 'Railway', href: '/docs/railway' },
+  { title: 'Fly.io', href: '/docs/fly' },
+];
+
+const migrateItems: PageList['groups'][number]['items'] = [
+  { title: 'Intro', href: migrateDocsUrl },
+  { title: 'Usage', href: '/docs/migrate/usage' },
+  {
+    title: 'Dialects',
+    href: '/docs/migrate/dialects',
+    items: [
+      { title: 'Postgres', href: '/docs/migrate/postgres' },
+      { title: 'MySQL', href: '/docs/migrate/mysql' },
+      { title: 'SQLite', href: '/docs/migrate/sqlite' },
     ],
   },
   {
-    label: 'Reference',
-    items: [
-      { title: '.reylo.yaml', href: '/docs/configuration', code: true },
-      { title: 'CLI', href: '/docs/cli' },
-      { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
-      { title: 'Postgres', href: '/docs/postgres' },
-      { title: 'MySQL', href: '/docs/mysql' },
-      { title: 'SQLite', href: '/docs/sqlite' },
-      { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
-      { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
-    ],
+    title: 'Deployment',
+    href: '/docs/migrate/deployment',
+    items: migrateDeployItems,
   },
+  { title: 'CLI', href: '/docs/migrate/cli' },
+  { title: 'Comparison', href: migrateCompareUrl },
 ];
+
+const guideItems: PageList['groups'][number]['items'] = [
+  { title: 'Migrating from Drizzle', href: '/docs/drizzle' },
+  { title: 'Migrating from Prisma', href: '/docs/prisma' },
+  { title: 'Database per tenant', href: '/docs/database-per-tenant' },
+];
+
+const referenceItems: PageList['groups'][number]['items'] = [
+  { title: '.reylo.yaml', href: '/docs/configuration', code: true },
+  { title: 'CLI', href: '/docs/cli' },
+  { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
+  { title: 'Postgres', href: '/docs/postgres' },
+  { title: 'MySQL', href: '/docs/mysql' },
+  { title: 'SQLite', href: '/docs/sqlite' },
+  { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
+  { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
+];
+
+const migrateReferenceItems: PageList['groups'][number]['items'] = [
+  { title: '.reylo.yaml', href: '/docs/configuration', code: true },
+  { title: 'CLI', href: '/docs/cli' },
+];
+
+/**
+ * Every docs page grouped by product and reference, used by `/llms.txt` and `allPageItems()`.
+ */
+export const pageGroups: PageList['groups'] = [
+  { label: 'Reylo', items: reyloItems },
+  { label: 'Reylo Migrate', items: migrateItems },
+  { label: 'Guides', items: guideItems },
+  { label: 'Reference', items: referenceItems },
+];
+
+const MIGRATE_DEPLOY_URLS = new Set(migrateDeployItems.map((item) => item.href));
+
+/** Which product's sidebar scope a docs URL belongs to (used by the top-left ProductSwitcher). */
+export function productOf(url: string): DocsProduct {
+  if (
+    url === migrateDocsUrl ||
+    url.startsWith('/docs/migrate/') ||
+    url === '/docs/database-per-tenant' ||
+    MIGRATE_DEPLOY_URLS.has(url)
+  ) {
+    return 'migrate';
+  }
+  return 'reylo';
+}
 
 export const pageLinks = [
   { title: 'Playground', href: '/play' },
@@ -129,11 +151,16 @@ export const pageLinks = [
 ];
 
 /**
- * The sidebar groups shown for `current`: nested subpages (`items`) expand only when viewing
- * their parent page or one of those subpages.
+ * The sidebar groups shown for `current`: scoped to the active product (switched via the top-left
+ * ProductSwitcher), with nested subpages (`items`) expanded only when viewing their parent page or
+ * one of those subpages.
  */
 export function visiblePageGroups(current: string): PageList['groups'] {
-  return pageGroups.map((group) => ({
+  const scoped: PageList['groups'] =
+    productOf(current) === 'migrate'
+      ? [{ items: migrateItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: migrateReferenceItems }]
+      : [{ items: reyloItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: referenceItems }];
+  return scoped.map((group) => ({
     ...group,
     items: group.items.map((item) => {
       if (!item.items?.length) return item;

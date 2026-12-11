@@ -4,6 +4,7 @@ import { ogImage } from 'darjeeling/page.server';
 import type { Route } from 'darjeeling/route';
 import { DocsShell, type PageTree } from 'darjeeling/shell';
 import { Brand } from '@/components/brand';
+import { ProductSwitcher } from '@/components/product-switcher';
 import site from '@/docs.config';
 import { HeroTitle } from '@/components/hero';
 import { getMDXComponents } from '@/components/mdx';
@@ -12,7 +13,7 @@ import { migratePage } from '@/components/og-logo';
 import { loadPage } from '@/lib/content';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { migrateMovedAnchorsScript } from '@/lib/moved-anchors';
-import { allPageItems, docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageLinks, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
+import { allPageItems, docsTitle, docsUrl, githubUrl, introUrl, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
 import { unlistedPage } from '@/lib/rust-content';
 import { source } from '@/lib/source';
@@ -180,7 +181,7 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
       toc={((toc) => (toc.length < 2 ? [] : toc))(files.flatMap((file) => file.toc).filter((item) => item.depth <= 3))}
       fold={FOLD[slug] ?? []}
       centered={CENTERED[slug]}
-      pages={{ groups: visiblePageGroups(url), links: pageLinks, linksLabel: 'Links', current: url }}
+      pages={{ header: <ProductSwitcher active={productOf(url)} />, groups: visiblePageGroups(url), links: pageLinks, linksLabel: 'Links', current: url }}
       pageTitle={pageName(slug, title)}
       brand={<Brand />}
       github={githubUrl}

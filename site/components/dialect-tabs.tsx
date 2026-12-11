@@ -27,6 +27,24 @@ export function DialectTabs({ follow = false, dialects, children }: { follow?: b
   );
 }
 
+/**
+ * A quiet horizontal hairline with Reylo's borderless database switch (`DialectSwitch`) seated
+ * inline on its right edge, over flush, unindented dialect prose (`<DialectTabs follow>`).
+ */
+export function DialectRule({ dialects, children }: { dialects?: string; children: ReactNode }) {
+  return (
+    <div className="reylo-dialect-rule">
+      <div className="reylo-dialect-rule-bar">
+        <span className="reylo-dialect-rule-line" aria-hidden="true" />
+        <DialectSwitch dialects={dialects} />
+      </div>
+      <DialectTabs follow dialects={dialects}>
+        {children}
+      </DialectTabs>
+    </div>
+  );
+}
+
 /** One dialect's panel inside `<DialectTabs>`, or prose several dialects share: `value="Postgres,MySQL,SQLite"` is that panel for each of them. */
 export function Dialect({ value, children }: { value: DialectName | (string & {}); children: ReactNode }) {
   return value.split(',').map((name) => (

@@ -380,9 +380,23 @@ $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
 
 How Reylo Migrate handles new indexes and constraints depends on the database:
 
-- **Postgres:** Builds new and changed indexes with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). Splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints across two files. For `CHECK` and `SET NOT NULL`, Reylo prepends a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
-- **MySQL:** Adding a foreign key to an existing table blocks writes during the row scan. Running `new` requires `--blocking` ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)).
-- **SQLite:** Constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
+<DialectRule dialects="Postgres,MySQL,SQLite">
+<Dialect value="Postgres">
+
+New and changed indexes build with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints split across two files. Split `CHECK` and `SET NOT NULL` migrations also prepend a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
+
+</Dialect>
+<Dialect value="MySQL">
+
+Adding a foreign key to an existing table blocks writes during the row scan. Running `reylo migrate new` requires [`--blocking`](/docs/migrate/mysql#locks-table-copies-and-ddl-commits).
+
+</Dialect>
+<Dialect value="SQLite">
+
+Constraint and schema edits generate foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds) that keep rows, `rowid`, and dependent objects intact.
+
+</Dialect>
+</DialectRule>
 
 ### Changing a column's type [#type-changes]
 
