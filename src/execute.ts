@@ -340,8 +340,8 @@ export type Runtime<D extends Dialect = Dialect> = {
   executeSync?(client: SyncClientFor<D>, query: QueryModule<D>, params: ParamsInput): unknown[];
   /** The clients Drizzle and Knex wrap, for the databases they run on (`wrappers`). */
   readonly wrappers?: Wrappers;
-  /** What `.run()` checks on the client before the statement runs (Postgres's `lc_monetary`, for a `money` parameter). */
-  before?(c: AnyClient, query: QueryModule<D>): Promise<void>;
+  /** What `.run()` checks on the client before the statement runs (Postgres's `lc_monetary`, for a `money` parameter): a promise of the check, or undefined where the statement needs none. */
+  before?(c: AnyClient, query: QueryModule<D>): Promise<void> | undefined;
   /** The rows of an asynchronous client as `.run()` returns them, where the driver's need more (Postgres's numbers inside JSON, and its arrays' dimensions). */
   after?(query: QueryModule<D>, rows: unknown[]): unknown[];
   /** The bound statement as the database's drivers take it, after each value is bound (`statement`); `run` is false for a Standard Query's values, which bind to the module's own text. */
@@ -627,7 +627,8 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
       if (own === undefined) throw refuseBatch(query);
       batcher ??= own;
       checkParams(query, params);
-      if (query.runtime.before) await query.runtime.before(c!, query);
+      const check = query.runtime.before?.(c!, query);
+      if (check !== undefined) await check;
       const p = { query, bound: statement(query, params) };
       statements.push(batcher.statement(p));
       prepared.push(p);
@@ -806,7 +807,8 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   if ("~effect/sql/SqlClient" in c || Symbol.for("@effect/sql/SqlClient") in c) throw new TypeError(`reylo cannot run a statement on an Effect SQL client: .run() takes a driver's own client. Inside an Effect, run the query with effect(query, params) from reylo/effect.`);
   checkParams(query, params);
   // Only a database with a check to make awaits one, so that a driver is handed the statement before anything else is awaited where none is made.
-  if (query.runtime.before) await query.runtime.before(c, query);
+  const check = query.runtime.before?.(c, query);
+  if (check !== undefined) await check;
   const bound = statement(query, params);
   // A signal that aborted while a check or a wrapper's connection was awaited sends nothing.
   if (signal !== undefined) {
@@ -956,8 +958,16 @@ export function kindOf(query: QueryModule, name: string): Kind {
 
 /** `text` as Reylo sends it: with the comment naming the query's file, where the module asks for one (src/sqlcommenter.ts). */
 export function sentText(query: QueryModule, text: string): string {
-  return query.sqlcommenter && query.source ? withSqlcommenter(text, query.source, query.dialect) : text;
+  if (!query.sqlcommenter || !query.source) return text;
+  // The last text a module sent, kept: most queries send one text on every call. One alone, since
+  // SQLite writes some values into the text (`bind`), so a module's texts can be as many as its calls.
+  const last = commented.get(query);
+  if (last !== undefined && last[0] === text) return last[1];
+  const sent = withSqlcommenter(text, query.source, query.dialect);
+  commented.set(query, [text, sent]);
+  return sent;
 }
+const commented = new WeakMap<QueryModule, readonly [string, string]>();
 
 /**
  * The statement and its values in the database's raw form, which a Standard Query's `encode`

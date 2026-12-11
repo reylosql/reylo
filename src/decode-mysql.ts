@@ -24,7 +24,7 @@
 // MySQL has no boolean type: a TINYINT(1), a BIT(1) and a comparison are integers to every driver,
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
-import { lastOfEach, namesInResult, rowOf } from "./row.ts";
+import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { bigInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
@@ -159,7 +159,7 @@ function byKind(kind: Kind | undefined): Fix | undefined {
 }
 
 /** Applies each column's fix, in place: the drivers build new rows per call. */
-function fixRows(rows: Record<string, unknown>[], fixes: (readonly [string, Fix])[]): void {
+function fixRows(rows: Record<string, unknown>[], fixes: readonly (readonly [string, Fix])[]): void {
   if (!fixes.length) return;
   for (const row of rows) {
     for (const [name, fix] of fixes) {
@@ -614,6 +614,14 @@ function timeOfScale(text: string, digits: number): string {
   return digits <= 0 ? text.slice(0, dot) : withFraction(text.slice(0, dot + 1 + digits), digits);
 }
 
+/** Whether a module's columns may hold a geometry: one of that kind, or of no kind the run time knows. Worked out once per module, whose columns never change. */
+function holdsGeometry(columns: Columns): boolean {
+  let holds = geometryColumns.get(columns);
+  if (holds === undefined) geometryColumns.set(columns, (holds = columns.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry"))));
+  return holds;
+}
+const geometryColumns = new WeakMap<Columns, boolean>();
+
 /**
  * mariadb's execute(), which prepares the statement and binds each value, or its query(), which
  * writes each value into the statement's text, on its promise or its callback API, with Reylo's
@@ -626,7 +634,7 @@ function timeOfScale(text: string, digits: number): string {
 export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
   // A statement whose documents hold a decimal reads every JSON value from its text, with its numbers' texts, where mariadb's own JSON.parse would round them.
-  const geometry = columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry"));
+  const geometry = columns !== undefined && holdsGeometry(columns);
   const options = { sql: text, ...MARIADB_OPTIONS, rowsAsArray: Boolean(columns?.length), ...(exact ? { typeCast: geometry ? mariadbExactGeometry : mariadbExact } : geometry ? { typeCast: mariadbGeometry } : {}) };
   // The promise API resolves to the rows with their `meta`; the callback API hands the meta over as a third argument.
   let callbackMeta: MariadbColumn[] | undefined;
@@ -707,7 +715,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
         .filter((m): m is { name: string; type: string | undefined; set: boolean } => m.name !== undefined && (m.set || m.type === "DATETIME" || m.type === "TIMESTAMP"))
         .map((m) => ({ name: m.name, date: !m.set }));
   // A truth value a boolean; an INT a temporary table may widen to a BIGINT a BigInt, as the BIGINT is.
-  fixRows(rows, kindFixes(own));
+  fixRows(rows, keptFixes(cols));
   if (!work.length) return rows;
   for (const row of rows) {
     for (const { name, date } of work) {
@@ -730,20 +738,48 @@ type Declared = readonly [name: string, kind: Kind | undefined];
  * `first` is the result's first row: where it is an array the result's names do not account for
  * (mariadb's callback API hands some rows over with no metadata), the module's stand by position.
  */
-function resultColumns(columns: Columns | undefined, result: string[], first: unknown): Declared[] {
+function resultColumns(columns: Columns | undefined, result: string[], first: unknown): readonly Declared[] {
   if (!columns) return result.map((name) => [name, undefined] as const);
-  const declared = columns.map(([name]) => name);
   const width = Array.isArray(first) ? first.length : result.length;
-  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) return columns.map(([name, kind]) => [name, kind] as const);
-  const kinds = new Map(columns.map(([name, kind]) => [name, kind] as const));
-  return result.map((name) => [name, kinds.get(name)] as const);
+  // The module's last result's, where this one has the same names and width, as every run of a
+  // statement has until a migration changes its table: so the arrays below are one per shape, and
+  // what is worked out from them (`asObjects`, `kindFixes`) is kept with them.
+  const last = lastResult.get(columns);
+  if (last !== undefined && last.width === width && sameNames(last.result, result)) return last.cols;
+  const declared = columns.map(([name]) => name);
+  let cols: Declared[];
+  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) cols = columns.map(([name, kind]) => [name, kind] as const);
+  else {
+    const kinds = new Map(columns.map(([name, kind]) => [name, kind] as const));
+    cols = result.map((name) => [name, kinds.get(name)] as const);
+  }
+  lastResult.set(columns, { result: [...result], width, cols });
+  return cols;
 }
+const lastResult = new WeakMap<Columns, { readonly result: readonly string[]; readonly width: number; readonly cols: readonly Declared[] }>();
+
+const sameNames = (a: readonly string[], b: readonly string[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
 
 /** Rows a driver gave as arrays, as objects under the columns' names; a client that took no such option gives objects already, kept as they are. */
 function asObjects(rows: unknown[], cols: readonly Declared[]): Record<string, unknown>[] {
   if (!Array.isArray(rows[0])) return rows as Record<string, unknown>[];
-  return (rows as unknown[][]).map(rowOf(cols.map(([name]) => name)));
+  let build = builders.get(cols);
+  if (build === undefined) builders.set(cols, (build = rowOf(cols.map(([name]) => name))));
+  return (rows as unknown[][]).map(build);
 }
+const builders = new WeakMap<readonly Declared[], RowBuilder>();
+
+/** The fixes of the column a row keeps of each name (`kindFixes`), kept with the columns `resultColumns` gave. */
+function keptFixes(cols: readonly Declared[]): readonly (readonly [string, Fix])[] {
+  let fixes = fixesOf.get(cols);
+  if (fixes === undefined) fixesOf.set(cols, (fixes = kindFixes(lastOfEach(cols))));
+  return fixes;
+}
+const fixesOf = new WeakMap<readonly Declared[], readonly (readonly [string, Fix])[]>();
 
 /** The fixes the columns' kinds call for, for a driver that tells each type by its value. */
 function kindFixes(cols: readonly Declared[]): (readonly [string, Fix])[] {
@@ -823,7 +859,7 @@ export async function planetscale(m: AnyClient, text: string, values: unknown[],
   if (!columns?.length || !result.rows.length) return result.rows;
   const cols = Array.isArray(result.rows[0]) ? resultColumns(columns, ((result.fields ?? []) as { name: string }[]).map((f) => f.name), result.rows[0]) : columns.map(([name, kind]) => [name, kind] as const);
   const rows = asObjects(result.rows, cols);
-  fixRows(rows, kindFixes(lastOfEach(cols)));
+  fixRows(rows, keptFixes(cols));
   return rows;
 }
 

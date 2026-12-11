@@ -250,6 +250,15 @@ const DIGITS = /^[+-]?\d+$/;
  * refused, naming the column, rather than returned as what the type says it is not (`refuseClass`,
  * and `truth` in src/values.ts, since a truth value is 0 or 1 in every SQLite driver).
  */
+/** The plan of each column a row keeps, the last of each name (`plan`), worked out once per module and way of reading: a module's columns never change. */
+function plansOf(columns: Columns, exact: boolean, rounds: boolean): readonly Plan[] {
+  let byWay = columnPlans.get(columns);
+  if (byWay === undefined) columnPlans.set(columns, (byWay = []));
+  const way = (exact ? 2 : 0) + (rounds ? 1 : 0);
+  return (byWay[way] ??= lastOfEach(columns).map(([name, kind]) => plan(name, kind, exact, rounds)));
+}
+const columnPlans = new WeakMap<Columns, (readonly Plan[] | undefined)[]>();
+
 function plan(name: string, kind: Kind, exact: boolean, rounds: boolean): Plan {
   if (kind === "bool") return { name, big: (v) => truth(v, name), num: (v) => truth(v, name), str: (v) => truth(v, name), blob: () => refuseTruth(name, "a BLOB") };
   if (kind === "json") return { name, big: (v) => exactInteger(v, name), num: undefined, str: (v) => JSON.parse(v) };
@@ -336,7 +345,7 @@ export function normalize(rows: unknown[], columns: Columns | undefined, { exact
   // sqlite3 and the sqlite wrapper assign each name to the row they build, with no way to read by position, so the value of this column is gone. `row.__proto__` would read Object.prototype.
   if (hasProto(columns) && !Object.hasOwn(rows[0] as object, "__proto__")) throw new DecodeError(`This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.`);
   // The last column of each name, whose value a row keeps.
-  const plans = (columns ? lastOfEach(columns) : Object.keys(rows[0] as object).map((name) => [name, "unknown"] as const)).map(([name, kind]) => plan(name, kind, exact, rounds));
+  const plans = columns ? plansOf(columns, exact, rounds) : Object.keys(rows[0] as object).map((name) => plan(name, "unknown", exact, rounds));
   const n = plans.length;
   for (const row of rows as Record<string, unknown>[]) {
     if (Object.getPrototypeOf(row) === null) Object.setPrototypeOf(row, Object.prototype);
