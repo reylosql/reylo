@@ -33,6 +33,7 @@ on:
       - site/public/install.ps1
       - .github/docker/**
       - .github/scripts/channels*.sh
+      - .github/scripts/docker-pull.sh
       - .github/scripts/pack-binaries.sh
       - .github/workflows/channels.yml
 

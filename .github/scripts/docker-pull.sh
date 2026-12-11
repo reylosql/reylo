@@ -7,6 +7,8 @@
 set -eu
 
 for image in "$@"; do
+  # An image already here is run as it is, as `docker run` would, with no registry to ask.
+  docker image inspect "$image" > /dev/null 2>&1 && continue
   try=1
   until docker pull --quiet "$image"; do
     if [ "$try" -ge 5 ]; then

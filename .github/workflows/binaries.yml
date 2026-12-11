@@ -35,6 +35,7 @@ on:
       - .github/scripts/build-binary.sh
       - .github/scripts/install-check.ts
       - .github/scripts/with-node.sh
+      - .github/scripts/docker-pull.sh
       - .github/scripts/pack-binaries.sh
       - .github/scripts/channels*.sh
       - .github/workflows/binaries.yml
@@ -72,6 +73,7 @@ on:
       - .github/scripts/build-binary.sh
       - .github/scripts/install-check.ts
       - .github/scripts/with-node.sh
+      - .github/scripts/docker-pull.sh
       - .github/scripts/pack-binaries.sh
       - .github/workflows/binaries.yml
       - .github/workflows/release.yml
