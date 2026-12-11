@@ -463,6 +463,7 @@ impl Analysis {
             comment: self.comment.clone(),
             params: self.params.iter().map(Param::descriptor).collect(),
             result: ResultRows::new(self.cardinality, self.columns.iter().map(Column::descriptor).collect(), self.unique.clone(), self.order.clone()),
+            types: Default::default(),
             capabilities: self.capabilities.clone(),
             diagnostics: self.diagnostics.iter().map(|d| {
                 let start = utf16_offset(sql, d.start);

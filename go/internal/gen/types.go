@@ -125,7 +125,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		bits := t.Bits
-		if bits > 64 {
+		// An integer of no stated width, or past 64 bits, has no Go integer.
+		if bits > 64 || bits == 0 {
 			break
 		}
 		switch {
@@ -440,6 +441,9 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
+		if f.Pattern != nil {
+			return "", fmt.Errorf("%s has a field for every key %q matches, which no Go struct field names", at.where, *f.Pattern)
+		}
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {
 			return "", fmt.Errorf("%s has the keys %q and %q, which are both the Go field %s", at.where, other, f.Name, field)

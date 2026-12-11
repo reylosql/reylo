@@ -147,8 +147,10 @@ fn plan_of(t: &Value, dialect: Dialect, codecs: &Value, param: bool) -> Option<V
             if dialect != Dialect::Postgres && dialect != Dialect::Clickhouse && !param {
                 return None;
             }
+            // A pattern field names no key, so the run time has none to read it by.
             let entries: Vec<(String, Value)> = items(&t["fields"])
                 .iter()
+                .filter(|f| f.get("name").is_some())
                 .filter_map(|f| Some((f["name"].as_str().unwrap_or_default().to_string(), plan_of(&f["type"], dialect, codecs, param)?)))
                 .collect();
             if entries.is_empty() {

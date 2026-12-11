@@ -74,7 +74,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         return None;
     }
     let (base, known) = match &ty.kind {
-        Kind::Enum(e) => (&*e.ty, Some(&e.values)),
+        Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
         _ => (ty, None),
     };
     let mut values: Vec<String> = Vec::new();
@@ -112,7 +112,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     let label = if known.is_some() { ty.label.clone() } else { None };
     // A value the enum already lists keeps its name.
     let values = values.into_iter().map(|v| known.and_then(|known| known.iter().find(|k| k.value == v)).cloned().unwrap_or_else(|| v.into())).collect();
-    Some(Type { kind: Kind::Enum(EnumType { ty: Box::new(base.clone()), values }), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()) })
+    Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
 /// Whether a text type holds a string as written: every character one its code points and its
@@ -162,13 +162,15 @@ fn push(values: &mut Vec<String>, value: String) {
 /// Whether a whole number's canonical text is inside an integer type's bits.
 fn fits_integer(n: &str, i: &IntegerType) -> bool {
     let Ok(v) = n.parse::<i128>() else { return false };
-    if i.bits >= 128 {
-        return !(i.unsigned && v < 0);
-    }
+    // A width past 127 bits, or none, holds any i128 of its sign.
+    let bits = match i.bits {
+        Some(bits) if bits < 128 => bits,
+        _ => return !(i.unsigned && v < 0),
+    };
     if i.unsigned {
-        v >= 0 && v < (1i128 << i.bits)
+        v >= 0 && v < (1i128 << bits)
     } else {
-        v >= -(1i128 << (i.bits - 1)) && v < (1i128 << (i.bits - 1))
+        v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1))
     }
 }
 
@@ -211,14 +213,14 @@ mod tests {
 
     #[test]
     fn a_type_narrows_to_the_constants_it_holds_unchanged() {
-        let int4 = Type::new(Kind::Integer(IntegerType { bits: 32, ..IntegerType::default() })).named("int4");
+        let int4 = Type::new(Kind::Integer(IntegerType { bits: Some(32), ..IntegerType::default() })).named("int4");
         assert_eq!(narrow(&int4, &[number("1"), number("2"), number("1")]).unwrap().short(), "int4(1 | 2)");
         // A fraction, a string and a number past the type's bits are no value it holds as written.
         assert_eq!(narrow(&int4, &[number("1.5")]), None);
         assert_eq!(narrow(&int4, &[Literal::Text("1".into())]), None);
         assert_eq!(narrow(&int4, &[number("2147483648")]), None);
         assert!(narrow(&int4, &[number("-2147483648")]).is_some());
-        let uint8 = Type::new(Kind::Integer(IntegerType { bits: 8, unsigned: true, ..IntegerType::default() }));
+        let uint8 = Type::new(Kind::Integer(IntegerType { bits: Some(8), unsigned: true, ..IntegerType::default() }));
         assert_eq!((narrow(&uint8, &[number("255")]).is_some(), narrow(&uint8, &[number("-1")])), (true, None));
 
         let numeric = Type::decimal(DecimalType::default()).named("numeric");
@@ -271,7 +273,7 @@ mod tests {
         assert_eq!(narrow(&Type::uuid(), &[Literal::Text("x".into())]), None);
         assert_eq!(narrow(&text, &[]), None);
         // A number outside the type's bounds is none of its values.
-        let year = Type::new(Kind::Integer(IntegerType { bits: 16, bounds: crate::types::Bounds::between("1901", "2155"), ..IntegerType::default() }));
+        let year = Type::new(Kind::Integer(IntegerType { bits: Some(16), bounds: crate::types::Bounds::between("1901", "2155"), ..IntegerType::default() }));
         assert_eq!((narrow(&year, &[number("2026")]).is_some(), narrow(&year, &[number("1900")])), (true, None));
         // What a narrowing writes is a valid type, its values among its base's.
         for ty in [

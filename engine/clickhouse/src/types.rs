@@ -719,11 +719,11 @@ fn read(t: &Named, written: bool) -> Result<Slot, Unread> {
         // 0000-01-01 to 9999-12-31 from 26.8, and 1900-01-01 to 2299-12-31 before.
         "Date32" if written => Type::new(Kind::Date(DateType { bounds: Bounds::between("1900-01-01", "2299-12-31"), infinity: false })),
         "Date32" => Type::new(Kind::Date(DateType { bounds: Bounds::between("0000-01-01", "9999-12-31"), infinity: false })),
-        "DateTime" => Type::new(Kind::Instant(InstantType { tick: "1".into(), bounds: Bounds::between("1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"), infinity: false })),
+        "DateTime" => Type::new(Kind::Instant(InstantType { tick: Some("1".into()), bounds: Bounds::between("1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"), infinity: false })),
         "DateTime64" => {
             let digits = t.number(0).ok_or_else(unread)?;
             let bounds = if written { to_every_release(digits) } else { instants(digits) };
-            Type::new(Kind::Instant(InstantType { tick: tick(digits), bounds, infinity: false }))
+            Type::new(Kind::Instant(InstantType { tick: Some(tick(digits)), bounds, infinity: false }))
         }
         "Enum8" | "Enum16" => {
             let labels: Option<Vec<String>> = t.args.iter().map(|a| if let Arg::Label(label, _) = a { Some(label.clone()) } else { None }).collect();

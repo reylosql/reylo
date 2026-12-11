@@ -362,14 +362,18 @@ fn within(a: &Type, b: &Type) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::Text(a), Kind::Text(b)) => text_within(a, b),
-        (Kind::Integer(a), Kind::Integer(b)) => match (integer_range(a, false), integer_range(b, true)) {
-            (Some((alo, ahi)), Some((blo, bhi))) => alo >= blo && ahi <= bhi && (b.multiple_of.is_none() || a.multiple_of == b.multiple_of),
+        (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
+            (Some((alo, ahi)), Some((blo, bhi))) => {
+                let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));
+                let high = bhi.is_none_or(|bhi| ahi.is_some_and(|ahi| ahi <= bhi));
+                low && high && (b.multiple_of.is_none() || a.multiple_of == b.multiple_of)
+            }
             _ => false,
         },
         // An enum's labels: among another enum's, or text that only a size or the code points
         // limit, which each label is held to.
-        (Kind::Enum(e), Kind::Enum(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
-        (Kind::Enum(e), Kind::Text(t)) => {
+        (Kind::Enum(e) | Kind::Literal(e), Kind::Enum(f) | Kind::Literal(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
+        (Kind::Enum(e) | Kind::Literal(e), Kind::Text(t)) => {
             let plain = t.pattern.is_none() && t.media_type.is_none() && t.encoding.is_none() && t.size.as_ref().is_none_or(|s| s.unit.is_none() && s.exact.is_none());
             matches!(e.ty.kind, Kind::Text(_)) && plain && e.values.iter().all(|v| b.holds(&v.value))
         }
@@ -404,12 +408,22 @@ fn text_within(a: &TextType, b: &TextType) -> bool {
 }
 
 /// The least and the greatest value of an integer type, by its width and its bounds; a bound that
-/// is no integer narrows nothing, or with `strict` leaves the range unknown.
+/// is no integer narrows nothing, or with `strict` leaves the range unknown, as does an end nothing
+/// limits.
 fn integer_range(i: &IntegerType, strict: bool) -> Option<(i128, i128)> {
+    let (lo, hi) = integer_ends(i, strict)?;
+    Some((lo?, hi?))
+}
+
+/// Each end of an integer type's values, `None` where nothing limits it ([`integer_range`]).
+fn integer_ends(i: &IntegerType, strict: bool) -> Option<(Option<i128>, Option<i128>)> {
+    // A width past an i128's reaches as far as an i128 does, and a width of none reaches no end
+    // but a bound's, from 0 where it is unsigned.
     let (mut lo, mut hi) = match (i.bits, i.unsigned) {
-        (bits, _) if bits >= 127 => (i128::MIN, i128::MAX),
-        (bits, true) => (0, (1i128 << bits) - 1),
-        (bits, false) => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
+        (None, unsigned) => (unsigned.then_some(0), None),
+        (Some(bits), _) if bits >= 127 => (Some(i128::MIN), Some(i128::MAX)),
+        (Some(bits), true) => (Some(0), Some((1i128 << bits) - 1)),
+        (Some(bits), false) => (Some(-(1i128 << (bits - 1))), Some((1i128 << (bits - 1)) - 1)),
     };
     for (bound, low, exclusive) in [(&i.bounds.min, true, false), (&i.bounds.exclusive_min, true, true), (&i.bounds.max, false, false), (&i.bounds.exclusive_max, false, true)] {
         let Some(text) = bound else { continue };
@@ -420,9 +434,11 @@ fn integer_range(i: &IntegerType, strict: bool) -> Option<(i128, i128)> {
             continue;
         };
         if low {
-            lo = lo.max(if exclusive { n.saturating_add(1) } else { n });
+            let n = if exclusive { n.saturating_add(1) } else { n };
+            lo = Some(lo.map_or(n, |lo| lo.max(n)));
         } else {
-            hi = hi.min(if exclusive { n.saturating_sub(1) } else { n });
+            let n = if exclusive { n.saturating_sub(1) } else { n };
+            hi = Some(hi.map_or(n, |hi| hi.min(n)));
         }
     }
     Some((lo, hi))
@@ -462,19 +478,23 @@ mod tests {
     fn a_type_is_within_another_whose_values_hold_all_of_its() {
         use crate::types::{EnumType, EnumValue, Size};
         let text = |size: Option<u64>| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: size.map(Size::at_most), ..TextType::default() }));
-        let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits, ..IntegerType::default() }));
+        let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }));
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
         // An integer read as a decimal is rounded where it is written to an integer column.
         assert!(!within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
+        // An integer of no stated width holds any whole number: every width's, and none of its
+        // own fits one.
+        let any = Type::from(Kind::Integer(IntegerType::default()));
+        assert!(within(&int(64), &any) && !within(&any, &int(128)) && !within(&any, &int(64)));
         // A fixed length pads a shorter value.
         let fixed = |n: u64| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: Some(Size::exact(n)), ..TextType::default() }));
         assert!(within(&fixed(10), &fixed(10)) && !within(&fixed(10), &text(Some(50))) && !within(&fixed(10), &text(None)));
         let mood = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("happy".to_string())] }));
         assert!(within(&mood, &text(None)) && !within(&mood, &text(Some(3))) && !within(&text(None), &mood));
         // Another enum holds it only with every label; patterned or JSON text never.
-        let action = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string())] }));
+        let action = Type::from(Kind::Literal(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string())] }));
         assert!(within(&action, &mood) && !within(&mood, &action));
         let slug = Type::from(Kind::Text(TextType { pattern: Some("^[a-z]+$".into()), ..TextType::default() }));
         assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
@@ -483,7 +503,7 @@ mod tests {
         assert_eq!(bound_as(&labeled(text(Some(20)), "varchar"), &labeled(text(None), "text"), Dialect::Postgres), Some(labeled(text(Some(20)), "text")));
         let wide = bound_as(&labeled(int(32), "int4"), &labeled(int(64), "int8"), Dialect::Sqlserver).unwrap();
         assert_eq!(wide.label.as_deref(), Some("int8"));
-        assert!(matches!(&wide.kind, Kind::Integer(i) if i.bits == 64 && i.bounds.min.as_deref() == Some("-2147483648") && i.bounds.max.as_deref() == Some("2147483647")));
+        assert!(matches!(&wide.kind, Kind::Integer(i) if i.bits == Some(64) && i.bounds.min.as_deref() == Some("-2147483648") && i.bounds.max.as_deref() == Some("2147483647")));
         assert_eq!(bound_as(&mood, &labeled(text(None), "text"), Dialect::Postgres), None);
         // SQL Server declares the length it binds.
         assert_eq!(bound_as(&labeled(text(Some(20)), "nvarchar"), &labeled(text(None), "nvarchar"), Dialect::Sqlserver), None);

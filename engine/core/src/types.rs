@@ -33,10 +33,14 @@ pub struct Type {
     /// A short name for the type, as JSON Schema's `title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// A tool's own facts, by its namespace, none of which changes which values the type holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// The kinds, in the order the spec's `Type` lists them, which is also the order a union lists
-/// its members in ([`Kind::rank`]).
+/// The kinds, in the order the spec's `Type` lists them, which is also the order the engine writes
+/// a union's members in ([`Kind::rank`]): a source's union keeps its own order, the order a reader
+/// tries its members in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
@@ -48,7 +52,11 @@ pub enum Kind {
     Bytes(BytesType),
     Uuid(UuidType),
     /// One of a fixed list of values of another kind: an enum's labels, a CHECK's list, a literal.
+    #[serde(with = "enum_form")]
     Enum(EnumType),
+    /// One value of another kind: a constant a statement writes.
+    #[serde(with = "literal_form")]
+    Literal(EnumType),
     Date(DateType),
     Time(TimeType),
     #[serde(rename = "datetime")]
@@ -80,6 +88,15 @@ pub enum Kind {
     Opaque,
     /// Nothing is known about the values.
     Unknown,
+    /// A named type, by a JSON Pointer into the document's `types`.
+    Ref(RefType),
+}
+
+/// A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefType {
+    #[serde(rename = "ref")]
+    pub target: String,
 }
 
 /// A truth value.
@@ -150,7 +167,9 @@ pub enum SizeUnit {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IntegerType {
-    pub bits: u32,
+    /// Its width; absent where the source states none: any whole number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u32>,
     /// From 0 to 2^bits − 1.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unsigned: bool,
@@ -249,12 +268,69 @@ pub struct UuidType {
     pub versions: Option<Vec<u8>>,
 }
 
-/// One of `values`, each a value of `ty`; one value is a literal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Values of `ty`: two or more as an enum, and one as a literal ([`EnumType::into_kind`]), each
+/// in its own form ([`enum_form`], [`literal_form`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnumType {
-    #[serde(rename = "type")]
     pub ty: Box<Type>,
     pub values: Vec<EnumValue>,
+}
+
+/// An enum as the format writes it: its type and its `values`, and never a literal's `value`.
+#[derive(Serialize, Deserialize)]
+struct EnumForm<T, V> {
+    #[serde(rename = "type")]
+    ty: T,
+    values: V,
+    #[serde(default, skip_serializing, deserialize_with = "present")]
+    value: bool,
+}
+
+/// That a key is written, whatever it holds, `null` among them.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| true)
+}
+
+/// A literal as the format writes it: its type, its one `value` and that value's `name`, and never
+/// an enum's `values`.
+#[derive(Serialize, Deserialize)]
+struct LiteralForm<T, S> {
+    #[serde(rename = "type")]
+    ty: T,
+    value: S,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<S>,
+    #[serde(default, skip_serializing, deserialize_with = "present")]
+    values: bool,
+}
+
+mod enum_form {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
+        EnumForm { ty: &e.ty, values: &e.values, value: false }.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
+        let form = EnumForm::<Box<Type>, Vec<EnumValue>>::deserialize(d)?;
+        if form.value {
+            return Err(serde::de::Error::custom("an enum lists its `values`, and one `value` is a literal's"));
+        }
+        Ok(EnumType { ty: form.ty, values: form.values })
+    }
+}
+
+mod literal_form {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
+        let one = e.values.first();
+        LiteralForm { ty: &e.ty, value: one.map_or("", |v| v.value.as_str()), name: one.and_then(|v| v.name.as_deref()), values: false }.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
+        let form = LiteralForm::<Box<Type>, String>::deserialize(d)?;
+        if form.values {
+            return Err(serde::de::Error::custom("a literal holds one `value`, and `values` are an enum's"));
+        }
+        Ok(EnumType { ty: form.ty, values: vec![EnumValue { value: form.value, name: form.name }] })
+    }
 }
 
 /// One value of an enum: its canonical text, and the name generated code gives it where the
@@ -276,6 +352,11 @@ impl EnumType {
     /// Each value's canonical text, in order.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.values.iter().map(|v| v.value.as_str())
+    }
+
+    /// The kind these values are: an enum of two or more, a literal of one.
+    pub fn into_kind(self) -> Kind {
+        if self.values.len() == 1 { Kind::Literal(self) } else { Kind::Enum(self) }
     }
 }
 
@@ -311,12 +392,85 @@ pub struct TupleType {
 }
 
 /// Named fields, in order, and with `extra`, any other key holding a value in its slot.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "StructWire")]
 pub struct StructType {
     pub fields: Vec<Field>,
+    /// Fields for every key a pattern matches, which a JSON source's object may have; written in
+    /// `fields` after the named ones.
+    pub patterns: Vec<PatternField>,
     /// Keys beyond the fields: an open object. It says nothing of the named fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Box<Slot>>,
+}
+
+/// A struct as the format writes it: its named fields and its pattern fields in one array.
+#[derive(Deserialize)]
+struct StructWire {
+    fields: Vec<AnyField>,
+    #[serde(default)]
+    extra: Option<Box<Slot>>,
+}
+
+/// An entry of a struct's `fields`: a pattern field where it has a `pattern`, else a named one.
+enum AnyField {
+    Named(Field),
+    Pattern(PatternField),
+}
+
+impl<'de> Deserialize<'de> for AnyField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let entry = Value::deserialize(d)?;
+        match (entry.get("name"), entry.get("pattern")) {
+            (Some(_), Some(_)) => Err(D::Error::custom("a field has a name or a pattern, never both")),
+            (None, Some(_)) => PatternField::deserialize(entry).map(AnyField::Pattern).map_err(D::Error::custom),
+            _ => Field::deserialize(entry).map(AnyField::Named).map_err(D::Error::custom),
+        }
+    }
+}
+
+/// A struct lists its named fields, then its pattern fields, one spelling of the keys it holds.
+impl TryFrom<StructWire> for StructType {
+    type Error = String;
+
+    fn try_from(wire: StructWire) -> Result<StructType, String> {
+        let (mut fields, mut patterns) = (Vec::new(), Vec::new());
+        for f in wire.fields {
+            match f {
+                AnyField::Named(f) if !patterns.is_empty() => return Err(format!("field {:?} follows a pattern field, and a struct lists its named fields first", f.name)),
+                AnyField::Named(f) => fields.push(f),
+                AnyField::Pattern(p) => patterns.push(p),
+            }
+        }
+        Ok(StructType { fields, patterns, extra: wire.extra })
+    }
+}
+
+/// A struct writes its named fields, then its pattern fields, in its one `fields` array.
+impl Serialize for StructType {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct Fields<'a>(&'a StructType);
+        impl Serialize for Fields<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut seq = s.serialize_seq(Some(self.0.fields.len() + self.0.patterns.len()))?;
+                for f in &self.0.fields {
+                    seq.serialize_element(f)?;
+                }
+                for p in &self.0.patterns {
+                    seq.serialize_element(p)?;
+                }
+                seq.end()
+            }
+        }
+        let mut out = s.serialize_struct("StructType", 2)?;
+        out.serialize_field("fields", &Fields(self))?;
+        match &self.extra {
+            Some(extra) => out.serialize_field("extra", extra)?,
+            None => out.skip_field("extra")?,
+        }
+        out.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -366,8 +520,10 @@ pub struct DateType {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimeType {
-    /// The smallest step, in seconds, in lowest terms: `"1/1000000"`.
-    pub tick: String,
+    /// The smallest step, in seconds, in lowest terms: `"1/1000000"`; absent where the source
+    /// states no precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<String>,
     /// Each value keeps a UTC offset beside the time.
     #[serde(default, skip_serializing_if = "is_false")]
     pub offset: bool,
@@ -377,7 +533,8 @@ pub struct TimeType {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DateTimeType {
-    pub tick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<String>,
     #[serde(flatten)]
     pub bounds: Bounds,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -387,7 +544,8 @@ pub struct DateTimeType {
 /// A point on the timeline and nothing else.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InstantType {
-    pub tick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<String>,
     #[serde(flatten)]
     pub bounds: Bounds,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -397,7 +555,8 @@ pub struct InstantType {
 /// A point on the timeline and the zone it was written in, a region or a UTC offset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ZonedDateTimeType {
-    pub tick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<String>,
     /// Every value's zone is a UTC offset, never a region.
     #[serde(default, skip_serializing_if = "is_false")]
     pub offset_only: bool,
@@ -412,7 +571,9 @@ pub struct ZonedDateTimeType {
 /// part's step, present exactly when `max` has a time part.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DurationType {
-    pub max: String,
+    /// Absent where the source states none: any part, at any magnitude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -521,7 +682,7 @@ pub struct XmlType {
 pub struct Slot {
     #[serde(rename = "type")]
     pub ty: Type,
-    /// The value may be null (inside JSON content, JSON null).
+    /// The value may be null.
     #[serde(default, skip_serializing_if = "is_false")]
     pub nullable: bool,
 }
@@ -560,11 +721,36 @@ pub struct Field {
     /// A short name for the field, as JSON Schema's `title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Read and never written, as JSON Schema's `readOnly`: an identity column.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    /// Written and never read, as JSON Schema's `writeOnly`: a password.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write_only: bool,
+    /// A tool's own facts about the field, by its namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatternField {
+    pub pattern: String,
+    #[serde(rename = "type")]
+    pub ty: Type,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Field {
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Field {
-        Field { name: name.into(), ty, nullable, optional: false, default: None, comment: None, title: None }
+        Field { name: name.into(), ty, nullable, optional: false, default: None, comment: None, title: None, read_only: false, write_only: false, ext: None }
     }
 
     pub fn slot(&self) -> Slot {
@@ -688,6 +874,9 @@ pub struct StatementDescriptor {
     pub params: Vec<Param>,
     /// What the statement returns.
     pub result: ResultRows,
+    /// The named types its refs point to, by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub types: std::collections::BTreeMap<String, Type>,
     /// What running the statement may do; absent where nothing is said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
@@ -773,6 +962,84 @@ impl Capabilities {
             CapabilityTables::Named(tables) if tables.keys().any(String::is_empty) => Err("a table of capabilities has no name".into()),
             _ => Ok(()),
         }
+    }
+}
+
+impl Type {
+    /// Each ref this type holds, at any depth, into `out`.
+    pub fn refs(&self, out: &mut Vec<String>) {
+        if let Kind::Ref(r) = &self.kind {
+            out.push(r.target.clone());
+        }
+        self.inner().into_iter().for_each(|t| t.refs(out));
+    }
+
+    /// The names this type stands for whole: its own where it is a ref, and its members' where it
+    /// is a union or an intersection.
+    fn standing_for(&self, out: &mut Vec<String>) {
+        match &self.kind {
+            Kind::Ref(r) => out.extend(type_name(&r.target).map(str::to_string)),
+            Kind::Union(u) | Kind::Intersection(u) => u.members.iter().for_each(|m| m.standing_for(out)),
+            _ => {}
+        }
+    }
+}
+
+/// The name a ref's target gives, where it is `#/types/` and a type's name.
+fn type_name(target: &str) -> Option<&str> {
+    target.strip_prefix("#/types/").filter(|name| is_type_name(name))
+}
+
+/// Whether a name is a type's: letters, digits, `.`, `-` and `_`, as OpenAPI's component names
+/// are, which a JSON Pointer and a URI fragment both write as they are.
+fn is_type_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+impl StatementDescriptor {
+    /// Rule 7's checks over the whole descriptor: each parameter as the slot it is, the result as
+    /// the table it is, its capabilities, and its named types, each by a name a ref can write and
+    /// never the `null` kind, every ref naming one of them, and none standing for itself through
+    /// refs, unions and intersections alone, with no value between.
+    pub fn check(&self) -> Result<(), String> {
+        for p in &self.params {
+            if matches!(p.ty.kind, Kind::Null) && !p.nullable {
+                return Err(format!("parameter {}: the null kind stands only in a nullable slot", p.name));
+            }
+            p.ty.check().map_err(|why| format!("parameter {}: {why}", p.name))?;
+        }
+        self.result.0.check().map_err(|why| format!("result: {why}"))?;
+        if let Some(capabilities) = &self.capabilities {
+            capabilities.check()?;
+        }
+        for (name, ty) in &self.types {
+            if !is_type_name(name) {
+                return Err(format!("type {name:?}: a type's name is letters, digits, '.', '-' and '_'"));
+            }
+            if matches!(ty.kind, Kind::Null) {
+                return Err(format!("type {name}: a named type is never the null kind, which stands only in a nullable slot"));
+            }
+            ty.check().map_err(|why| format!("type {name}: {why}"))?;
+        }
+        let mut refs = Vec::new();
+        for ty in self.params.iter().map(|p| &p.ty).chain([&self.result.0]).chain(self.types.values()) {
+            ty.refs(&mut refs);
+        }
+        if let Some(target) = refs.iter().find(|target| type_name(target).is_none_or(|name| !self.types.contains_key(name))) {
+            return Err(format!("{target} names no type of the descriptor's types"));
+        }
+        for start in self.types.keys() {
+            let (mut stack, mut seen) = (vec![start.clone()], std::collections::HashSet::new());
+            while let Some(name) = stack.pop() {
+                let mut next = Vec::new();
+                self.types[&name].standing_for(&mut next);
+                if next.contains(start) {
+                    return Err(format!("type {start} stands for itself through refs, unions and intersections alone, with no value between"));
+                }
+                stack.extend(next.into_iter().filter(|n| seen.insert(n.clone())));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -881,28 +1148,30 @@ impl Kind {
             Kind::Bytes(_) => 5,
             Kind::Uuid(_) => 6,
             Kind::Enum(_) => 7,
-            Kind::Date(_) => 8,
-            Kind::Time(_) => 9,
-            Kind::DateTime(_) => 10,
-            Kind::Instant(_) => 11,
-            Kind::ZonedDateTime(_) => 12,
-            Kind::Duration(_) => 13,
-            Kind::Array(_) => 14,
-            Kind::Tuple(_) => 15,
-            Kind::Struct(_) => 16,
-            Kind::Map(_) => 17,
-            Kind::Table(_) => 18,
-            Kind::Json(_) => 19,
-            Kind::Union(_) => 20,
-            Kind::Intersection(_) => 21,
-            Kind::TaggedUnion(_) => 22,
-            Kind::Range(_) => 23,
-            Kind::Multirange(_) => 24,
-            Kind::Geometry(_) => 25,
-            Kind::Xml(_) => 26,
-            Kind::Null => 27,
-            Kind::Opaque => 28,
-            Kind::Unknown => 29,
+            Kind::Literal(_) => 8,
+            Kind::Date(_) => 9,
+            Kind::Time(_) => 10,
+            Kind::DateTime(_) => 11,
+            Kind::Instant(_) => 12,
+            Kind::ZonedDateTime(_) => 13,
+            Kind::Duration(_) => 14,
+            Kind::Array(_) => 15,
+            Kind::Tuple(_) => 16,
+            Kind::Struct(_) => 17,
+            Kind::Map(_) => 18,
+            Kind::Table(_) => 19,
+            Kind::Json(_) => 20,
+            Kind::Union(_) => 21,
+            Kind::Intersection(_) => 22,
+            Kind::TaggedUnion(_) => 23,
+            Kind::Range(_) => 24,
+            Kind::Multirange(_) => 25,
+            Kind::Geometry(_) => 26,
+            Kind::Xml(_) => 27,
+            Kind::Null => 28,
+            Kind::Opaque => 29,
+            Kind::Unknown => 30,
+            Kind::Ref(_) => 31,
         }
     }
 
@@ -917,6 +1186,7 @@ impl Kind {
             Kind::Bytes(_) => "bytes",
             Kind::Uuid(_) => "uuid",
             Kind::Enum(_) => "enum",
+            Kind::Literal(_) => "literal",
             Kind::Date(_) => "date",
             Kind::Time(_) => "time",
             Kind::DateTime(_) => "datetime",
@@ -939,6 +1209,7 @@ impl Kind {
             Kind::Null => "null",
             Kind::Opaque => "opaque",
             Kind::Unknown => "unknown",
+            Kind::Ref(_) => "ref",
         }
     }
 
@@ -950,7 +1221,7 @@ impl Kind {
 
 impl From<Kind> for Type {
     fn from(kind: Kind) -> Type {
-        Type { kind, label: None, comment: None, title: None }
+        Type { kind, label: None, comment: None, title: None, ext: None }
     }
 }
 
@@ -971,12 +1242,12 @@ impl Type {
 
     /// A two's complement integer of `bits`.
     pub fn integer(bits: u32) -> Type {
-        Kind::Integer(IntegerType { bits, ..IntegerType::default() }).into()
+        Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }).into()
     }
 
     /// An integer from 0 to 2^bits − 1.
     pub fn unsigned(bits: u32) -> Type {
-        Kind::Integer(IntegerType { bits, unsigned: true, ..IntegerType::default() }).into()
+        Kind::Integer(IntegerType { bits: Some(bits), unsigned: true, ..IntegerType::default() }).into()
     }
 
     pub fn float(exponent_bits: u32, mantissa_bits: u32) -> Type {
@@ -1019,7 +1290,7 @@ impl Type {
         if kept.is_empty() || (matches!(ty.kind, Kind::Boolean(_)) && kept.len() == 2) {
             return ty;
         }
-        Kind::Enum(EnumType { ty: Box::new(ty), values: kept.into_iter().map(EnumValue::from).collect() }).into()
+        EnumType { ty: Box::new(ty), values: kept.into_iter().map(EnumValue::from).collect() }.into_kind().into()
     }
 
     /// Whether `value` is one of this type's values as rule 7 reads an enum's: a value it does not
@@ -1046,7 +1317,7 @@ impl Type {
     }
 
     pub fn structure(fields: Vec<Field>) -> Type {
-        Kind::Struct(StructType { fields, extra: None }).into()
+        Kind::Struct(StructType { fields, patterns: Vec::new(), extra: None }).into()
     }
 
     /// Any JSON.
@@ -1074,9 +1345,10 @@ impl Type {
                 Kind::Json(JsonType { content: Some(content), schema })
             }
             Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
+            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
             Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
             Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
-            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
             Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
             Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
             Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
@@ -1137,10 +1409,18 @@ impl Type {
         matches!(self.kind, Kind::Unknown)
     }
 
+    /// The values of an enum or a literal.
+    pub fn list(&self) -> Option<&EnumType> {
+        match &self.kind {
+            Kind::Enum(e) | Kind::Literal(e) => Some(e),
+            _ => None,
+        }
+    }
+
     /// The type an enum's values are of, or the type itself.
     pub fn base(&self) -> &Type {
         match &self.kind {
-            Kind::Enum(e) => &e.ty,
+            Kind::Enum(e) | Kind::Literal(e) => &e.ty,
             _ => self,
         }
     }
@@ -1157,11 +1437,24 @@ impl Type {
                 _ => vec![member],
             };
             for m in inner {
-                if !flat.contains(&m) {
-                    flat.push(m);
+                // A union lists the values of one type once: a list of a type an earlier list
+                // holds values of merges into it.
+                let same = m.list().and_then(|list| flat.iter().position(|o| o.list().is_some_and(|other| other.ty == list.ty)));
+                match same {
+                    Some(at) => flat[at] = merged_lists(&flat[at], &m),
+                    None if !flat.contains(&m) => flat.push(m),
+                    None => {}
                 }
             }
         }
+        // A merge can make a member another already is: both booleans are the boolean.
+        let mut once: Vec<Type> = Vec::new();
+        for m in flat {
+            if !once.contains(&m) {
+                once.push(m);
+            }
+        }
+        let mut flat = once;
         match flat.len() {
             0 => return Type::null(),
             1 => return flat.pop().expect("one member"),
@@ -1200,10 +1493,10 @@ impl Type {
     /// range's subtype.
     pub fn inner(&self) -> Vec<&Type> {
         match &self.kind {
-            Kind::Enum(e) => vec![&e.ty],
+            Kind::Enum(e) | Kind::Literal(e) => vec![&e.ty],
             Kind::Array(a) => vec![&a.element.ty],
             Kind::Tuple(t) => t.elements.iter().chain(&t.optional_elements).chain(t.rest.as_deref()).map(|s| &s.ty).collect(),
-            Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
+            Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.patterns.iter().map(|p| &p.ty)).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
             Kind::Map(m) => vec![&m.key.ty, &m.value.ty],
             Kind::Table(t) => t.columns.iter().map(|c| &c.ty).collect(),
             Kind::Json(JsonType { content: Some(c), .. }) => vec![&c.ty],
@@ -1224,9 +1517,10 @@ impl Type {
         let field = |f: Field| Field { ty: f.ty.renamed(rename), ..f };
         self.kind = match self.kind {
             Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
+            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
             Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
             Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
-            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
             Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
             Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
             Kind::Json(JsonType { content: Some(c), schema }) => Kind::Json(JsonType { content: Some(Box::new(slot(*c))), schema }),
@@ -1272,7 +1566,8 @@ impl Type {
         let size = |size: &Option<Size>| size.as_ref().map(short_size).into_iter().collect::<Vec<_>>();
         match &self.kind {
             Kind::Integer(i) => {
-                let label = self.label.clone().unwrap_or_else(|| format!("{}int{}", if i.unsigned { "u" } else { "" }, i.bits));
+                let sign = if i.unsigned { "u" } else { "" };
+                let label = self.label.clone().unwrap_or_else(|| i.bits.map_or_else(|| format!("{sign}integer"), |bits| format!("{sign}int{bits}")));
                 let mut facts = Vec::new();
                 facts.extend(short_bounds(&i.bounds));
                 facts.extend(i.multiple_of.as_ref().map(|m| format!("×{m}")));
@@ -1309,7 +1604,7 @@ impl Type {
             }
             Kind::Bytes(b) => with(size(&b.size).into_iter().chain(b.media_type.clone()).collect()),
             Kind::Uuid(u) => with(u.versions.iter().flatten().map(|v| format!("v{v}")).collect()),
-            Kind::Enum(e) => {
+            Kind::Enum(e) | Kind::Literal(e) => {
                 let quoted = matches!(e.ty.kind, Kind::Text(_));
                 let values = e.texts().map(|v| if quoted { quote(v) } else { v.to_string() }).collect::<Vec<_>>().join(" | ");
                 let base = e.ty.short();
@@ -1449,6 +1744,27 @@ fn short_size(size: &Size) -> String {
     format!("{n}{unit}")
 }
 
+/// Two lists of values of one type as one: the values of each, the first's first, each once, and
+/// a name they share; both booleans are the boolean itself.
+fn merged_lists(a: &Type, b: &Type) -> Type {
+    let (Some(first), Some(second)) = (a.list(), b.list()) else { unreachable!("both are lists") };
+    // A value is told apart by what it is, as the check reads it (a UUID in either case is one).
+    let key = |v: &EnumValue| enum_value(&first.ty.kind, &v.value).ok().flatten().unwrap_or_else(|| v.value.clone());
+    let mut values = first.values.clone();
+    let mut seen: Vec<String> = values.iter().map(key).collect();
+    for v in &second.values {
+        if !seen.contains(&key(v)) {
+            seen.push(key(v));
+            values.push(v.clone());
+        }
+    }
+    if matches!(first.ty.kind, Kind::Boolean(_)) && values.len() == 2 {
+        return (*first.ty).clone();
+    }
+    let shared = |x: &Option<String>, y: &Option<String>| if x == y { x.clone() } else { None };
+    Type { kind: EnumType { ty: first.ty.clone(), values }.into_kind(), label: shared(&a.label, &b.label), comment: shared(&a.comment, &b.comment), title: shared(&a.title, &b.title), ext: if a.ext == b.ext { a.ext.clone() } else { None } }
+}
+
 /// Rule 7 on a table's keys and order: only where it can hold more than one row, each naming its
 /// columns, an order naming each once, and no column optional, since a row has every column.
 fn check_table(t: &TableType) -> Result<(), String> {
@@ -1542,6 +1858,9 @@ impl Type {
             if f.default.is_some() && !f.optional {
                 return Err(format!("{here}: field {:?} has a default but is not optional", f.name));
             }
+            if f.read_only && f.write_only {
+                return Err(format!("{here}: field {:?} is read-only or write-only, never both", f.name));
+            }
             slot(&f.slot(), &format!(".{}", f.name))
         };
         let unsized_ = |size: &Option<Size>| -> Result<(), String> {
@@ -1553,8 +1872,8 @@ impl Type {
         };
         match &self.kind {
             Kind::Integer(i) => {
-                if i.bits == 0 {
-                    return fail("bits is 0".into());
+                if i.bits == Some(0) {
+                    return fail("an integer's width is positive".into());
                 }
                 if i.bounds.exclusive_min.is_some() || i.bounds.exclusive_max.is_some() {
                     return fail("a whole-number kind writes its bounds inclusive".into());
@@ -1590,15 +1909,17 @@ impl Type {
             }
             Kind::Text(t) => check_text(t).or_else(fail)?,
             Kind::Bytes(b) => unsized_(&b.size)?,
-            Kind::Enum(e) => {
+            Kind::Enum(e) | Kind::Literal(e) => {
                 if !e.ty.kind.has_canonical_text() {
-                    return fail(format!("an enum lists values of a kind written as text, not of {}", e.ty.kind.name()));
+                    return fail(format!("an enum's or a literal's type is a kind written as text, not {}", e.ty.kind.name()));
                 }
-                if e.values.is_empty() {
-                    return fail("an enum lists at least one value".into());
+                match (&self.kind, e.values.len()) {
+                    (Kind::Literal(_), 1) | (Kind::Enum(_), 2..) => {}
+                    (Kind::Literal(_), _) => return fail("a literal holds one value".into()),
+                    _ => return fail("an enum lists two or more values, and one value is a literal".into()),
                 }
                 // Reading a value relies on its type's own rules (a UUID's versions, an integer's bits).
-                e.ty.check_at(&format!("{at}<enum>"))?;
+                e.ty.check_at(&format!("{at}<{}>", self.kind.name()))?;
                 let mut values = Vec::new();
                 for (i, v) in e.texts().enumerate() {
                     // A value the check reads is told apart by what it is, and one it does not by its text.
@@ -1623,8 +1944,11 @@ impl Type {
                 for f in &s.fields {
                     field(f)?;
                 }
+                for p in &s.patterns {
+                    slot(&Slot { ty: p.ty.clone(), nullable: p.nullable }, &format!(".{}", p.pattern))?;
+                }
                 if let Some(extra) = &s.extra {
-                    if s.fields.is_empty() {
+                    if s.fields.is_empty() && s.patterns.is_empty() {
                         return fail("a struct of no fields with extra keys is a map".into());
                     }
                     slot(extra, ".*")?;
@@ -1654,22 +1978,36 @@ impl Type {
             }
             Kind::Date(d) => check_bounds(&d.bounds, |a, b| moment_order(&self.kind, a, b).or_else(|| text_order(a, b))).or_else(fail)?,
             Kind::Time(t) => {
-                check_tick(&t.tick).or_else(fail)?;
+                if let Some(tick) = &t.tick {
+                    check_tick(tick).or_else(fail)?;
+                }
                 check_bounds(&t.bounds, |a, b| time_order(t, a, b).or_else(|| text_order(a, b))).or_else(fail)?;
             }
             Kind::DateTime(t) => {
-                check_tick(&t.tick).or_else(fail)?;
+                if let Some(tick) = &t.tick {
+                    check_tick(tick).or_else(fail)?;
+                }
                 check_bounds(&t.bounds, |a, b| moment_order(&self.kind, a, b).or_else(|| text_order(a, b))).or_else(fail)?;
             }
             Kind::Instant(t) => {
-                check_tick(&t.tick).or_else(fail)?;
+                if let Some(tick) = &t.tick {
+                    check_tick(tick).or_else(fail)?;
+                }
                 check_bounds(&t.bounds, |a, b| moment_order(&self.kind, a, b).or_else(|| text_order(a, b))).or_else(fail)?;
             }
             Kind::ZonedDateTime(t) => {
-                check_tick(&t.tick).or_else(fail)?;
+                if let Some(tick) = &t.tick {
+                    check_tick(tick).or_else(fail)?;
+                }
                 check_bounds(&t.bounds, |a, b| moment_order(&self.kind, a, b).or_else(|| text_order(a, b))).or_else(fail)?;
             }
-            Kind::Duration(d) => match (duration_has_time(&d.max).map_err(|why| format!("{here}: {why}"))?, &d.tick) {
+            // A duration with no stated max may carry any part, a time part with any tick among them.
+            Kind::Duration(DurationType { max: None, tick, .. }) => {
+                if let Some(tick) = tick {
+                    check_tick(tick).or_else(fail)?;
+                }
+            }
+            Kind::Duration(DurationType { max: Some(max), tick, .. }) => match (duration_has_time(max).map_err(|why| format!("{here}: {why}"))?, tick) {
                 (true, Some(tick)) => check_tick(tick).or_else(fail)?,
                 (false, None) => {}
                 _ => return fail("a duration has a tick exactly when its max has a time part".into()),
@@ -1684,12 +2022,25 @@ impl Type {
                     }
                     m.check_at(&format!("{at}|{i}"))?;
                 }
+                // A list whose values are of several types is a union of one enum or literal of each.
+                let lists: Vec<&Type> = u.members.iter().filter_map(|m| m.list().map(|e| &*e.ty)).filter(|_| matches!(self.kind, Kind::Union(_))).collect();
+                if let Some(ty) = lists.iter().enumerate().find_map(|(i, t)| lists[..i].contains(t).then_some(t)) {
+                    return fail(format!("a union holds one enum or literal of each type, and two of {}", ty.short()));
+                }
                 if matches!(self.kind, Kind::Intersection(_)) {
                     let structs = u.members.iter().filter(|m| matches!(m.kind, Kind::Struct(_))).count();
                     let text_maps = u.members.iter().filter(|m| matches!(&m.kind, Kind::Map(map) if matches!(map.key.ty.kind, Kind::Text(_)))).count();
                     if structs == u.members.len() || (structs == 1 && structs + text_maps == u.members.len()) {
                         return fail("an intersection one struct can write is written as that struct".into());
                     }
+                }
+            }
+            Kind::Ref(r) => {
+                if type_name(&r.target).is_none() {
+                    return fail(format!("a ref points into the document's types, as #/types/ and a name of letters, digits, '.', '-' and '_', not {:?}", r.target));
+                }
+                if self.label.is_some() || self.title.is_some() || self.comment.is_some() {
+                    return fail("a ref carries its name and its ext alone; the type it names carries the rest".into());
                 }
             }
             Kind::TaggedUnion(t) => {
@@ -1764,7 +2115,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
             let (at, fraction, _) = moment(kind, text).ok_or(FORM)?;
             let at = at.ok_or(FIELDS)?;
             if let Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) = kind {
-                if !on_tick(tick, at, fraction) {
+                if !on_tick(tick.as_deref(), at, fraction) {
                     return Err(TICK);
                 }
             }
@@ -1784,7 +2135,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
             if z.offset_only && !matches!(offset(named), Some((Some(_), ""))) {
                 return Err("in a zone that is no UTC offset");
             }
-            if !on_tick(&z.tick, at, fraction) {
+            if !on_tick(z.tick.as_deref(), at, fraction) {
                 return Err(TICK);
             }
             if !within(text, &z.bounds, |a, b| moment_order(kind, a, b)) {
@@ -1801,7 +2152,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
                 // Each value keeps its offset; a bound in the same offset limits it.
                 let (east, "") = offset(rest).ok_or(FORM)? else { return Err(FORM) };
                 let (Some(at), Some(east)) = (at, east) else { return Err(FIELDS) };
-                if !on_tick(&t.tick, at, fraction) {
+                if !on_tick(t.tick.as_deref(), at, fraction) {
                     return Err(TICK);
                 }
                 if !within(text, &t.bounds, |a, b| time_order(t, a, b)) {
@@ -1813,7 +2164,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
                 return Err(FORM);
             }
             let Some(seconds) = at else { return Err(FIELDS) };
-            if !on_tick(&t.tick, seconds, fraction) {
+            if !on_tick(t.tick.as_deref(), seconds, fraction) {
                 return Err(TICK);
             }
             // Up to 24:00:00, which only a bound reaches.
@@ -1844,6 +2195,8 @@ fn is_canonical_number(text: &str) -> bool {
 /// 2^(bits-1) - 1, or 0 to 2^bits - 1 where it is unsigned.
 fn holds_bits(text: &str, i: &IntegerType) -> bool {
     let (below, magnitude) = text.strip_prefix('-').map_or((false, text), |magnitude| (true, magnitude));
+    // An integer of no stated width holds any whole number, of its sign.
+    let Some(bits) = i.bits else { return !(below && i.unsigned) };
     let mut limbs: Vec<u32> = Vec::new();
     for digit in magnitude.bytes() {
         let mut carry = u64::from(digit - b'0');
@@ -1857,7 +2210,7 @@ fn holds_bits(text: &str, i: &IntegerType) -> bool {
     }
     let length = limbs.last().map_or(0, |top| 32 * (limbs.len() as u64 - 1) + u64::from(32 - top.leading_zeros()));
     let power_of_two = limbs.iter().map(|limb| limb.count_ones()).sum::<u32>() == 1;
-    let bits = u64::from(i.bits);
+    let bits = u64::from(bits);
     if i.unsigned {
         !below && length <= bits
     } else {
@@ -2054,7 +2407,9 @@ fn text_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 /// tick. Only a tick that divides a second is read, which steps from every whole second whatever
 /// its origin, and the format names none; nor one no decimal fraction writes exactly (`1/300`,
 /// whose values a source prints rounded), nor a sum too large to count.
-fn on_tick(tick: &str, seconds: i64, fraction: &str) -> bool {
+fn on_tick(tick: Option<&str>, seconds: i64, fraction: &str) -> bool {
+    // A type of no stated precision takes any step.
+    let Some(tick) = tick else { return true };
     exact(seconds, fraction, fraction.len()).is_none_or(|n| ticks(tick, n, fraction.len(), true))
 }
 
@@ -2094,6 +2449,8 @@ fn tick_spaced(kind: &Kind, values: &[&str]) -> bool {
         Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::ZonedDateTime(ZonedDateTimeType { tick, .. }) => tick,
         _ => return true,
     };
+    // A type of no stated precision takes any step.
+    let Some(tick) = tick.as_deref() else { return true };
     fn point<'a>(kind: &Kind, text: &'a str) -> Option<(i64, &'a str)> {
         match kind {
             // A time with an offset steps on its clock, which the offset sits beside.
@@ -2478,11 +2835,11 @@ mod tests {
         assert_eq!(round_trip(json!({"kind": "text", "size": {"max": 255}, "media_type": "text/plain", "format": "email", "label": "varchar"})).short(), "varchar(≤255, text/plain, email)");
         assert_eq!(round_trip(json!({"kind": "map", "key": {"type": {"kind": "text"}}, "value": {"type": {"kind": "integer", "bits": 32}}, "size": {"max": 64}})).short(), "map(text => int32, ≤64)");
         assert_eq!(round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "text"}}, "value": {"nullable": true, "type": {"kind": "text"}}})).short(), "hstore(text => text?)");
-        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "boolean"}, "values": [{"value": "true"}]})).short(), "boolean(true)");
+        assert_eq!(round_trip(json!({"kind": "literal", "type": {"kind": "boolean"}, "value": "true"})).short(), "boolean(true)");
         assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "integer", "bits": 32, "label": "int4"}, "values": [{"value": "1"}, {"value": "2"}]})).short(), "int4(1 | 2)");
         assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text", "size": {"max": 20}, "label": "varchar"}, "values": [{"value": "a"}, {"value": "b"}]})).short(), "varchar(≤20, 'a' | 'b')");
         assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "sad"}, {"value": "ok"}], "label": "public.mood"})).short(), "public.mood('sad' | 'ok')");
-        round_trip(json!({"kind": "enum", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "label": "float8"}, "values": [{"value": "0.5"}]}));
+        round_trip(json!({"kind": "literal", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "label": "float8"}, "value": "0.5"}));
         // A value may carry the name generated code gives it.
         assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "active", "name": "Active"}, {"value": "archived"}]})).short(), "text('active' | 'archived')");
         round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "text"}}, "value": {"nullable": true, "type": {"kind": "text"}}}));
@@ -2540,7 +2897,116 @@ mod tests {
     }
 
     #[test]
+    fn a_source_states_what_it_knows_and_names_its_types() {
+        let read = |value: Value| serde_json::from_value::<Type>(value.clone()).unwrap_or_else(|e| panic!("{value}: {e}"));
+        let round = |value: Value| assert_eq!(serde_json::to_value(read(value.clone())).unwrap(), value);
+        // A bound the source leaves out: any whole number, any step, any duration.
+        for value in [json!({"kind": "integer"}), json!({"kind": "instant"}), json!({"kind": "time"}), json!({"kind": "duration"}), json!({"kind": "duration", "tick": "1/1000"})] {
+            round(value.clone());
+            read(value).check().unwrap();
+        }
+        assert!(read(json!({"kind": "literal", "type": {"kind": "integer"}, "value": "123456789012345678901234567890"})).check().is_ok());
+        // A bound written out is one the source states: a width of 0, an empty tick or max is none.
+        for value in [json!({"kind": "integer", "bits": 0}), json!({"kind": "time", "tick": ""}), json!({"kind": "duration", "max": ""})] {
+            assert!(read(value.clone()).check().is_err(), "{value}");
+        }
+        // An unsigned integer of no stated width is any whole number from 0.
+        assert!(read(json!({"kind": "literal", "type": {"kind": "integer", "unsigned": true}, "value": "-1"})).check().is_err());
+        // One value is a literal, beside its type; two or more are an enum, never one.
+        round(json!({"kind": "literal", "type": {"kind": "integer", "bits": 32}, "value": "200", "name": "Ok"}));
+        assert!(read(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}]})).check().unwrap_err().contains("one value is a literal"));
+        // Each in its own form: a literal's `values`, or an enum's `value`, is no literal or enum.
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "values": [{"value": "a"}]})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "value": "a"})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": [{"value": "b"}]})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}], "value": "a"})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": null})).is_err());
+        assert_eq!(Type::one_of(Type::text(), vec!["user".into()]).kind.name(), "literal");
+        // A list whose values are of several types is a union of one enum or literal of each:
+        // [200, "404"], [1, 2, "a"], and an int4 1 beside an int8 2, which a driver reads apart.
+        let literal = |kind: &str, value: &str| json!({"kind": "literal", "type": {"kind": kind}, "value": value});
+        let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("text", "404")]});
+        round(mixed.clone());
+        read(mixed).check().unwrap();
+        read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("text", "a")]})).check().unwrap();
+        assert!(read(json!({"kind": "union", "members": [literal("text", "a"), literal("text", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
+        let int = |bits: u32, value: &str| json!({"kind": "literal", "type": {"kind": "integer", "bits": bits}, "value": value});
+        read(json!({"kind": "union", "members": [int(32, "1"), int(64, "2")]})).check().unwrap();
+        // An intersection's lists are its own.
+        read(json!({"kind": "intersection", "members": [{"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]}, {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "b"}, {"value": "c"}]}]})).check().unwrap();
+        // The union a database's types make merges the lists of one type: two ClickHouse Enum8s.
+        let enum8 = |values: &[&str]| Type::one_of(Type::text(), values.iter().map(|v| v.to_string()).collect()).named("Enum8");
+        let merged = Type::union(vec![enum8(&["a", "b"]), enum8(&["b", "c"]), Type::integer(32)]);
+        merged.check().unwrap();
+        let Kind::Union(u) = &merged.kind else { panic!("{merged:?}") };
+        let list = u.members.iter().find_map(|m| m.list().map(|e| (e.texts().collect::<Vec<_>>(), m.label.clone()))).unwrap();
+        assert_eq!((u.members.len(), list), (2, (vec!["a", "b", "c"], Some("Enum8".to_string()))));
+        assert_eq!(Type::union(vec![Type::one_of(Type::boolean(), vec!["true".into()]), Type::one_of(Type::boolean(), vec!["false".into()])]).kind.name(), "boolean");
+        // A merge reads values as the check does, and a member it makes again is listed once.
+        let uuid = |v: &str| Type::one_of(Type::new(Kind::Uuid(UuidType::default())), vec![v.into()]);
+        let one = Type::union(vec![uuid("01890a5d-ac96-7ed0-8f4c-c3b8d0a1b2c3"), uuid("01890A5D-AC96-7ED0-8F4C-C3B8D0A1B2C3")]);
+        one.check().unwrap();
+        assert_eq!(one.kind.name(), "literal");
+        let booleans = Type::union(vec![Type::boolean(), Type::text(), Type::one_of(Type::boolean(), vec!["true".into()]), Type::one_of(Type::boolean(), vec!["false".into()])]);
+        booleans.check().unwrap();
+        assert!(matches!(&booleans.kind, Kind::Union(u) if u.members.len() == 2), "{booleans:?}");
+        assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer"}, {"kind": "text"}]}, "values": [{"value": "1"}, {"value": "a"}]})).check().is_err());
+        // A field read or written alone, a tool's own facts, and pattern fields after the named ones.
+        let object = json!({"kind": "struct", "ext": {"heyapi": {"x": 1}}, "fields": [
+            {"name": "id", "type": {"kind": "integer", "bits": 64}, "read_only": true},
+            {"name": "password", "type": {"kind": "text"}, "write_only": true, "ext": {"heyapi": {}}},
+            {"pattern": "x-.*", "type": {"kind": "text"}, "nullable": true}
+        ]});
+        round(object.clone());
+        read(object).check().unwrap();
+        assert!(read(json!({"kind": "struct", "fields": [{"name": "id", "type": {"kind": "text"}, "read_only": true, "write_only": true}]})).check().is_err());
+        // A struct of pattern fields alone, and other keys beside them, is no map.
+        read(json!({"kind": "struct", "fields": [{"pattern": "x-.*", "type": {"kind": "text"}}], "extra": {"type": {"kind": "integer", "bits": 32}}})).check().unwrap();
+        // A field has a name or a pattern, and a wrong field says where it is wrong.
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "pattern": "a.*", "type": {"kind": "text"}}]})).unwrap_err().to_string();
+        assert!(error.contains("never both"), "{error}");
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "type": {"kind": "integer", "bits": "wide"}}]})).unwrap_err().to_string();
+        assert!(error.contains("expected u32"), "{error}");
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"pattern": "a.*", "type": {"kind": "text"}}, {"name": "b", "type": {"kind": "text"}}]})).unwrap_err().to_string();
+        assert!(error.contains("named fields first"), "{error}");
+        // A named type, by `#/types/` and its name, which may hold itself.
+        round(json!({"kind": "ref", "ref": "#/types/comment"}));
+        for target in ["comment", "#/types/", "#/types/a/b", "#/types/a~1b", "#/types/user%20role"] {
+            assert!(read(json!({"kind": "ref", "ref": target})).check().is_err(), "{target}");
+        }
+        assert!(read(json!({"kind": "ref", "ref": "#/types/comment", "title": "A comment"})).check().is_err());
+        let descriptor = |types: Value, column: Value| -> StatementDescriptor {
+            serde_json::from_value(json!({"$schema": SCHEMA, "dialect": {"name": "postgres", "version": "18"}, "sql": "select 1", "params": [],
+                "result": {"kind": "table", "cardinality": "many", "columns": [{"name": "c", "type": column}]}, "types": types, "diagnostics": []})).unwrap()
+        };
+        let comment = json!({"comment": {"kind": "struct", "fields": [{"name": "body", "type": {"kind": "text"}}, {"name": "replies", "type": {"kind": "array", "element": {"type": {"kind": "ref", "ref": "#/types/comment"}}}}]}});
+        descriptor(comment.clone(), json!({"kind": "ref", "ref": "#/types/comment"})).check().unwrap();
+        assert!(descriptor(comment, json!({"kind": "ref", "ref": "#/types/post"})).check().unwrap_err().contains("names no type"));
+        // A type that stands for itself through refs, unions and intersections alone holds no value.
+        let looped = |types: Value| descriptor(types, json!({"kind": "text"})).check().unwrap_err();
+        assert!(looped(json!({"a": {"kind": "ref", "ref": "#/types/b"}, "b": {"kind": "ref", "ref": "#/types/a"}})).contains("stands for itself"));
+        assert!(looped(json!({"a": {"kind": "union", "members": [{"kind": "ref", "ref": "#/types/a"}, {"kind": "text"}]}})).contains("stands for itself"));
+        // The null kind stands only in a nullable slot, so never by a name, nor as a parameter that is not one.
+        assert!(looped(json!({"n": {"kind": "null"}})).contains("never the null kind"));
+        let mut nulls = descriptor(json!({}), json!({"kind": "text"}));
+        nulls.params.push(Param { name: "p".into(), ty: Type::new(Kind::Null), nullable: false, optional: false, comment: None });
+        assert!(nulls.check().unwrap_err().contains("nullable slot"));
+        // The result is checked as the table it is.
+        assert!(descriptor(json!({}), json!({"kind": "text"})).check().is_ok());
+        let mut rows = descriptor(json!({}), json!({"kind": "text"}));
+        if let Kind::Table(t) = &mut rows.result.0.kind {
+            t.columns[0].optional = true;
+        }
+        assert!(rows.check().unwrap_err().contains("optional"));
+    }
+
+    #[test]
     fn rule_7_refuses_what_no_shape_rules_out() {
+        // A list of values of `ty`: a literal for one, an enum for more.
+        let list = |ty: Value, values: Vec<Value>| match values.as_slice() {
+            [one] => json!({"kind": "literal", "type": ty, "value": one}),
+            _ => json!({"kind": "enum", "type": ty, "values": values.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()}),
+        };
         let refused = |value: Value| serde_json::from_value::<Type>(value.clone()).unwrap().check().err().unwrap_or_else(|| panic!("{value} passed"));
         let passes = |value: Value| serde_json::from_value::<Type>(value).unwrap().check().unwrap();
         refused(json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "min": "0", "exclusive_min": "0"}));
@@ -2596,14 +3062,14 @@ mod tests {
         refused(json!({"kind": "opaque"}));
         refused(json!({"kind": "array", "element": {"type": {"kind": "float", "exponent_bits": 0, "mantissa_bits": 3}}}));
         // An enum: of a kind written as text, values once each, not of both booleans.
-        refused(json!({"kind": "enum", "type": {"kind": "struct", "fields": []}, "values": [{"value": "x"}]}));
-        refused(json!({"kind": "enum", "type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}]}, "values": [{"value": "a"}]}));
+        refused(json!({"kind": "literal", "type": {"kind": "struct", "fields": []}, "value": "x"}));
+        refused(json!({"kind": "literal", "type": {"kind": "literal", "type": {"kind": "text"}, "value": "a"}, "value": "a"}));
         refused(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "a"}]}));
         refused(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a", "name": "A"}, {"value": "a", "name": "Alias"}]}));
         refused(json!({"kind": "enum", "type": {"kind": "boolean"}, "values": [{"value": "true"}, {"value": "false"}]}));
-        refused(json!({"kind": "enum", "type": {"kind": "boolean"}, "values": [{"value": "yes"}]}));
+        refused(json!({"kind": "literal", "type": {"kind": "boolean"}, "value": "yes"}));
         // Its type keeps its own rules before a value is read.
-        refused(json!({"kind": "enum", "type": {"kind": "uuid", "versions": [250]}, "values": [{"value": "01890a5d-ac96-7ed0-8f4c-c3b8d0a1b2c3"}]}));
+        refused(json!({"kind": "literal", "type": {"kind": "uuid", "versions": [250]}, "value": "01890a5d-ac96-7ed0-8f4c-c3b8d0a1b2c3"}));
         // Each value is one of its type's, in its canonical text, and no two are one value.
         for (ty, value) in [
             (json!({"kind": "integer", "bits": 32}), "x"),
@@ -2659,7 +3125,7 @@ mod tests {
             (json!({"kind": "float", "exponent_bits": 5, "mantissa_bits": 10}), "65536"),
             (json!({"kind": "float", "exponent_bits": 5, "mantissa_bits": 10}), "65520"),
         ] {
-            refused(json!({"kind": "enum", "type": ty, "values": [{"value": value}]}));
+            refused(list(ty, vec![json!(value)]));
         }
         refused(json!({"kind": "enum", "type": {"kind": "integer", "bits": 32}, "values": [{"value": "0"}, {"value": "-0"}]}));
         refused(json!({"kind": "enum", "type": {"kind": "float", "exponent_bits": 5, "mantissa_bits": 10}, "values": [{"value": "65504"}, {"value": "65519"}]}));
@@ -2677,7 +3143,7 @@ mod tests {
             (json!({"kind": "instant", "tick": "2"}), vec!["2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"]),
             (json!({"kind": "time", "tick": "60"}), vec!["00:00:00.0000000000000000001", "00:00:01", "00:00:02"]),
         ] {
-            refused(json!({"kind": "enum", "type": ty, "values": values.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()}));
+            refused(list(ty, values.iter().map(|v| json!(v)).collect()));
         }
         refused(json!({"kind": "enum", "type": {"kind": "uuid"}, "values": [{"value": "01890a5d-ac96-7ed0-8f4c-c3b8d0a1b2c3"}, {"value": "01890A5D-AC96-7ED0-8F4C-C3B8D0A1B2C3"}]}));
         refused(json!({"kind": "enum", "type": {"kind": "instant", "tick": "1/1000"}, "values": [{"value": "2026-01-01T00:00:00.5Z"}, {"value": "2026-01-01T00:00:00.500Z"}]}));
@@ -2723,8 +3189,7 @@ mod tests {
             (json!({"kind": "time", "tick": "60"}), json!(["00:00:01", "00:00:00.0000000000000000001", "00:01:01"])),
             (json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52}), json!(["179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"])),
         ] {
-            let values: Vec<Value> = values.as_array().unwrap().iter().map(|v| json!({"value": v})).collect();
-            passes(json!({"kind": "enum", "type": ty, "values": values}));
+            passes(list(ty, values.as_array().unwrap().clone()));
         }
         // Unions and intersections: two members at least, null never one, and no intersection one struct writes.
         refused(json!({"kind": "union", "members": [{"kind": "text"}]}));
@@ -2802,12 +3267,15 @@ mod tests {
                     "bits" | "exponent_bits" | "mantissa_bits" => json!(32),
                     "tick" => json!("1"),
                     "max" => json!("P1D"),
-                    "values" => json!([{"value": "a"}]),
+                    "values" => json!([{"value": "a"}, {"value": "b"}]),
                     "type" | "subtype" => text["type"].clone(),
+                    // A literal's value is its text; a map's is a slot.
+                    "value" if name == "literal" => json!("a"),
                     "element" | "key" | "value" => text.clone(),
                     "elements" | "fields" | "columns" | "members" | "alternatives" => json!([]),
                     "cardinality" => json!("many"),
                     "label" => json!("x"),
+                    "ref" => json!("#/types/x"),
                     other => panic!("{name}: no value for its field {other}"),
                 };
             }

@@ -423,7 +423,7 @@ fn writes_dates(ty: &reylo_engine_core::types::Type) -> bool {
     use reylo_engine_core::types::Kind;
     match &ty.kind {
         Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => true,
-        Kind::Enum(e) => writes_dates(&e.ty),
+        Kind::Enum(e) | Kind::Literal(e) => writes_dates(&e.ty),
         Kind::Array(a) => writes_dates(&a.element.ty),
         Kind::Range(r) | Kind::Multirange(r) => writes_dates(&r.subtype),
         Kind::Struct(s) => s.fields.iter().any(|f| writes_dates(&f.ty)),

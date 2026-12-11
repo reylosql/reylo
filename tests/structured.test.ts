@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { schemaOf, type EngineType, type Field } from "../src/engine-type.ts";
+import { namedFields, schemaOf, type EngineType, type Field } from "../src/engine-type.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -59,7 +59,7 @@ async function analysis(root: string, url: string, sql: string) {
 function members(t: EngineType): Field[] {
   const record = t.kind === "struct" ? t : t.kind === "array" && t.element.type.kind === "struct" ? t.element.type : undefined;
   assert.ok(record, `a structured parameter's type is a record or an array of them: ${JSON.stringify(t)}`);
-  return record.fields;
+  return namedFields(record);
 }
 
 test("SQLite: an insert's rows are checked and written in their order, a key left out takes its default, and the column list types the parameter", async () => {

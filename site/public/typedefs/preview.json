@@ -33,6 +33,9 @@
           "$ref": "#/$defs/EnumType"
         },
         {
+          "$ref": "#/$defs/LiteralType"
+        },
+        {
           "$ref": "#/$defs/DateType"
         },
         {
@@ -97,6 +100,9 @@
         },
         {
           "$ref": "#/$defs/UnknownType"
+        },
+        {
+          "$ref": "#/$defs/RefType"
         }
       ]
     },
@@ -115,6 +121,14 @@
         "title": {
           "description": "A short name for the type, written for a reader, as JSON Schema's `title`: `Mailing address`, on a type whose `label` is `public.address`. Like the comment, it says nothing of the values.",
           "type": "string"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       }
     },
@@ -194,7 +208,7 @@
       "unevaluatedProperties": false
     },
     "IntegerType": {
-      "description": "A whole number of a fixed width, two's complement unless `unsigned`: 32 bits for a typical `int`, 128 for a `hugeint`. Its range follows from the width, and bounds narrow it further, as for a year held in 16 bits and kept to 1901 to 2155. An integer of no fixed width is a `decimal` whose scale is at most 0.",
+      "description": "A whole number of the width `bits` gives, two's complement unless `unsigned`: 32 bits for a typical `int`, 128 for a `hugeint`. Its range follows from the width, and bounds narrow it further, as for a year held in 16 bits and kept to 1901 to 2155. With no `bits`, its source states no width, as a JSON Schema `integer` doesn't: it is any whole number.",
       "type": "object",
       "allOf": [
         {
@@ -209,11 +223,12 @@
           "const": "integer"
         },
         "bits": {
+          "description": "Its width in bits. Absent where the source states none.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         },
         "unsigned": {
-          "description": "From 0 to 2^bits − 1.",
+          "description": "From 0, and up to 2^bits − 1 where `bits` is stated.",
           "const": true
         },
         "multiple_of": {
@@ -221,8 +236,7 @@
         }
       },
       "required": [
-        "kind",
-        "bits"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -499,7 +513,7 @@
       "unevaluatedProperties": false
     },
     "EnumType": {
-      "description": "One of a fixed list of values of `type`, in that type's canonical text: an enum's labels, a `CHECK (x IN (…))`, or a constant a statement writes. An enum of one value is a literal: `select 'user' as kind` is `{ kind: \"enum\", type: { kind: \"text\" }, values: [{ value: \"user\" }] }`. The list's order is the source's, and how its values sort is not part of the type.",
+      "description": "Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type.",
       "type": "object",
       "allOf": [
         {
@@ -511,7 +525,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never itself an enum.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
           "$ref": "#/$defs/Type"
         },
         "values": {
@@ -520,7 +534,7 @@
           "items": {
             "$ref": "#/$defs/EnumValue"
           },
-          "minItems": 1,
+          "minItems": 2,
           "uniqueItems": true
         }
       },
@@ -528,6 +542,38 @@
         "kind",
         "type",
         "values"
+      ],
+      "unevaluatedProperties": false
+    },
+    "LiteralType": {
+      "description": "One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: \"literal\", type: { kind: \"text\" }, value: \"user\" }`), or the one value of a kind in a list that mixes kinds (`[200, \"404\"]` is a union of an integer literal and a text literal).",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/Base"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "literal"
+        },
+        "type": {
+          "description": "A kind whose values the format writes as text, as an enum's `type` is.",
+          "$ref": "#/$defs/Type"
+        },
+        "value": {
+          "description": "The value, in its type's canonical text.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name generated code gives the value, where the source names it, as OpenAPI's `x-enum-varnames` does: `Active` for `active`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "type",
+        "value"
       ],
       "unevaluatedProperties": false
     },
@@ -590,6 +636,7 @@
           "const": "time"
         },
         "tick": {
+          "description": "Absent where the source states no precision: any step.",
           "type": "string"
         },
         "offset": {
@@ -598,8 +645,7 @@
         }
       },
       "required": [
-        "kind",
-        "tick"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -619,6 +665,7 @@
           "const": "datetime"
         },
         "tick": {
+          "description": "Absent where the source states no precision: any step.",
           "type": "string"
         },
         "infinity": {
@@ -627,8 +674,7 @@
         }
       },
       "required": [
-        "kind",
-        "tick"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -648,6 +694,7 @@
           "const": "instant"
         },
         "tick": {
+          "description": "Absent where the source states no precision: any step.",
           "type": "string"
         },
         "infinity": {
@@ -656,8 +703,7 @@
         }
       },
       "required": [
-        "kind",
-        "tick"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -677,6 +723,7 @@
           "const": "zoned_datetime"
         },
         "tick": {
+          "description": "Absent where the source states no precision: any step.",
           "type": "string"
         },
         "offset_only": {
@@ -689,8 +736,7 @@
         }
       },
       "required": [
-        "kind",
-        "tick"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -707,12 +753,12 @@
           "const": "duration"
         },
         "max": {
-          "description": "The parts its values have, each at the largest magnitude it reaches, of either sign, as one ISO 8601 duration: months in `M`, days in `D`, then time in `H`, `M` and `S`, its minutes and seconds below 60. A part the type lacks is left out, and a part it has is never 0. A two's complement part reaches one unit further below zero than above it, so it is written at the negative side's magnitude: 32-bit months are `2147483648M`.",
+          "description": "The parts its values have, each at the largest magnitude it reaches, of either sign, as one ISO 8601 duration: months in `M`, days in `D`, then time in `H`, `M` and `S`, its minutes and seconds below 60. A part the type lacks is left out, and a part it has is never 0. A two's complement part reaches one unit further below zero than above it, so it is written at the negative side's magnitude: 32-bit months are `2147483648M`. Absent where the source states none: any part, at any magnitude.",
           "type": "string",
           "pattern": "^P(?:[0-9]+M(?:[0-9]+D)?(?:T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))?|[0-9]+D(?:T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))?|T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))$"
         },
         "tick": {
-          "description": "The time part's smallest step, written exactly when `max` has a time part.",
+          "description": "The time part's smallest step: with a `max`, written exactly when that `max` has a time part; with none, absent where the source states no step.",
           "type": "string"
         },
         "infinity": {
@@ -721,8 +767,7 @@
         }
       },
       "required": [
-        "kind",
-        "max"
+        "kind"
       ],
       "unevaluatedProperties": false
     },
@@ -802,7 +847,7 @@
       "unevaluatedProperties": false
     },
     "StructType": {
-      "description": "Named fields, in order: a row, a composite type, an object. A struct holds exactly its fields, unless `extra` lets it hold other keys too. A source's sugar over simpler values is a struct carrying its `label`, as a point is `{ x, y }`.",
+      "description": "Named fields, in order: a row, a composite type, an object. A field names one key, or covers every key a pattern matches. A struct holds exactly the keys its fields name or match, unless `extra` lets it hold other keys too. A source's sugar over simpler values is a struct carrying its `label`, as a point is `{ x, y }`.",
       "type": "object",
       "allOf": [
         {
@@ -816,11 +861,19 @@
         "fields": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Field"
-          }
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Field"
+              },
+              {
+                "$ref": "#/$defs/PatternField"
+              }
+            ]
+          },
+          "description": "Its named fields first, then its pattern fields."
         },
         "extra": {
-          "description": "Keys beyond its fields, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`: it says nothing of the named fields. A key is text, and none is a field's name.",
+          "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text.",
           "$ref": "#/$defs/Slot",
           "type": "object",
           "unevaluatedProperties": false
@@ -976,7 +1029,7 @@
       "unevaluatedProperties": false
     },
     "UnionType": {
-      "description": "One of several types: each value is one of them. A union whose values say which member they are is a `tagged_union`.",
+      "description": "One of several types: each value is one of them. Its members are in the source's order, which is the order a reader tries them in, so a value two members hold is the first one's. A union whose values say which member they are is a `tagged_union`.",
       "type": "object",
       "allOf": [
         {
@@ -1232,6 +1285,14 @@
       "properties": {
         "kind": {
           "const": "null"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
@@ -1267,12 +1328,47 @@
       "properties": {
         "kind": {
           "const": "unknown"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
         "kind"
       ],
       "additionalProperties": false
+    },
+    "RefType": {
+      "description": "A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`. It stands for that type wherever it appears, so a type may hold itself, as a comment holds its replies.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "ref"
+        },
+        "ref": {
+          "description": "`#/types/` and the type's name.",
+          "type": "string",
+          "pattern": "^#/types/[A-Za-z0-9._-]+$"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "unevaluatedProperties": false
     },
     "StatementDescriptor": {
       "description": "What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from.",
@@ -1320,6 +1416,19 @@
         "result": {
           "description": "What the statement returns, a table: a row of columns per row, and its cardinality. A statement that returns one value is still a row of one column, which keeps the column's name. A row is an object keyed by its columns' names, which keeps only the last of two with one name, so a statement whose result repeats a name (`select a.id, b.id`) has a diagnostic at each later column of it, asking for another name with `as`. The name the database gives a column stands: Postgres calls `select 1`'s `?column?`.",
           "$ref": "#/$defs/TableType"
+        },
+        "types": {
+          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Type",
+            "not": {
+              "$ref": "#/$defs/NullType"
+            }
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9._-]+$"
+          }
         },
         "capabilities": {
           "description": "What running the statement may do, an upper bound: a flag it lacks, or a table it does not name, is something it cannot do, so a statement whose tables are all `read` and that has no flag only reads. Absent, nothing is said.",
@@ -1411,10 +1520,61 @@
         "title": {
           "description": "A short name for the field, as JSON Schema's `title`.",
           "type": "string"
+        },
+        "read_only": {
+          "description": "The field appears where a value is read and never where one is written, as JSON Schema's `readOnly`: an identity column, or a key a server fills in. A request leaves it out.",
+          "const": true
+        },
+        "write_only": {
+          "description": "The field appears where a value is written and never where one is read, as JSON Schema's `writeOnly`: a password. A reply leaves it out.",
+          "const": true
+        },
+        "ext": {
+          "description": "A tool's own facts about the field, by its namespace. None of them changes which values the field holds.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
         "name"
+      ],
+      "unevaluatedProperties": false
+    },
+    "PatternField": {
+      "description": "A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/Slot"
+        }
+      ],
+      "properties": {
+        "pattern": {
+          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "A short name for the field, as JSON Schema's `title`.",
+          "type": "string"
+        },
+        "comment": {
+          "description": "What the keys hold, as the source documents it.",
+          "type": "string"
+        },
+        "ext": {
+          "description": "A tool's own facts about the field, by its namespace. None of them changes which values the field holds.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "pattern"
       ],
       "unevaluatedProperties": false
     },

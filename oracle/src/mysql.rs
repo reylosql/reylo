@@ -1470,7 +1470,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
     for m in ty.members() {
         out.extend(match &m.kind {
             Kind::Boolean(_) => vec!["number", "int8", "bytea"],
-            Kind::Integer(i) if i.bits >= 64 => vec!["int8"],
+            Kind::Integer(i) if i.bits.is_none_or(|bits| bits >= 64) => vec!["int8"],
             Kind::Integer(_) | Kind::Float(_) => vec!["number"],
             Kind::Decimal(_) => vec!["numeric"],
             Kind::DateTime(_) | Kind::Instant(_) => vec!["timestamp"],
@@ -1551,9 +1551,9 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         (Kind::Bytes(BytesType { size: Some(size), .. }), My::Bytes(bytes)) => length_contradiction(size, bytes.len() as u64, "bytes"),
         (Kind::Array(ArrayType { size: Some(Size { exact: Some(n), .. }), .. }), My::Bytes(bytes)) if ty.label.as_deref() == Some("bit") => (bytes.len() as u64 != n.div_ceil(8)).then(|| format!("typed a BIT of {n} bits holds {} bytes", bytes.len())),
         (Kind::Decimal(decimal), My::Bytes(_)) => decimal_contradiction(decimal, text()?),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
+        (Kind::DateTime(DateTimeType { tick: Some(tick), .. }) | Kind::Instant(InstantType { tick: Some(tick), .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::Duration(DurationType { tick: Some(tick), .. }), My::Time(.., micros)) => micros_contradiction(tick, *micros),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
+        (Kind::DateTime(DateTimeType { tick: Some(tick), .. }) | Kind::Instant(InstantType { tick: Some(tick), .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
         // MySQL sends a geometry as its SRID in four bytes, least significant first, then its WKB.
         (Kind::Geometry(geometry), My::Bytes(bytes)) => {
             let srid = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
