@@ -2321,7 +2321,7 @@ impl Analyzer<'_> {
             // non-null only over text. A parameter there is typed text ([`Analyzer::argument`]).
             "substr" | "substring" => {
                 let blob = matches!(scalar_name(&first.ty), Some("blob"));
-                let any = matches!(first.ty, Ty::Unknown) && n.args.first().is_some_and(|a| a.op != "variable");
+                let any = matches!(first.ty, Ty::Unknown) && n.args.first().is_some_and(|a| !self.typing(a));
                 let ty = if blob { first.ty.clone() } else if any { Ty::Unknown } else { Ty::Scalar { name: "text".into() } };
                 Fact { ty, non_null: all_non_null && !blob && !any }
             }
