@@ -209,7 +209,13 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A parameter alone as a sort key inside an aggregate or a parenthesized query refuses the
     // statement before the prepare, which may send no definition for it ([`unprepared_keys`]). It is
     // the error any parameter as a whole sort key is ([`constant_keys`]), with nothing typed.
-    let unprepared = unprepared_keys(&syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options()));
+    // Read as the session reads it, and again with IGNORE_SPACE, where `group_concat (…)` is the
+    // built-in, as the statement's tree is below.
+    let tree = match syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options()) {
+        tree if tree.errors.is_empty() => tree,
+        _ => syntax::mysql::parse_tree_with(&rewritten.sql, SessionDialect(dialect.0, dialect.1, true).options()),
+    };
+    let unprepared = unprepared_keys(&tree);
     if !unprepared.is_empty() {
         let refused = |(start, alone): (usize, bool)| {
             let at = rewritten.to_original(start);
@@ -2204,10 +2210,11 @@ const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 /// Each parameter alone, in parentheses or under a unary plus (which MySQL's grammar drops), as a key
 /// of an ORDER BY inside an aggregate or a parenthesized query: where its `?` starts in the text the
 /// tree was read from, and whether it is its ORDER BY's only key. MySQL's prepare counts such a
-/// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`) or the
-/// query is merged into the one around it (a derived table's or a WITH query's), sends no
-/// definition for it (from 8.0 to 26.7), so a client that reads the reply by the count, as the
-/// engine's does, waits for one more definition without end. Read off the parser's tree, which
+/// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`, on
+/// every release from 8.0 to 26.7) or the query is merged into the one around it (a derived
+/// table's or a WITH query's, as 8.4 does), sends no definition for it, so a client that reads the
+/// reply by the count, as the engine's does, waits for one more definition without end. A nested
+/// query's is refused whether the server would merge it or not. Read off the parser's tree, which
 /// every form of the statement is in.
 fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
     let kind = |id: syntax::NodeId| syntax::mysql::kind_name(tree.node(id).kind);
@@ -2257,7 +2264,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     fn param(e: &Expr) -> Option<(u64, u64)> {
         match e {
             Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => Some((v.span.start.line, v.span.start.column)),
-            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => param(inner),
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => param(inner),
             _ => None,
         }
     }
@@ -5335,6 +5342,7 @@ mod tests {
             "select trim(group_concat(title order by :p)) as t from posts",
             "select group_concat(distinct title order by title, :p desc separator ';') as t from posts",
             "select (select group_concat(title order by :p) from posts) as t",
+            "select group_concat (title order by :p) as t from posts",
             "select title from (select title from posts order by :p) d",
             "with c as (select title from posts order by :p) select title from c",
         ] {
@@ -5353,6 +5361,10 @@ mod tests {
             "select title as t from posts order by +:p",
             "select row_number() over (order by :p) as t from posts",
             "select title as t from posts union select title from posts order by :p",
+            "select title as t from (select title from posts) d order by :p",
+            "select (select row_number() over (order by :p) from posts limit 1) as t",
+            "select group_concat(title order by '?') as t from posts where id = :p",
+            "select group_concat(title order by /* ? */ id) as t from posts where id = :p",
         ] {
             let prepared = std::cell::Cell::new(false);
             analyzed_by(sql, &|_| {
@@ -5361,6 +5373,10 @@ mod tests {
             });
             assert!(prepared.get(), "{sql}");
         }
+        // A unary plus is no part of the key, which MySQL's grammar drops: the statement's own is the
+        // error a bare parameter as a sort key is, its rest typed.
+        let plus = analyzed_by("select title as t from posts order by +:p", &|_| json!({ "columns": [{ "name": "t", "type": 253, "flags": 0 }], "params": [{ "type": 253 }] }));
+        assert_eq!((plus.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), plus.columns.len()), (vec![17], 1));
     }
 
     #[test]
