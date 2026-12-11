@@ -1,3 +1,3 @@
-correlated_with.sql: many () -> { name: TEXT(text(UTF-8, ill-formed) | bytes), kids: int64 }
-nested_recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), x: text(UTF-8, ill-formed)?, j: text(UTF-8, ill-formed) }
-shadowing_with.sql: many () -> { id: INTEGER, name: TEXT(text(UTF-8, ill-formed) | bytes) }
+correlated_with.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), kids: int64 }
+nested_recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)?, j: string(UTF-8, ill-formed) }
+shadowing_with.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes) }

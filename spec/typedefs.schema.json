@@ -21,7 +21,7 @@
           "$ref": "#/$defs/DecimalType"
         },
         {
-          "$ref": "#/$defs/TextType"
+          "$ref": "#/$defs/StringType"
         },
         {
           "$ref": "#/$defs/BytesType"
@@ -162,7 +162,7 @@
       }
     },
     "Size": {
-      "description": "How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a text's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling.",
+      "description": "How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a string's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling.",
       "type": "object",
       "properties": {
         "exact": {
@@ -324,8 +324,8 @@
       ],
       "unevaluatedProperties": false
     },
-    "TextType": {
-      "description": "Text. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value.",
+    "StringType": {
+      "description": "A string. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value.",
       "type": "object",
       "allOf": [
         {
@@ -334,7 +334,7 @@
       ],
       "properties": {
         "kind": {
-          "const": "text"
+          "const": "string"
         },
         "encoding": {
           "description": "The character set the values are held in, by its IANA name, pinned to one mapping table (spec/README.md): every character is one it encodes. A Unicode encoding (UTF-8, UTF-16, UTF-32, CESU-8, GB18030) encodes every character, so it is written only beside `ill_formed`, or where a size counts its code units or bytes.",
@@ -386,7 +386,7 @@
       "unevaluatedProperties": false
     },
     "TextSize": {
-      "description": "A text's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`.",
+      "description": "A string's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`.",
       "type": "object",
       "allOf": [
         {
@@ -525,7 +525,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, a string, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
           "$ref": "#/$defs/Type"
         },
         "values": {
@@ -546,7 +546,7 @@
       "unevaluatedProperties": false
     },
     "LiteralType": {
-      "description": "One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: \"literal\", type: { kind: \"text\" }, value: \"user\" }`), or the one value of a kind in a list that mixes kinds (`[200, \"404\"]` is a union of an integer literal and a text literal).",
+      "description": "One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: \"literal\", type: { kind: \"string\" }, value: \"user\" }`), or the one value of a kind in a list that mixes kinds (`[200, \"404\"]` is a union of an integer literal and a string literal).",
       "type": "object",
       "allOf": [
         {
@@ -873,7 +873,7 @@
           "description": "Its named fields first, then its pattern fields."
         },
         "extra": {
-          "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text.",
+          "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is a string.",
           "$ref": "#/$defs/Slot",
           "type": "object",
           "unevaluatedProperties": false
@@ -1055,7 +1055,7 @@
       "unevaluatedProperties": false
     },
     "IntersectionType": {
-      "description": "Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with text keys, is written as that struct.",
+      "description": "Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with string keys, is written as that struct.",
       "type": "object",
       "allOf": [
         {
@@ -1553,7 +1553,7 @@
       ],
       "properties": {
         "pattern": {
-          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`.",
+          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`.",
           "type": "string"
         },
         "title": {

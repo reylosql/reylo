@@ -72,7 +72,7 @@ test("SQLite: an insert's rows are checked and written in their order, a key lef
     const a = await analysis(root, url, insert);
     assert.deepEqual(a.params.map((p) => [p.name, p.type.kind, p.members?.map((m) => m.written)]), [["events", "array", ["integer", "text", "text", "real", "json"]]]);
     const events = members(a.params[0]!.type);
-    assert.deepEqual(events.map((f) => [f.name, f.type.kind, f.nullable === true, f.optional === true]), [["id", "integer", false, false], ["ts", "text", false, false], ["status", "text", false, true], ["amount", "float", true, true], ["meta", "json", true, true]]);
+    assert.deepEqual(events.map((f) => [f.name, f.type.kind, f.nullable === true, f.optional === true]), [["id", "integer", false, false], ["ts", "string", false, false], ["status", "string", false, true], ["amount", "float", true, true], ["meta", "json", true, true]]);
     const q = await built(root, url, "insert_events", insert);
     assert.deepEqual(plain(await q.run(db, { events: [{ id: 2, ts: "2026-10-20", status: "done", amount: 1.5, meta: { source: "x" } }, { id: 1, ts: "2026-10-20", status: "late", amount: null, meta: null }] })), [{ id: 2, status: "done" }, { id: 1, status: "late" }]);
     assert.deepEqual(plain(await q.run(db, { events: [{ id: 3, ts: "2026-10-21" }] })), [{ id: 3, status: "new" }]);

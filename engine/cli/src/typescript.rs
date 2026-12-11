@@ -476,11 +476,11 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             }
             format!("({})", parts.join(","))
         }
-        "text" => "text".into(),
+        "string" => "text".into(),
         "literal" => column_kind(&as_list(t), dialect),
         "enum" => {
             let labels = items(&t["values"]);
-            if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "text" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
+            if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "string" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
                 "enum".into()
             } else {
                 column_kind(&t["type"], dialect)
@@ -993,7 +993,7 @@ fn enum_literal(t: &Value, base: &str) -> String {
     match (kind(&t["type"]), base) {
         ("boolean", "boolean") | ("integer", "number") | ("float", "number") => values.join(" | "),
         ("integer", "bigint") => values.iter().map(|v| format!("{v}n")).collect::<Vec<_>>().join(" | "),
-        ("text", "string") => values.iter().map(|v| js_string(v)).collect::<Vec<_>>().join(" | "),
+        ("string", "string") => values.iter().map(|v| js_string(v)).collect::<Vec<_>>().join(" | "),
         _ => base.into(),
     }
 }
@@ -2287,7 +2287,7 @@ mod tests {
     #[test]
     fn a_row_and_its_parameters_read_as_the_module_declares_them() {
         let a = analysis(
-            json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }, { "name": "bio", "type": { "kind": "text", "label": "text" }, "nullable": true }]),
+            json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }, { "name": "bio", "type": { "kind": "string", "label": "text" }, "nullable": true }]),
             json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }]),
             "at_most_one",
         );
@@ -2360,7 +2360,7 @@ mod tests {
         let a = analysis(
             json!([
                 { "name": "identifier", "type": { "kind": "integer", "bits": 32, "label": "int4" }, "comment": "The user's id" },
-                { "name": "email_address", "type": { "kind": "text", "label": "text" } },
+                { "name": "email_address", "type": { "kind": "string", "label": "text" } },
             ]),
             json!([]),
             "many",
@@ -2388,7 +2388,7 @@ mod tests {
         let bytes = json!({ "kind": "array", "element": { "type": { "kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8" } } });
         let a = analysis(
             json!([
-                { "name": "v", "nullable": true, "type": { "kind": "union", "members": [bytes.clone(), { "kind": "text", "label": "String" }] } },
+                { "name": "v", "nullable": true, "type": { "kind": "union", "members": [bytes.clone(), { "kind": "string", "label": "String" }] } },
                 { "name": "w", "nullable": true, "type": { "kind": "union", "members": [bytes, { "kind": "unknown" }] } },
             ]),
             json!([]),
@@ -2467,7 +2467,7 @@ mod tests {
             ]
         });
         assert_eq!(column_kind(&row, Dialect::Postgres), r#"("public.users",["id","int"],["boxes","box[]",";"])"#);
-        let unlabeled = json!({ "kind": "struct", "fields": [{ "name": "a", "type": { "kind": "text" } }] });
+        let unlabeled = json!({ "kind": "struct", "fields": [{ "name": "a", "type": { "kind": "string" } }] });
         assert_eq!(column_kind(&unlabeled, Dialect::Postgres), r#"(["a","text"])"#);
     }
 

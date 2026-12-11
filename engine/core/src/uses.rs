@@ -23,7 +23,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
-use crate::types::{IntegerType, Kind, TextType, Type};
+use crate::types::{IntegerType, Kind, StringType, Type};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
 pub const CODE: u32 = 3;
@@ -312,7 +312,7 @@ fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
         }
         _ if declared => None,
         _ if std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label => Some(narrowest.clone()),
-        (Kind::Text(_), Kind::Text(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
+        (Kind::String(_), Kind::String(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
         _ => None,
     }
 }
@@ -361,7 +361,7 @@ fn within(a: &Type, b: &Type) -> bool {
         return true;
     }
     match (&a.kind, &b.kind) {
-        (Kind::Text(a), Kind::Text(b)) => text_within(a, b),
+        (Kind::String(a), Kind::String(b)) => text_within(a, b),
         (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
             (Some((alo, ahi)), Some((blo, bhi))) => {
                 let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));
@@ -373,16 +373,16 @@ fn within(a: &Type, b: &Type) -> bool {
         // An enum's labels: among another enum's, or text that only a size or the code points
         // limit, which each label is held to.
         (Kind::Enum(e) | Kind::Literal(e), Kind::Enum(f) | Kind::Literal(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
-        (Kind::Enum(e) | Kind::Literal(e), Kind::Text(t)) => {
+        (Kind::Enum(e) | Kind::Literal(e), Kind::String(t)) => {
             let plain = t.pattern.is_none() && t.media_type.is_none() && t.encoding.is_none() && t.size.as_ref().is_none_or(|s| s.unit.is_none() && s.exact.is_none());
-            matches!(e.ty.kind, Kind::Text(_)) && plain && e.values.iter().all(|v| b.holds(&v.value))
+            matches!(e.ty.kind, Kind::String(_)) && plain && e.values.iter().all(|v| b.holds(&v.value))
         }
         _ => false,
     }
 }
 
 /// Whether every value of the text `a` is one of the text `b`'s.
-fn text_within(a: &TextType, b: &TextType) -> bool {
+fn text_within(a: &StringType, b: &StringType) -> bool {
     let encoding = b.encoding.is_none() || a.encoding == b.encoding;
     let ill_formed = !a.ill_formed || b.ill_formed;
     let code_points = match (&a.code_points, &b.code_points) {
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn a_type_is_within_another_whose_values_hold_all_of_its() {
         use crate::types::{EnumType, EnumValue, Size};
-        let text = |size: Option<u64>| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: size.map(Size::at_most), ..TextType::default() }));
+        let text = |size: Option<u64>| Type::from(Kind::String(StringType { code_points: Some(vec![[1, 1114111]]), size: size.map(Size::at_most), ..StringType::default() }));
         let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }));
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
@@ -489,14 +489,14 @@ mod tests {
         let any = Type::from(Kind::Integer(IntegerType::default()));
         assert!(within(&int(64), &any) && !within(&any, &int(128)) && !within(&any, &int(64)));
         // A fixed length pads a shorter value.
-        let fixed = |n: u64| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: Some(Size::exact(n)), ..TextType::default() }));
+        let fixed = |n: u64| Type::from(Kind::String(StringType { code_points: Some(vec![[1, 1114111]]), size: Some(Size::exact(n)), ..StringType::default() }));
         assert!(within(&fixed(10), &fixed(10)) && !within(&fixed(10), &text(Some(50))) && !within(&fixed(10), &text(None)));
         let mood = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("happy".to_string())] }));
         assert!(within(&mood, &text(None)) && !within(&mood, &text(Some(3))) && !within(&text(None), &mood));
         // Another enum holds it only with every label; patterned or JSON text never.
         let action = Type::from(Kind::Literal(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string())] }));
         assert!(within(&action, &mood) && !within(&mood, &action));
-        let slug = Type::from(Kind::Text(TextType { pattern: Some("^[a-z]+$".into()), ..TextType::default() }));
+        let slug = Type::from(Kind::String(StringType { pattern: Some("^[a-z]+$".into()), ..StringType::default() }));
         assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
         // Bound as the statement binds it, with the narrowest's values.
         let labeled = |t: Type, l: &str| Type { label: Some(l.into()), ..t };

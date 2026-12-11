@@ -382,7 +382,7 @@ A single-statement JSON descriptor from Postgres:
     "cardinality": "at_most_one",
     "columns": [
       { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
-      { "name": "email", "type": { "kind": "text", "code_points": [[1, 1114111]], "label": "text" }, "nullable": true }
+      { "name": "email", "type": { "kind": "string", "code_points": [[1, 1114111]], "label": "text" }, "nullable": true }
     ]
   },
   "capabilities": { "tables": { "public.users": "read" } },

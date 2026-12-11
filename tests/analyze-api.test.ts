@@ -86,7 +86,7 @@ test("analyze reads Postgres, its server's version, comments and the server's ow
     // Rows that can be many say which columns identify them.
     const [listed] = await same(db.url, ["select id, email from users order by id"]);
     assert.deepEqual([listed!.result.cardinality, listed!.result.unique], ["many", [["id"]]]);
-    assert.deepEqual(user!.result.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false, c.comment]), [["id", "integer", false, undefined], ["email", "text", false, undefined], ["bio", "text", true, "Shown on the profile page"]]);
+    assert.deepEqual(user!.result.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false, c.comment]), [["id", "integer", false, undefined], ["email", "string", false, undefined], ["bio", "string", true, "Shown on the profile page"]]);
     assert.deepEqual(missing!.diagnostics.map((d) => [d.code, "select emial from users".slice(d.start, d.end)]), [["42703", "emial"]]);
   } finally {
     await db.drop();

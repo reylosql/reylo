@@ -511,7 +511,7 @@ const TURSO_CALLS: [string, Record<string, unknown>?][] = [
 ];
 
 /** The storage classes a value of a type of the descriptor may have, as SQLite's `typeof` names them. */
-const STORED: Record<string, string[]> = { integer: ["integer"], boolean: ["integer"], float: ["real"], text: ["text"], bytes: ["blob"], union: ["integer", "real"] };
+const STORED: Record<string, string[]> = { integer: ["integer"], boolean: ["integer"], float: ["real"], string: ["text"], bytes: ["blob"], union: ["integer", "real"] };
 
 test("a file Turso's own engine made is read, full-text index and all, and its functions are typed as it answers them", { skip: turso, timeout: 60_000 }, async () => {
   const { root, env } = await tursoProject(["@tursodatabase/database"]);
@@ -560,5 +560,5 @@ test("uuid4() follows the SQLite engines package.json names, installed or not", 
   // Beside libSQL, whose SQLite can't even open this file, it's either's value.
   assert.equal(await uuid(["@tursodatabase/database", "@libsql/client"]), "unknown");
   assert.equal(await uuid(["@tursodatabase/database"], ["@tursodatabase/database"]), "bytes");
-  assert.equal(await uuid(["@libsql/client"], ["@libsql/client"]), "text");
+  assert.equal(await uuid(["@libsql/client"], ["@libsql/client"]), "string");
 });

@@ -198,9 +198,9 @@ impl CheckFacts {
                 d.multiple_of = self.multiple_of.clone().or(d.multiple_of);
                 Kind::Decimal(d)
             }
-            Kind::Text(mut t) => {
+            Kind::String(mut t) => {
                 t.pattern = self.pattern.clone().or(t.pattern);
-                Kind::Text(t)
+                Kind::String(t)
             }
             Kind::Uuid(mut u) if self.version_not_null => {
                 u.versions = self.version.map(|v| vec![v]).or(u.versions);
