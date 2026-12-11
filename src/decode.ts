@@ -1523,7 +1523,7 @@ function holdsMoney(t: EngineType): boolean {
 }
 
 /** Before the statement runs: Postgres's rarer types where it reads them, and, before a statement with a `money` parameter, the check that its session writes one in the C locale's form (src/postgres-types.ts, `checkMoney`). */
-function beforePostgres(c: Client, query: QueryModule<"postgres">): Promise<void> | undefined {
+async function beforePostgres(c: Client, query: QueryModule<"postgres">): Promise<void> {
   let needs = beforeNeeds.get(query);
   if (needs === undefined) {
     const rare = query.columns?.find(([, kind]) => holdsRareKind(kind))?.[1] ?? null;
@@ -1533,8 +1533,7 @@ function beforePostgres(c: Client, query: QueryModule<"postgres">): Promise<void
   // A column of Postgres's rarer types is refused before the statement runs, not after a write it
   // returns from has committed, where its module passes none (one an earlier reylo wrote).
   if (needs.rare !== null) postgresTypesFor(needs.rare, query.source);
-  // Nothing to await where the statement has no `money` parameter, so that its driver is handed it at once.
-  return needs.money === null ? undefined : postgresTypesFor("money", query.source).checkMoney(c, query, needs.money);
+  if (needs.money !== null) await postgresTypesFor("money", query.source).checkMoney(c, query, needs.money);
 }
 
 /** What `beforePostgres` reads off a module, worked out on its first call: the kind of its first column of Postgres's rarer types, and its first `money` parameter. A module's columns and inputs never change. */

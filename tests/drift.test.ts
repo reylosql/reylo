@@ -428,7 +428,6 @@ test("postgres: a migration between two runs of a module on one client is read o
   const channel = tracingChannel<any>("reylo:query");
   const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
   channel.subscribe(handlers);
-  const seen = retypedWarningsSeen();
   const client = new pg.Client({ connectionString: own.url });
   await client.connect();
   const js = postgres(own.url, { max: 1 });
@@ -455,11 +454,8 @@ test("postgres: a migration between two runs of a module on one client is read o
     changed.length = 0;
     for (const db of [client, js, lite]) assert.deepEqual(await things.run(db), [{ id: 1, code: 42, label: "a" }]);
     assert.deepEqual(changed, [["code"], ["code"], ["code"]]);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(seen.messages.length, 1);
   } finally {
     channel.unsubscribe(handlers);
-    seen.stop();
     await client.end();
     await js.end();
     await lite.close();

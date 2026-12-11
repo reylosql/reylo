@@ -340,8 +340,8 @@ export type Runtime<D extends Dialect = Dialect> = {
   executeSync?(client: SyncClientFor<D>, query: QueryModule<D>, params: ParamsInput): unknown[];
   /** The clients Drizzle and Knex wrap, for the databases they run on (`wrappers`). */
   readonly wrappers?: Wrappers;
-  /** What `.run()` checks on the client before the statement runs (Postgres's `lc_monetary`, for a `money` parameter): a promise of the check, or undefined where the statement needs none. */
-  before?(c: AnyClient, query: QueryModule<D>): Promise<void> | undefined;
+  /** What `.run()` checks on the client before the statement runs (Postgres's `lc_monetary`, for a `money` parameter). */
+  before?(c: AnyClient, query: QueryModule<D>): Promise<void>;
   /** The rows of an asynchronous client as `.run()` returns them, where the driver's need more (Postgres's numbers inside JSON, and its arrays' dimensions). */
   after?(query: QueryModule<D>, rows: unknown[]): unknown[];
   /** The bound statement as the database's drivers take it, after each value is bound (`statement`); `run` is false for a Standard Query's values, which bind to the module's own text. */
@@ -627,8 +627,7 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
       if (own === undefined) throw refuseBatch(query);
       batcher ??= own;
       checkParams(query, params);
-      const check = query.runtime.before?.(c!, query);
-      if (check !== undefined) await check;
+      if (query.runtime.before) await query.runtime.before(c!, query);
       const p = { query, bound: statement(query, params) };
       statements.push(batcher.statement(p));
       prepared.push(p);
@@ -807,8 +806,7 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   if ("~effect/sql/SqlClient" in c || Symbol.for("@effect/sql/SqlClient") in c) throw new TypeError(`reylo cannot run a statement on an Effect SQL client: .run() takes a driver's own client. Inside an Effect, run the query with effect(query, params) from reylo/effect.`);
   checkParams(query, params);
   // Only a database with a check to make awaits one, so that a driver is handed the statement before anything else is awaited where none is made.
-  const check = query.runtime.before?.(c, query);
-  if (check !== undefined) await check;
+  if (query.runtime.before) await query.runtime.before(c, query);
   const bound = statement(query, params);
   // A signal that aborted while a check or a wrapper's connection was awaited sends nothing.
   if (signal !== undefined) {

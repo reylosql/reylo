@@ -242,14 +242,6 @@ const ROUNDED = 9223372036854775808;
 /** An integer's digits, as libSQL under intMode "string" hands one over. */
 const DIGITS = /^[+-]?\d+$/;
 
-/**
- * What each column's values need, worked out once per call rather than per value. SQLite holds a
- * column to its declared type only in a STRICT table: elsewhere it stores a value of any storage
- * class in any column, the text 'abc' in an INTEGER column and a BLOB in a TEXT one, and a column
- * declared BOOLEAN holds whatever was stored in it. A value the column's type does not allow is
- * refused, naming the column, rather than returned as what the type says it is not (`refuseClass`,
- * and `truth` in src/values.ts, since a truth value is 0 or 1 in every SQLite driver).
- */
 /** The plan of each column a row keeps, the last of each name (`plan`), worked out once per module and way of reading: a module's columns never change. */
 function plansOf(columns: Columns, exact: boolean, rounds: boolean): readonly Plan[] {
   let byWay = columnPlans.get(columns);
@@ -259,6 +251,14 @@ function plansOf(columns: Columns, exact: boolean, rounds: boolean): readonly Pl
 }
 const columnPlans = new WeakMap<Columns, (readonly Plan[] | undefined)[]>();
 
+/**
+ * What each column's values need, worked out once per module rather than per value. SQLite holds a
+ * column to its declared type only in a STRICT table: elsewhere it stores a value of any storage
+ * class in any column, the text 'abc' in an INTEGER column and a BLOB in a TEXT one, and a column
+ * declared BOOLEAN holds whatever was stored in it. A value the column's type does not allow is
+ * refused, naming the column, rather than returned as what the type says it is not (`refuseClass`,
+ * and `truth` in src/values.ts, since a truth value is 0 or 1 in every SQLite driver).
+ */
 function plan(name: string, kind: Kind, exact: boolean, rounds: boolean): Plan {
   if (kind === "bool") return { name, big: (v) => truth(v, name), num: (v) => truth(v, name), str: (v) => truth(v, name), blob: () => refuseTruth(name, "a BLOB") };
   if (kind === "json") return { name, big: (v) => exactInteger(v, name), num: undefined, str: (v) => JSON.parse(v) };
