@@ -2918,9 +2918,10 @@ fn concurrent_rows(history: &[HistoryRow]) -> Vec<(&HistoryRow, ConcurrentIndex)
         .collect()
 }
 
-/// The condition for a `pg_locks l` row that is the lock a run of `reylo migrate` holds on a Postgres
-/// database ([`lock`]), held by its session.
-const RUN_LOCK: &str = "l.locktype = 'advisory' and l.granted and l.objsubid = 1 and ((l.classid::int8 << 32) | l.objid::int8) = hashtextextended('reylo_migrate', 0)";
+/// The condition for a `pg_locks l` row that is the lock a run of `reylo migrate` holds on this
+/// Postgres database ([`lock`]), held by its session: an advisory lock is a database's own, and every
+/// database's runs take one of the same key.
+const RUN_LOCK: &str = "l.locktype = 'advisory' and l.granted and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.objsubid = 1 and ((l.classid::int8 << 32) | l.objid::int8) = hashtextextended('reylo_migrate', 0)";
 
 /// A cut-off concurrent index statement still running: Postgres runs a statement to its end after
 /// the process that sent it is gone, unless it notices first, so a build, a drop or a rebuild goes on
