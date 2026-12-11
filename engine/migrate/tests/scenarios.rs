@@ -4986,6 +4986,7 @@ on!(
     a_concurrent_build_that_outlived_its_run_is_recorded_once_it_ends,
     a_finished_build_is_recorded_only_where_it_accounts_for_every_change,
     a_finished_build_on_a_partition_is_recorded,
+    a_finished_builds_next_migrations_are_tested_after_it,
     a_concurrent_drop_that_outlived_its_run_is_recorded,
     a_renamed_tables_sequence_keeps_counting,
     a_table_renamed_as_it_gains_a_column_keeps_its_rows_and_index,
@@ -10180,6 +10181,27 @@ mod adversarial {
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_has!(p.output(), r"Recorded 20261027110000_index\.sql");
+    }
+
+    /// The dry run tests the migrations after a finished build as the deploy runs them, after it: one
+    /// that names its index runs, and the rows the one after it meets are read.
+    pub async fn a_finished_builds_next_migrations_are_tested_after_it(mut p: P) {
+        p.schema("create table t (x int, y int);");
+        p.file("20261027100000_t.sql", "create table t (x int, y int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1, null)").await;
+        let build = "create unique index concurrently t_x on t (x);";
+        p.file("20261027110000_index.sql", build);
+        p.file("20261027120000_rename.sql", "alter index t_x rename to t_x2;");
+        p.file("20261027130000_y.sql", "alter table t alter column y set not null;");
+        p.schema("create table t (x int, y int not null); create unique index t_x2 on t (x);");
+        p.exec(&format!("insert into __reylo_migrations (name, sql, applied_at) values ('20261027110000_index.sql', '{build}', null)")).await;
+        p.exec(build).await;
+        p.output();
+        p.dry_run().await;
+        let out = p.output();
+        assert_has!(&out, r"! Postgres finished 20261027110000_index\.sql after the run that started it was interrupted");
+        assert_has!(&out, r"20261027130000_y\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row has nulls in t\.y\n");
     }
 
     /// A concurrent drop goes on after its run is gone too: finished, or left invalid by a cancel, its

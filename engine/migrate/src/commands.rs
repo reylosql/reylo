@@ -2849,8 +2849,9 @@ pub struct Plan {
     pub finished: Vec<String>,
     /// The invalid indexes such statements left, which `deploy` drops before running them again.
     pub leftovers: Vec<Leftover>,
-    /// The migrations the database ran, in its order: with no lock, a pending one that sorts before
-    /// any of them must be shown to end where name order does.
+    /// The migrations the database ran, in its order, then those Postgres finished after an
+    /// interrupted run ([`Plan::finished`]): with no lock, a pending one that sorts before any of them
+    /// must be shown to end where name order does.
     pub ran: Vec<Migration>,
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
@@ -4101,6 +4102,8 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let unchanged = if finished.is_empty() { unchanged } else { Some(true) };
     let pending: Vec<Migration> = pending.into_iter().filter(|m| !finished.iter().any(|f| f.name == m.name)).collect();
     let finished_names: Vec<String> = finished.iter().map(|m| m.name.clone()).collect();
+    // What every check after it holds the pending migrations to has run it: they run after it.
+    let ran: Vec<Migration> = applied_files.iter().chain(&finished).cloned().collect();
     let records: Vec<Migration> = records.into_iter().chain(finished).collect();
     let Some(server) = server else {
         // No replay: the fingerprint says whether the database is as Reylo's last run left it.
@@ -4136,7 +4139,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 .fix("If they don't, start the migrations from this database", &["reylo migrate init"]);
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
-        return Ok(Plan { problems: with_stamp(vec![]), records, pending, unchanged, resumed, finished: finished_names, leftovers, ran: applied_files.clone(), ahead, ..Plan::default() });
+        return Ok(Plan { problems: with_stamp(vec![]), records, pending, unchanged, resumed, finished: finished_names, leftovers, ran, ahead, ..Plan::default() });
     };
     // Without the `cli` feature there is no server to make shadows on.
     #[cfg(not(feature = "cli"))]
@@ -4153,7 +4156,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, finished: finished_names, leftovers, ran: applied_files.clone(), deploys, ahead, untried: run.untried })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, finished: finished_names, leftovers, ran, deploys, ahead, untried: run.untried })
     }
 }
 
@@ -6658,7 +6661,8 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
     // A database ahead of the files keeps what it ran beyond them, which the shadow replays from the
     // texts its history kept.
     let deployed: &[Migration] = if plan.unchanged == Some(true) || plan.landed.is_empty() { &plan.pending } else { &plan.deploys };
-    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(&plan.records).chain(deployed).collect();
+    // What Postgres finished after an interrupted run is in `ran` already.
+    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(plan.records.iter().filter(|m| !plan.finished.contains(&m.name))).chain(deployed).collect();
     let texts: Vec<&str> = steps.iter().map(|m| m.sql.as_str()).collect();
     // What tells a build's caches that this run's shadow is another database from any before it, as
     // its URL may not, and which holds no credential: one key a run. The same migrations can type
