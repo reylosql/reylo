@@ -36,7 +36,7 @@ export type HighlightedExample = {
   use: CodeLine[];
 };
 
-export type DeslopPackGroup = 'orm' | 'driver' | 'runtime';
+export type DeslopPackGroup = 'orm' | 'driver' | 'dialect' | 'runtime';
 
 export type DeslopPackMeta = {
   slug: string;
@@ -95,12 +95,13 @@ export type ParsedPackPage = {
 export const DESLOP_PACK_GROUP_LABELS: Record<DeslopPackGroup, { title: string }> = {
   orm: { title: 'ORMs' },
   driver: { title: 'Drivers' },
+  dialect: { title: 'Dialects' },
   runtime: { title: 'Runtimes' },
 };
 
-export const DESLOP_PACK_GROUP_ORDER: readonly DeslopPackGroup[] = ['orm', 'driver', 'runtime'];
+export const DESLOP_PACK_GROUP_ORDER: readonly DeslopPackGroup[] = ['orm', 'driver', 'dialect', 'runtime'];
 
-/** Canonical 15 split stack packs from `reylosql/database-deslop/skills/database-deslop/references/`. */
+/** Canonical 17 split stack packs from `reylosql/database-deslop/skills/database-deslop/references/`. */
 export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
   // ORMs (8)
   {
@@ -208,6 +209,21 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     file: 'driver/libsql.md',
     scope: '@libsql/client — Turso & libSQL',
   },
+  // Dialects (2)
+  {
+    slug: 'mysql',
+    label: 'MySQL',
+    group: 'dialect',
+    file: 'dialect/mysql.md',
+    scope: 'MySQL 8.0.16+ / 8.4 — dialect forms of core rules',
+  },
+  {
+    slug: 'sqlite',
+    label: 'SQLite',
+    group: 'dialect',
+    file: 'dialect/sqlite.md',
+    scope: 'SQLite 3.37+ / 3.38+ — SQLite, D1, and libSQL',
+  },
   // Runtimes (1)
   {
     slug: 'runtimes',
@@ -231,19 +247,29 @@ export const DESLOP_CORE_GUIDES: readonly DeslopCoreGuide[] = [
     url: `${DESLOP_REFS_BASE_URL}/modeling-and-primitives.md`,
   },
   {
-    file: 'orm-and-round-trips.md',
-    label: 'orm-and-round-trips.md',
-    url: `${DESLOP_REFS_BASE_URL}/orm-and-round-trips.md`,
-  },
-  {
     file: 'migrations-and-ddl.md',
     label: 'migrations-and-ddl.md',
     url: `${DESLOP_REFS_BASE_URL}/migrations-and-ddl.md`,
   },
   {
+    file: 'access-and-tenancy.md',
+    label: 'access-and-tenancy.md',
+    url: `${DESLOP_REFS_BASE_URL}/access-and-tenancy.md`,
+  },
+  {
+    file: 'transactions-and-concurrency.md',
+    label: 'transactions-and-concurrency.md',
+    url: `${DESLOP_REFS_BASE_URL}/transactions-and-concurrency.md`,
+  },
+  {
     file: 'dialects-and-indexing.md',
     label: 'dialects-and-indexing.md',
     url: `${DESLOP_REFS_BASE_URL}/dialects-and-indexing.md`,
+  },
+  {
+    file: 'orm-and-round-trips.md',
+    label: 'orm-and-round-trips.md',
+    url: `${DESLOP_REFS_BASE_URL}/orm-and-round-trips.md`,
   },
 ];
 
@@ -252,7 +278,7 @@ export const DESLOP_INSTALL_TABS: InstallTab[] = [
     id: 'skills',
     label: 'npx skills',
     command: 'npx skills add reylosql/database-deslop',
-    note: 'Installs the skill + all 4 core guides and 15 stack packs via the Skills CLI.',
+    note: 'Installs the skill + all 6 core guides and 17 stack packs via the Skills CLI.',
   },
   {
     id: 'claude',
