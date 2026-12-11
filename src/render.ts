@@ -429,7 +429,7 @@ function enumLiteral(t: Extract<EngineType, { kind: "enum" }>, base: string): st
     case "float":
       if (base === "number") return values.join(" | ");
       break;
-    case "text":
+    case "string":
       if (base === "string") return values.map((v) => JSON.stringify(v)).join(" | ");
       break;
   }

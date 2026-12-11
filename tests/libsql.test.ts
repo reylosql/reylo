@@ -53,12 +53,12 @@ test("libSQL's vector functions and vector_top_k type on a libSQL file, and @lib
     };
     const kinds = (list: readonly { name: string; type: { kind: string }; nullable?: boolean }[]) => Object.fromEntries(list.map((c) => [c.name, `${c.type.kind}${c.nullable ? "?" : ""}`]));
     const top = await typed(TOP_K);
-    assert.deepEqual([kinds(top.params), kinds(top.columns)], [{ q: "text", k: "integer" }, { id: "integer" }]);
+    assert.deepEqual([kinds(top.params), kinds(top.columns)], [{ q: "string", k: "integer" }, { id: "integer" }]);
     const nearest = await typed(NEAREST);
-    assert.deepEqual([kinds(nearest.params), kinds(nearest.columns)], [{ q: "text" }, { id: "integer", title: "union", distance: "float?" }]);
-    assert.equal(kinds((await typed(INSERT)).params).v, "text");
+    assert.deepEqual([kinds(nearest.params), kinds(nearest.columns)], [{ q: "string" }, { id: "integer", title: "union", distance: "float?" }]);
+    assert.equal(kinds((await typed(INSERT)).params).v, "string");
     // A vector column outside a STRICT table, where libSQL allows no vector column, holds what its BLOB affinity stores.
-    assert.deepEqual(kinds((await typed(READ)).columns), { id: "integer", emb: "union?", text: "text" });
+    assert.deepEqual(kinds((await typed(READ)).columns), { id: "integer", emb: "union?", text: "string" });
     // libSQL's tables for the index are the schema's like any other.
     assert.deepEqual(Object.keys(kinds((await typed("select name, metadata from libsql_vector_meta_shadow")).columns)), ["name", "metadata"]);
     await typed("alter table docs alter column title to title text not null");

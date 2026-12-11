@@ -310,7 +310,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Written(json!({"type": "number"})),
             Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
-            Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => Parts,
+            Kind::Integer(_) | Kind::Boolean(_) | Kind::String(_) | Kind::Null | Kind::Unknown => Parts,
             Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
             _ => Written(json!({})),
         },
@@ -363,7 +363,7 @@ fn no_geojson(subtype: GeometrySubtype) -> Option<&'static str> {
 /// engine marks by its encoding inside a document's content (its analysis carries no such type).
 fn mysql_unconverted(ty: &Type) -> bool {
     match &ty.kind {
-        Kind::Text(t) => matches!(t.encoding.as_deref(), Some("UTF-16" | "UTF-32")),
+        Kind::String(t) => matches!(t.encoding.as_deref(), Some("UTF-16" | "UTF-32")),
         Kind::Enum(e) | Kind::Literal(e) => mysql_unconverted(&e.ty),
         Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => mysql_unconverted(&a.element.ty),
         _ => false,
@@ -636,7 +636,7 @@ impl Type {
             Kind::Float(f) => json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }}),
             Kind::Decimal(_) if opts.in_json.is_some() => json!({"type": "number", "format": "decimal"}),
             Kind::Decimal(_) => json!({"type": "string", "format": "decimal"}),
-            Kind::Text(t) => match &t.pattern {
+            Kind::String(t) => match &t.pattern {
                 Some(pattern) => json!({"type": "string", "pattern": ecma_pattern(pattern)}),
                 None => json!({"type": "string"}),
             },
@@ -861,7 +861,7 @@ mod tests {
             (Type::single(), json!({"type": "number", "format": "float"})),
             (float8(), json!({"type": "number", "format": "double"})),
             (numeric(), json!({"type": "string", "format": "decimal"})),
-            (Type::text().named("varchar"), json!({"type": "string"})),
+            (Type::string().named("varchar"), json!({"type": "string"})),
             (Type::uuid(), json!({"type": "string", "format": "uuid"})),
             (Kind::Uuid(UuidType { versions: Some(vec![7]) }).into(), json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"})),
             (Kind::Uuid(UuidType { versions: Some(vec![4, 7]) }).into(), json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[47][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"})),
@@ -924,14 +924,14 @@ mod tests {
 
     #[test]
     fn inside_json_an_hstore_is_an_object_of_nullable_text() {
-        let hstore = Type::new(Kind::Map(crate::types::MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None })).named("public.hstore");
+        let hstore = Type::new(Kind::Map(crate::types::MapType { key: Box::new(Slot::non_null(Type::string())), value: Box::new(Slot::nullable(Type::string())), size: None })).named("public.hstore");
         assert_eq!(hstore.json_schema(IN_JSON), json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}}));
         assert_eq!(hstore.json_schema(WIRE), json!({"type": "string", "$comment": "pg type public.hstore"}));
     }
 
     #[test]
     fn arrays_json_and_unknown() {
-        let mood = Type::text_of(vec!["ok".into(), "sad".into()]).named("public.mood");
+        let mood = Type::string_of(vec!["ok".into(), "sad".into()]).named("public.mood");
         assert_eq!(mood.json_schema(WIRE), json!({"type": "string", "enum": ["ok", "sad"]}));
         // A literal of a number or a truth value as JSON writes it, an int8's as its text where the caller decodes it.
         assert_eq!(Type::one_of(Type::integer(32), vec!["1".into()]).json_schema(WIRE), json!({"type": "integer", "format": "int32", "enum": [1]}));
@@ -948,7 +948,7 @@ mod tests {
         assert_eq!(strict.json_schema(IN_JSON)["items"], int64());
         assert_eq!(strict.json_schema(WIRE)["items"], json!({"type": "string", "format": "int64"}));
         // A structured parameter's member keeps its array's NULL elements, which the run time binds.
-        let texts = Type::array(Slot::nullable(Type::text()));
+        let texts = Type::array(Slot::nullable(Type::string()));
         let member = Type::structure(vec![field("tags", texts, false)]);
         assert_eq!(member.rows_schema(WIRE.as_input())["properties"]["tags"], json!({"type": "array", "items": {"type": ["string", "null"]}}));
         assert_eq!(Type::json().json_schema(WIRE), json!({}));
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_rows_fields_stand_where_the_row_does() {
-        let users = Type::structure(vec![field("id", Type::integer(64), false), field("name", Type::text(), true), field("meta", Type::json(), true)]).named("public.users");
+        let users = Type::structure(vec![field("id", Type::integer(64), false), field("name", Type::string(), true), field("meta", Type::json(), true)]).named("public.users");
         assert_eq!(
             users.json_schema(WIRE),
             json!({
@@ -982,7 +982,7 @@ mod tests {
 
     #[test]
     fn a_constructors_keys_and_items_are_inside_the_document() {
-        let post = Type::structure(vec![field("id", Type::integer(64), false), field("title", Type::text(), true), field("body", Type::unknown(), true), field("blob", Type::bytes(), false)]);
+        let post = Type::structure(vec![field("id", Type::integer(64), false), field("title", Type::string(), true), field("body", Type::unknown(), true), field("blob", Type::bytes(), false)]);
         let expected = json!({
             "type": "object",
             "properties": {
@@ -1009,9 +1009,9 @@ mod tests {
 
     #[test]
     fn a_tuple_struct_extra_and_pattern_read_as_json_schema_writes_them() {
-        let tuple = Type::new(Kind::Tuple(crate::types::TupleType { elements: vec![Slot::non_null(Type::text())], optional_elements: vec![Slot::nullable(Type::integer(32))], rest: None }));
+        let tuple = Type::new(Kind::Tuple(crate::types::TupleType { elements: vec![Slot::non_null(Type::string())], optional_elements: vec![Slot::nullable(Type::integer(32))], rest: None }));
         assert_eq!(tuple.json_schema(WIRE), json!({"type": "array", "prefixItems": [{"type": "string"}, {"anyOf": [{"type": "integer", "format": "int32"}, {"type": "null"}]}], "items": false, "minItems": 1, "maxItems": 2}));
-        let open = Type::new(Kind::Struct(StructType { fields: vec![field("a", Type::integer(32), false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::text()))) }));
+        let open = Type::new(Kind::Struct(StructType { fields: vec![field("a", Type::integer(32), false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::string()))) }));
         assert_eq!(open.json_schema(WIRE)["additionalProperties"], json!({"type": "string"}));
         assert_eq!(ecma_pattern("a.b[.]\\."), "^(?:a[^\\n\\r]b[.]\\.)$");
         assert_eq!(ecma_pattern("$5[^a]"), "^(?:\\$5[^a])$");
@@ -1024,8 +1024,8 @@ mod tests {
     #[test]
     fn a_read_only_or_write_only_field_is_required_in_one_direction() {
         let user: Type = serde_json::from_value(json!({"kind": "struct", "fields": [
-            {"name": "id", "type": {"kind": "text"}, "read_only": true},
-            {"name": "password", "type": {"kind": "text"}, "write_only": true}
+            {"name": "id", "type": {"kind": "string"}, "read_only": true},
+            {"name": "password", "type": {"kind": "string"}, "write_only": true}
         ]})).unwrap();
         let read = user.json_schema(WIRE);
         assert_eq!((&read["required"], &read["properties"]["id"]["readOnly"]), (&json!(["id"]), &json!(true)));
@@ -1086,7 +1086,7 @@ mod tests {
         }
         assert_eq!(instant.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
         assert_eq!(Type::bytes().named("varbinary").json_schema(mysql)["pattern"], json!("^base64:type[0-9]+:"));
-        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::text())) })).named("set");
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::string())) })).named("set");
         assert_eq!(set.json_schema(mysql), json!({"type": "string"}));
         // MySQL has no NaN, and SQLite writes an infinity as the number 9e999.
         assert_eq!(float8().json_schema(mysql), json!({"type": "number", "format": "double"}));
@@ -1104,26 +1104,26 @@ mod tests {
     /// any depth, and only there.
     #[test]
     fn a_value_no_writer_writes_is_refused_inside_a_document() {
-        use crate::types::{ArrayType, EnumType, EnumValue, TextType};
+        use crate::types::{ArrayType, EnumType, EnumValue, StringType};
         let none = |_: &str| None;
         let inside = |ty: Type| Type::json_of(Slot::non_null(Type::structure(vec![field("v", ty, true)])));
         // SQLite reads a blob as JSONB.
         let blob = refused(&inside(Type::bytes()), Dialect::Sqlite, &none).unwrap();
         assert!(blob.contains("hex(value)") && blob.contains("json(value)"), "{blob}");
         assert_eq!(refused(&Type::bytes(), Dialect::Sqlite, &none), None);
-        assert_eq!(refused(&inside(Type::text()), Dialect::Sqlite, &none), None);
+        assert_eq!(refused(&inside(Type::string()), Dialect::Sqlite, &none), None);
         // An array of documents, and a document inside a document.
         assert!(refused(&Type::array(Slot::non_null(inside(Type::bytes()))), Dialect::Sqlite, &none).is_some());
         assert!(refused(&inside(inside(Type::bytes())), Dialect::Sqlite, &none).is_some());
         // MySQL writes UTF-16 and UTF-32 text as its bytes: a string's, an ENUM's and a SET's.
-        let utf16 = Type::new(Kind::Text(TextType { encoding: Some("UTF-16".into()), ..TextType::default() }));
-        let utf32 = Type::new(Kind::Text(TextType { encoding: Some("UTF-32".into()), ..TextType::default() }));
+        let utf16 = Type::new(Kind::String(StringType { encoding: Some("UTF-16".into()), ..StringType::default() }));
+        let utf32 = Type::new(Kind::String(StringType { encoding: Some("UTF-32".into()), ..StringType::default() }));
         let labels = Type::new(Kind::Literal(EnumType { ty: Box::new(utf32.clone()), values: vec![EnumValue { value: "x".into(), name: None }] }));
         let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(utf16.clone())) })).named("set");
         for ty in [utf16.clone(), labels, set] {
             assert!(refused(&inside(ty.clone()), Dialect::Mysql, &none).unwrap().contains("CONVERT("), "{ty:?}");
         }
-        assert_eq!(refused(&inside(Type::text()), Dialect::Mysql, &none), None);
+        assert_eq!(refused(&inside(Type::string()), Dialect::Mysql, &none), None);
         assert_eq!(refused(&utf16, Dialect::Mysql, &none), None);
         // SQL Server writes no JSON for a CLR type.
         for (name, fix) in [("hierarchyid", "ToString()"), ("geometry", "STAsText()"), ("geography", "STAsText()")] {
@@ -1174,7 +1174,7 @@ mod tests {
         assert_eq!(Type::new(Kind::Range(crate::types::RangeType { subtype: Box::new(Type::integer(32)) })).named("int4range").json_schema(IN_JSON)["type"], json!("string"));
         // A row whose columns were not read is an object of them; two keys of one name keep the last.
         assert_eq!(Type::opaque("record").json_schema(IN_JSON), json!({"type": "object"}));
-        let twice = Type::structure(vec![field("x", Type::text(), false), field("x", Type::integer(32), true)]);
+        let twice = Type::structure(vec![field("x", Type::string(), false), field("x", Type::integer(32), true)]);
         assert_eq!(twice.json_schema(IN_JSON)["properties"]["x"]["anyOf"][1], json!({"type": "null"}));
         assert_eq!(twice.json_schema(IN_JSON)["required"], json!(["x"]));
     }
@@ -1215,7 +1215,7 @@ mod tests {
     /// object of its keys, a key it may leave out not required, a key's comment its description.
     #[test]
     fn a_built_document_is_written_as_its_database_writes_it() {
-        let mut maybe = field("maybe", Type::text(), false);
+        let mut maybe = field("maybe", Type::string(), false);
         maybe.optional = true;
         let mut noted = field("noted", Type::boolean(), false);
         noted.comment = Some("Set by the importer".into());
@@ -1249,7 +1249,7 @@ mod tests {
     /// A schema in short reads as a type does in short.
     #[test]
     fn a_schema_in_short() {
-        let row = Slot::non_null(Type::structure(vec![field("id", Type::integer(64), false), field("n", float8(), true), field("tags", Type::array(Slot::nullable(Type::text())), false)]));
+        let row = Slot::non_null(Type::structure(vec![field("id", Type::integer(64), false), field("n", float8(), true), field("tags", Type::array(Slot::nullable(Type::string())), false)]));
         assert_eq!(short(&written(&row, Dialect::Postgres)), "{ id: int64, n: (number(double) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[] }");
         assert_eq!(short(&json!({"type": "object", "properties": {"a": {"type": "string", "format": "uuid"}}, "required": [], "additionalProperties": {"type": "integer"}})), "{ a?: string(uuid), *: integer }");
         assert_eq!(short(&json!({"type": "array", "prefixItems": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": ["string", "null"]}], "items": false})), "[uint8, string?]");

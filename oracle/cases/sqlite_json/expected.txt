@@ -12,12 +12,12 @@ json_twice.sql: many () -> { v: json { a: int64 }?, w: json { k: { a: int64 }? }
 kept.sql: many () -> { o: json { co: [int64], ifn: { e: string? }, nul: [int64]?, iif: [int64], cs: { x: int64 }?, col: [int64], pos: [int64], sub: any, agg: any, reach: any, mx: any, jb: [int64], j: { a: int64 } } }
 profile.sql: at_most_one (id: int64) -> { profile: json { user: { id: int64, name: string }, posts: ({ id: int64, title: string })[] } }
 repeated_key.sql: one () -> { v: json { a: any } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-returning.sql: one (user_id: int64, title: text(UTF-8, ill-formed), body: text(UTF-8, ill-formed)?) -> { post: json { id: int64, title: string, body: string?, tags: [string, string?] } }
+returning.sql: one (user_id: int64, title: string(UTF-8, ill-formed), body: string(UTF-8, ill-formed)?) -> { post: json { id: int64, title: string, body: string?, tags: [string, string?] } }
 scalars.sql: many () -> { o: json { i: int64, id: int64, big: (int64 | number)?, r: number?, inf: number?, t: string, e: string?, n: (int64 | number | string)?, nul: any, cmp: int64, tru: int64, flag: int64 | number | string, any: any, doc: string? } }
 subquery_grouped.sql: one () -> { j: json { name: string, posts: int64 }? }
 subquery_grouped_nolimit.sql: one () -> { j: json { name: string, posts: int64 }? }
 subquery_json.sql: many () -> { o: json { sub: { n: string }?, agg: int64[], reach: string[], none: { n: string }? } }
 subquery_null.sql: many () -> { a: json [string?], o: json { a: [string?] }, g: json string?[] }
-top_level.sql: many (doc: text(UTF-8, ill-formed)?) -> { a: json [int64], b: text(UTF-8, ill-formed), c: text(UTF-8, ill-formed), d: json [int64]?, e: text(UTF-8, ill-formed), x: json { id: int64, name: string } }
+top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json [int64], b: string(UTF-8, ill-formed), c: string(UTF-8, ill-formed), d: json [int64]?, e: string(UTF-8, ill-formed), x: json { id: int64, name: string } }
 window_beside_aggregates.sql: many () -> { user_id: INTEGER, doc: json { ids: any }, top: json [any], counted: json { n: int64 }, total: int64 }
 windows.sql: many () -> { id: INTEGER, next: json int64[], w: json { w: any } }

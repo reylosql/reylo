@@ -1376,7 +1376,7 @@ mod tests {
             assert_eq!(analysis(vec![ty.clone()], "German, DMY").len(), 1, "{ty:?}");
         }
         // JSON is ISO's text under every style, and a statement with no date has nothing to say.
-        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), Type::text(), Type::integer(64)], "Postgres, MDY").is_empty());
+        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), Type::string(), Type::integer(64)], "Postgres, MDY").is_empty());
     }
 
     #[test]

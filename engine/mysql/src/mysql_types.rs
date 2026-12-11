@@ -3,7 +3,7 @@
 //! the type (`bigint`, `tinyint(1)`, `datetime`).
 
 use crate::api::MysqlColumn;
-use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, EnumType, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, Slot, Size, TextType, Type, MICROSECOND};
+use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, EnumType, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, Slot, Size, StringType, Type, MICROSECOND};
 
 /// The protocol's flag for an UNSIGNED integer column.
 const UNSIGNED: u32 = 32;
@@ -31,7 +31,7 @@ pub(crate) fn set() -> Type {
 
 /// MySQL's `ENUM`: one of its labels, where they are known, else text.
 pub(crate) fn enumeration(labels: Option<Vec<String>>) -> Type {
-    labels.map_or_else(Type::text, Type::text_of).named("enum")
+    labels.map_or_else(Type::string, Type::string_of).named("enum")
 }
 
 /// A spatial column's type as `information_schema.columns` declares it, which the prepare leaves
@@ -55,7 +55,7 @@ pub(crate) fn spatial(data_type: &str, srid: Option<i64>) -> Option<Type> {
 
 /// MySQL's `SET`: each of its members once, one of its labels where they are known.
 pub(crate) fn set_of(labels: Option<Vec<String>>) -> Type {
-    let member = labels.map_or_else(Type::text, Type::text_of);
+    let member = labels.map_or_else(Type::string, Type::string_of);
     Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(member)) })).named("set")
 }
 
@@ -167,15 +167,15 @@ pub(crate) fn of(code: u32, flags: u32, charset: u32, length: Option<u32>) -> Ty
         254 if charset == BINARY && flags & (ENUM | SET) != 0 => Type::bytes().named("varbinary"),
         254 if charset == BINARY => Type::bytes().named("binary"),
         253 | 15 if charset == BINARY => Type::bytes().named("varbinary"),
-        254 if flags & ENUM != 0 => Type::text().named("enum"),
+        254 if flags & ENUM != 0 => Type::string().named("enum"),
         254 if flags & SET != 0 => set(),
         // The protocol's own ENUM and SET, which a prepare reports for an expression of one (a
         // CASE whose results are one ENUM's, LAG and LEAD of a column): one label, or members.
-        247 => Type::text().named("enum"),
+        247 => Type::string().named("enum"),
         248 => set(),
-        254 => Type::text().named("char"),
-        253 | 15 => Type::text().named("varchar"),
-        249..=252 => Type::text().named("text"),
+        254 => Type::string().named("char"),
+        253 | 15 => Type::string().named("varchar"),
+        249..=252 => Type::string().named("text"),
         255 => Type::new(Kind::Geometry(Default::default())).named("geometry"),
         _ => Type::unknown(),
     }
@@ -210,12 +210,12 @@ pub(crate) fn declared(ty: Type, c: &MysqlColumn, charset: Option<&str>) -> Type
     let (length, decimals) = (c.length, c.decimals.filter(|&d| d <= 30));
     let fraction = decimals.filter(|&d| d <= 6);
     let kind = match (ty.kind, ty.label.as_deref()) {
-        (Kind::Text(text), Some("char" | "varchar")) => {
+        (Kind::String(text), Some("char" | "varchar")) => {
             let per = max_bytes(c.charset);
             let n = length.zip(per).filter(|(length, per)| length % per == 0).map(|(length, per)| u64::from(length / per));
-            Kind::Text(stored_text(TextType { size: n.map(Size::at_most), ..text }, charset, None))
+            Kind::String(stored_text(StringType { size: n.map(Size::at_most), ..text }, charset, None))
         }
-        (Kind::Text(text), Some("text")) => Kind::Text(stored_text(text, charset, length.and_then(capacity))),
+        (Kind::String(text), Some("text")) => Kind::String(stored_text(text, charset, length.and_then(capacity))),
         (Kind::Bytes(_), Some("binary")) => Kind::Bytes(BytesType { size: length.map(|n| Size::exact(n.into())), ..BytesType::default() }),
         (Kind::Bytes(_), Some("varbinary")) => Kind::Bytes(BytesType { size: length.map(|n| Size::at_most(n.into())), ..BytesType::default() }),
         (Kind::Bytes(_), Some("blob")) => Kind::Bytes(BytesType { size: length.and_then(capacity).map(Size::at_most), ..BytesType::default() }),
@@ -341,7 +341,7 @@ pub(crate) fn unconverted_in_json(collation: u32) -> Option<&'static str> {
 /// it for core's table of JSON writers, which refuses it. No analysis carries the type itself.
 pub(crate) fn in_encoding(ty: Type, encoding: &str) -> Type {
     let kind = match ty.kind {
-        Kind::Text(text) => Kind::Text(TextType { encoding: Some(encoding.to_string()), ..text }),
+        Kind::String(text) => Kind::String(StringType { encoding: Some(encoding.to_string()), ..text }),
         Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(in_encoding(*e.ty, encoding)), ..e }),
         Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(in_encoding(*e.ty, encoding)), ..e }),
         Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(Slot { ty: in_encoding(a.element.ty, encoding), ..*a.element }), ..a }),
@@ -354,10 +354,10 @@ pub(crate) fn in_encoding(ty: Type, encoding: &str) -> Type {
 /// encoding where that says more than any Unicode text would (a Unicode encoding only beside a
 /// size it counts), its code points, and the capacity in its bytes, or in code points where each
 /// takes one byte or the set has no name the format gives it.
-fn stored_text(text: TextType, charset: Option<&str>, bytes: Option<u64>) -> TextType {
+fn stored_text(text: StringType, charset: Option<&str>, bytes: Option<u64>) -> StringType {
     const UNICODE: &[&str] = &["UTF-8", "UTF-16", "UTF-32", "GB18030"];
     let Some((encoding, width, code_points)) = charset.and_then(character_set) else {
-        return TextType { size: bytes.map(Size::at_most).or(text.size), ..text };
+        return StringType { size: bytes.map(Size::at_most).or(text.size), ..text };
     };
     let size = match bytes {
         Some(n) if width == 1 => Some(Size::at_most(n)),
@@ -366,7 +366,7 @@ fn stored_text(text: TextType, charset: Option<&str>, bytes: Option<u64>) -> Tex
     };
     let counts_bytes = size.as_ref().is_some_and(|s| s.unit.is_some());
     let encoding = (!UNICODE.contains(&encoding) || counts_bytes).then(|| encoding.to_string());
-    TextType { encoding, code_points, size, ..text }
+    StringType { encoding, code_points, size, ..text }
 }
 
 /// The most bytes one character takes in the character set a collation number names, as MySQL
@@ -403,11 +403,11 @@ pub(crate) fn unflagged(ty: Type) -> Type {
 /// string may be handed back as it is. `None` where nothing else is possible.
 pub(crate) fn widened(ty: &Type, string: bool) -> Option<Type> {
     let others = match &ty.kind {
-        Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => vec![date(), datetime(), time(), Type::text()],
+        Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => vec![date(), datetime(), time(), Type::string()],
         Kind::Integer(_) | Kind::Decimal(_) | Kind::Float(_) => {
             let mut numbers = vec![bigint(), double(), decimal()];
             if string {
-                numbers.push(Type::text());
+                numbers.push(Type::string());
             }
             numbers
         }
@@ -451,9 +451,9 @@ mod tests {
         assert_eq!(of(1, 0, 0, Some(4)).short(), "tinyint");
         assert_eq!(of(13, 0, 0, None).short(), "year");
         assert_eq!(of(254, ENUM, 255, None).short(), "enum");
-        assert_eq!(of(254, SET, 255, None).short(), "set{text}");
-        assert_eq!(serde_json::to_value(enumeration(labels("enum('x','y')"))).unwrap(), serde_json::json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "x"}, {"value": "y"}], "label": "enum"}));
-        assert_eq!(serde_json::to_value(set_of(labels("set('a','b')"))).unwrap(), serde_json::json!({"kind": "array", "distinct": true, "element": {"type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]}}, "label": "set"}));
+        assert_eq!(of(254, SET, 255, None).short(), "set{string}");
+        assert_eq!(serde_json::to_value(enumeration(labels("enum('x','y')"))).unwrap(), serde_json::json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "x"}, {"value": "y"}], "label": "enum"}));
+        assert_eq!(serde_json::to_value(set_of(labels("set('a','b')"))).unwrap(), serde_json::json!({"kind": "array", "distinct": true, "element": {"type": {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "b"}]}}, "label": "set"}));
         assert_eq!(of(253, 0, BINARY, None).short(), "varbinary");
         assert_eq!(of(16, 0, 0, Some(7)).short(), "bit(boolean[7])");
         assert_eq!(unflagged(of(1, UNSIGNED, 0, Some(1))).short(), "tinyint");
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(serde_json::to_value(of(10, 0, 0, None)).unwrap(), serde_json::json!({"kind": "date", "min": "0000-01-01", "label": "date"}));
         assert_eq!(serde_json::to_value(of(12, 0, 0, None)).unwrap()["min"], "0000-01-01T00:00:00");
         assert_eq!(of(247, 0, 255, None).short(), "enum");
-        assert_eq!(of(248, 0, 255, None).short(), "set{text}");
+        assert_eq!(of(248, 0, 255, None).short(), "set{string}");
         assert_eq!(of(247, 0, BINARY, None).short(), "varbinary");
         assert_eq!(of(248, 0, BINARY, None).short(), "varbinary");
         assert_eq!(of(254, ENUM, BINARY, None).short(), "varbinary");
@@ -490,30 +490,30 @@ mod tests {
         let typed = |c: MysqlColumn, charset: Option<&str>| serde_json::to_value(declared(of(c.r#type, c.flags, c.charset, c.length), &c, charset)).unwrap();
         let (mb4, none) = (Some("utf8mb4"), None);
         // varchar(20) and char(5), whatever character set they are stored in; utf8mb3 and latin1 sent as themselves.
-        assert_eq!(typed(column(253, 0, 255, 80, 0), mb4), serde_json::json!({"kind": "text", "size": {"max": 20}, "label": "varchar"}));
-        assert_eq!(typed(column(254, 0, 255, 20, 0), mb4), serde_json::json!({"kind": "text", "size": {"max": 5}, "label": "char"}));
+        assert_eq!(typed(column(253, 0, 255, 80, 0), mb4), serde_json::json!({"kind": "string", "size": {"max": 20}, "label": "varchar"}));
+        assert_eq!(typed(column(254, 0, 255, 20, 0), mb4), serde_json::json!({"kind": "string", "size": {"max": 5}, "label": "char"}));
         assert_eq!(typed(column(253, 0, 33, 60, 0), none)["size"], serde_json::json!({"max": 20}));
         assert_eq!(typed(column(253, 0, 8, 20, 0), none)["size"], serde_json::json!({"max": 20}));
         // The character set a column stores names the characters it holds: ascii and latin1 by
         // their character sets, utf8mb3 by its code points, and a set the format names none for not at all.
-        assert_eq!(typed(column(253, 0, 255, 80, 0), Some("ascii")), serde_json::json!({"kind": "text", "encoding": "US-ASCII", "size": {"max": 20}, "label": "varchar"}));
+        assert_eq!(typed(column(253, 0, 255, 80, 0), Some("ascii")), serde_json::json!({"kind": "string", "encoding": "US-ASCII", "size": {"max": 20}, "label": "varchar"}));
         assert_eq!(typed(column(253, 0, 255, 80, 0), Some("latin1"))["encoding"], "windows-1252");
-        assert_eq!(typed(column(253, 0, 255, 80, 0), Some("utf8mb3")), serde_json::json!({"kind": "text", "code_points": [[0, 65535]], "size": {"max": 20}, "label": "varchar"}));
+        assert_eq!(typed(column(253, 0, 255, 80, 0), Some("utf8mb3")), serde_json::json!({"kind": "string", "code_points": [[0, 65535]], "size": {"max": 20}, "label": "varchar"}));
         assert_eq!(typed(column(253, 0, 255, 80, 0), Some("armscii8")), typed(column(253, 0, 255, 80, 0), mb4));
         // A length no character set's width divides, or a character set MySQL does not number, says nothing.
         assert_eq!(typed(column(253, 0, 255, 81, 0), mb4).get("size"), None);
         assert_eq!(typed(column(253, 0, 2047, 80, 0), mb4).get("size"), None);
         // TINYTEXT, TEXT, MEDIUMTEXT and LONGTEXT: bytes of the character set the column stores,
         // which a single-byte set counts in characters too, and code points where it is unknown.
-        assert_eq!(typed(column(252, 16, 255, 262_140, 0), mb4), serde_json::json!({"kind": "text", "encoding": "UTF-8", "size": {"unit": "byte", "max": 65535}, "label": "text"}));
-        assert_eq!(typed(column(252, 16, 255, 262_140, 0), Some("utf8mb3")), serde_json::json!({"kind": "text", "encoding": "UTF-8", "code_points": [[0, 65535]], "size": {"unit": "byte", "max": 65535}, "label": "text"}));
-        assert_eq!(typed(column(252, 16, 255, 262_140, 0), Some("latin1")), serde_json::json!({"kind": "text", "encoding": "windows-1252", "size": {"max": 65535}, "label": "text"}));
+        assert_eq!(typed(column(252, 16, 255, 262_140, 0), mb4), serde_json::json!({"kind": "string", "encoding": "UTF-8", "size": {"unit": "byte", "max": 65535}, "label": "text"}));
+        assert_eq!(typed(column(252, 16, 255, 262_140, 0), Some("utf8mb3")), serde_json::json!({"kind": "string", "encoding": "UTF-8", "code_points": [[0, 65535]], "size": {"unit": "byte", "max": 65535}, "label": "text"}));
+        assert_eq!(typed(column(252, 16, 255, 262_140, 0), Some("latin1")), serde_json::json!({"kind": "string", "encoding": "windows-1252", "size": {"max": 65535}, "label": "text"}));
         assert_eq!(typed(column(252, 16, 255, 262_140, 0), none)["size"], serde_json::json!({"max": 65535}));
         assert_eq!(typed(column(252, 16, 255, 1020, 0), mb4)["size"]["max"], 255);
         assert_eq!(typed(column(252, 16, 255, 67_108_860, 0), mb4)["size"]["max"], 16_777_215);
         assert_eq!(typed(column(252, 16, 255, u32::MAX, 0), none)["size"]["max"], 4_294_967_295u64);
         // A utf16 or utf32 TEXT sent as utf8mb4, and a TEXT sent as latin1.
-        assert_eq!(typed(column(252, 16, 255, 131_068, 0), Some("utf16")), serde_json::json!({"kind": "text", "encoding": "UTF-16", "size": {"unit": "byte", "max": 65535}, "label": "text"}));
+        assert_eq!(typed(column(252, 16, 255, 131_068, 0), Some("utf16")), serde_json::json!({"kind": "string", "encoding": "UTF-16", "size": {"unit": "byte", "max": 65535}, "label": "text"}));
         assert_eq!(typed(column(252, 16, 255, 65_532, 0), Some("utf32"))["size"]["max"], 65535);
         assert_eq!(typed(column(252, 16, 8, 65_535, 0), Some("latin1"))["size"]["max"], 65535);
         // binary(3), varbinary(8), and the four BLOBs.
@@ -572,9 +572,9 @@ mod tests {
     #[test]
     fn a_placeholder_widens_a_number_to_what_the_execution_binds() {
         assert_eq!(widened(&of(3, 0, 0, None), false).unwrap().short(), "int | bigint | double | decimal");
-        assert_eq!(widened(&bigint(), true).unwrap().short(), "bigint | double | decimal | text");
-        assert_eq!(widened(&date(), false).unwrap().short(), "text | date | datetime | time");
-        assert!(widened(&Type::text(), false).is_none());
+        assert_eq!(widened(&bigint(), true).unwrap().short(), "bigint | double | decimal | string");
+        assert_eq!(widened(&date(), false).unwrap().short(), "string | date | datetime | time");
+        assert!(widened(&Type::string(), false).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ export type Type =
   | IntegerType
   | FloatType
   | DecimalType
-  | TextType
+  | StringType
   | BytesType
   | UuidType
   | EnumType
@@ -60,7 +60,7 @@ export interface Bounded extends InclusivelyBounded {
   exclusive_max?: string;
 }
 
-/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a text's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
+/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a string's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
 export interface Size {
   exact?: number;
   min?: number;
@@ -113,9 +113,9 @@ export interface DecimalType extends Base, Bounded {
   multiple_of?: string;
 }
 
-/** Text. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
-export interface TextType extends Base {
-  kind: "text";
+/** A string. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
+export interface StringType extends Base {
+  kind: "string";
   /** The character set the values are held in, by its IANA name, pinned to one mapping table (spec/README.md): every character is one it encodes. A Unicode encoding (UTF-8, UTF-16, UTF-32, CESU-8, GB18030) encodes every character, so it is written only beside `ill_formed`, or where a size counts its code units or bytes. */
   encoding?: Charset;
   /** Values may be any sequence of the encoding's code units, not only valid text: bytes for UTF-8 or a single-byte set, 16-bit units for UTF-16 (a lone surrogate), 32-bit units up to 0x10FFFF for UTF-32. Written only beside `encoding`. */
@@ -131,7 +131,7 @@ export interface TextType extends Base {
   format?: string;
 }
 
-/** A text's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
+/** A string's length: in code points where `unit` is absent, in the encoding's code units (UTF-16 units, as a JavaScript string's `length` counts), or in bytes in the encoding. A unit other than code points is written only where the text names its `encoding`. */
 export interface TextSize extends Size {
   unit?: "code_unit" | "byte";
 }
@@ -206,13 +206,13 @@ export interface UuidType extends Base {
 /** Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, a string, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
 }
 
-/** One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: "literal", type: { kind: "text" }, value: "user" }`), or the one value of a kind in a list that mixes kinds (`[200, "404"]` is a union of an integer literal and a text literal). */
+/** One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: "literal", type: { kind: "string" }, value: "user" }`), or the one value of a kind in a list that mixes kinds (`[200, "404"]` is a union of an integer literal and a string literal). */
 export interface LiteralType extends Base {
   kind: "literal";
   /** A kind whose values the format writes as text, as an enum's `type` is. */
@@ -311,7 +311,7 @@ export interface StructType extends Base {
   kind: "struct";
   /** Its named fields first, then its pattern fields. */
   fields: (Field | PatternField)[];
-  /** Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text. */
+  /** Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is a string. */
   extra?: Slot;
 }
 
@@ -357,7 +357,7 @@ export interface UnionType extends Base {
   members: Type[];
 }
 
-/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with text keys, is written as that struct. */
+/** Values of every member at once: JSON Schema's `allOf`, TypeScript's `&`. An intersection one struct can write, of structs whose fields agree or of a struct and a map with string keys, is written as that struct. */
 export interface IntersectionType extends Base {
   kind: "intersection";
   members: Type[];
@@ -498,7 +498,7 @@ export interface Field extends Slot {
 
 /** A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys. */
 export interface PatternField extends Slot {
-  /** The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`. */
+  /** The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`. */
   pattern: string;
   /** A short name for the field, as JSON Schema's `title`. */
   title?: string;

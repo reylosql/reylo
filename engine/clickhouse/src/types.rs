@@ -14,7 +14,7 @@
 //! is never typed with a value it could not decode: the semi-structured types (`JSON`, `Dynamic`),
 //! an aggregate function's state, the intervals and the times of day.
 
-use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, TextType, TupleType, Type};
+use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, StringType, TupleType, Type};
 
 /// A type as ClickHouse names it: its name, and the arguments in its parentheses.
 #[derive(Debug, Clone, PartialEq)]
@@ -614,7 +614,7 @@ fn geometry(name: &str) -> Option<&'static str> {
 }
 
 fn text(size: Option<Size>) -> Type {
-    Type::new(Kind::Text(TextType { encoding: Some("UTF-8".into()), ill_formed: true, size, ..TextType::default() }))
+    Type::new(Kind::String(StringType { encoding: Some("UTF-8".into()), ill_formed: true, size, ..StringType::default() }))
 }
 
 fn float(exponent_bits: u32, mantissa_bits: u32) -> Type {
@@ -713,8 +713,8 @@ fn read(t: &Named, written: bool) -> Result<Slot, Unread> {
         "String" => text(None),
         "FixedString" => text(Some(Size { unit: Some(SizeUnit::Byte), exact: Some(u64::from(t.number(0).ok_or_else(unread)?)), ..Size::default() })),
         "UUID" => Type::uuid(),
-        "IPv4" => Type::new(Kind::Text(TextType { format: Some("ipv4".into()), ..TextType::default() })),
-        "IPv6" => Type::new(Kind::Text(TextType { format: Some("ipv6".into()), ..TextType::default() })),
+        "IPv4" => Type::new(Kind::String(StringType { format: Some("ipv4".into()), ..StringType::default() })),
+        "IPv6" => Type::new(Kind::String(StringType { format: Some("ipv6".into()), ..StringType::default() })),
         "Date" => Type::new(Kind::Date(DateType { bounds: Bounds::between("1970-01-01", "2149-06-06"), infinity: false })),
         // 0000-01-01 to 9999-12-31 from 26.8, and 1900-01-01 to 2299-12-31 before.
         "Date32" if written => Type::new(Kind::Date(DateType { bounds: Bounds::between("1900-01-01", "2299-12-31"), infinity: false })),
@@ -727,7 +727,7 @@ fn read(t: &Named, written: bool) -> Result<Slot, Unread> {
         }
         "Enum8" | "Enum16" => {
             let labels: Option<Vec<String>> = t.args.iter().map(|a| if let Arg::Label(label, _) = a { Some(label.clone()) } else { None }).collect();
-            Type::text_of(labels.filter(|l| !l.is_empty()).ok_or_else(unread)?)
+            Type::string_of(labels.filter(|l| !l.is_empty()).ok_or_else(unread)?)
         }
         "Array" => {
             let [Arg::Type(element)] = t.args.as_slice() else { return Err(unread()) };
@@ -873,8 +873,8 @@ mod tests {
         assert_eq!(typed("UInt8"), json!({"type": {"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}}));
         assert_eq!(typed("Int256"), json!({"type": {"kind": "integer", "bits": 256, "label": "Int256"}}));
         assert_eq!(typed("Nullable(Int64)"), json!({"type": {"kind": "integer", "bits": 64, "label": "Int64"}, "nullable": true}));
-        assert_eq!(typed("LowCardinality(Nullable(String))"), json!({"type": {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "label": "String"}, "nullable": true}));
-        assert_eq!(typed("FixedString(4)"), json!({"type": {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "exact": 4}, "label": "FixedString"}}));
+        assert_eq!(typed("LowCardinality(Nullable(String))"), json!({"type": {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "label": "String"}, "nullable": true}));
+        assert_eq!(typed("FixedString(4)"), json!({"type": {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "exact": 4}, "label": "FixedString"}}));
         // A returned decimal has the digits its storage holds, and a parameter those its type names.
         assert_eq!(typed("Decimal(18, 4)"), json!({"type": {"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "label": "Decimal"}}));
         assert_eq!(typed("Decimal64(2)"), json!({"type": {"kind": "decimal", "precision": 19, "min_scale": 2, "max_scale": 2, "label": "Decimal64"}}));
@@ -897,17 +897,17 @@ mod tests {
         assert_eq!(written("DateTime64(9)")["type"]["max"], json!("2262-04-11T23:47:16.854775807Z"));
         assert_eq!(typed("DateTime('Asia/Tokyo')"), json!({"type": {"kind": "instant", "tick": "1", "min": "1970-01-01T00:00:00Z", "max": "2106-02-07T06:28:15Z", "label": "DateTime"}}));
         assert_eq!(typed("Date"), json!({"type": {"kind": "date", "min": "1970-01-01", "max": "2149-06-06", "label": "Date"}}));
-        assert_eq!(typed("Enum8('admin' = 1, 'member' = 2)"), json!({"type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "admin"}, {"value": "member"}], "label": "Enum8"}}));
+        assert_eq!(typed("Enum8('admin' = 1, 'member' = 2)"), json!({"type": {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "admin"}, {"value": "member"}], "label": "Enum8"}}));
         assert_eq!(typed("Array(Nullable(UInt8))"), json!({"type": {"kind": "array", "element": {"type": {"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, "nullable": true}}}));
         assert_eq!(typed("Tuple(UInt8, Nullable(String))")["type"]["elements"][1]["nullable"], json!(true));
         assert_eq!(typed("Tuple(n UInt8, s String)")["type"]["fields"][1]["name"], json!("s"));
         assert_eq!(typed("Map(String, UInt8)")["type"]["element"]["type"]["fields"][0]["name"], json!("key"));
         assert_eq!(typed("Map(String, UInt8)")["type"]["label"], json!("Map"));
-        assert_eq!(typed("Variant(String, UInt8)"), json!({"type": {"kind": "union", "members": [{"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, {"kind": "text", "encoding": "UTF-8", "ill_formed": true, "label": "String"}]}, "nullable": true}));
+        assert_eq!(typed("Variant(String, UInt8)"), json!({"type": {"kind": "union", "members": [{"kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8"}, {"kind": "string", "encoding": "UTF-8", "ill_formed": true, "label": "String"}]}, "nullable": true}));
         assert_eq!(typed("Nullable(Nothing)"), json!({"type": {"kind": "null"}, "nullable": true}));
         assert_eq!(typed("Point")["type"]["label"], json!("Point"));
         assert_eq!(typed("SimpleAggregateFunction(sum, UInt64)")["type"]["bits"], json!(64));
-        assert_eq!(typed("IPv4"), json!({"type": {"kind": "text", "format": "ipv4", "label": "IPv4"}}));
+        assert_eq!(typed("IPv4"), json!({"type": {"kind": "string", "format": "ipv4", "label": "IPv4"}}));
     }
 
     #[test]

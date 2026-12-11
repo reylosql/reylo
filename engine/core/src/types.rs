@@ -48,7 +48,7 @@ pub enum Kind {
     Integer(IntegerType),
     Float(FloatType),
     Decimal(DecimalType),
-    Text(TextType),
+    String(StringType),
     Bytes(BytesType),
     Uuid(UuidType),
     /// One of a fixed list of values of another kind: an enum's labels, a CHECK's list, a literal.
@@ -157,7 +157,7 @@ impl Size {
     }
 }
 
-/// What a text's size counts other than code points: the encoding's code units, or its bytes.
+/// What a string's size counts other than code points: the encoding's code units, or its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SizeUnit {
@@ -213,7 +213,7 @@ pub struct DecimalType {
     pub multiple_of: Option<String>,
 }
 
-/// The character sets a text's `encoding` names, by their IANA names (spec/README.md pins each to
+/// The character sets a string's `encoding` names, by their IANA names (spec/README.md pins each to
 /// one mapping table), matched without regard to case.
 pub const CHARSETS: &[&str] = &[
     "UTF-8", "UTF-16", "UTF-32", "CESU-8", "GB18030", "US-ASCII", "ISO-8859-1", "ISO-8859-2", "ISO-8859-3", "ISO-8859-4", "ISO-8859-5", "ISO-8859-6", "ISO-8859-7", "ISO-8859-8", "ISO-8859-9", "ISO-8859-10", "ISO-8859-13", "ISO-8859-14",
@@ -227,11 +227,11 @@ const UNICODE_ENCODINGS: &[&str] = &["UTF-8", "UTF-16", "UTF-32", "CESU-8", "GB1
 /// The greatest code point.
 pub const MAX_CODE_POINT: u32 = 0x10FFFF;
 
-/// Text: any valid Unicode text unless `encoding` names the character set its values are held in,
+/// A string: any valid Unicode text unless `encoding` names the character set its values are held in,
 /// `ill_formed` lets a value be any sequence of that set's code units, or `code_points` narrows the
 /// characters.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TextType {
+pub struct StringType {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1144,7 +1144,7 @@ impl Kind {
             Kind::Integer(_) => 1,
             Kind::Float(_) => 2,
             Kind::Decimal(_) => 3,
-            Kind::Text(_) => 4,
+            Kind::String(_) => 4,
             Kind::Bytes(_) => 5,
             Kind::Uuid(_) => 6,
             Kind::Enum(_) => 7,
@@ -1182,7 +1182,7 @@ impl Kind {
             Kind::Integer(_) => "integer",
             Kind::Float(_) => "float",
             Kind::Decimal(_) => "decimal",
-            Kind::Text(_) => "text",
+            Kind::String(_) => "string",
             Kind::Bytes(_) => "bytes",
             Kind::Uuid(_) => "uuid",
             Kind::Enum(_) => "enum",
@@ -1215,7 +1215,7 @@ impl Kind {
 
     /// Whether the format writes the kind's values as text, so that an enum may list them.
     pub fn has_canonical_text(&self) -> bool {
-        matches!(self, Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Text(_) | Kind::Bytes(_) | Kind::Uuid(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_))
+        matches!(self, Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::String(_) | Kind::Bytes(_) | Kind::Uuid(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_))
     }
 }
 
@@ -1269,8 +1269,8 @@ impl Type {
     }
 
     /// Valid Unicode text.
-    pub fn text() -> Type {
-        Kind::Text(TextType::default()).into()
+    pub fn string() -> Type {
+        Kind::String(StringType::default()).into()
     }
 
     /// One of `values` that `ty` holds, each once, as rule 7 reads an enum's values: a value its type
@@ -1300,8 +1300,8 @@ impl Type {
     }
 
     /// Text that is one of `values`.
-    pub fn text_of(values: Vec<String>) -> Type {
-        Type::one_of(Type::text(), values)
+    pub fn string_of(values: Vec<String>) -> Type {
+        Type::one_of(Type::string(), values)
     }
 
     pub fn bytes() -> Type {
@@ -1552,10 +1552,10 @@ impl Type {
     /// its name (else its kind), then what narrows it in parentheses: an enum's values
     /// (`varchar('a' | 'b')`, `int4(1)`), a size (`varchar(≤255)`, `bytes(=6)`), a decimal's
     /// precision and scale (`numeric(10,2)`), a number's bounds (`int16(0..2155)`, `numeric(>0..<1)`)
-    /// and divisor (`int4(×5)`), a uuid's versions (`uuid(v7)`), a text's encoding, code points and
-    /// format (`text(email)`). A map is its key and value, then how many keys it holds (`map(text => int4, ≤64)`).
-    /// An array is its element and `[]`, `?` after an element that may be null (`text?[]`), and a
-    /// set its element in braces (`set{text}`, and `{int4}` for one a Postgres array type or no name names); a struct is its fields (`point{ x: float8, y: float8 }`,
+    /// and divisor (`int4(×5)`), a uuid's versions (`uuid(v7)`), a string's encoding, code points and
+    /// format (`string(email)`). A map is its key and value, then how many keys it holds (`map(string => int4, ≤64)`).
+    /// An array is its element and `[]`, `?` after an element that may be null (`string?[]`), and a
+    /// set its element in braces (`set{string}`, and `{int4}` for one a Postgres array type or no name names); a struct is its fields (`point{ x: float8, y: float8 }`,
     /// `?` after a field that may be null and before one that may be absent); a table its cardinality
     /// and columns (`many{ id: int8 }`); JSON a statement built is its content after its name
     /// (`json { id: int4 }`), and JSON a schema holds to the schema; a union is its members between `|`,
@@ -1585,7 +1585,7 @@ impl Type {
                 facts.extend(d.multiple_of.as_ref().map(|m| format!("×{m}")));
                 with(facts)
             }
-            Kind::Text(t) => {
+            Kind::String(t) => {
                 let mut facts = size(&t.size);
                 facts.extend(t.encoding.clone());
                 if t.ill_formed {
@@ -1605,7 +1605,7 @@ impl Type {
             Kind::Bytes(b) => with(size(&b.size).into_iter().chain(b.media_type.clone()).collect()),
             Kind::Uuid(u) => with(u.versions.iter().flatten().map(|v| format!("v{v}")).collect()),
             Kind::Enum(e) | Kind::Literal(e) => {
-                let quoted = matches!(e.ty.kind, Kind::Text(_));
+                let quoted = matches!(e.ty.kind, Kind::String(_));
                 let values = e.texts().map(|v| if quoted { quote(v) } else { v.to_string() }).collect::<Vec<_>>().join(" | ");
                 let base = e.ty.short();
                 let base = match &self.label {
@@ -1798,7 +1798,7 @@ fn check_table(t: &TableType) -> Result<(), String> {
 /// Rule 7 on text: `ill_formed` and a unit only with an `encoding`, of the names the format
 /// accepts, a Unicode encoding only where it says more than any Unicode text would, and code
 /// points sorted, disjoint, never adjacent and no greater than U+10FFFF.
-fn check_text(t: &TextType) -> Result<(), String> {
+fn check_text(t: &StringType) -> Result<(), String> {
     let encoding = t.encoding.as_deref();
     if let Some(e) = encoding {
         if !CHARSETS.iter().any(|c| c.eq_ignore_ascii_case(e)) {
@@ -1865,7 +1865,7 @@ impl Type {
         };
         let unsized_ = |size: &Option<Size>| -> Result<(), String> {
             match size {
-                Some(s) if s.unit.is_some() => Err(format!("{here}: only a text's size names a unit")),
+                Some(s) if s.unit.is_some() => Err(format!("{here}: only a string's size names a unit")),
                 Some(s) => check_size(s).or_else(fail),
                 None => Ok(()),
             }
@@ -1907,7 +1907,7 @@ impl Type {
                     }
                 }
             }
-            Kind::Text(t) => check_text(t).or_else(fail)?,
+            Kind::String(t) => check_text(t).or_else(fail)?,
             Kind::Bytes(b) => unsized_(&b.size)?,
             Kind::Enum(e) | Kind::Literal(e) => {
                 if !e.ty.kind.has_canonical_text() {
@@ -2029,7 +2029,7 @@ impl Type {
                 }
                 if matches!(self.kind, Kind::Intersection(_)) {
                     let structs = u.members.iter().filter(|m| matches!(m.kind, Kind::Struct(_))).count();
-                    let text_maps = u.members.iter().filter(|m| matches!(&m.kind, Kind::Map(map) if matches!(map.key.ty.kind, Kind::Text(_)))).count();
+                    let text_maps = u.members.iter().filter(|m| matches!(&m.kind, Kind::Map(map) if matches!(map.key.ty.kind, Kind::String(_)))).count();
                     if structs == u.members.len() || (structs == 1 && structs + text_maps == u.members.len()) {
                         return fail("an intersection one struct can write is written as that struct".into());
                     }
@@ -2092,7 +2092,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
         Kind::Decimal(d) if is_canonical_number(text) && !holds_scale(text, d) => Err("more digits than its type's precision and scales hold"),
         Kind::Decimal(d) if is_canonical_number(text) => bounded(&d.bounds),
         Kind::Float(_) | Kind::Decimal(_) => Err("no number in canonical text"),
-        Kind::Text(t) => text_value(text, t).map(|()| Some(text.to_string())),
+        Kind::String(t) => text_value(text, t).map(|()| Some(text.to_string())),
         Kind::Bytes(b) => match base64_length(text) {
             None => Err("no base64 in canonical text"),
             Some(length) if b.size.as_ref().is_some_and(|size| !sized(length, size)) => Err("longer or shorter than its type's size"),
@@ -2236,7 +2236,7 @@ fn holds_scale(text: &str, d: &DecimalType) -> bool {
 /// encoding, and as long as its size says, in the size's unit. Only a character's code point is
 /// read, so another character set than Unicode's, US-ASCII and ISO-8859-1 holds any, and a size
 /// in another encoding's units any length.
-fn text_value(text: &str, t: &TextType) -> Result<(), &'static str> {
+fn text_value(text: &str, t: &StringType) -> Result<(), &'static str> {
     if t.code_points.as_ref().is_some_and(|ranges| text.chars().any(|c| !ranges.iter().any(|[lo, hi]| (*lo..=*hi).contains(&u32::from(c))))) {
         return Err("a character outside its type's code points");
     }
@@ -2814,36 +2814,36 @@ mod tests {
     /// The kinds and fields no example in spec/examples.ts shows, and their short forms.
     #[test]
     fn what_no_example_shows_reads_and_writes_as_the_spec_spells_it() {
-        let tagged = round_trip(json!({"kind": "tagged_union", "label": "union", "alternatives": [{"tag": "num", "nullable": true, "type": {"kind": "integer", "bits": 32}}, {"tag": "str", "type": {"kind": "text"}}]}));
-        assert_eq!(tagged.short(), "union<num: int32? | str: text>");
-        assert!(serde_json::from_value::<Type>(json!({"kind": "tagged_union", "alternatives": [{"tag": "a", "type": {"kind": "text"}}, {"tag": "a", "type": {"kind": "text"}}]})).unwrap().check().is_err());
-        assert_eq!(round_trip(json!({"kind": "text", "encoding": "UTF-8", "size": {"unit": "byte", "max": 65535}, "label": "text"})).short(), "text(≤65535 bytes, UTF-8)");
-        round_trip(json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 100}, "label": "nvarchar"}));
-        round_trip(json!({"kind": "text", "encoding": "UTF-32", "ill_formed": true, "code_points": [[0, 1114111]]}));
-        assert_eq!(round_trip(json!({"kind": "text", "code_points": [[1, 1114111]], "label": "text"})).short(), "text(¬NUL)");
-        assert_eq!(round_trip(json!({"kind": "text", "code_points": [[0, 65535]], "label": "varchar"})).short(), "varchar(U+0000..U+FFFF)");
-        round_trip(json!({"kind": "text", "encoding": "windows-1252", "size": {"max": 255}, "pattern": "[^@]+@[^@]+", "media_type": "text/plain"}));
+        let tagged = round_trip(json!({"kind": "tagged_union", "label": "union", "alternatives": [{"tag": "num", "nullable": true, "type": {"kind": "integer", "bits": 32}}, {"tag": "str", "type": {"kind": "string"}}]}));
+        assert_eq!(tagged.short(), "union<num: int32? | str: string>");
+        assert!(serde_json::from_value::<Type>(json!({"kind": "tagged_union", "alternatives": [{"tag": "a", "type": {"kind": "string"}}, {"tag": "a", "type": {"kind": "string"}}]})).unwrap().check().is_err());
+        assert_eq!(round_trip(json!({"kind": "string", "encoding": "UTF-8", "size": {"unit": "byte", "max": 65535}, "label": "text"})).short(), "text(≤65535 bytes, UTF-8)");
+        round_trip(json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 100}, "label": "nvarchar"}));
+        round_trip(json!({"kind": "string", "encoding": "UTF-32", "ill_formed": true, "code_points": [[0, 1114111]]}));
+        assert_eq!(round_trip(json!({"kind": "string", "code_points": [[1, 1114111]], "label": "text"})).short(), "text(¬NUL)");
+        assert_eq!(round_trip(json!({"kind": "string", "code_points": [[0, 65535]], "label": "varchar"})).short(), "varchar(U+0000..U+FFFF)");
+        round_trip(json!({"kind": "string", "encoding": "windows-1252", "size": {"max": 255}, "pattern": "[^@]+@[^@]+", "media_type": "text/plain"}));
         round_trip(json!({"kind": "bytes", "size": {"exact": 6}, "media_type": "image/png"}));
         round_trip(json!({"kind": "duration", "max": "PT838H59M59S", "tick": "1/1000000", "label": "time"}));
         round_trip(json!({"kind": "duration", "max": "P1199M"}));
         round_trip(json!({"kind": "duration", "max": "PT0.5S", "tick": "1/1000"}));
-        assert_eq!(round_trip(json!({"kind": "array", "size": {"max": 2}, "label": "set", "distinct": true, "element": {"type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]}}})).short(), "set{text('a' | 'b')}");
-        assert_eq!(round_trip(json!({"kind": "tuple", "elements": [{"type": {"kind": "integer", "bits": 32}}], "optional_elements": [{"nullable": true, "type": {"kind": "text"}}], "rest": {"type": {"kind": "boolean"}}})).short(), "(int32, text?=, ...boolean)");
-        assert_eq!(round_trip(json!({"kind": "struct", "fields": [{"name": "id", "type": {"kind": "integer", "bits": 32}}, {"name": "tag", "optional": true, "default": "none", "comment": "What it is", "type": {"kind": "text"}}], "extra": {"type": {"kind": "text"}}})).short(), "{ id: int32, tag?: text, *: text }");
-        round_trip(json!({"kind": "struct", "title": "User", "fields": [{"name": "id", "title": "Id", "type": {"kind": "uuid"}}, {"name": "password", "type": {"kind": "text", "format": "password"}}]}));
-        assert_eq!(round_trip(json!({"kind": "text", "format": "email"})).short(), "text(email)");
-        assert_eq!(round_trip(json!({"kind": "text", "size": {"max": 255}, "media_type": "text/plain", "format": "email", "label": "varchar"})).short(), "varchar(≤255, text/plain, email)");
-        assert_eq!(round_trip(json!({"kind": "map", "key": {"type": {"kind": "text"}}, "value": {"type": {"kind": "integer", "bits": 32}}, "size": {"max": 64}})).short(), "map(text => int32, ≤64)");
-        assert_eq!(round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "text"}}, "value": {"nullable": true, "type": {"kind": "text"}}})).short(), "hstore(text => text?)");
+        assert_eq!(round_trip(json!({"kind": "array", "size": {"max": 2}, "label": "set", "distinct": true, "element": {"type": {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "b"}]}}})).short(), "set{string('a' | 'b')}");
+        assert_eq!(round_trip(json!({"kind": "tuple", "elements": [{"type": {"kind": "integer", "bits": 32}}], "optional_elements": [{"nullable": true, "type": {"kind": "string"}}], "rest": {"type": {"kind": "boolean"}}})).short(), "(int32, string?=, ...boolean)");
+        assert_eq!(round_trip(json!({"kind": "struct", "fields": [{"name": "id", "type": {"kind": "integer", "bits": 32}}, {"name": "tag", "optional": true, "default": "none", "comment": "What it is", "type": {"kind": "string"}}], "extra": {"type": {"kind": "string"}}})).short(), "{ id: int32, tag?: string, *: string }");
+        round_trip(json!({"kind": "struct", "title": "User", "fields": [{"name": "id", "title": "Id", "type": {"kind": "uuid"}}, {"name": "password", "type": {"kind": "string", "format": "password"}}]}));
+        assert_eq!(round_trip(json!({"kind": "string", "format": "email"})).short(), "string(email)");
+        assert_eq!(round_trip(json!({"kind": "string", "size": {"max": 255}, "media_type": "text/plain", "format": "email", "label": "varchar"})).short(), "varchar(≤255, text/plain, email)");
+        assert_eq!(round_trip(json!({"kind": "map", "key": {"type": {"kind": "string"}}, "value": {"type": {"kind": "integer", "bits": 32}}, "size": {"max": 64}})).short(), "map(string => int32, ≤64)");
+        assert_eq!(round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "string"}}, "value": {"nullable": true, "type": {"kind": "string"}}})).short(), "hstore(string => string?)");
         assert_eq!(round_trip(json!({"kind": "literal", "type": {"kind": "boolean"}, "value": "true"})).short(), "boolean(true)");
         assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "integer", "bits": 32, "label": "int4"}, "values": [{"value": "1"}, {"value": "2"}]})).short(), "int4(1 | 2)");
-        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text", "size": {"max": 20}, "label": "varchar"}, "values": [{"value": "a"}, {"value": "b"}]})).short(), "varchar(≤20, 'a' | 'b')");
-        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "sad"}, {"value": "ok"}], "label": "public.mood"})).short(), "public.mood('sad' | 'ok')");
+        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "string", "size": {"max": 20}, "label": "varchar"}, "values": [{"value": "a"}, {"value": "b"}]})).short(), "varchar(≤20, 'a' | 'b')");
+        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "sad"}, {"value": "ok"}], "label": "public.mood"})).short(), "public.mood('sad' | 'ok')");
         round_trip(json!({"kind": "literal", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "label": "float8"}, "value": "0.5"}));
         // A value may carry the name generated code gives it.
-        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "active", "name": "Active"}, {"value": "archived"}]})).short(), "text('active' | 'archived')");
-        round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "text"}}, "value": {"nullable": true, "type": {"kind": "text"}}}));
-        round_trip(json!({"kind": "map", "key": {"nullable": true, "type": {"kind": "text"}}, "value": {"type": {"kind": "integer", "bits": 32}}}));
+        assert_eq!(round_trip(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "active", "name": "Active"}, {"value": "archived"}]})).short(), "string('active' | 'archived')");
+        round_trip(json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "string"}}, "value": {"nullable": true, "type": {"kind": "string"}}}));
+        round_trip(json!({"kind": "map", "key": {"nullable": true, "type": {"kind": "string"}}, "value": {"type": {"kind": "integer", "bits": 32}}}));
         assert_eq!(round_trip(json!({"kind": "intersection", "members": [{"kind": "struct", "fields": []}, {"kind": "opaque", "label": "row"}]})).short(), "{  } & row");
         round_trip(json!({"kind": "geometry", "model": "geodetic", "srid": 4326, "subtype": "point", "coordinates": "xy", "label": "geography"}));
         round_trip(json!({"kind": "xml", "fragment": true, "label": "xml"}));
@@ -2861,29 +2861,29 @@ mod tests {
 
     #[test]
     fn a_false_flag_reads_as_an_absent_one() {
-        let ty: Type = serde_json::from_value(json!({"kind": "text", "ill_formed": false})).unwrap();
-        assert_eq!(serde_json::to_value(&ty).unwrap(), json!({"kind": "text"}));
+        let ty: Type = serde_json::from_value(json!({"kind": "string", "ill_formed": false})).unwrap();
+        assert_eq!(serde_json::to_value(&ty).unwrap(), json!({"kind": "string"}));
         let ty: Type = serde_json::from_value(json!({"kind": "integer", "bits": 16, "unsigned": false})).unwrap();
         assert_eq!(serde_json::to_value(&ty).unwrap(), json!({"kind": "integer", "bits": 16}));
     }
 
     #[test]
     fn a_union_is_flat_once_each_and_in_kind_order() {
-        let text = Type::text();
+        let text = Type::string();
         let nested = Type::union(vec![Type::bytes(), text.clone()]);
         let u = Type::union(vec![nested, Type::integer(64), text.clone()]);
-        assert_eq!(serde_json::to_value(&u).unwrap(), json!({"kind": "union", "members": [{"kind": "integer", "bits": 64}, {"kind": "text"}, {"kind": "bytes"}]}));
+        assert_eq!(serde_json::to_value(&u).unwrap(), json!({"kind": "union", "members": [{"kind": "integer", "bits": 64}, {"kind": "string"}, {"kind": "bytes"}]}));
         assert_eq!(Type::union(vec![text.clone(), text.clone()]), text);
         // A union of none is the null kind.
         assert_eq!(Type::union(Vec::new()), Type::null());
         // A named union stays a member: its name is the database's type.
         let named = Type::union(vec![Type::integer(64), Type::double()]).named("NUMERIC");
-        assert_eq!(Type::union(vec![named, Type::text()]).members().len(), 2);
+        assert_eq!(Type::union(vec![named, Type::string()]).members().len(), 2);
     }
 
     #[test]
     fn an_enum_keeps_the_values_its_type_holds_once() {
-        let varchar = |max| Type::new(Kind::Text(TextType { size: Some(Size { max: Some(max), ..Size::default() }), ..TextType::default() }));
+        let varchar = |max| Type::new(Kind::String(StringType { size: Some(Size { max: Some(max), ..Size::default() }), ..StringType::default() }));
         let values = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         // A value longer than the type holds, or listed twice, is left out.
         assert_eq!(Type::one_of(varchar(3), values(&["abcd", "ab", "ab"])), Type::one_of(varchar(3), values(&["ab"])));
@@ -2914,28 +2914,28 @@ mod tests {
         assert!(read(json!({"kind": "literal", "type": {"kind": "integer", "unsigned": true}, "value": "-1"})).check().is_err());
         // One value is a literal, beside its type; two or more are an enum, never one.
         round(json!({"kind": "literal", "type": {"kind": "integer", "bits": 32}, "value": "200", "name": "Ok"}));
-        assert!(read(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}]})).check().unwrap_err().contains("one value is a literal"));
+        assert!(read(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}]})).check().unwrap_err().contains("one value is a literal"));
         // Each in its own form: a literal's `values`, or an enum's `value`, is no literal or enum.
-        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "values": [{"value": "a"}]})).is_err());
-        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "value": "a"})).is_err());
-        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": [{"value": "b"}]})).is_err());
-        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}], "value": "a"})).is_err());
-        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": null})).is_err());
-        assert_eq!(Type::one_of(Type::text(), vec!["user".into()]).kind.name(), "literal");
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "string"}, "values": [{"value": "a"}]})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "string"}, "value": "a"})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "string"}, "value": "a", "values": [{"value": "b"}]})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "b"}], "value": "a"})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "string"}, "value": "a", "values": null})).is_err());
+        assert_eq!(Type::one_of(Type::string(), vec!["user".into()]).kind.name(), "literal");
         // A list whose values are of several types is a union of one enum or literal of each:
         // [200, "404"], [1, 2, "a"], and an int4 1 beside an int8 2, which a driver reads apart.
         let literal = |kind: &str, value: &str| json!({"kind": "literal", "type": {"kind": kind}, "value": value});
-        let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("text", "404")]});
+        let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("string", "404")]});
         round(mixed.clone());
         read(mixed).check().unwrap();
-        read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("text", "a")]})).check().unwrap();
-        assert!(read(json!({"kind": "union", "members": [literal("text", "a"), literal("text", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
+        read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("string", "a")]})).check().unwrap();
+        assert!(read(json!({"kind": "union", "members": [literal("string", "a"), literal("string", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
         let int = |bits: u32, value: &str| json!({"kind": "literal", "type": {"kind": "integer", "bits": bits}, "value": value});
         read(json!({"kind": "union", "members": [int(32, "1"), int(64, "2")]})).check().unwrap();
         // An intersection's lists are its own.
-        read(json!({"kind": "intersection", "members": [{"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]}, {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "b"}, {"value": "c"}]}]})).check().unwrap();
+        read(json!({"kind": "intersection", "members": [{"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "b"}]}, {"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "b"}, {"value": "c"}]}]})).check().unwrap();
         // The union a database's types make merges the lists of one type: two ClickHouse Enum8s.
-        let enum8 = |values: &[&str]| Type::one_of(Type::text(), values.iter().map(|v| v.to_string()).collect()).named("Enum8");
+        let enum8 = |values: &[&str]| Type::one_of(Type::string(), values.iter().map(|v| v.to_string()).collect()).named("Enum8");
         let merged = Type::union(vec![enum8(&["a", "b"]), enum8(&["b", "c"]), Type::integer(32)]);
         merged.check().unwrap();
         let Kind::Union(u) = &merged.kind else { panic!("{merged:?}") };
@@ -2947,27 +2947,27 @@ mod tests {
         let one = Type::union(vec![uuid("01890a5d-ac96-7ed0-8f4c-c3b8d0a1b2c3"), uuid("01890A5D-AC96-7ED0-8F4C-C3B8D0A1B2C3")]);
         one.check().unwrap();
         assert_eq!(one.kind.name(), "literal");
-        let booleans = Type::union(vec![Type::boolean(), Type::text(), Type::one_of(Type::boolean(), vec!["true".into()]), Type::one_of(Type::boolean(), vec!["false".into()])]);
+        let booleans = Type::union(vec![Type::boolean(), Type::string(), Type::one_of(Type::boolean(), vec!["true".into()]), Type::one_of(Type::boolean(), vec!["false".into()])]);
         booleans.check().unwrap();
         assert!(matches!(&booleans.kind, Kind::Union(u) if u.members.len() == 2), "{booleans:?}");
-        assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer"}, {"kind": "text"}]}, "values": [{"value": "1"}, {"value": "a"}]})).check().is_err());
+        assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer"}, {"kind": "string"}]}, "values": [{"value": "1"}, {"value": "a"}]})).check().is_err());
         // A field read or written alone, a tool's own facts, and pattern fields after the named ones.
         let object = json!({"kind": "struct", "ext": {"heyapi": {"x": 1}}, "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}, "read_only": true},
-            {"name": "password", "type": {"kind": "text"}, "write_only": true, "ext": {"heyapi": {}}},
-            {"pattern": "x-.*", "type": {"kind": "text"}, "nullable": true}
+            {"name": "password", "type": {"kind": "string"}, "write_only": true, "ext": {"heyapi": {}}},
+            {"pattern": "x-.*", "type": {"kind": "string"}, "nullable": true}
         ]});
         round(object.clone());
         read(object).check().unwrap();
-        assert!(read(json!({"kind": "struct", "fields": [{"name": "id", "type": {"kind": "text"}, "read_only": true, "write_only": true}]})).check().is_err());
+        assert!(read(json!({"kind": "struct", "fields": [{"name": "id", "type": {"kind": "string"}, "read_only": true, "write_only": true}]})).check().is_err());
         // A struct of pattern fields alone, and other keys beside them, is no map.
-        read(json!({"kind": "struct", "fields": [{"pattern": "x-.*", "type": {"kind": "text"}}], "extra": {"type": {"kind": "integer", "bits": 32}}})).check().unwrap();
+        read(json!({"kind": "struct", "fields": [{"pattern": "x-.*", "type": {"kind": "string"}}], "extra": {"type": {"kind": "integer", "bits": 32}}})).check().unwrap();
         // A field has a name or a pattern, and a wrong field says where it is wrong.
-        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "pattern": "a.*", "type": {"kind": "text"}}]})).unwrap_err().to_string();
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "pattern": "a.*", "type": {"kind": "string"}}]})).unwrap_err().to_string();
         assert!(error.contains("never both"), "{error}");
         let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "type": {"kind": "integer", "bits": "wide"}}]})).unwrap_err().to_string();
         assert!(error.contains("expected u32"), "{error}");
-        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"pattern": "a.*", "type": {"kind": "text"}}, {"name": "b", "type": {"kind": "text"}}]})).unwrap_err().to_string();
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"pattern": "a.*", "type": {"kind": "string"}}, {"name": "b", "type": {"kind": "string"}}]})).unwrap_err().to_string();
         assert!(error.contains("named fields first"), "{error}");
         // A named type, by `#/types/` and its name, which may hold itself.
         round(json!({"kind": "ref", "ref": "#/types/comment"}));
@@ -2979,21 +2979,21 @@ mod tests {
             serde_json::from_value(json!({"$schema": SCHEMA, "dialect": {"name": "postgres", "version": "18"}, "sql": "select 1", "params": [],
                 "result": {"kind": "table", "cardinality": "many", "columns": [{"name": "c", "type": column}]}, "types": types, "diagnostics": []})).unwrap()
         };
-        let comment = json!({"comment": {"kind": "struct", "fields": [{"name": "body", "type": {"kind": "text"}}, {"name": "replies", "type": {"kind": "array", "element": {"type": {"kind": "ref", "ref": "#/types/comment"}}}}]}});
+        let comment = json!({"comment": {"kind": "struct", "fields": [{"name": "body", "type": {"kind": "string"}}, {"name": "replies", "type": {"kind": "array", "element": {"type": {"kind": "ref", "ref": "#/types/comment"}}}}]}});
         descriptor(comment.clone(), json!({"kind": "ref", "ref": "#/types/comment"})).check().unwrap();
         assert!(descriptor(comment, json!({"kind": "ref", "ref": "#/types/post"})).check().unwrap_err().contains("names no type"));
         // A type that stands for itself through refs, unions and intersections alone holds no value.
-        let looped = |types: Value| descriptor(types, json!({"kind": "text"})).check().unwrap_err();
+        let looped = |types: Value| descriptor(types, json!({"kind": "string"})).check().unwrap_err();
         assert!(looped(json!({"a": {"kind": "ref", "ref": "#/types/b"}, "b": {"kind": "ref", "ref": "#/types/a"}})).contains("stands for itself"));
-        assert!(looped(json!({"a": {"kind": "union", "members": [{"kind": "ref", "ref": "#/types/a"}, {"kind": "text"}]}})).contains("stands for itself"));
+        assert!(looped(json!({"a": {"kind": "union", "members": [{"kind": "ref", "ref": "#/types/a"}, {"kind": "string"}]}})).contains("stands for itself"));
         // The null kind stands only in a nullable slot, so never by a name, nor as a parameter that is not one.
         assert!(looped(json!({"n": {"kind": "null"}})).contains("never the null kind"));
-        let mut nulls = descriptor(json!({}), json!({"kind": "text"}));
+        let mut nulls = descriptor(json!({}), json!({"kind": "string"}));
         nulls.params.push(Param { name: "p".into(), ty: Type::new(Kind::Null), nullable: false, optional: false, comment: None });
         assert!(nulls.check().unwrap_err().contains("nullable slot"));
         // The result is checked as the table it is.
-        assert!(descriptor(json!({}), json!({"kind": "text"})).check().is_ok());
-        let mut rows = descriptor(json!({}), json!({"kind": "text"}));
+        assert!(descriptor(json!({}), json!({"kind": "string"})).check().is_ok());
+        let mut rows = descriptor(json!({}), json!({"kind": "string"}));
         if let Kind::Table(t) = &mut rows.result.0.kind {
             t.columns[0].optional = true;
         }
@@ -3011,8 +3011,8 @@ mod tests {
         let passes = |value: Value| serde_json::from_value::<Type>(value).unwrap().check().unwrap();
         refused(json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "min": "0", "exclusive_min": "0"}));
         refused(json!({"kind": "integer", "bits": 32, "exclusive_min": "0"}));
-        refused(json!({"kind": "map", "key": {"type": {"kind": "text"}}, "value": {"type": {"kind": "text"}}, "size": {"min": 4, "max": 2}}));
-        refused(json!({"kind": "map", "key": {"type": {"kind": "text"}}, "value": {"type": {"kind": "text"}}, "size": {"unit": "byte", "max": 2}}));
+        refused(json!({"kind": "map", "key": {"type": {"kind": "string"}}, "value": {"type": {"kind": "string"}}, "size": {"min": 4, "max": 2}}));
+        refused(json!({"kind": "map", "key": {"type": {"kind": "string"}}, "value": {"type": {"kind": "string"}}, "size": {"unit": "byte", "max": 2}}));
         refused(json!({"kind": "integer", "bits": 32, "min": "5", "max": "1"}));
         // Bounds compare as the values they write: whole numbers past 2^53 and decimals of any
         // length digit by digit, moments in UTC, whatever offset a bound is written in, and times of
@@ -3039,17 +3039,17 @@ mod tests {
         refused(json!({"kind": "uuid", "versions": [9]}));
         refused(json!({"kind": "uuid", "versions": []}));
         refused(json!({"kind": "uuid", "versions": [7, 4]}));
-        refused(json!({"kind": "text", "size": {"exact": 3, "max": 4}}));
-        refused(json!({"kind": "text", "size": {"min": 4, "max": 4}}));
+        refused(json!({"kind": "string", "size": {"exact": 3, "max": 4}}));
+        refused(json!({"kind": "string", "size": {"min": 4, "max": 4}}));
         // An encoding the format names, ill_formed and a unit only beside one, a Unicode encoding only where it counts.
-        refused(json!({"kind": "text", "encoding": "EBCDIC-US"}));
-        refused(json!({"kind": "text", "ill_formed": true}));
-        refused(json!({"kind": "text", "size": {"unit": "byte", "max": 4}}));
-        refused(json!({"kind": "text", "encoding": "UTF-8"}));
-        refused(json!({"kind": "text", "code_points": [[5, 1]]}));
-        refused(json!({"kind": "text", "code_points": [[0, 1114112]]}));
-        refused(json!({"kind": "text", "code_points": [[0, 10], [11, 20]]}));
-        refused(json!({"kind": "text", "code_points": [[0, 10], [5, 20]]}));
+        refused(json!({"kind": "string", "encoding": "EBCDIC-US"}));
+        refused(json!({"kind": "string", "ill_formed": true}));
+        refused(json!({"kind": "string", "size": {"unit": "byte", "max": 4}}));
+        refused(json!({"kind": "string", "encoding": "UTF-8"}));
+        refused(json!({"kind": "string", "code_points": [[5, 1]]}));
+        refused(json!({"kind": "string", "code_points": [[0, 1114112]]}));
+        refused(json!({"kind": "string", "code_points": [[0, 10], [11, 20]]}));
+        refused(json!({"kind": "string", "code_points": [[0, 10], [5, 20]]}));
         refused(json!({"kind": "bytes", "size": {"unit": "byte", "max": 4}}));
         refused(json!({"kind": "time", "tick": "0"}));
         // A duration's max: its tick exactly with a time part, and only the spec's units, in order, above zero.
@@ -3063,9 +3063,9 @@ mod tests {
         refused(json!({"kind": "array", "element": {"type": {"kind": "float", "exponent_bits": 0, "mantissa_bits": 3}}}));
         // An enum: of a kind written as text, values once each, not of both booleans.
         refused(json!({"kind": "literal", "type": {"kind": "struct", "fields": []}, "value": "x"}));
-        refused(json!({"kind": "literal", "type": {"kind": "literal", "type": {"kind": "text"}, "value": "a"}, "value": "a"}));
-        refused(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "a"}]}));
-        refused(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a", "name": "A"}, {"value": "a", "name": "Alias"}]}));
+        refused(json!({"kind": "literal", "type": {"kind": "literal", "type": {"kind": "string"}, "value": "a"}, "value": "a"}));
+        refused(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a"}, {"value": "a"}]}));
+        refused(json!({"kind": "enum", "type": {"kind": "string"}, "values": [{"value": "a", "name": "A"}, {"value": "a", "name": "Alias"}]}));
         refused(json!({"kind": "enum", "type": {"kind": "boolean"}, "values": [{"value": "true"}, {"value": "false"}]}));
         refused(json!({"kind": "literal", "type": {"kind": "boolean"}, "value": "yes"}));
         // Its type keeps its own rules before a value is read.
@@ -3083,10 +3083,10 @@ mod tests {
             (json!({"kind": "decimal", "precision": 4, "min_scale": 2, "max_scale": 2}), "123"),
             (json!({"kind": "decimal", "max_scale": 2}), "1.234"),
             (json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "nan": true}), "NaN"),
-            (json!({"kind": "text", "size": {"max": 1}}), "abc"),
-            (json!({"kind": "text", "code_points": [[1, 1114111]]}), "a\u{0}"),
-            (json!({"kind": "text", "encoding": "US-ASCII"}), "é"),
-            (json!({"kind": "text", "encoding": "UTF-8", "size": {"unit": "byte", "max": 1}}), "é"),
+            (json!({"kind": "string", "size": {"max": 1}}), "abc"),
+            (json!({"kind": "string", "code_points": [[1, 1114111]]}), "a\u{0}"),
+            (json!({"kind": "string", "encoding": "US-ASCII"}), "é"),
+            (json!({"kind": "string", "encoding": "UTF-8", "size": {"unit": "byte", "max": 1}}), "é"),
             (json!({"kind": "bytes"}), "AB=="),
             (json!({"kind": "bytes"}), "QQ"),
             (json!({"kind": "bytes", "size": {"exact": 2}}), "QQ=="),
@@ -3156,7 +3156,7 @@ mod tests {
             (json!({"kind": "decimal", "precision": 5, "min_scale": -2, "max_scale": -2}), json!(["1200"])),
             (json!({"kind": "decimal", "min_scale": 0, "max_scale": 16383, "exclusive_min": "-1e131072", "exclusive_max": "1e131072"}), json!(["-0.25", "0"])),
             (json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52}), json!(["0.1", "-0"])),
-            (json!({"kind": "text", "encoding": "windows-1252", "size": {"exact": 4}}), json!(["café"])),
+            (json!({"kind": "string", "encoding": "windows-1252", "size": {"exact": 4}}), json!(["café"])),
             (json!({"kind": "bytes", "size": {"max": 2}}), json!(["", "QQ==", "QUI="])),
             (json!({"kind": "uuid", "versions": [7]}), json!(["01890A5D-AC96-7ED0-8F4C-C3B8D0A1B2C3"])),
             (json!({"kind": "date", "min": "-4713-11-24", "max": "+5874897-12-31"}), json!(["-4713-11-24", "2024-02-29", "+5874897-12-31"])),
@@ -3192,15 +3192,15 @@ mod tests {
             passes(list(ty, values.as_array().unwrap().clone()));
         }
         // Unions and intersections: two members at least, null never one, and no intersection one struct writes.
-        refused(json!({"kind": "union", "members": [{"kind": "text"}]}));
-        refused(json!({"kind": "union", "members": [{"kind": "text"}, {"kind": "null"}]}));
+        refused(json!({"kind": "union", "members": [{"kind": "string"}]}));
+        refused(json!({"kind": "union", "members": [{"kind": "string"}, {"kind": "null"}]}));
         refused(json!({"kind": "intersection", "members": [{"kind": "struct", "fields": []}, {"kind": "struct", "fields": []}]}));
-        refused(json!({"kind": "intersection", "members": [{"kind": "struct", "fields": []}, {"kind": "map", "key": {"type": {"kind": "text"}}, "value": {"type": {"kind": "text"}}}]}));
+        refused(json!({"kind": "intersection", "members": [{"kind": "struct", "fields": []}, {"kind": "map", "key": {"type": {"kind": "string"}}, "value": {"type": {"kind": "string"}}}]}));
         // The null kind stands in a nullable slot alone.
         refused(json!({"kind": "array", "element": {"type": {"kind": "null"}}}));
         refused(json!({"kind": "tuple", "elements": []}));
         refused(json!({"kind": "struct", "fields": [{"name": "a", "default": "1", "type": {"kind": "integer", "bits": 32}}]}));
-        refused(json!({"kind": "struct", "fields": [], "extra": {"type": {"kind": "text"}}}));
+        refused(json!({"kind": "struct", "fields": [], "extra": {"type": {"kind": "string"}}}));
         let id = json!({"name": "id", "type": {"kind": "integer", "bits": 32}});
         let table = |extra: Value| {
             let mut table = json!({"kind": "table", "cardinality": "many", "columns": [id]});
@@ -3255,7 +3255,7 @@ mod tests {
             let d = &spec["$defs"][r["$ref"].as_str().unwrap().rsplit('/').next().unwrap()];
             d.get("anyOf").map_or_else(|| d.clone(), |members| spec["$defs"][members[0]["$ref"].as_str().unwrap().rsplit('/').next().unwrap()].clone())
         };
-        let text = json!({"type": {"kind": "text"}});
+        let text = json!({"type": {"kind": "string"}});
         let mut names = Vec::new();
         for (rank, r) in spec["$defs"]["Type"]["anyOf"].as_array().unwrap().iter().enumerate() {
             let d = def(r);

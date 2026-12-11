@@ -103,7 +103,7 @@ func TestTargets(t *testing.T) {
 
 // TestMethodNames refuses a parameter whose Go field would take the name of one of its Query's methods.
 func TestMethodNames(t *testing.T) {
-	text := &Type{Kind: "text"}
+	text := &Type{Kind: "string"}
 	for _, c := range []struct {
 		target target
 		param  string
