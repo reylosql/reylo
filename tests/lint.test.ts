@@ -82,6 +82,17 @@ test("lint marks no line for a statement of no file, which the last line covers"
   assert.equal(run.stdout, "✓ No errors or missing indexes in 1 statement\n");
 });
 
+test("lint passes no SQLite statement it couldn't plan, as one that calls a function only the app's driver has", () => {
+  const root = project(undefined, "create table calls (id integer primary key) strict");
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@tursodatabase/database": "*" } }));
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/calls.sql"), "select id from calls\n");
+  writeFileSync(join(root, "w/id.sql"), "select uuid4_str() as id\n");
+  const run = lint(root, ["w"]);
+  assert.equal(run.status, 0, run.err);
+  assert.equal(run.out, "✓ w/calls.sql\n» SQLite stopped planning w/id.sql with an error: no such function: uuid4_str\n\n✓ No errors or missing indexes in 1 statement\n");
+});
+
 test("lint prints a statement it can't plan with its diagnostic, and exits 1 for it", () => {
   const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create unique index workspaces_name on workspaces (name); create table calls (id integer primary key, workspace_id integer not null, status text not null, at text not null); create index calls_ws on calls (workspace_id, at); create index calls_status on calls (status);");
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");

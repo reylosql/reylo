@@ -16,9 +16,10 @@ pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> .
                   [--url <url>]
 
 Checks each statement against the database, marking each file that passes with ✓
-and printing each error as reylo analyze does. On Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN
-and reports filters or joins that read a whole table without an index. Nothing
-executes and no rows are needed, so a development database works.
+and printing each error as reylo analyze does. On Postgres, MySQL, and SQLite, it
+also plans each statement with EXPLAIN and reports filters or joins that read a
+whole table without an index. Nothing executes and no rows are needed, so a
+development database works.
 
 Directories are searched for .sql files, quoted globs are expanded by Reylo, and
 - reads one statement from standard input. ClickHouse and SQL Server are checked
