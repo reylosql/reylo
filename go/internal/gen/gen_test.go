@@ -290,12 +290,14 @@ func TestProjectCases(t *testing.T) {
 	}
 	var table struct {
 		Manifests []string `json:"manifests"`
+		OwnConfig []string `json:"own_config"`
 		Cases     []struct {
 			Case    string            `json:"case"`
 			Tree    map[string]string `json:"tree"`
 			From    string            `json:"from"`
 			Package *string           `json:"package"`
 			File    *string           `json:"file"`
+			Root    *string           `json:"root"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(text, &table); err != nil {
@@ -303,6 +305,9 @@ func TestProjectCases(t *testing.T) {
 	}
 	if !slices.Equal(manifests, table.Manifests) {
 		t.Fatalf("manifests are %v, and project-cases.json says %v", manifests, table.Manifests)
+	}
+	if !slices.Equal(ownConfig, table.OwnConfig) {
+		t.Fatalf("ownConfig is %v, and project-cases.json says %v", ownConfig, table.OwnConfig)
 	}
 	p := &projects{of: map[string]string{}}
 	at := func(root string, rel *string) string {
@@ -322,6 +327,8 @@ func TestProjectCases(t *testing.T) {
 	}
 	for _, c := range table.Cases {
 		root := t.TempDir()
+		// The search stops at the tree, as at a home directory, so nothing above it is read.
+		p.stops = []string{filepath.Dir(root)}
 		for f, body := range c.Tree {
 			path := filepath.Join(root, filepath.FromSlash(f))
 			os.MkdirAll(filepath.Dir(path), 0o755)
@@ -331,8 +338,14 @@ func TestProjectCases(t *testing.T) {
 		if got, want := p.packageDir(from), at(root, c.Package); got != want {
 			t.Errorf("%s: the package directory is %q, want %q", c.Case, got, want)
 		}
-		if got, want := p.find(from), at(root, c.File); got != want {
-			t.Errorf("%s: the project file is %q, want %q", c.Case, got, want)
+		file := p.find(from)
+		if want := at(root, c.File); file != want {
+			t.Errorf("%s: the project file is %q, want %q", c.Case, file, want)
+		}
+		if c.Root != nil {
+			if got, want := p.root(from, file), at(root, c.Root); got != want {
+				t.Errorf("%s: the project's root is %q, want %q", c.Case, got, want)
+			}
 		}
 	}
 }

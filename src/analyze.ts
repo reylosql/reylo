@@ -489,7 +489,7 @@ export class Session {
    */
   async identity(): Promise<string> {
     const value = this.project.url ? (await this.schema()).value : null;
-    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.root, this.project.drivers) : [];
+    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.project.package, this.project.drivers) : [];
     return JSON.stringify([REYLO_VERSION, this.#engineFingerprint, value ?? `offline ${process.pid} ${Date.now()}`, drivers]);
   }
 
@@ -658,14 +658,14 @@ export class Session {
     const target = dialect === "sqlite" ? sqliteTarget(url, root) : url;
     // The app's drivers open the file by its path, the options the engine's URI carries being SQLite's.
     const file = dialect === "sqlite" ? sqlitePath(url, root) : url;
-    // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
-    const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
+    // On SQLite the package's directory too, whose package.json names the SQLite engines the app runs.
+    const c = await this.#engine.open(target, dialect === "sqlite" ? { project: this.project.package } : {});
     let drivers: SqliteDriver[] | undefined;
     // The drivers are opened again once the package.json that names them changes, so a build step's
     // session that outlives an edit of it asks the drivers the app has now.
-    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root, this.project.drivers)) : "";
+    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(root, file, this.project.drivers) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(this.project.package, file, this.project.drivers) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -675,10 +675,10 @@ export class Session {
     const current = async (): Promise<SqliteDriver[]> => {
       // A refresh that failed (a package moved as it was read) leaves the next to try again.
       refreshed = refreshed.catch(() => {}).then(async () => {
-        const now = JSON.stringify(projectDriverVersions(root, this.project.drivers));
+        const now = JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(root, file, this.project.drivers);
+        drivers = await openProjectDrivers(this.project.package, file, this.project.drivers);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });

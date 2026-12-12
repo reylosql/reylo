@@ -341,7 +341,9 @@ struct AnalysisPlace {
     database: Option<(String, Engine)>,
     base: PathBuf,
     project: Option<Box<Project>>,
-    session: Option<Session>,
+    /// A session for each package whose files it has analyzed, opened on the SQLite engines that
+    /// package's app runs on, as packages that take one project from above share its place.
+    sessions: HashMap<PathBuf, Session>,
 }
 
 struct Analyzer {
@@ -367,7 +369,7 @@ impl Analyzer {
                 match job {
                     AnalyzeJob::Register { place, database, base, project } => {
                         let kept = self.places.remove(&place).filter(|p| p.database == database);
-                        self.places.insert(place, AnalysisPlace { database, base, project, session: kept.and_then(|p| p.session) });
+                        self.places.insert(place, AnalysisPlace { database, base, project, sessions: kept.map(|p| p.sessions).unwrap_or_default() });
                     }
                     AnalyzeJob::Statement { uri, place, text, epoch } => self.analyze(&runtime, uri, place, text, epoch),
                 }
@@ -378,7 +380,7 @@ impl Analyzer {
     fn unavailable(&mut self, key: &Path, why: String, keep_session: bool) {
         if let Some(place) = self.places.get_mut(key) {
             if !keep_session {
-                place.session = None;
+                place.sessions.clear();
             }
         }
         let _ = self.events.send(Event::Unavailable { place: key.to_path_buf(), why, lost: !keep_session, by_reader: false });
@@ -388,11 +390,16 @@ impl Analyzer {
     fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PathBuf, text: String, epoch: u64) {
         let Some(place) = self.places.get_mut(&key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
-        if place.session.is_none() {
-            let opened = runtime.block_on(async { tokio::time::timeout(TIMEOUT, Session::open(name, &url, &place.base)).await });
+        // The package of the file, whose app's SQLite engines its statements are read with.
+        let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+        let app = path_of(&uri).and_then(|path| project::package_dir(path.parent()?, &env)).unwrap_or_else(|| place.base.clone());
+        if !place.sessions.contains_key(&app) {
+            let opened = runtime.block_on(async { tokio::time::timeout(TIMEOUT, Session::open(name, &url, &place.base, &app)).await });
             match opened {
                 Ok(Ok(mut session)) => match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.for_an_editor(LOCK_WAIT_SECONDS)).await }) {
-                    Ok(Ok(())) => place.session = Some(session),
+                    Ok(Ok(())) => {
+                        place.sessions.insert(app.clone(), session);
+                    }
                     Ok(Err(why)) => return self.unavailable(&key, why, false),
                     Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to set up a session", TIMEOUT.as_secs()), false),
                 },
@@ -400,7 +407,7 @@ impl Analyzer {
                 Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to connect", TIMEOUT.as_secs()), false),
             }
         }
-        let session = place.session.as_mut().expect("opened above");
+        let session = place.sessions.get_mut(&app).expect("opened above");
         let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
         session.forget();
@@ -417,7 +424,7 @@ impl Analyzer {
                     // A plan cut off part way may leave its transaction open on the session, which
                     // is given up on, as an analysis that runs out of time is.
                     if planned.is_err() {
-                        place.session = None;
+                        place.sessions.remove(&app);
                     }
                     if let Ok(Ok(planned)) = planned {
                         for scan in &planned.scans {

@@ -99,13 +99,14 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
 }
 
 /**
- * Which project a directory's is: its root, the file it reads, and why that file is not read (a project
- * file below its manifest among them). Within one opening of a tsconfig nothing else tells two apart, since
+ * Which project a directory's is: its root, its package (whose app drivers it checks, and whose own
+ * configuration would make it a project of its own, so that each package's files are watched), the file
+ * it reads, and why that file is not read (a project file below its manifest among them). Within one opening of a tsconfig nothing else tells two apart, since
  * a change to any file they read is watched and opens it again; a `direct_url` command that fails and later
  * succeeds is the session's to read again (`Session`), and never makes a second project.
  */
 function placeOf(resolved: ResolvedProject): unknown[] {
-  return [real(resolved.root), resolved.file ? real(resolved.file) : null, resolved.unread ?? null];
+  return [real(resolved.root), real(resolved.package), resolved.file ? real(resolved.file) : null, resolved.unread ?? null];
 }
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
