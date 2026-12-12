@@ -517,7 +517,7 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             println!("  kept as drawn in {}", kept(o, k, "case", &setup, &statements, p).display());
         }
     }
-    println!("{} case(s) in {:.0?}: {} statement(s), {} the database refused, {} the engine could not analyze, {} ran ({} only on empty tables, every seeded run failing; {} with seeded runs skipped after {} timed out); {} setup(s) refused", tally.cases, started.elapsed(), tally.statements, tally.refused, tally.failed, tally.ran, tally.empty_only, tally.cut_off, crate::seed::TIMEOUTS_BEFORE_SKIPPING, tally.setups_refused);
+    println!("{} case(s) in {:.0?}: {} statement(s), {} the database refused, {} the engine could not analyze, {} ran ({} only on empty tables, every seeded run failing), {} with seeded runs skipped after {} timed out; {} setup(s) refused", tally.cases, started.elapsed(), tally.statements, tally.refused, tally.failed, tally.ran, tally.empty_only, tally.cut_off, crate::seed::TIMEOUTS_BEFORE_SKIPPING, tally.setups_refused);
     if !tally.engine_errors.is_empty() {
         println!("the engine's errors on statements the database took:");
         for (e, (n, sql)) in &tally.engine_errors {
