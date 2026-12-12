@@ -77,7 +77,7 @@ sub_row_to_json.sql: one () -> { j: jsonb { a: ({ id: int64, user_id: int64, tit
 sub_window_frame.sql: one () -> { j: jsonb { w: int64[]? }? }
 top_cube_filter.sql: many () -> { id: int8?, j: jsonb { a: string[]?, k: int64? }? }
 top_cube_outer.sql: many () -> { id: int8?, j: jsonb { k: int64?, c: int64? }? }
-top_empty_set_outer.sql: many () -> { j: jsonb { c: int64?, m: int32? }? }
+top_empty_set_outer.sql: one () -> { j: jsonb { c: int64?, m: int32? }? }
 top_rollup_lateral.sql: many () -> { id: int8?, j: jsonb { k: int64, c: int64 }? }
 top_rollup_outer.sql: many () -> { id: int8?, j: jsonb { k: int64?, c: int64?, a: int64?[]? }? }
 top_rollup_sub_agg_arg.sql: many () -> { id: int8?, j: jsonb { a: ({ k: int64?, p: int64? }?)[]? }? }
