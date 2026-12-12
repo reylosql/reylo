@@ -817,7 +817,11 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                     p
                 })
                 .collect();
+            let from = tallies[k].timed_out;
             for values in assignments(&pools, &"null".to_string()) {
+                if scenario != Scenario::Empty && tallies[k].skips_seeded(from) {
+                    break;
+                }
                 if broken {
                     let mut ignore = Vec::new();
                     (conn, _) = seeded_session(url, &tables, scenario, &mut refused, &mut ignore).await?;
