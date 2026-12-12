@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
-import { readMode } from "../src/clauses.ts";
+import { CLAUSE, readMode, type Clause } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
@@ -165,6 +165,22 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   // An offset with no limit pages to the end.
   assert.match(q.extend(offset(2)).sql, / limit -1 offset \?$/);
   db.close();
+});
+
+test("a clause from an older copy cannot pass the base query's readOnly through", () => {
+  const q = posts("sqlite");
+  const filter = where`id > 0`[CLAUSE];
+  const older: Clause = {
+    [CLAUSE]: {
+      ...filter,
+      assemble(module, clauses) {
+        const result = filter.assemble(module, clauses);
+        return { ...result, readOnly: module.readOnly, composed: { base: module, clauses } };
+      },
+    },
+  };
+  assert.equal(q.extend(older).readOnly, false);
+  assert.equal(q.extend(older).extend(count()).readOnly, false);
 });
 
 test("a query takes clauses where it returns any number of rows and leaves sorting and paging to them", () => {

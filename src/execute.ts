@@ -290,7 +290,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   /** Values the statement binds beside the caller's, by name in `order`: its clauses' (src/clauses.ts). */
   readonly fixed?: Readonly<Record<string, unknown>> | undefined;
   /** The module the statement's clauses were first given to, and every clause it holds, in order, which a later `.extend()` adds to (src/clauses.ts). */
-  readonly composed?: { readonly base: QueryModule; readonly clauses: readonly import("./clauses.ts").Clause[] } | undefined;
+  readonly composed?: { readonly base: QueryModule; readonly clauses: readonly import("./clauses.ts").Clause[]; readonly fragments?: number } | undefined;
 };
 
 /**

@@ -528,7 +528,10 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      return queryOf(clauses[0]![CLAUSE].assemble(module, clauses));
+      const assembled = clauses[0]![CLAUSE].assemble(module, clauses);
+      // An older copy's assembler inherits the base flag but doesn't report the SQL it added.
+      if (assembled.readOnly && assembled.composed?.fragments === undefined) return queryOf({ ...assembled, readOnly: false });
+      return queryOf(assembled);
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
