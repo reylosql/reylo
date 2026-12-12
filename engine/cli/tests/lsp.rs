@@ -420,6 +420,37 @@ fn a_missing_database_does_not_offer_the_previous_databases_tables() {
 }
 
 #[test]
+fn a_new_parent_project_reaches_unedited_sibling_directories() {
+    let project = Project::with("parent", "create table shared (id integer)");
+    std::fs::remove_file(project.0.join("package.json")).unwrap();
+    let mut client = Client::start(&project.0);
+    let files = [("a", "users"), ("b", "orders"), ("independent", "posts")].map(|(name, table)| {
+        let dir = project.0.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+        std::fs::write(dir.join("app.db"), "").unwrap();
+        if name == "independent" {
+            std::fs::write(dir.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
+        }
+        run_in(&dir, &format!("create table {table} (id integer)"));
+        let uri = project.uri(&format!("{name}/q.sql"));
+        let sql = format!("select id from {table}");
+        client.open(&uri, &sql);
+        assert_eq!(labels(&client.complete(&uri, &sql, "from ")), [table]);
+        (uri, sql)
+    });
+
+    std::fs::write(project.0.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
+    client.change(&files[0].0, 2, &files[0].1);
+    for (uri, sql) in &files[..2] {
+        client.wait_for(uri, "no such table");
+        assert_eq!(labels(&client.complete(uri, sql, "from ")), ["shared"]);
+    }
+    assert_eq!(labels(&client.at("textDocument/completion", &files[2].0, &files[2].1, "from ", true)), ["posts"]);
+    client.finish();
+}
+
+#[test]
 fn the_same_relative_url_in_a_new_project_names_another_database() {
     let project = Project::new("roots");
     let package = project.0.join("package");

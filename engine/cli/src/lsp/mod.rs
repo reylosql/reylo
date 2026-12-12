@@ -243,9 +243,9 @@ impl<T> Places<T> {
     }
 
     fn remove(&mut self, id: &PlaceId) -> Option<T> {
-        // Registration retires the previous generation; only the same one can be reused.
-        let (generation, value) = self.0.remove(&id.root)?;
-        (generation == id.generation).then_some(value)
+        // Registration replaces the whole root. The worker can reuse its connection
+        // when the database is unchanged, but not results bearing the old generation.
+        self.0.remove(&id.root).map(|(_, value)| value)
     }
 }
 
@@ -839,11 +839,17 @@ impl Server {
                         // A package can start or stop inheriting the project above it. Only
                         // revisit other roots on a transition, not on the resulting lookups.
                         let Some(old) = &doc.place else { continue };
-                        let nested = place.root.starts_with(&old.root) && doc.dir.as_ref().is_some_and(|d| d.starts_with(&place.root));
-                        let inherited = old.root.starts_with(&place.root) && dir.starts_with(&old.root);
-                        let affected = previous.as_ref() == Some(old) || nested || inherited;
-                        if old.root != place.root && !(moved && affected) {
-                            continue;
+                        if old.root != place.root {
+                            let under_root = doc.dir.as_ref().is_some_and(|d| d.starts_with(&place.root));
+                            if !moved || !(previous.as_ref() == Some(old) || under_root) {
+                                continue;
+                            }
+                            // Another directory under the new root may still have its own
+                            // project. Keep its answers until its own lookup says otherwise.
+                            if doc.dir.as_ref() != Some(&dir) {
+                                self.pending.insert(file.clone(), Instant::now());
+                                continue;
+                            }
                         }
                         doc.invalidate();
                         doc.place = None;
