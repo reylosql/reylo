@@ -2738,6 +2738,12 @@ impl Analyzer<'_> {
                         if let Some(sub) = f.subquery.as_deref() {
                             return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
                         }
+                        // `json_each`'s and `json_tree`'s `value` is an element of the document, which
+                        // carries the subtype where it is an object or an array: `json_object('k',
+                        // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`.
+                        if f.tab_func && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
+                            return Carry::Maybe;
+                        }
                         break;
                     }
                 }
@@ -6670,6 +6676,10 @@ mod tests {
         let schema = vec!["create table d (id integer primary key, a integer not null, j text as (json_object('a', a)) virtual, js text as (json_object('a', a)) stored, jj text as (j) virtual, label text as ('#' || a) virtual)".to_string()];
         assert_eq!(shown(&analyze_ddl("select json_array(j, js, jj, label) as v from d", &schema, &Extras::default()).analysis), "v: [unknown, string | null, unknown, string | null]");
         assert_eq!(shown(&analyze_ddl("select json_object('j', j) as v from (select j from d)", &schema, &Extras::default()).analysis), "v: { j: unknown }");
+        // `json_each`'s and `json_tree`'s `value` carries the subtype where the element is an object
+        // or an array, and a cast to text of a text keeps it: `{"k":{"a":1}}`.
+        assert_eq!(json_typed("select json_object('k', cast(value as text)) as v from json_tree('{\"a\": 1}')"), "v: { k: unknown }");
+        assert_eq!(json_typed("select json_array(cast(e.value as text)) as v from json_each('[{\"a\": 1}]') as e"), "v: [unknown]");
     }
 
     #[test]

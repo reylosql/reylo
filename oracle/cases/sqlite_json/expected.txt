@@ -5,6 +5,7 @@ blob_in_array.sql: many () -> { doc: json [int64, never?] } !! reylo25: SQLite r
 blob_in_group_object.sql: one () -> { covers: json { *: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
 blob_in_object.sql: many () -> { doc: json { id: int64, cover: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
 dropped.sql: many () -> { o: json { from_subquery: any, from_view: any, sorted: any, compound: any, lagged: any, cast: any, doc: any, extract: any, quoted: any, mixed: any } }
+each_value.sql: many () -> { doc: json { k: any, n: any } }
 generated.sql: many () -> { v: json [any, string?, any, string?], o: json { j: any, label: string? } }
 generated_through.sql: one () -> { v: json { j: any }, g: json any[] }
 json_null.sql: many () -> { o: json { k: any, p: any, id: int64 }, t: json [any] }
@@ -19,5 +20,6 @@ subquery_grouped_nolimit.sql: one () -> { j: json { name: string, posts: int64 }
 subquery_json.sql: many () -> { o: json { sub: { n: string }?, agg: int64[], reach: string[], none: { n: string }? } }
 subquery_null.sql: many () -> { a: json [string?], o: json { a: [string?] }, g: json string?[] }
 top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json [int64], b: string(UTF-8, ill-formed), c: string(UTF-8, ill-formed), d: json [int64]?, e: string(UTF-8, ill-formed), x: json { id: int64, name: string } }
+tree_value_cast.sql: many () -> { doc: json { k: any } }
 window_beside_aggregates.sql: many () -> { user_id: INTEGER, doc: json { ids: any }, top: json [any], counted: json { n: int64 }, total: int64 }
 windows.sql: many () -> { id: INTEGER, next: json int64[], w: json { w: any } }
