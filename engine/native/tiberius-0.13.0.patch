@@ -375,3 +375,17 @@ diff -ru a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/ru
          let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
              Arc::new(roots),
              provider,
+diff -ru a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
+--- a/src/tds/codec/pre_login.rs
++++ b/src/tds/codec/pre_login.rs
+@@ -105,6 +105,10 @@
+                 EncryptionLevel::NotSupported
+             }
+             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
++            // A server that supports no encryption, as LocalDB, and a client that doesn't
++            // require it: nothing is encrypted, as the TDS specification has it (MS-TDS 2.2.6.5).
++            (EncryptionLevel::Off, EncryptionLevel::NotSupported)
++            | (EncryptionLevel::NotSupported, EncryptionLevel::Off) => EncryptionLevel::NotSupported,
+             (EncryptionLevel::On, EncryptionLevel::Off)
+             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
+                 return Err(Error::Protocol(
