@@ -6162,7 +6162,7 @@ fn tables_of(sql: &str, d: Dialect) -> Vec<String> {
                     continue;
                 }
                 // A rename, for example, is a RenameStmt rather than an AlterTableStmt.
-                Some(2)
+                cfg!(feature = "cli").then_some(2)
             }
             (Some("ALTER"), Some("TABLE" | "DOMAIN" | "INDEX")) => Some(2),
             (Some("CREATE"), _) => up.iter().position(|w| w == "ON").map(|k| k + 1),
@@ -15473,6 +15473,12 @@ mod tests {
         }
         assert!(related("alter table people add constraint age check (age > 0) not valid;", "alter table async public.people validate constraint age;", pg));
         assert!(!related("alter table async add column age int;", "alter table async people validate constraint age;", pg));
+        let sql = r#"alter table people validate constraint age, add constraint mask check ((u & 1) = 0 and U&"f\006cag") not valid;"#;
+        assert_eq!(validation_target(&split_statements(sql, pg)[0]), Some(("people".into(), "age".into())));
+        #[cfg(not(feature = "cli"))]
+        for sql in [r#"alter table public.U&"p\0065ople" validate constraint age"#, r#"alter table people validate constraint U&"a\0067e""#] {
+            assert_eq!(validation_target(&split_statements(sql, pg)[0]), None);
+        }
         for modifier in ["", "async "] {
             let sql = format!(r#"alter table {modifier}U&"p\0065ople" validate constraint U&"a!0067e" uescape '!';"#);
             let target = validation_target(&split_statements(&sql, pg)[0]);

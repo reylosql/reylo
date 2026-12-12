@@ -490,10 +490,15 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
 /// Embedded status has no Postgres parser. Read ordinary names, never the U of an escaped name.
 #[cfg(not(feature = "cli"))]
 pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
-    let mut rest = s.tokens.get(2..)?;
-    if rest.windows(2).any(|w| w[0].upper() == "U" && w[1].text == "&") {
-        return None;
+    fn identifier(tokens: &[Token]) -> Option<&str> {
+        let (name, tail) = tokens.split_first()?;
+        if matches!(tail, [amp, quoted, ..] if name.upper() == "U" && amp.text == "&" && quoted.kind == TokenKind::Quoted && name.end == amp.start && amp.end == quoted.start) {
+            return None;
+        }
+        matches!(name.kind, TokenKind::Word | TokenKind::Quoted).then_some(name.text.as_str())
     }
+
+    let mut rest = s.tokens.get(2..)?;
     let asynchronous = matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && !matches!(table.text.as_str(), "." | "*") && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT");
     if asynchronous {
         rest = &rest[1..];
@@ -504,18 +509,14 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
     if rest.first()?.upper() == "ONLY" {
         rest = &rest[1..];
     }
-    let mut table = rest.first()?.text.clone();
+    let mut table = identifier(rest)?.to_string();
     rest = &rest[1..];
-    while let [dot, name, tail @ ..] = rest {
-        if dot.text != "." {
-            break;
-        }
+    while rest.first().is_some_and(|t| t.text == ".") {
         table.push('.');
-        table.push_str(&name.text);
-        rest = tail;
+        table.push_str(identifier(&rest[1..])?);
+        rest = &rest[2..];
     }
-    let validation = rest.windows(3).find(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").map(|w| {
-        let name = &w[2].text;
+    let validation = rest.windows(2).position(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").and_then(|v| identifier(&rest[v + 2..])).map(|name| {
         match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
             Some(n) => n.replace("\"\"", "\""),
             None => name.to_ascii_lowercase(),
