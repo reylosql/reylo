@@ -317,10 +317,12 @@ const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => 
  * the pair with the lowest first position is the one the direct scan would report. */
 function duplicate(values: unknown[]): [number, number] | undefined {
   const n = values.length;
-  // Keep the early exit for a repeat of either of the first two items, before allocating an index.
-  const rows = n < 16 ? n : 2;
-  const early = scan(values, rows);
-  if (rows === n || early) return early;
+  if (n < 16) return scan(values, 0, n);
+  // A repeat of the first item ends the check without reading anything past it. A repeat in
+  // a short prefix bounds the direct scan to a few rows, but needn't be the first pair. With
+  // at most sqrt(n) items the probe itself costs fewer than n comparisons.
+  for (let j = 1; j < n; j++) if (equal(item(values[0]), item(values[j]))) return [0, j];
+  if (scan(values, 1, Math.min(16, Math.floor(Math.sqrt(n))))) return scan(values, 1, n);
 
   const keys = new Map<object, string[]>();
   let ordered = true;
@@ -384,9 +386,9 @@ function duplicate(values: unknown[]): [number, number] | undefined {
     }
     return 0;
   }
-  const positions = Array.from({ length: n - rows }, (_, i) => i + rows);
+  const positions = Array.from({ length: n - 1 }, (_, i) => i + 1);
   positions.sort((i, j) => (ordered ? compare(item(values[i]), item(values[j]), 0) : 0));
-  if (!ordered) return scan(values, n);
+  if (!ordered) return scan(values, 1, n);
   let pair: [number, number] | undefined;
   for (let k = 1; k < positions.length; k++) {
     const i = positions[k - 1]!;
@@ -396,8 +398,8 @@ function duplicate(values: unknown[]): [number, number] | undefined {
   return pair;
 }
 
-function scan(values: unknown[], rows: number): [number, number] | undefined {
-  for (let i = 0; i < rows; i++) for (let j = i + 1; j < values.length; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
+function scan(values: unknown[], start: number, end: number): [number, number] | undefined {
+  for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
   return undefined;
 }
 

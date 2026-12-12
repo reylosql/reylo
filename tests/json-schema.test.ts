@@ -117,6 +117,17 @@ test("uniqueItems stops at a repeat of the first item before reading later items
   assert.match(validate({ uniqueItems: true }, values)!.message, /\(0 and 4\)/);
 });
 
+test("a repeat in the prefix can have an earlier match outside it", () => {
+  const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+  values[3] = 2;
+  values[60] = 1;
+  values[61] = { get id() { return assert.fail("sorted past an early duplicate"); } };
+  values[62] = { id: 62 };
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(1 and 60\)/);
+  values[60] = 60;
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 3\)/);
+});
+
 test("uniqueItems compares a scalar field before a nested payload, whatever their alphabetical order", () => {
   let reads = 0;
   const values = Array.from({ length: 64 }, (_, id) => ({ id, attributes: { get name() { reads++; return "same"; } } }));
