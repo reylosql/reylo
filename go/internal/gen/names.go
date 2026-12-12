@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"go/token"
 	"strings"
 	"unicode"
 )
@@ -48,10 +49,7 @@ func exported(s string) string {
 		b.WriteString(word(w))
 	}
 	name := b.String()
-	if name == "" {
-		return "X"
-	}
-	if unicode.IsDigit([]rune(name)[0]) {
+	if !token.IsExported(name) {
 		name = "X" + name
 	}
 	return name
@@ -75,7 +73,7 @@ func unexported(s string) string {
 	name := exported(s)
 	ws := words(s)
 	if len(ws) > 0 {
-		if first := word(ws[0]); first != exported(ws[0][:1])+ws[0][1:] {
+		if first := word(ws[0]); strings.HasPrefix(name, first) && initialisms[strings.TrimSuffix(first, "s")] {
 			return strings.ToLower(first) + name[len(first):]
 		}
 	}

@@ -124,7 +124,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			if c.Comment != "" {
 				line = comment(c.Comment, "\t")
 			}
-			rowFields = append(rowFields, line+fmt.Sprintf("\t%s %s `json:%q`\n", field, t, c.Name))
+			tag, err := jsonTag(c.Name, false)
+			if err != nil {
+				return nil, fmt.Errorf("%w: alias the column", err)
+			}
+			rowFields = append(rowFields, line+fmt.Sprintf("\t%s %s %s\n", field, t, tag))
 			cols = append(cols, column{slot: c, field: field, typ: t})
 		}
 	}

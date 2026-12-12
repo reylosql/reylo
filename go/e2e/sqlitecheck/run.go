@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/reylosql/reylo/go/e2e/sqlitedb"
@@ -23,6 +24,19 @@ func Run(t *testing.T, driver string) {
 	schema, _ := os.ReadFile("../../internal/gen/testdata/sqlite/schema.sql")
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
+	}
+	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("insert profiles: %v %v", profiles, err)
+	}
+	raw, err := json.Marshal(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	want := map[string]any{"姓名": "Han", "-": "dash", "profile": map[string]any{"姓名": "Han", "-": "dash"}}
+	if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("profile keys: %s %v", raw, err)
 	}
 	bio := "hi"
 	a, err := sqlitedb.InsertUserQuery{Email: "a@x", Name: "Ada", Bio: &bio, Role: "admin"}.Run(ctx, db)

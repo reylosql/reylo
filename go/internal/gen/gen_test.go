@@ -3,6 +3,7 @@ package gen
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -73,6 +74,34 @@ func TestGolden(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestJSONFields(t *testing.T) {
+	text := &Type{Kind: "string"}
+	for _, key := range []string{"", "last,first", "x,omitempty", "a\"b", "a'b", "a`b", "a\\b", "a\nb", "🍏", "X姓名"} {
+		fields := []Slot{{Name: "姓名", Type: text}, {Name: key, Type: text}}
+		schema, err := json.Marshal(map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"姓名": true, key: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for target, dialect := range map[target]string{pgx: "postgres", sqlLib: "sqlite"} {
+			for path, d := range map[string]Descriptor{
+				"row":    {Result: &Table{Cardinality: "one", Columns: fields}},
+				"output": {Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "profile", Type: &Type{Kind: "json", Schema: schema}}}}},
+				"input":  {Params: []Slot{{Name: "profile", Type: &Type{Kind: "struct", Fields: fields}}}, Result: &Table{Cardinality: "none"}},
+			} {
+				d.Dialect.Name = dialect
+				_, err := Generate(target, "db", []string{"r.sql"}, []Descriptor{d})
+				want := "encoding/json"
+				if key == "X姓名" {
+					want = "both the Go field X姓名"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), fmt.Sprintf("%q", key)) {
+					t.Errorf("%s %s %q: got %v, want %s and the key", target, path, key, err, want)
+				}
+			}
+		}
 	}
 }
 
