@@ -554,6 +554,8 @@ On a SQLite file that isn't there, it refuses rather than make an empty database
 
 Serves the playground on this machine ([details](/docs/reylo/cli#reylo-play)).
 
+Unlike builds, `reylo play` never falls back to cached statement types when the database is unreachable.
+
 The page is a query editor. It shows Reylo's analysis of the query against your database at every keystroke, without running it. The `--no-open` flag leaves the browser closed, for a script or an agent. Either reads the same analysis as JSON:
 
 ```text
