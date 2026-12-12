@@ -446,9 +446,40 @@ pub fn alters_table(statement: &Statement) -> bool {
     head(statement, 2) == "ALTER TABLE"
 }
 
+/// The qualified name and actions in `[IF EXISTS] [ONLY] name [*] action, …`.
+fn alter_table_parts(mut rest: &[Token]) -> (&[Token], &[Token]) {
+    if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
+        rest = &rest[2..];
+    }
+    if rest.first().is_some_and(|t| t.upper() == "ONLY") {
+        rest = &rest[1..];
+    }
+    let ident = |t: &Token| matches!(t.kind, TokenKind::Word | TokenKind::Quoted);
+    if !rest.first().is_some_and(ident) {
+        return (&[], rest);
+    }
+    let mut end = 1;
+    while matches!(&rest[end..], [dot, name, ..] if dot.text == "." && ident(name)) {
+        end += 2;
+    }
+    let (name, actions) = rest.split_at(end);
+    (name, if actions.first().is_some_and(|t| t.text == "*") { &actions[1..] } else { actions })
+}
+
 /// After ALTER TABLE, distinguish DSQL's ASYNC keyword from a table or schema named async.
-pub(crate) fn async_validation(rest: &[Token]) -> bool {
-    matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && table.text != "." && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT")
+pub(crate) fn async_validation(rest: &[Token]) -> Option<(&[Token], &[Token])> {
+    let (keyword, rest) = rest.split_first()?;
+    if keyword.upper() != "ASYNC" {
+        return None;
+    }
+    let (table, action) = alter_table_parts(rest);
+    (!table.is_empty() && matches!(action, [v, c, _] if v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT")).then_some((table, action))
+}
+
+/// The table and actions of an ALTER TABLE on Postgres or Aurora DSQL.
+pub(crate) fn pg_alter_table(s: &Statement) -> (&[Token], &[Token]) {
+    let rest = &s.tokens[2..];
+    async_validation(rest).unwrap_or_else(|| alter_table_parts(rest))
 }
 
 fn head_of(tokens: &[Token], count: usize) -> String {

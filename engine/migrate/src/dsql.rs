@@ -100,7 +100,7 @@ fn async_job(statement: &Statement) -> Option<Job> {
     match crate::sql::head(statement, 3).as_str() {
         "CREATE INDEX ASYNC" => Some(Job::Index),
         "CREATE UNIQUE INDEX" if crate::sql::head(statement, 4) == "CREATE UNIQUE INDEX ASYNC" => Some(Job::Index),
-        "ALTER TABLE ASYNC" if async_validation(&statement.tokens[2..]) => Some(Job::Validation),
+        "ALTER TABLE ASYNC" if async_validation(&statement.tokens[2..]).is_some() => Some(Job::Validation),
         _ => None,
     }
 }
@@ -651,7 +651,7 @@ fn validation(statement: &str) -> Option<String> {
     }
     let tokens = crate::sql::tokenize(text, Dialect::Postgres);
     let [_, _, first, .., validate, constraint, _] = tokens.as_slice() else { return None };
-    (validate.upper() == "VALIDATE" && constraint.upper() == "CONSTRAINT" && !async_validation(&tokens[2..])).then(|| format!("alter table async {}", &text[first.start..]))
+    (validate.upper() == "VALIDATE" && constraint.upper() == "CONSTRAINT" && async_validation(&tokens[2..]).is_none()).then(|| format!("alter table async {}", &text[first.start..]))
 }
 
 fn planned(statement: &str) -> String {
@@ -947,10 +947,12 @@ mod tests {
         let statement = &split_statements(sql, Dialect::Postgres)[1];
         assert_eq!(async_job(statement), Some(Job::Validation));
         assert!(syntax::postgres::parse(&without_async(statement).0, 0).is_ok());
-        for table in ["async", "async.t"] {
+        for table in ["async", "async *", "async.t"] {
             let plain = format!("alter table {table} validate constraint c");
             assert_eq!(async_job(&split_statements(&plain, Dialect::Postgres)[0]), None);
-            assert_eq!(plan(&[plain]), [format!("alter table async {table} validate constraint c")]);
+            let planned = plan(&[plain]);
+            assert_eq!(planned, [format!("alter table async {table} validate constraint c")]);
+            assert_eq!(async_job(&split_statements(&planned[0], Dialect::Postgres)[0]), Some(Job::Validation));
         }
     }
 

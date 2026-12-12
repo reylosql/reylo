@@ -6149,18 +6149,6 @@ fn same_change<'a>(m: &str, names: impl IntoIterator<Item = &'a str>) -> (Vec<St
     (before, after)
 }
 
-/// The table in ALTER TABLE [ASYNC] [IF EXISTS] [ONLY] …, not a modifier that precedes it.
-fn alter_table_start(s: &crate::sql::Statement) -> usize {
-    let mut at = 2;
-    if crate::sql::async_validation(&s.tokens[at..]) {
-        at += 1;
-    }
-    while s.tokens.get(at).is_some_and(|t| matches!(t.upper().as_str(), "ONLY" | "IF" | "EXISTS")) {
-        at += 1;
-    }
-    at
-}
-
 /// The tables (and domains) a migration's statements change or index, by their last name part,
 /// lowercased and unquoted: what a file of one change shares with the others.
 fn tables_of(sql: &str, d: Dialect) -> Vec<String> {
@@ -6168,7 +6156,10 @@ fn tables_of(sql: &str, d: Dialect) -> Vec<String> {
     for s in split_statements(sql, d) {
         let up: Vec<String> = s.tokens.iter().map(|t| t.upper()).collect();
         let at = match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
-            (Some("ALTER"), Some("TABLE")) if d == Dialect::Postgres => Some(alter_table_start(&s)),
+            (Some("ALTER"), Some("TABLE")) if d == Dialect::Postgres => {
+                out.extend(crate::sql::pg_alter_table(&s).0.last().map(|t| t.text.trim_matches('"').to_ascii_lowercase()));
+                continue;
+            }
             (Some("ALTER"), Some("TABLE" | "DOMAIN" | "INDEX")) => Some(2),
             (Some("CREATE"), _) => up.iter().position(|w| w == "ON").map(|k| k + 1),
             (Some("DROP"), Some("INDEX")) => Some(2),
@@ -6198,15 +6189,14 @@ fn related(a: &str, b: &str, d: Dialect) -> bool {
     objects(a).iter().any(|o| theirs.contains(o))
 }
 
-/// The table as written in the migration and the constraint as Postgres keeps its name.
-fn validation_target<'a>(sql: &'a str, s: &crate::sql::Statement) -> Option<(&'a str, String)> {
+/// The table for to_regclass, without comments or modifiers, and the constraint as Postgres keeps it.
+fn validation_target(s: &crate::sql::Statement) -> Option<(String, String)> {
     if !crate::sql::alters_table(s) {
         return None;
     }
-    let from = alter_table_start(s);
-    let t = &s.tokens[from..];
+    let (table, t) = crate::sql::pg_alter_table(s);
     let v = t.windows(2).position(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT")?;
-    let table = &sql[t.first()?.start..t[..v].last()?.end];
+    let table = table.iter().map(|t| t.text.as_str()).collect();
     let name = unquoted(&t.get(v + 2)?.text, Dialect::Postgres);
     Some((table, name))
 }
@@ -6219,8 +6209,8 @@ async fn unchecked_by(db: &mut Db, m: &Migration) -> Vec<(String, String)> {
     }
     let mut out = Vec::new();
     for s in split_statements(&m.sql, Dialect::Postgres) {
-        let Some((table, name)) = validation_target(&m.sql, &s) else { continue };
-        let sql = format!("select c.conrelid::regclass::text as t from pg_constraint c where c.conrelid = to_regclass({}) and c.conname = {} and not c.convalidated", crate::db::literal(table), crate::db::literal(&name));
+        let Some((table, name)) = validation_target(&s) else { continue };
+        let sql = format!("select c.conrelid::regclass::text as t from pg_constraint c where c.conrelid = to_regclass({}) and c.conname = {} and not c.convalidated", crate::db::literal(&table), crate::db::literal(&name));
         if let Some(r) = db.rows(&sql).await.ok().and_then(|rows| rows.into_iter().next()) {
             out.push((r.text("t").to_string(), name));
         }
@@ -15473,11 +15463,12 @@ mod tests {
     #[test]
     fn status_looks_up_the_table_of_a_pending_validation() {
         let pg = Dialect::Postgres;
-        let sql = r#"select 1; alter table /* job */ async if exists only public."Old Books" validate constraint "Price Check";"#;
-        assert_eq!(validation_target(sql, &split_statements(sql, pg)[1]), Some((r#"public."Old Books""#, "Price Check".into())));
-        for table in ["async", "async.people", "people"] {
-            let sql = format!("alter table {table} validate constraint Age;");
-            assert_eq!(validation_target(&sql, &split_statements(&sql, pg)[0]), Some((table, "age".into())));
+        let sql = r#"select 1; alter table /* job */ async if exists only public. /* table */ "Old Books" * validate constraint "Price Check";"#;
+        assert_eq!(validation_target(&split_statements(sql, pg)[1]), Some((r#"public."Old Books""#.into(), "Price Check".into())));
+        for (target, table) in [("async", "async"), ("async *", "async"), ("async.people", "async.people"), ("people", "people"), ("async people *", "people")] {
+            let sql = format!("alter table {target} validate constraint Age;");
+            assert_eq!(validation_target(&split_statements(&sql, pg)[0]), Some((table.into(), "age".into())));
+            assert_eq!(tables_of(&sql, pg), [table.rsplit('.').next().unwrap()]);
         }
         assert!(related("alter table people add constraint age check (age > 0) not valid;", "alter table async public.people validate constraint age;", pg));
         assert!(!related("alter table async add column age int;", "alter table async people validate constraint age;", pg));
