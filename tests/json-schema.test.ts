@@ -103,11 +103,25 @@ test("uniqueItems reports the same first pair in small and large arrays", () => 
     const fill = Array.from({ length: n }, (_, id) => ({ id }));
     for (const [a, b] of pairs) {
       assert.deepEqual(validate(schema, [...fill, a, b]), failure(n, n + 1));
-      assert.deepEqual(validate(schema, ["z", a, ...fill, { id: 0 }, b, a]), failure(1, n + 3));
+      assert.deepEqual(validate(schema, ["z", "y", a, ...fill, { id: 0 }, b, a]), failure(2, n + 4));
     }
     assert.deepEqual(validate(schema, [...fill, , null]), failure(n, n + 1));
     assert.equal(validate(schema, [...fill, big, BigInt(big) + 1n, BigInt(String(big)), true, 1, "1", 1.5, null, false, 0, [], {}, [1, 2], [2, 1], ["a,b"], ["a", "b"], { a: null }, { b: null }]), undefined);
   }
+});
+
+test("uniqueItems stops at a repeat of the first item before reading later items", () => {
+  const values = Array.from({ length: 32 }, (_, i) => i);
+  values[4] = 0;
+  Object.defineProperty(values, 5, { get: () => assert.fail("read past duplicate") });
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(0 and 4\)/);
+});
+
+test("uniqueItems compares a scalar field before a nested payload, whatever their alphabetical order", () => {
+  let reads = 0;
+  const values = Array.from({ length: 64 }, (_, id) => ({ id, attributes: { get name() { reads++; return "same"; } } }));
+  assert.equal(validate({ uniqueItems: true }, values), undefined);
+  assert.equal(reads, 0);
 });
 
 test("uniqueItems does not compare every pair of objects with the same keys and a common prefix", () => {

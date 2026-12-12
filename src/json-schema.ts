@@ -317,10 +317,10 @@ const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => 
  * the pair with the lowest first position is the one the direct scan would report. */
 function duplicate(values: unknown[]): [number, number] | undefined {
   const n = values.length;
-  if (n < 16) return scan(values, n);
-  // A repeat near the start bounds the direct scan to a few rows, even in a huge sparse array.
-  const early = scan(values, 4);
-  if (early) return early[0] === 0 ? early : scan(values, n);
+  // Keep the early exit for a repeat of either of the first two items, before allocating an index.
+  const rows = n < 16 ? n : 2;
+  const early = scan(values, rows);
+  if (rows === n || early) return early;
 
   const keys = new Map<object, string[]>();
   let ordered = true;
@@ -330,7 +330,9 @@ function duplicate(values: unknown[]): [number, number] | undefined {
       // holds() can find a non-enumerable property too. Such objects need the direct comparison.
       const own = Object.keys(o);
       if (Object.getOwnPropertyNames(o).length !== own.length) ordered = false;
-      result = writtenKeys(o, own).sort();
+      // Compare scalar fields before descending into potentially large shared payloads.
+      const nested = (k: string) => (o[k] !== null && typeof o[k] === "object" ? 1 : 0);
+      result = writtenKeys(o, own).sort((a, b) => nested(a) - nested(b) || (a < b ? -1 : a > b ? 1 : 0));
       keys.set(o, result);
     }
     return result;
@@ -382,11 +384,11 @@ function duplicate(values: unknown[]): [number, number] | undefined {
     }
     return 0;
   }
-  const positions = Array.from({ length: n }, (_, i) => i);
+  const positions = Array.from({ length: n - rows }, (_, i) => i + rows);
   positions.sort((i, j) => (ordered ? compare(item(values[i]), item(values[j]), 0) : 0));
   if (!ordered) return scan(values, n);
   let pair: [number, number] | undefined;
-  for (let k = 1; k < n; k++) {
+  for (let k = 1; k < positions.length; k++) {
     const i = positions[k - 1]!;
     const j = positions[k]!;
     if ((!pair || i < pair[0]) && equal(item(values[i]), item(values[j]))) pair = [i, j];
@@ -394,8 +396,8 @@ function duplicate(values: unknown[]): [number, number] | undefined {
   return pair;
 }
 
-function scan(values: unknown[], n: number): [number, number] | undefined {
-  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
+function scan(values: unknown[], rows: number): [number, number] | undefined {
+  for (let i = 0; i < rows; i++) for (let j = i + 1; j < values.length; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
   return undefined;
 }
 
