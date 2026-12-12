@@ -13,7 +13,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { defaultHandlers, toHast } from 'mdast-util-to-hast';
 import { ShikiError } from 'shiki/core';
-import { createTwoslasher, getObjectHash } from 'twoslash/core';
+import { createTwoslasher } from 'twoslash/core';
 // TypeScript 6.0.3 for Twoslash, Darjeeling's own: a site's `tsc` keeps its own TypeScript.
 import ts from 'typescript';
 const require = createRequire(import.meta.url);
@@ -67,26 +67,7 @@ export function transformerTwoslash(options = {}) {
             },
         }));
     };
-    // A block's own file at a path of `node_modules` (`// @filename: node_modules/…`) stands in for the
-    // installed one, or for a package ./twoslash.ts mounts, in that block alone. Twoslash empties each
-    // of a block's files after it rather than removing it, which would leave that path empty for every
-    // later block, so the file gets its own text back.
-    const sys = (twoslashOptions.tsModule ?? ts).sys;
-    const check = (...args) => {
-        const twoslash = get();
-        const result = twoslash(...args);
-        const shadowed = result.meta.virtualFiles.filter((file) => file.filepath.includes('/node_modules/'));
-        if (shadowed.length) {
-            const env = twoslash.getCacheMap()?.get(getObjectHash(result.meta.compilerOptions));
-            for (const file of shadowed) {
-                const text = sys.readFile(file.filepath);
-                if (env && text !== undefined)
-                    env.createFile(file.filepath, text);
-            }
-        }
-        return result;
-    };
-    const twoslasher = Object.assign(check, { getCacheMap: () => get().getCacheMap() });
+    const twoslasher = Object.assign((...args) => get()(...args), { getCacheMap: () => get().getCacheMap() });
     const renderer = rendererRich({
         classExtra: ignoreClass,
         queryRendering: 'line',

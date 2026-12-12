@@ -1,7 +1,7 @@
 {
   "from": "/Users/colin/Documents/docs-kit/.frizz/worktrees/twoslash-mounted-fs",
-  "commit": "542aa4f",
-  "source": "c1714b0cf5724928f65a899ec80da290611d0c398812cbab2598b6bff3bf5432",
+  "commit": "c243926",
+  "source": "7f631c733be7a2a3fe0b0e944316e1ad7eeef1f54de01894c1c61663097710ec",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -124,7 +124,7 @@
     "dist/mdx/terminal.d.ts": "9545a0392fec37bee4b562abcaed85c506fa3dad91bcdeb04e5ddef596079a86",
     "dist/mdx/terminal.js": "a1852421cd30f8830e18e8fe0250e2aa5a651478530400a3a935c0e082c89b2a",
     "dist/mdx/twoslash-transformer.d.ts": "b69b97e02f9320a1d1127c4ebbcdba4dc7f6ae228a19c78e08a8c5aa9fe2be1d",
-    "dist/mdx/twoslash-transformer.js": "a6f1a58cc127c628933fdbf85324dada066a75963aee15d8df84e3e4e7baa128",
+    "dist/mdx/twoslash-transformer.js": "18f66347c0f1914faff744eefd929348c9edb35902a9c6862d3fb73afbfebb22",
     "dist/mdx/twoslash.d.ts": "a2e065ca1262c1443b60695b483bed80137736892b41fdacb412c9ebd0299b27",
     "dist/mdx/twoslash.js": "b1a9bf1dd73bcd5960bd0297984535031fb28d6bea2dec7cc8f8f65626786395",
     "dist/og.d.ts": "043605fbe7f749c71239a91dce09127bc3a4ddef7fc068f0c06c33410ae96e70",
