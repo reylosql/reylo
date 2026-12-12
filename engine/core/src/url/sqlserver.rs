@@ -297,7 +297,7 @@ fn redacted(text: &str) -> String {
         return format!("{scheme}://…");
     }
     let rest = &rest[..end];
-    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let authority = &rest[..rest.find(['/', ';']).unwrap_or(rest.len())];
     // With no `@`, a `user:password` whose host was left out reads as a host and a port: one that
     // is no number is not shown.
     if !rest.contains('@') && authority.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit())) && !authority.starts_with('[') {
@@ -954,8 +954,9 @@ mod tests {
         assert_eq!(c.database.as_deref(), Some("a;b"));
         assert_eq!(c.login, Login::SqlServer { user: "sa".into(), password: "it's".into() });
         assert_eq!(c.encrypt, Encrypt::Mandatory);
-        // `==` in a keyword is an `=` of its own: no keyword of SqlClient's has one, so it is refused.
-        assert!(Connection::parse("Server=h;a==b=1;User ID=sa").unwrap_err().starts_with("a=b is not a keyword"));
+        // `==` in a keyword is an `=` of its own: no keyword of SqlClient's has one, so it is refused,
+        // unnamed, as text that only a missing `;` makes a keyword.
+        assert!(Connection::parse("Server=h;a==b=1;User ID=sa").unwrap_err().starts_with("a setting of the connection string is no setting Reylo can read"));
         let c = Connection::parse("Server=(local);Integrated Security=SSPI;Database=app;User ID=ignored").unwrap();
         assert_eq!((c.server, c.login), (tcp("localhost", None, None), Login::Integrated));
         let c = Connection::parse("Address=10.0.0.5\\INST,1500;Trusted_Connection=yes").unwrap();
