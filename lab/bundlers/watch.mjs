@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sqlModule } from "../../src/loader.ts";
 import { releaseConnections } from "../../src/analyze.ts";
 
-async function watch(host, root, built) {
+async function watch(host, root, built, { include, disabled }) {
   const input = join(root, "q.sql");
   const file = join(root, "out.js");
   const external = /^reylo(\/|$)/;
@@ -30,7 +30,7 @@ async function watch(host, root, built) {
   const { default: reylo } = await import("reylo/" + host);
   if (host === "vite") {
     const { createServer } = await import("vite");
-    const server = await createServer({ root, configFile: false, envFile: false, server: { middlewareMode: true, hmr: false }, plugins: [reylo()] });
+    const server = await createServer({ root, configFile: false, envFile: false, server: { middlewareMode: true, hmr: false, ...(disabled && { watch: null }) }, plugins: [reylo()] });
     const load = async () => built((await server.transformRequest("/q.sql", { ssr: true })).code);
     server.watcher.on("change", path => {
       if (path === input) setImmediate(load);
@@ -39,7 +39,7 @@ async function watch(host, root, built) {
     return () => server.close();
   }
   const { watch } = await import(host);
-  const watcher = await watch({ input, external: [external], plugins: [reylo()], output: { file, format: "es" } });
+  const watcher = await watch({ input, external: [external], plugins: [reylo()], output: { file, format: "es" }, ...(include && { watch: { include } }) });
   watcher.on("event", event => {
     if (event.code === "ERROR") built(String(event.error));
     if (event.code === "BUNDLE_END") {
@@ -50,8 +50,9 @@ async function watch(host, root, built) {
   return () => watcher.close();
 }
 
-for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
-  test(host, async t => {
+for (const name of ["rollup", "rollup filtered", "rolldown", "webpack", "rspack", "vite", "vite disabled"]) {
+  test(name, async t => {
+    const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
     const app = join(repo, "app");
     mkdirSync(app);
@@ -81,6 +82,9 @@ for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
     const close = await watch(host, app, code => {
       builds++;
       next.resolve(code);
+    }, {
+      include: name === "rollup filtered" ? [query, join(repo, ".env"), ...selectors.map(([path]) => path)] : undefined,
+      disabled: name === "vite disabled",
     });
     t.after(async () => {
       await close();
@@ -93,6 +97,12 @@ for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
       next = Promise.withResolvers();
     };
     await expect("email");
+    if (name === "vite disabled") {
+      writeFileSync(...selectors[0]);
+      await delay(800);
+      assert.equal(builds, 1);
+      return;
+    }
     for (const [path, text] of selectors) {
       const before = builds;
       writeFileSync(join(app, "other.txt"), "unrelated");

@@ -58,14 +58,16 @@ export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
   let build: object | undefined;
+  let disabled = false;
+  const transforms = new Map<string, string[]>();
   // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
   // entry added to or removed from it changes them.
   const listers = new Map<string, Set<string>>();
   const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
   let dev: { emit(event: "change", path: string): boolean } | undefined;
-  // Rolldown only watches existing paths. On Linux the watchers Rollup and Vite use can miss
-  // all but one missing file in a directory. Watch each exact path once, notifying Vite directly
-  // or changing an existing file only the affected modules watch in a build.
+  // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
+  // a directory outside the root. Watch each exact path once, notifying Vite directly or
+  // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
   const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean }>();
@@ -128,8 +130,9 @@ export default function reylo() {
   return {
     name: "reylo",
     enforce: "pre" as const,
-    configResolved(config: { root: string }) {
+    configResolved(config: { root: string; server?: { watch?: unknown } }) {
       root = config.root;
+      disabled = config.server?.watch === null;
     },
     buildStart() {
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
@@ -177,7 +180,7 @@ export default function reylo() {
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
         for (const file of watched) this.addWatchFile(file);
-        if (dev) {
+        if (dev && !disabled) {
           // Use one source of events per path, even if another plugin watches the parent too.
           const prefix = canonical(root) + sep;
           const files = new Set(watched.map(selector));
@@ -189,12 +192,26 @@ export default function reylo() {
           selectors.set(id, { files, dirs: new Set(directories.map(canonical)) });
           watchChanges(id, outside, []);
           for (const dir of directories) this.addWatchFile(dir);
-        } else if (this.meta?.watchMode) {
-          for (const file of watchChanges(id, missing, directories)) this.addWatchFile(file);
+        } else if (!dev && this.meta?.watchMode) {
+          const rolldown = this.meta.rolldownVersion;
+          if (!rolldown) {
+            for (const file of missing) this.addWatchFile(file);
+            transforms.set(id, missing);
+          }
+          for (const file of watchChanges(id, rolldown ? missing : [], directories)) this.addWatchFile(file);
         } else for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
         return { code: result.code, map: null };
+      },
+    },
+    // Rollup gives each transform dependency its own watcher. A single shared watcher can miss
+    // sibling creations on Linux. Keep the real paths so watch.include and watch.exclude apply.
+    transform: {
+      filter: { id: /\.sql$/ },
+      handler(this: { addWatchFile(id: string): void }, _code: string, id: string) {
+        for (const file of transforms.get(id) ?? []) this.addWatchFile(file);
+        return null;
       },
     },
     // Vitest keeps a transformed module across runs (`fsModuleCache`, on by default from Vitest
@@ -253,6 +270,7 @@ export default function reylo() {
     },
     async buildEnd(this: { getModuleIds(): Iterable<string> }, error?: Error) {
       build = undefined;
+      transforms.clear();
       // A query no longer imported will never reach load again. A failed graph is incomplete:
       // its inputs must survive so the next fix can rebuild it.
       if (!dev && !error && inputs.size) {
