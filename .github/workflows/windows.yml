@@ -164,6 +164,8 @@ jobs:
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engines/engine-win32-x64/reylo.exe" >> "$GITHUB_ENV"
           echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engines/engine-win32-x64/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
+      - run: nub install --frozen-lockfile
+        working-directory: site
       # SQL Server Express as its installer leaves it, then TCP on a dynamic port and named pipes
       # switched on for the instance and SQL Server Browser started, as a developer's machine has
       # them; and the database reylo_windows, on it and on LocalDB's default instance, which the
