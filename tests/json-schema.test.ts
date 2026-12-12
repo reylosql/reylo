@@ -119,12 +119,29 @@ test("uniqueItems stops at a repeat of the first item before reading later items
 
 test("a repeat in the prefix can have an earlier match outside it", () => {
   const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
-  values[61] = { get id() { return assert.fail("sorted past an early duplicate"); } };
+  let reads = 0;
+  values[61] = { get id() { reads++; return 61; } };
   values[62] = { id: 62 };
   const check = (changes: Record<number, number>) => validate({ uniqueItems: true }, Object.assign([...values], changes))!.message;
   assert.match(check({ 60: 1 }), /\(1 and 60\)/);
   assert.match(check({ 3: 2 }), /\(2 and 3\)/);
   assert.match(check({ 5: 4, 60: 2 }), /\(2 and 60\)/);
+  assert.equal(reads, 0);
+});
+
+test("a getter reached out of order cannot hide a duplicate or turn a failed read into a pass", () => {
+  for (const index of [5, 61]) {
+    const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+    const error = new Error("failed read");
+    values[index] = { get x(): number { throw error; } };
+    values[index + 1] = { x: 3 };
+    values[60] = 2;
+    assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 60\)/);
+    values[60] = 60;
+    let reads = 0;
+    values[index] = { get x() { if (!reads++) throw error; return 4; } };
+    assert.throws(() => validate({ uniqueItems: true }, values), error);
+  }
 });
 
 test("uniqueItems compares a scalar field before a nested payload, whatever their alphabetical order", () => {

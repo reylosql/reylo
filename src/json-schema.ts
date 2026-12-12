@@ -313,8 +313,6 @@ const holds = (o: Object_, key: string) => Object.prototype.hasOwnProperty.call(
 const item = (v: unknown) => (written(v) ? v : null);
 const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => written(o[key]));
 
-/** Sort positions, not values. Equal items are neighbours, in input order (a stable sort), so
- * the pair with the lowest first position is the one the direct scan would report. */
 function duplicate(values: unknown[]): [number, number] | undefined {
   const n = values.length;
   if (n < 16) return scan(values, 0, n);
@@ -324,7 +322,25 @@ function duplicate(values: unknown[]): [number, number] | undefined {
   const start = 2;
   const early = scan(values, 0, n, start);
   if (early) return early;
-  if (scan(values, start, Math.min(16, Math.floor(Math.sqrt(n))))) return scan(values, start, n);
+  try {
+    const pair = indexedDuplicate(values, start);
+    if (pair !== false) return pair;
+  } catch (error) {
+    // The index can reach a throwing getter past a duplicate. Only the direct scan decides
+    // which comes first. A failed read must never turn into a successful check.
+    const pair = scan(values, start, n);
+    if (pair) return pair;
+    throw error;
+  }
+  return scan(values, start, n);
+}
+
+/** Sort positions, not values. Equal items are neighbours, in input order (a stable sort), so
+ * the pair with the lowest first position is the one the direct scan would report. Return false
+ * to use the direct scan instead. */
+function indexedDuplicate(values: unknown[], start: number): [number, number] | undefined | false {
+  const n = values.length;
+  if (scan(values, start, Math.min(16, Math.floor(Math.sqrt(n))))) return false;
 
   const keys = new Map<object, string[]>();
   let ordered = true;
@@ -390,7 +406,7 @@ function duplicate(values: unknown[]): [number, number] | undefined {
   }
   const positions = Array.from({ length: n - start }, (_, i) => i + start);
   positions.sort((i, j) => (ordered ? compare(item(values[i]), item(values[j]), 0) : 0));
-  if (!ordered) return scan(values, start, n);
+  if (!ordered) return false;
   let pair: [number, number] | undefined;
   for (let k = 1; k < positions.length; k++) {
     const i = positions[k - 1]!;
