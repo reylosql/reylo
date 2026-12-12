@@ -446,40 +446,82 @@ pub fn alters_table(statement: &Statement) -> bool {
     head(statement, 2) == "ALTER TABLE"
 }
 
-/// The qualified name and actions in `[IF EXISTS] [ONLY] name [*] action, …`.
-fn alter_table_parts(mut rest: &[Token]) -> (&[Token], &[Token]) {
+/// A Postgres table's name for to_regclass, and the constraint being validated, if any.
+pub(crate) struct PgAlterTable {
+    pub table: String,
+    pub validation: Option<String>,
+    pub asynchronous: bool,
+}
+
+/// Let Postgres read identifiers, including U&"…" and UESCAPE. Try the ordinary grammar first:
+/// ASYNC can itself be the table or schema. Only a validation may use it as a modifier.
+#[cfg(feature = "cli")]
+pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
+    use crate::diff::postgres::quote_ident;
+    use syntax::postgres::protobuf::{node::Node as N, AlterTableType as At};
+
+    let read = |text: &str, asynchronous: bool| {
+        let parsed = syntax::postgres::parse(text, 0).ok()?;
+        let [raw] = parsed.protobuf.stmts.as_slice() else { return None };
+        let N::AlterTableStmt(a) = raw.stmt.as_ref()?.node.as_ref()? else { return None };
+        let r = a.relation.as_ref()?;
+        let validation = a.cmds.iter().find_map(|cmd| {
+            let N::AlterTableCmd(c) = cmd.node.as_ref()? else { return None };
+            (c.subtype == At::AtValidateConstraint as i32).then(|| c.name.clone())
+        });
+        if asynchronous && (a.cmds.len() != 1 || validation.is_none()) {
+            return None;
+        }
+        let table = [&r.catalogname, &r.schemaname, &r.relname].into_iter().filter(|n| !n.is_empty()).map(|n| quote_ident(n)).collect::<Vec<_>>().join(".");
+        Some(PgAlterTable { table, validation, asynchronous })
+    };
+    read(&s.text, false).or_else(|| {
+        let keyword = s.tokens.get(2)?;
+        if keyword.upper() != "ASYNC" {
+            return None;
+        }
+        let mut text = s.text.clone();
+        let base = s.tokens[0].start;
+        text.replace_range(keyword.start - base..keyword.end - base, " ");
+        read(&text, true)
+    })
+}
+
+/// Embedded status has no Postgres parser. Read ordinary names, never the U of an escaped name.
+#[cfg(not(feature = "cli"))]
+pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
+    let mut rest = s.tokens.get(2..)?;
+    if rest.windows(2).any(|w| w[0].upper() == "U" && w[1].text == "&") {
+        return None;
+    }
+    let asynchronous = matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && !matches!(table.text.as_str(), "." | "*") && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT");
+    if asynchronous {
+        rest = &rest[1..];
+    }
     if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
         rest = &rest[2..];
     }
-    if rest.first().is_some_and(|t| t.upper() == "ONLY") {
+    if rest.first()?.upper() == "ONLY" {
         rest = &rest[1..];
     }
-    let ident = |t: &Token| matches!(t.kind, TokenKind::Word | TokenKind::Quoted);
-    if !rest.first().is_some_and(ident) {
-        return (&[], rest);
+    let mut table = rest.first()?.text.clone();
+    rest = &rest[1..];
+    while let [dot, name, tail @ ..] = rest {
+        if dot.text != "." {
+            break;
+        }
+        table.push('.');
+        table.push_str(&name.text);
+        rest = tail;
     }
-    let mut end = 1;
-    while matches!(&rest[end..], [dot, name, ..] if dot.text == "." && ident(name)) {
-        end += 2;
-    }
-    let (name, actions) = rest.split_at(end);
-    (name, if actions.first().is_some_and(|t| t.text == "*") { &actions[1..] } else { actions })
-}
-
-/// After ALTER TABLE, distinguish DSQL's ASYNC keyword from a table or schema named async.
-pub(crate) fn async_validation(rest: &[Token]) -> Option<(&[Token], &[Token])> {
-    let (keyword, rest) = rest.split_first()?;
-    if keyword.upper() != "ASYNC" {
-        return None;
-    }
-    let (table, action) = alter_table_parts(rest);
-    (!table.is_empty() && matches!(action, [v, c, _] if v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT")).then_some((table, action))
-}
-
-/// The table and actions of an ALTER TABLE on Postgres or Aurora DSQL.
-pub(crate) fn pg_alter_table(s: &Statement) -> (&[Token], &[Token]) {
-    let rest = &s.tokens[2..];
-    async_validation(rest).unwrap_or_else(|| alter_table_parts(rest))
+    let validation = rest.windows(3).find(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").map(|w| {
+        let name = &w[2].text;
+        match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(n) => n.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        }
+    });
+    Some(PgAlterTable { table, validation, asynchronous })
 }
 
 fn head_of(tokens: &[Token], count: usize) -> String {

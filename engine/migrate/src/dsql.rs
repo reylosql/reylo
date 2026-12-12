@@ -5,7 +5,7 @@
 //! [`refusals`]: checked before any change, as each kind was found refused on a live cluster.
 
 use crate::db::{Db, Ran};
-use crate::sql::{async_validation, split_statements, Statement};
+use crate::sql::{pg_alter_table, split_statements, Statement};
 use crate::Error;
 use crate::Dialect;
 
@@ -40,9 +40,9 @@ async fn run_one(db: &mut Db, statement: &Statement) -> Result<(), Ran> {
             other => break other?,
         }
     };
-    let Some(kind) = async_job(statement) else { return Ok(()) };
     // An already valid constraint or an index that already exists may need no job.
     let Some(job) = rows.first().and_then(|r| r.get("job_id")) else { return Ok(()) };
+    let Some(kind) = async_job(statement) else { return Ok(()) };
     wait_for_job(db, job, kind).await
 }
 
@@ -100,7 +100,8 @@ fn async_job(statement: &Statement) -> Option<Job> {
     match crate::sql::head(statement, 3).as_str() {
         "CREATE INDEX ASYNC" => Some(Job::Index),
         "CREATE UNIQUE INDEX" if crate::sql::head(statement, 4) == "CREATE UNIQUE INDEX ASYNC" => Some(Job::Index),
-        "ALTER TABLE ASYNC" if async_validation(&statement.tokens[2..]).is_some() => Some(Job::Validation),
+        // Never skip a returned job because the server accepted syntax the local grammar can't read.
+        "ALTER TABLE ASYNC" if pg_alter_table(statement).is_none_or(|a| a.asynchronous) => Some(Job::Validation),
         _ => None,
     }
 }
@@ -649,9 +650,10 @@ fn validation(statement: &str) -> Option<String> {
     if !text.to_ascii_lowercase().starts_with("alter table ") {
         return None;
     }
-    let tokens = crate::sql::tokenize(text, Dialect::Postgres);
-    let [_, _, first, .., validate, constraint, _] = tokens.as_slice() else { return None };
-    (validate.upper() == "VALIDATE" && constraint.upper() == "CONSTRAINT" && async_validation(&tokens[2..]).is_none()).then(|| format!("alter table async {}", &text[first.start..]))
+    let statements = split_statements(text, Dialect::Postgres);
+    let [s] = statements.as_slice() else { return None };
+    let a = pg_alter_table(s)?;
+    (!a.asynchronous && a.validation.is_some()).then(|| format!("alter table async {}", &text[s.tokens[2].start..]))
 }
 
 fn planned(statement: &str) -> String {
@@ -947,7 +949,7 @@ mod tests {
         let statement = &split_statements(sql, Dialect::Postgres)[1];
         assert_eq!(async_job(statement), Some(Job::Validation));
         assert!(syntax::postgres::parse(&without_async(statement).0, 0).is_ok());
-        for table in ["async", "async *", "async.t"] {
+        for table in ["async", "async *", "async.t", r#"U&"p\0065ople""#] {
             let plain = format!("alter table {table} validate constraint c");
             assert_eq!(async_job(&split_statements(&plain, Dialect::Postgres)[0]), None);
             let planned = plan(&[plain]);
