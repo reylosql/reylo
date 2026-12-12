@@ -387,7 +387,7 @@ function workspacePackages(root: string, files: Inputs) {
   // as in apps/{../packages,web}/*, so decide before descending into any part of a pattern.
   const walk = included.map((pattern) => {
     const parts = pattern.split("/");
-    return parts.every((part) => /^[\w@-][\w@.-]*$/.test(part) || part === "*" || part === "**") ? parts : ["**"];
+    return parts.every((part) => /^[\w@*?-][\w@.*?-]*$/.test(part)) ? parts : ["**"];
   });
   for (const d of directories(root, 10, walk, files)) {
     if (!member(d) || !files.record(join(d, "package.json"))) continue;
@@ -419,10 +419,10 @@ function isDirectory(path: string): boolean {
  * or the trees below its members. Leave complex globs to the full walk and matchesGlob. */
 function directories(dir: string, depth: number, patterns: string[][], files: Inputs): string[] {
   if (!depth || !patterns.length) return [];
-  const heads = new Set(patterns.map((parts) => parts[0]!));
+  const heads = patterns.map((parts) => parts[0]!);
   let names: string[];
-  if (!heads.has("*") && !heads.has("**")) {
-    names = [...heads].filter((name) => {
+  if (heads.every((head) => !/[*?]/.test(head))) {
+    names = [...new Set(heads)].filter((name) => {
       const path = join(dir, name);
       const present = isDirectory(path);
       files.prefixes.set(path, present);
@@ -439,7 +439,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
   }
   return names.flatMap((name) => {
     if (SKIPPED.has(name) || name.startsWith(".")) return [];
-    const rest = heads.has("**") ? [["**"]] : patterns
+    const rest = heads.includes("**") ? [["**"]] : patterns
       .filter((parts) => parts.length > 1 && (parts[0] === "*" || matchesGlob(name, parts[0]!)))
       .map((parts) => parts.slice(1));
     const path = join(dir, name);

@@ -155,6 +155,16 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
+test("a wildcard within a segment only watches its parent listing", () => {
+  const root = pkg({ workspaces: ["packages/plugin-*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "plugin-app"));
+  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "plugin-db"));
+  pkg({ name: "other" }, {}, join(root, "fixtures", "other"));
+  const result = installedDrivers("postgres", app)!;
+  assert.deepEqual(result.drivers, ["pgDriver", "postgresJsDriver"]);
+  assert.deepEqual(result.directories, [join(root, "packages")]);
+});
+
 test("a parent segment in a workspace glob can select a sibling of its literal prefix", () => {
   for (const pattern of ["apps/../packages/*", "apps/{../packages,web}/*"]) {
     const root = pkg({ workspaces: ["apps/*", pattern] });
