@@ -10,7 +10,7 @@
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
@@ -39,6 +39,11 @@ function canonical(path: string): string {
   }
 }
 
+// A selector may itself be a symlink. Its name must be the same before and after it exists.
+function selector(path: string): string {
+  return join(canonical(dirname(path)), basename(path));
+}
+
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
  * timestamp too, and rebuilding on that would start the same build over again. */
 function children(dir: string): string | undefined {
@@ -57,13 +62,13 @@ export default function reylo() {
   // entry added to or removed from it changes them.
   const listers = new Map<string, Set<string>>();
   const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
-  let dev: { add?(file: string): unknown; emit(event: "change", path: string): boolean } | undefined;
-  // Rolldown only watches existing paths. Give it an existing file per missing input, shared
-  // by the queries that read it. Both build hosts watch a workspace listing the same way:
-  // watching the directory itself would also watch every file under it.
+  let dev: { emit(event: "change", path: string): boolean } | undefined;
+  // Rolldown only watches existing paths. On Linux the watchers Rollup and Vite use can miss
+  // all but one missing file in a directory. Watch each exact path once, notifying Vite directly
+  // or changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  const pending = new Map<string, { signal: string; ids: Set<string>; notify: () => void; directory: boolean }>();
+  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean }>();
   const inputs = new Map<string, Set<string>>();
   function watchChanges(id: string, missing: string[], directories: string[]) {
     const next = new Set([...missing, ...directories]);
@@ -74,7 +79,7 @@ export default function reylo() {
       if (!watch.ids.size) {
         unwatchFile(path, watch.notify);
         pending.delete(path);
-        rmSync(watch.signal, { force: true });
+        if (watch.signal) rmSync(watch.signal, { force: true });
       }
     }
     if (next.size) inputs.set(id, next);
@@ -86,26 +91,39 @@ export default function reylo() {
       const directory = listed.has(file);
       if (!watch || watch.directory !== directory) {
         if (watch) unwatchFile(file, watch.notify);
-        signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
-        const signal = watch?.signal ?? join(signals, String(++serial));
-        if (!watch) writeFileSync(signal, "");
+        let signal = watch?.signal;
+        if (!dev && !signal) {
+          signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
+          signal = join(signals, String(++serial));
+          writeFileSync(signal, "");
+        }
+        const ids = watch?.ids ?? new Set<string>();
         let before = directory ? children(file) : undefined;
         const notify = () => {
           if (pending.get(file)?.notify !== notify) return;
           const after = directory ? children(file) : existsSync(file) ? "present" : undefined;
           if (before === after) return;
           before = after;
-          writeFileSync(signal, String(++serial));
+          if (signal) writeFileSync(signal, String(++serial));
+          else for (const query of ids) dev?.emit("change", query);
         };
-        pending.set(file, (watch = { signal, ids: watch?.ids ?? new Set(), notify, directory }));
+        pending.set(file, (watch = { signal, ids, notify, directory }));
         watchFile(file, { persistent: false, interval: 250 }, notify);
         // A missing driver input can have appeared during analysis, before watchFile's first stat.
         if (!directory && existsSync(file)) setTimeout(notify, 250).unref();
       }
       watch.ids.add(id);
-      files.push(watch.signal);
+      if (watch.signal) files.push(watch.signal);
     }
     return files;
+  }
+  function closeWatches() {
+    for (const [file, { notify }] of pending) unwatchFile(file, notify);
+    pending.clear();
+    inputs.clear();
+    selectors.clear();
+    if (signals) rmSync(signals, { recursive: true, force: true });
+    signals = undefined;
   }
   return {
     name: "reylo",
@@ -159,15 +177,21 @@ export default function reylo() {
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
         for (const file of watched) this.addWatchFile(file);
-        const rolldown = !dev && this.meta?.watchMode && this.meta.rolldownVersion;
-        if (!rolldown) for (const file of missing) this.addWatchFile(canonical(file));
         if (dev) {
-          selectors.set(id, { files: new Set([...watched, ...missing].map(canonical)), dirs: new Set(directories.map(canonical)) });
-          for (const file of missing) dev.add?.(file);
+          // Use one source of events per path, even if another plugin watches the parent too.
+          const prefix = canonical(root) + sep;
+          const files = new Set(watched.map(selector));
+          const outside: string[] = [];
+          for (const path of missing.map(selector)) {
+            if (path.startsWith(prefix)) files.add(path);
+            else outside.push(path);
+          }
+          selectors.set(id, { files, dirs: new Set(directories.map(canonical)) });
+          watchChanges(id, outside, []);
           for (const dir of directories) this.addWatchFile(dir);
         } else if (this.meta?.watchMode) {
-          for (const file of watchChanges(id, rolldown ? missing : [], directories)) this.addWatchFile(file);
-        }
+          for (const file of watchChanges(id, missing, directories)) this.addWatchFile(file);
+        } else for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
         return { code: result.code, map: null };
@@ -191,12 +215,12 @@ export default function reylo() {
     // file, which rebuilds it and reruns what imports it, as an edit to a migration does. The
     // placeholder is a module on every platform, where a directory is not: Vite keeps a directory
     // it watches under the path as given, which on Windows is not the path Vitest looks it up by.
-    configureServer(server: { watcher: { add?(file: string): unknown; on(event: "add" | "unlink" | "addDir" | "unlinkDir" | "change", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
+    configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir" | "change", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
       dev = server.watcher;
       let notifying = false;
       const changed = (path: string, directory = false) => {
         if (notifying || !selectors.size) return;
-        const key = canonical(path);
+        const key = selector(path);
         notifying = true;
         try {
           for (const [id, { files, dirs }] of selectors) {
@@ -214,24 +238,24 @@ export default function reylo() {
       for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, (path) => {
         if (event === "unlink" && path.endsWith(".sql")) {
           const removed = canonical(path);
-          for (const id of selectors.keys()) if (canonical(id) === removed) selectors.delete(id);
+          for (const id of selectors.keys()) if (canonical(id) === removed) {
+            selectors.delete(id);
+            watchChanges(id, [], []);
+          }
         }
         listed(path, event.endsWith("Dir"));
       });
       server.watcher.on("change", (path) => changed(path));
     },
-    closeWatcher() {
-      for (const [file, { notify }] of pending) unwatchFile(file, notify);
-      pending.clear();
-      inputs.clear();
-      if (signals) rmSync(signals, { recursive: true, force: true });
-      signals = undefined;
+    closeWatcher: closeWatches,
+    closeBundle() {
+      if (dev) closeWatches();
     },
     async buildEnd(this: { getModuleIds(): Iterable<string> }, error?: Error) {
       build = undefined;
       // A query no longer imported will never reach load again. A failed graph is incomplete:
       // its inputs must survive so the next fix can rebuild it.
-      if (!error && inputs.size) {
+      if (!dev && !error && inputs.size) {
         const live = new Set(this.getModuleIds());
         for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, [], []);
       }

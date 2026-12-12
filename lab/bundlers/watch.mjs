@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { sqlModule } from "../../src/loader.ts";
+import { releaseConnections } from "../../src/analyze.ts";
 
 async function watch(host, root, built) {
   const input = join(root, "q.sql");
@@ -61,7 +63,19 @@ for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
       db.close();
     }
     writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./email.db\n");
-    writeFileSync(join(app, "q.sql"), "select * from users");
+    const query = join(app, "q.sql");
+    const sql = "select * from users";
+    writeFileSync(query, sql);
+    const selectors = [[join(repo, ".env.local"), "DATABASE_URL=file:./phone.db\n"], [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"]];
+    // Creating a cache entry during compilation is itself a watch event on webpack and Rspack.
+    // Prepare all three entries before measuring rebuilds caused by selector changes alone.
+    await sqlModule(query, sql, app);
+    for (const [path, text] of selectors) {
+      writeFileSync(path, text);
+      await sqlModule(query, sql, app);
+      unlinkSync(path);
+    }
+    await releaseConnections();
     let builds = 0;
     let next = Promise.withResolvers();
     const close = await watch(host, app, code => {
@@ -74,12 +88,12 @@ for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
     });
     const expect = async column => {
       const code = await Promise.race([next.promise, delay(5000, "", { ref: false })]);
-      assert.ok(code.includes(column), host + " build " + builds + " expected " + column + ": " + code.slice(0, 700));
+      assert.ok(code.includes(column) && !code.includes(column === "email" ? "phone" : "email"), host + " build " + builds + " expected " + column + ": " + code.slice(0, 700));
       await delay(450);
       next = Promise.withResolvers();
     };
     await expect("email");
-    for (const [path, text] of [[join(repo, ".env.local"), "DATABASE_URL=file:./phone.db\n"], [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"]]) {
+    for (const [path, text] of selectors) {
       const before = builds;
       writeFileSync(join(app, "other.txt"), "unrelated");
       await delay(400);

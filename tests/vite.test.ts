@@ -65,8 +65,16 @@ test("Vite reports selector events by real path only to the queries that still r
   try {
     await load();
     listeners.add!(join(alias, "unrelated"));
+    writeFileSync(join(root, ".env.local"), "DATABASE_URL=file:./db.sqlite\n");
     listeners.add!(join(root, ".env.local"));
-    writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:../db.sqlite\n");
+    assert.deepEqual(changed, []);
+    for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for parent .env.local");
+    }
+    const target = join(app, "config");
+    writeFileSync(target, "direct_url: file:../db.sqlite\n");
+    if (process.platform === "win32") writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:../db.sqlite\n");
+    else symlinkSync(target, join(app, ".reylo.yaml"));
     listeners.add!(join(alias, ".reylo.yaml"));
     assert.deepEqual(changed, [id, id]);
     await load();
@@ -77,6 +85,7 @@ test("Vite reports selector events by real path only to the queries that still r
     listeners.add!(join(alias, ".reylo.yaml"));
     assert.deepEqual(changed, [id, id, id, id]);
   } finally {
+    plugin.closeBundle();
     await closeSessions();
     rmSync(root, { recursive: true, force: true });
   }
