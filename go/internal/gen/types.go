@@ -454,7 +454,7 @@ func jsonTag(key string, omitEmpty bool) (string, error) {
 // structType declares a struct for an object inside JSON or a row of a rows parameter, named after
 // the statement and the field that holds it.
 func (m *mapper) structType(fields []Slot, at place) (string, error) {
-	goName := m.fresh(m.query + exported(at.name))
+	goName := m.fresh(m.query + nameSuffix(at.name))
 	var b strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
@@ -531,7 +531,7 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	goName := m.fresh(m.query + exported(name))
+	goName := m.fresh(m.query + nameSuffix(name))
 	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
 	return goName, nil
 }
@@ -546,7 +546,7 @@ func enumDecl(e *enum) string {
 	fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
 	used := map[string]bool{}
 	for _, v := range e.values {
-		c := e.name + exported(v.Value)
+		c := e.name + nameSuffix(v.Value)
 		if v.Value == "" {
 			c = e.name + "Empty"
 		}

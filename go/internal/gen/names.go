@@ -44,13 +44,23 @@ func words(s string) []string {
 
 // exported writes a name as an exported Go identifier: get_user_id is GetUserID.
 func exported(s string) string {
+	name := nameSuffix(s)
+	if !token.IsExported(name) {
+		return "X" + name
+	}
+	return name
+}
+
+// A suffix follows an already exported name. Keep its spelling stable: adding X
+// before 青 would give the enum constant for X青 to a different value.
+func nameSuffix(s string) string {
 	var b strings.Builder
 	for _, w := range words(s) {
 		b.WriteString(word(w))
 	}
 	name := b.String()
-	if !token.IsExported(name) {
-		name = "X" + name
+	if name == "" || unicode.IsDigit([]rune(name)[0]) {
+		return "X" + name
 	}
 	return name
 }
