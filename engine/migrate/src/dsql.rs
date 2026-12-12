@@ -5,7 +5,7 @@
 //! [`refusals`]: checked before any change, as each kind was found refused on a live cluster.
 
 use crate::db::{Db, Ran};
-use crate::sql::{split_statements, Statement};
+use crate::sql::{async_validation, split_statements, Statement};
 use crate::Error;
 use crate::Dialect;
 
@@ -93,11 +93,6 @@ async fn drop_invalid(db: &mut Db, job: &str) -> bool {
 /// `OC001` for the schema), which a retry may get past.
 pub(crate) fn conflicted(e: &Error) -> bool {
     e.code.as_deref() == Some("40001")
-}
-
-/// After ALTER TABLE, distinguish the ASYNC keyword from a table or schema named async.
-fn async_validation(rest: &[crate::sql::Token]) -> bool {
-    matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && table.text != "." && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT")
 }
 
 /// The same ASYNC keyword determines both how we parse a statement and how we run it.

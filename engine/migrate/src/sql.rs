@@ -446,6 +446,11 @@ pub fn alters_table(statement: &Statement) -> bool {
     head(statement, 2) == "ALTER TABLE"
 }
 
+/// After ALTER TABLE, distinguish DSQL's ASYNC keyword from a table or schema named async.
+pub(crate) fn async_validation(rest: &[Token]) -> bool {
+    matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && table.text != "." && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT")
+}
+
 fn head_of(tokens: &[Token], count: usize) -> String {
     tokens.iter().take(count).map(|t| if t.kind == TokenKind::Word { t.text.to_ascii_uppercase() } else { t.text.clone() }).collect::<Vec<_>>().join(" ")
 }
