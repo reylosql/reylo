@@ -236,9 +236,16 @@ function cachedDialects(cache: string): Dialect[] {
   return [...found];
 }
 
-/** The dialect a URL's scheme names, or undefined for a scheme reylo does not read. */
+/**
+ * The dialect a connection setting names: its URL's scheme's, or SQL Server's for an ADO.NET
+ * connection string, which has no scheme and opens with a keyword of letters, spaces and `_` before
+ * a `=`, and is no libpq line of `key=value` settings parted by spaces with no `;`
+ * (`Dialect::of_url` in engine/core/src/dialect.rs; both are held to
+ * engine/native/src/url-dialect-cases.json). Undefined for a scheme reylo does not read.
+ */
 export function dialectOf(url: string): Dialect | undefined {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
+  if (scheme === undefined) return /^[\s;]*[a-z][a-z _]*=/i.test(url) && (url.includes(";") || !/^\s*\w+=\S*\s+\w+=/.test(url)) ? "sqlserver" : undefined;
   if (scheme === "postgres" || scheme === "postgresql") return "postgres";
   if (scheme === "mysql" || scheme === "mariadb") return "mysql";
   if (scheme === "file" || scheme === "sqlite") return "sqlite";
@@ -439,6 +446,38 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
   return inside;
 }
 
+/**
+ * The commands that are the whole of a value of an ADO.NET connection string, between its `=` and
+ * the `;` after it: their output is written as a value there (`connectionStringValue`), as a password
+ * with a `;` in it would otherwise end the value early (`whole_values` in engine/native/src/project.rs).
+ */
+function wholeValues(parts: UrlPart[]): Set<UrlPart> {
+  let skeleton = "";
+  const placed = new Map<number, UrlPart>();
+  for (const part of parts) {
+    if ("text" in part) skeleton += part.text;
+    else {
+      placed.set(skeleton.length, part);
+      skeleton += "\0";
+    }
+  }
+  const values = new Set<UrlPart>();
+  if (dialectOf(skeleton) !== "sqlserver" || /^[a-z][a-z0-9+.-]*:/i.test(skeleton)) return values;
+  for (const [at, part] of placed) if (skeleton.slice(0, at).trimEnd().endsWith("=") && /^\s*(;|$)/.test(skeleton.slice(at + 1))) values.add(part);
+  return values;
+}
+
+/**
+ * A value as a connection string holds it: as it is, or in double quotes where it holds a `;`, a
+ * quote or space at either end, with a `"` in it doubled, or in single quotes where it holds a `"`
+ * and no `'` (`quoted` in engine/core/src/url/sqlserver.rs).
+ */
+export function connectionStringValue(value: string): string {
+  if (value !== "" && !/[;"']/.test(value) && value.trim() === value) return value;
+  if (value.includes('"') && !value.includes("'")) return `'${value}'`;
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
 /** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
@@ -583,6 +622,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
         for (const path of [...envFiles].reverse()) Object.assign(shellEnv, readEnvFile(path));
         for (const [name, value] of Object.entries({ ...process.env, ...env })) if (value !== undefined) shellEnv[name] = value;
         const encoded = inUserinfo(parts);
+        const values = wholeValues(parts);
         const build = (fresh: boolean): { url: string } | { error: string } => {
           let built = "";
           for (const [i, part] of parts.entries()) {
@@ -592,7 +632,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
             }
             const out = commandOutput(part.command, root, shellEnv, fresh);
             if ("error" in out) return { error: `${shown(file!)}: "direct_url" runs \`${part.command}\`, ${out.error}.` };
-            built += encoded.has(part) ? encodeURIComponent(out.value) : out.value;
+            built += encoded.has(part) ? encodeURIComponent(out.value) : values.has(part) ? connectionStringValue(out.value) : out.value;
           }
           return { url: built };
         };
@@ -620,9 +660,15 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     if (hit) urlSource = hit.source;
   }
   let dialect = url ? dialectOf(url) : "postgres";
-  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
+  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
   const unusable = url && dialect === "sqlite" ? sqliteUrlProblem(url) : undefined;
   if (unusable) error ??= `Cannot read the SQLite URL ${url} (${urlSource}): ${unusable}.`;
+  // A SQL Server connection, in either spelling, is read by the engine's one reader of it
+  // (engine/core/src/url/sqlserver.rs), which refuses one it can't connect with by what it can't honor.
+  if (url && dialect === "sqlserver" && !(engine instanceof MissingEngine)) {
+    const read = engine.call({ op: "connection", url });
+    if (read.status === "error") error ??= `Cannot read the SQL Server connection (${urlSource}): ${read.message}.`;
+  }
   // Either name, created or removed, changes the project, and so does moving a project file that is
   // refused below its manifest; on SQLite so do the package.json and pnpm-workspace.yaml that say
   // which drivers each statement is prepared on too (src/sqlite-drivers.ts).

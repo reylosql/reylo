@@ -1,13 +1,14 @@
-//! The SQL Server program: connections over tiberius, opened from a `sqlserver://` (or `mssql://`)
-//! URL, and each statement analyzed over a connection by the replay loop of `reylo-engine`, which
-//! keeps the connection's answers between statements. A connection the server dropped while it sat
-//! idle is opened again for the request that finds it dropped.
+//! The SQL Server program: connections over tiberius, opened from either spelling of a SQL Server
+//! connection, a `sqlserver://` (or `mssql://`) URL or an ADO.NET connection string, as
+//! [`reylo_engine_core::url::sqlserver`] reads both, and each statement analyzed over a connection by
+//! the replay loop of `reylo-engine`, which keeps the connection's answers between statements. A
+//! connection the server dropped while it sat idle is opened again for the request that finds it
+//! dropped.
 //!
-//! The URL is `sqlserver://user:password@host:port/database`, with the settings the `mssql` package
-//! takes as options: `encrypt` (`true` by default, as the package's own default is; `false` encrypts
-//! the login alone) and `trustServerCertificate` (`false` by default: the certificate is checked
-//! against the operating system's roots). A login is SQL Server's own, by user and password, or
-//! Microsoft Entra ID's, as `authentication=` names it (`crate::entra`).
+//! A connection reaches its server over TCP, at its port or at the one SQL Server Browser gives a
+//! named instance, or on Windows over a named pipe, LocalDB's included ([`crate::sqlserver_net`]).
+//! It signs in with a SQL Server login, as the Windows user (on Windows), or with Microsoft Entra ID
+//! ([`crate::entra`]).
 
 use crate::{Failure, Program};
 use crate::clients::tiberius::{self as answers};
@@ -15,9 +16,10 @@ use crate::{AnswerCache, HostErrorKind, ReplayError};
 use reylo_engine_core::api::{Analysis, NoDescribe};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use crate::sqlserver_net::{self as net, Stream};
+use reylo_engine_core::url::sqlserver::{Connection as Setting, Encrypt, Login, Server};
 use std::time::Duration;
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
-use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 /// How long a connection attempt may take, as the `mssql` package's default `connectionTimeout`.
@@ -34,7 +36,7 @@ const LOGIN_FAILED: u32 = 18456;
 const LOCK_WAIT: &str = "set lock_timeout 10000";
 
 /// A connection to SQL Server, as the program and the migrations open one.
-pub type Conn = Client<Compat<TcpStream>>;
+pub type Conn = Client<Compat<Stream>>;
 
 #[derive(Default)]
 pub struct Sqlserver {
@@ -269,13 +271,14 @@ fn closed(id: u64) -> Value {
 /// QUOTED_IDENTIFIER on, which an indexed view and a filtered index need.
 const SESSION: &str = "set ansi_nulls on; set ansi_null_dflt_on on; set ansi_padding on; set ansi_warnings on; set arithabort on; set concat_null_yields_null on; set datefirst 7; set dateformat mdy; set implicit_transactions off; set language us_english; set numeric_roundabort off; set quoted_identifier on; set textsize 2147483647; set transaction isolation level read committed; set xact_abort off";
 
-/// A connection to the server a URL names, in the session `SESSION` sets, and its product version.
-/// The future is boxed: tiberius's handshake and an Entra ID sign-in make one far larger than any
-/// other database's, which every async function that awaits it inline would otherwise carry, on
-/// every dialect's path.
+/// A connection to the server a URL or a connection string names, in the session `SESSION` sets,
+/// and its product version. The future is boxed: tiberius's handshake and an Entra ID sign-in make
+/// one far larger than any other database's, which every async function that awaits it inline would
+/// otherwise carry, on every dialect's path.
 fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Conn, String), Value>> + Send + '_>> {
     Box::pin(async move {
-        let (mut config, entra) = parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
+        let setting = Setting::parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
+        let (mut config, entra) = configure(&setting).map_err(|message| json!({ "status": "error", "message": message }))?;
         // tiberius takes the process's crypto provider where one is installed: ring's, as every other
         // TLS connection of the program.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -284,13 +287,30 @@ fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resu
             config.authentication(AuthMethod::aad_token(token));
         }
         let attempt = async {
-            let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
-            let _ = tcp.set_nodelay(true);
-            Client::connect(config, tcp.compat_write()).await.map_err(|e| failure(&e))
+            let reached = net::reach(&setting.server, setting.ip_preference, setting.multi_subnet_failover).await.map_err(|message| json!({ "status": "unreachable", "message": message }))?;
+            config.host(&reached.host);
+            config.port(reached.port);
+            match Client::connect(config.clone(), reached.stream.compat_write()).await {
+                // The server sends the connection on to another, as an availability group routes a
+                // read-only session and Azure SQL redirects one: it is opened there, once.
+                Err(tiberius::error::Error::Routing { host, port }) => {
+                    let to = Server::Tcp { host: host.clone(), port: Some(port), instance: None };
+                    let reached = net::reach(&to, setting.ip_preference, setting.multi_subnet_failover).await.map_err(|message| json!({ "status": "unreachable", "message": message }))?;
+                    config.host(&host);
+                    config.port(port);
+                    Client::connect(config, reached.stream.compat_write()).await.map_err(|e| failure(&e))
+                }
+                other => other.map_err(|e| failure(&e)),
+            }
         };
-        let mut client = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
-            Err(_) => return Err(json!({ "status": "unreachable", "message": format!("no answer within {} seconds", CONNECT_TIMEOUT.as_secs()) })),
-            Ok(result) => result?,
+        // `Connect Timeout=0` waits as long as the connection takes, as SqlClient's does.
+        let limit = setting.connect_timeout.map_or(CONNECT_TIMEOUT, |seconds| Duration::from_secs(u64::from(seconds)));
+        let mut client = match setting.connect_timeout {
+            Some(0) => attempt.await?,
+            _ => match tokio::time::timeout(limit, attempt).await {
+                Err(_) => return Err(json!({ "status": "unreachable", "message": format!("no answer from {} within {} seconds", setting.shown(), limit.as_secs()) })),
+                Ok(result) => result?,
+            },
         };
         if let Err(e) = async { client.simple_query(SESSION).await?.into_results().await }.await {
             return Err(failure(&e));
@@ -309,90 +329,55 @@ fn failure(e: &tiberius::error::Error) -> Value {
         tiberius::error::Error::Server(t) if t.code() == LOGIN_FAILED => json!({ "status": "refused", "message": t.message() }),
         tiberius::error::Error::Server(t) => json!({ "status": "error", "message": t.message() }),
         tiberius::error::Error::Io { message, .. } => json!({ "status": "unreachable", "message": message }),
+        tiberius::error::Error::Tls(message) => json!({ "status": "error", "message": format!("{message}: where this machine doesn't trust the server's certificate, add TrustServerCertificate=true, or trustServerCertificate=true in a URL") }),
         other => json!({ "status": "error", "message": other.to_string() }),
     }
 }
 
-/// The URL as tiberius's configuration, and the Entra ID sign-in it names, whose token the connection
-/// gets as it opens.
-pub fn parse(url: &str) -> Result<(Config, Option<crate::entra::Entra>), String> {
-    let rest = ["sqlserver://", "mssql://"].iter().find_map(|scheme| url.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme)).map(|_| &url[scheme.len()..]));
-    let Some(rest) = rest else { return Err(format!("a SQL Server URL starts with sqlserver:// or mssql://, and {} does not", redact(url))) };
-    let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let (authority, database) = base.split_once('/').unwrap_or((base, ""));
-    let (credentials, host) = authority.rsplit_once('@').unwrap_or(("", authority));
-    let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
-    // The forms of a connection string Reylo doesn't read are refused, naming the URL's host alone,
-    // since the rest may hold a password: a `;key=value` list (as Prisma and ADO.NET write one),
-    // and a named instance, which the server's browser service would turn into a port.
-    if host.contains(';') {
-        return Err(format!("{} is written as ;key=value settings, which Reylo doesn't read: write it as sqlserver://user:password@host:port/database", redact(url)));
-    }
-    if database.contains('/') || query.split('&').any(|pair| pair.split('=').next().is_some_and(|key| crate::decode(key).eq_ignore_ascii_case("instanceName"))) {
-        return Err(format!("{} names an instance of SQL Server, which Reylo doesn't look up: give the instance's port, as sqlserver://user:password@host:port/database", redact(url)));
-    }
+/// A connection as tiberius's configuration, but for where it reaches the server, which
+/// [`net::reach`] settles, and the Entra ID sign-in it names, whose token the connection gets as it
+/// opens.
+fn configure(setting: &Setting) -> Result<(Config, Option<crate::entra::Entra>), String> {
     let mut config = Config::new();
-    // A bracketed host is an IPv6 address, whose colons are its own.
-    let (host, port) = match host.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((h, p)) => (h, p.strip_prefix(':')),
-            None => (rest, None),
-        },
-        None => match host.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (host, None),
-        },
-    };
-    let port = port.map(|p| p.parse::<u16>().map_err(|_| format!("the port of {} is not a number", redact(url)))).transpose()?;
-    config.host(if host.is_empty() { "localhost" } else { host });
-    config.port(port.unwrap_or(1433));
-    if !database.is_empty() {
-        config.database(crate::decode(database));
+    if let Some(database) = &setting.database {
+        config.database(database);
     }
-    config.application_name("reylo");
-    let mut encrypt = true;
-    let mut trust = false;
-    let mut authentication = None;
-    let mut tenant = None;
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, "true"));
-        let value = crate::decode(value);
-        let truth = |v: &str| match v.to_ascii_lowercase().as_str() {
-            "true" | "yes" | "1" => Ok(true),
-            "false" | "no" | "0" => Ok(false),
-            other => Err(format!("{key}={other} is not true or false")),
-        };
-        match key.to_ascii_lowercase().as_str() {
-            "encrypt" => encrypt = truth(&value)?,
-            "trustservercertificate" => trust = truth(&value)?,
-            "database" => config.database(value),
-            "authentication" => authentication = Some(value),
-            "tenantid" => tenant = Some(value),
-            // The package's other options are its own: timeouts, pool sizes, its app name.
-            _ => {}
-        }
+    config.application_name(setting.application_name.as_deref().unwrap_or("reylo"));
+    if let Some(workstation) = &setting.workstation {
+        config.client_name(workstation);
     }
-    config.encryption(if encrypt { EncryptionLevel::Required } else { EncryptionLevel::Off });
-    if trust {
+    config.readonly(setting.read_only);
+    if let Some(size) = setting.packet_size {
+        config.packet_size(size);
+    }
+    // As SqlClient: LocalDB encrypts nothing, so `Encrypt=true` asks it for no more than it has, and
+    // a strict connection always checks the server's certificate.
+    config.encryption(match (setting.encrypt, &setting.server) {
+        (Encrypt::Mandatory, Server::LocalDb(_)) | (Encrypt::Optional, _) => EncryptionLevel::Off,
+        (Encrypt::Mandatory, _) => EncryptionLevel::Required,
+        (Encrypt::Strict, _) => EncryptionLevel::Strict,
+    });
+    if let Some(name) = &setting.host_name_in_certificate {
+        config.hostname_in_certificate(name);
+    }
+    if setting.trust_server_certificate && setting.encrypt != Encrypt::Strict {
         config.trust_cert();
     }
-    let entra = crate::entra::Entra::named(authentication.as_deref(), &crate::decode(user), &crate::decode(password), tenant)?;
-    if entra.is_none() {
-        if user.is_empty() {
-            return Err(format!("{} names no user: sign in with a SQL Server login, as sqlserver://user:password@host/database, or with Microsoft Entra ID, as authentication=ActiveDirectoryDefault", redact(url)));
+    let entra = crate::entra::Entra::of(&setting.login)?;
+    match &setting.login {
+        Login::SqlServer { user, password } => config.authentication(AuthMethod::sql_server(user, password)),
+        #[cfg(windows)]
+        Login::Integrated => config.authentication(AuthMethod::Integrated),
+        #[cfg(not(windows))]
+        Login::Integrated => {
+            return Err(format!(
+                "{} signs in as the Windows user, which Reylo does on Windows alone: here, sign in with a SQL Server login or with Microsoft Entra ID",
+                setting.shown()
+            ))
         }
-        config.authentication(AuthMethod::sql_server(crate::decode(user), crate::decode(password)));
+        Login::Entra { .. } => {}
     }
     Ok((config, entra))
-}
-
-/// The URL as a message names it: its scheme and host alone, since any other part may hold a
-/// password, a `;key=value` list's included.
-fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return "the URL".to_string() };
-    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    format!("{scheme}://{}", &host[..host.find(['/', ';']).unwrap_or(host.len())])
 }
 
 #[cfg(test)]
@@ -400,26 +385,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_url() {
-        let (c, entra) = parse("sqlserver://sa:p%40ss@db.example:14330/app?encrypt=false&trustServerCertificate=true").unwrap();
-        assert_eq!(c.get_addr(), "db.example:14330");
-        assert_eq!(entra, None);
-        assert!(parse("mssql://sa:x@localhost/app").is_ok());
-        assert_eq!(parse("sqlserver://localhost/app").unwrap_err(), "sqlserver://localhost names no user: sign in with a SQL Server login, as sqlserver://user:password@host/database, or with Microsoft Entra ID, as authentication=ActiveDirectoryDefault");
-        // Entra ID: a token the connection gets as it opens, where the URL names how.
-        assert_eq!(parse("sqlserver://srv.database.windows.net/app?authentication=ActiveDirectoryDefault").unwrap().1, Some(crate::entra::Entra::Default));
-        assert_eq!(
-            parse("sqlserver://app-id:s%40cret@srv.database.windows.net/app?authentication=ActiveDirectoryServicePrincipal&tenantId=t").unwrap().1,
-            Some(crate::entra::Entra::ServicePrincipal { tenant: "t".into(), client_id: "app-id".into(), secret: "s@cret".into() })
-        );
-        assert!(parse("postgres://u@h/db").unwrap_err().starts_with("a SQL Server URL starts with"));
-        assert_eq!(redact("sqlserver://sa:secret@h/db"), "sqlserver://h");
-        assert_eq!(redact("sqlserver://sa:se/cret@h:1433/db?password=x"), "sqlserver://h:1433");
-        // A `;key=value` connection string is refused without its password.
-        let refused = parse("sqlserver://localhost:1433;database=app;user=sa;password=S3cret;encrypt=true").unwrap_err();
-        assert_eq!(refused, "sqlserver://localhost:1433 is written as ;key=value settings, which Reylo doesn't read: write it as sqlserver://user:password@host:port/database");
-        // A named instance, in mssql's path form or as a setting, is refused rather than read as the default instance.
-        assert!(parse("mssql://sa:x@localhost/SQLEXPRESS/app").unwrap_err().contains("names an instance of SQL Server"));
-        assert!(parse("sqlserver://sa:x@localhost/app?instanceName=SQLEXPRESS").unwrap_err().contains("names an instance of SQL Server"));
+    fn configures_tiberius_from_either_spelling() {
+        let config = |text: &str| configure(&Setting::parse(text).unwrap());
+        assert!(config("sqlserver://sa:p%40ss@db.example:14330/app?encrypt=false&trustServerCertificate=true").is_ok());
+        assert!(config("Server=tcp:db.example,14330;Database=app;User ID=sa;Password=x;Encrypt=Strict;ApplicationIntent=ReadOnly;Packet Size=8000").is_ok());
+        assert_eq!(config("Server=h;Authentication=ActiveDirectoryDefault").unwrap().1, Some(crate::entra::Entra::Default(None)));
+        let integrated = config("Server=.\\SQLEXPRESS;Integrated Security=true");
+        if cfg!(windows) {
+            assert!(integrated.is_ok());
+        } else {
+            assert_eq!(integrated.unwrap_err(), "Server=localhost\\SQLEXPRESS;Integrated Security=true signs in as the Windows user, which Reylo does on Windows alone: here, sign in with a SQL Server login or with Microsoft Entra ID");
+        }
     }
 }

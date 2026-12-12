@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { connectionStringValue, dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -34,6 +34,20 @@ test("a URL names its database as the binary reads it", () => {
   // The binary's reader is held to the same cases (engine/native/src/project.rs).
   const cases: { url: string; dialect: string | null }[] = JSON.parse(readFileSync(new URL("../engine/native/src/url-dialect-cases.json", import.meta.url), "utf8"));
   for (const c of cases) assert.equal(dialectOf(c.url) ?? null, c.dialect, c.url);
+});
+
+test("a SQL Server connection string Reylo can't honor is refused by what it can't honor, and never with its password", async () => {
+  const e = await engine("postgres");
+  const root = tree({ "package.json": "{}" });
+  const r = resolveProject(e, root, { DATABASE_URL: "Server=db;Database=app;User ID=sa;Password=S3cret;Failover Partner=db2" });
+  assert.equal(r.dialect, "sqlserver");
+  // Right after the password, which an unquoted ; may have cut short, the keyword is named and its value is not.
+  assert.equal(r.error, "Cannot read the SQL Server connection (DATABASE_URL in the environment): Failover Partner=… is not a setting Reylo can connect with: Reylo connects to the one server Server= names, and fails over to no partner.");
+  // Another database's connection string is not SQL Server's, and says so by the keyword SQL Server doesn't have.
+  const npgsql = resolveProject(e, root, { DATABASE_URL: "Host=db;Database=app;Username=me;Password=S3cret" });
+  assert.match(npgsql.error!, /Host is not a keyword of SQL Server's connection strings/);
+  for (const error of [r.error, npgsql.error]) assert.doesNotMatch(error!, /S3cret/);
+  assert.equal(resolveProject(e, root, { DATABASE_URL: "Server=db;Database=app;Integrated Security=true" }).error, undefined);
 });
 
 test("a SQLite URL names its file as the binary reads it", { skip: process.platform === "win32" && "the cases are POSIX paths, which Windows reads otherwise" }, () => {
@@ -266,6 +280,18 @@ test("a key the library does not know, and a variable nothing sets, are errors t
   // A scheme reylo does not read names no dialect.
   const odd = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: ./dev.db\n" });
   assert.match(resolveProject(e, odd, {}).error!, /^Cannot tell the database from the URL \("direct_url" in \.reylo\.yaml\)/);
+});
+
+test("a $(command) that is a whole value of a SQL Server connection string is written as a value there", { skip: posixShell }, async () => {
+  const e = await engine("postgres");
+  const root = tree({ "package.json": "{}", ".reylo.yaml": `direct_url: Server=db;User ID=sa;Password=$(printf 'a;b"c');Database=app\n` });
+  const r = resolveProject(e, root, {});
+  assert.equal(r.error, undefined);
+  assert.equal(r.url, `Server=db;User ID=sa;Password='a;b"c';Database=app`);
+  assert.equal(r.dialect, "sqlserver");
+  // The engine's reader of a connection string writes a value back the same way (engine/core/src/url/sqlserver.rs).
+  const written: [string, string][] = [["plain", "plain"], ["a;b", '"a;b"'], ["it's", '"it\'s"'], ['say "hi"', `'say "hi"'`], [" padded ", '" padded "'], ["", '""'], [`both ' and "`, `"both ' and """`]];
+  for (const [value, quoted] of written) assert.equal(connectionStringValue(value), quoted, value);
 });
 
 test("a $(command) in direct_url is replaced by what it prints, once per process, percent-encoded in the user or password", { skip: posixShell }, async () => {

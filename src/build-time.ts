@@ -14,7 +14,8 @@ export interface AnalyzeInput {
   sql: string;
   /**
    * The database, where it is not the project's: `postgres://` or `postgresql://`, `mysql://`, a
-   * SQLite file as `file:` or `sqlite:`, a relative path read from the working directory. Without
+   * SQLite file as `file:` or `sqlite:`, a relative path read from the working directory, or SQL
+   * Server's `sqlserver://` URL or ADO.NET connection string. Without
    * it, the database the type check reads: `direct_url` in the project file, else `DATABASE_URL`
    * from the environment or the project's `.env` files.
    */

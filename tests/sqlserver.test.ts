@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createSocket } from "node:dgram";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -281,6 +282,53 @@ test("SQL Server: a statement the server refuses is a diagnostic at its place, a
     assert.match(error.constraint, /^PK__t__/);
     assert.match(error.message, /^Violation of PRIMARY KEY constraint 'PK__t__\w+'\. Cannot insert duplicate key in object 'dbo\.t'\. The duplicate key value is \(1\)\.$/);
   } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: an ADO.NET connection string, and a named instance whose port SQL Server Browser gives, type a statement as the URL does", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_connections", "create table t (id int primary key, name nvarchar(10) not null, nick nvarchar(10))");
+  // A login whose password a connection string must quote, as it holds a `;` and a `'`.
+  const login = `reylo_ado_${process.pid}`;
+  const password = "Semi;colon'q-1A";
+  await db.pool.request().batch(`create login [${login}] with password = N'${password.replaceAll("'", "''")}', check_policy = off; create user [${login}] for login [${login}]; alter role db_owner add member [${login}]`);
+  // A stand-in SQL Server Browser on UDP 1434, which gives every instance the test server's port.
+  const url = new URL(db.url);
+  const port = Number(url.port || 1433);
+  const browser = createSocket("udp4");
+  await new Promise<void>((done, fail) => {
+    browser.once("error", fail);
+    browser.bind(1434, url.hostname, () => done());
+  });
+  browser.on("message", (ask, from) => {
+    const text = `ServerName;TEST;InstanceName;${ask.subarray(1).toString("latin1").replace(/\0+$/, "")};IsClustered;No;Version;16.0;tcp;${port};;`;
+    const head = Buffer.from([0x05, 0, 0]);
+    head.writeUInt16LE(text.length, 1);
+    browser.send(Buffer.concat([head, Buffer.from(text, "latin1")]), from.port, from.address);
+  });
+  try {
+    const database = url.pathname.slice(1);
+    const tls = `Encrypt=${url.searchParams.get("encrypt") !== "false"};TrustServerCertificate=${url.searchParams.get("trustServerCertificate") === "true"}`;
+    const signIn = `User ID=${login};Password="${password}"`;
+    const connections = {
+      "the URL": db.url,
+      "a connection string": `Server=tcp:${url.hostname},${port};Initial Catalog=${database};${signIn};${tls}`,
+      "a connection string naming an instance": `Data Source=${url.hostname}\\SQLEXPRESS;Database=${database};${signIn};${tls};Application Name=reylo-test`,
+      "a URL naming an instance": `sqlserver://${login}:${encodeURIComponent(password)}@${url.hostname}/SQLEXPRESS/${database}${url.search}`,
+      // Encryption of the login alone checks no certificate, as SqlClient's does: the test server's is self-signed.
+      "a connection string encrypting the login alone": `Server=${url.hostname},${port};Database=${database};${signIn};Encrypt=False`,
+    };
+    for (const [label, connection] of Object.entries(connections)) {
+      const out = await declarations(project(connection), { "row.sql": "select id, name, nick from t where id = :id" });
+      assert.deepEqual(types(out["row.sql"]!), { params: "{ id: number }", row: "{ id: number; name: string; nick: string | null }" }, label);
+    }
+    // A keyword that changes where the connection goes, which Reylo can't honor, is refused by name.
+    const out = await transform(project(`${connections["a connection string"]};Failover Partner=elsewhere`), { "row.sql": "select 1 as a" });
+    assert.match(out["row.sql"]!.diagnostics[0]!.messageText, /Failover Partner=elsewhere is not a setting Reylo can connect with/);
+    assert.doesNotMatch(out["row.sql"]!.diagnostics[0]!.messageText, /colon/);
+  } finally {
+    browser.close();
+    await db.pool.request().batch(`drop user if exists [${login}]; if suser_id(N'${login}') is not null drop login [${login}]`);
     await db.drop();
   }
 });

@@ -98,7 +98,7 @@ fn usage(message: &str) -> i32 {
 
 fn named_url(url: &str, cwd: &Path) -> Result<String, String> {
     let Some(dialect) = project::dialect_of(url) else {
-        return Err("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://".into());
+        return Err("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://".into());
     };
     if dialect != Dialect::Sqlite {
         return Ok(url.to_string());
@@ -298,7 +298,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         }
         Some(url) => {
             let Some(dialect) = project::dialect_of(&url) else {
-                return Err(vec![format!("{where_file}: Cannot tell the database from the URL ({url_source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.")]);
+                return Err(vec![format!("{where_file}: Cannot tell the database from the URL ({url_source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.")]);
             };
             let url_base = if given { runner.cwd.clone() } else { project_root.clone() };
             if dialect == Dialect::Sqlite {
@@ -794,6 +794,10 @@ fn offline_for_database(cache_dir: &Path, dialect: Dialect, url: &str, base: &Pa
 }
 
 fn server_name(url: &str, dialect: Dialect) -> String {
+    // A SQL Server connection, in either spelling, by the name the engine reads it under.
+    if dialect == Dialect::Sqlserver {
+        return reylo_engine_core::url::sqlserver::Connection::parse(url).map(|c| c.name()).unwrap_or_default();
+    }
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
     let (authority, path) = match rest.find('/') {
@@ -808,8 +812,7 @@ fn server_name(url: &str, dialect: Dialect) -> String {
         Dialect::Postgres => &["dbname", "host", "hostaddr", "options", "port", "user"],
         Dialect::Mysql => &["socket", "socketPath"],
         Dialect::Clickhouse => &["ch_database", "clickhouse_setting_database", "http_header_x-clickhouse-database", "pathname"],
-        Dialect::Sqlserver => &["database"],
-        Dialect::Sqlite => &[],
+        Dialect::Sqlserver | Dialect::Sqlite => &[],
     };
     let chosen: Vec<&str> = if query.is_empty() {
         Vec::new()
@@ -819,7 +822,7 @@ fn server_name(url: &str, dialect: Dialect) -> String {
             .filter(|pair| {
                 let raw_name = pair.split('=').next().unwrap_or("");
                 let decoded = reylo_engine_core::url::percent_decode(raw_name);
-                let name = if dialect == Dialect::Sqlserver || decoded.to_ascii_lowercase().starts_with("http_header_") {
+                let name = if decoded.to_ascii_lowercase().starts_with("http_header_") {
                     decoded.to_ascii_lowercase()
                 } else {
                     decoded
@@ -840,6 +843,9 @@ fn cannot_connect(dialect: Dialect, url: &str, base: &Path, source: &str, why: &
     if dialect == Dialect::Sqlite {
         let p = project::sqlite_path(url, base).unwrap_or_else(|_| url.to_string());
         format!("Cannot open the database {p} ({source}){suffix}")
+    } else if dialect == Dialect::Sqlserver {
+        // A SQL Server connection, in either spelling, as the engine shows it.
+        format!("Cannot connect to the database at {} ({source}){suffix}", reylo_engine_core::url::sqlserver::shown(url))
     } else {
         // Strip credentials, query strings and fragments; apply last host/port/dbname query overrides
         // matching `Session.where()` in `src/analyze.ts`.

@@ -55,6 +55,18 @@ impl Dialect {
         }
     }
 
+    /// The database a connection setting names: its URL's scheme's ([`Dialect::of_scheme`]), or
+    /// SQL Server for an ADO.NET connection string, a setting with no scheme and a `=`
+    /// ([`crate::url::sqlserver`]). `dialectOf` in src/project.ts is its port, and both are held to
+    /// engine/native/src/url-dialect-cases.json.
+    pub fn of_url(url: &str) -> Option<Dialect> {
+        match crate::url::sqlserver::scheme(url) {
+            Some(scheme) => Dialect::of_scheme(scheme),
+            None if crate::url::sqlserver::is_connection_string(url) => Some(Dialect::Sqlserver),
+            None => None,
+        }
+    }
+
     /// The placeholder form an analysis hands the statement back in, the one the driver binds.
     pub fn binds(self) -> Target {
         match self {

@@ -180,7 +180,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
         }
     };
     let Some(dialect) = project::dialect_of(&url) else {
-        eprintln!("reylo generate: Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://.");
+        eprintln!("reylo generate: Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://.");
         return 2;
     };
     let base = if given { cwd.clone() } else { project.root.clone() };

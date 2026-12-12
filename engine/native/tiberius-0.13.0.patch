@@ -38,9 +38,9 @@ diff -ru a/Cargo.toml b/Cargo.toml
  ]
  
  [features]
-+# The features of tiberius's that this copy builds: TDS 7.3 and 8.0, TLS over rustls, and its value
-+# types. Windows and Kerberos sign-in, native-tls, OpenSSL and the smol SQL Browser are left out, with
-+# the dependencies only they take.
++# The features of tiberius's that this copy builds: TDS 7.3 and 8.0, TLS over rustls, its value types,
++# and on Windows a sign-in as the Windows user (`winauth`). Kerberos and NTLM sign-in off Windows,
++# native-tls, OpenSSL and the smol SQL Browser are left out, with the dependencies only they take.
  all = [
      "chrono",
      "time",
@@ -223,7 +223,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [dependencies.tokio-util]
  version = "0.7"
-@@ -316,82 +227,10 @@
+@@ -316,82 +227,14 @@
  [dependencies.zeroize]
  version = "1.8.2"
  
@@ -298,10 +298,10 @@ diff -ru a/Cargo.toml b/Cargo.toml
 -version = "0.18"
 -optional = true
 -
--[target."cfg(windows)".dependencies.winauth]
--version = "0.0.5"
--optional = true
--
+ [target."cfg(windows)".dependencies.winauth]
+ version = "0.0.5"
+ optional = true
+ 
 -[lints.rust.unexpected_cfgs]
 -level = "warn"
 -priority = 0
@@ -375,3 +375,41 @@ diff -ru a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/ru
          let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
              Arc::new(roots),
              provider,
+diff -ru a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
+--- a/src/tds/codec/pre_login.rs
++++ b/src/tds/codec/pre_login.rs
+@@ -105,6 +105,10 @@
+                 EncryptionLevel::NotSupported
+             }
+             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
++            // A server that supports no encryption, as LocalDB, and a client that doesn't
++            // require it: nothing is encrypted, as the TDS specification has it (MS-TDS 2.2.6.5).
++            (EncryptionLevel::Off, EncryptionLevel::NotSupported)
++            | (EncryptionLevel::NotSupported, EncryptionLevel::Off) => EncryptionLevel::NotSupported,
+             (EncryptionLevel::On, EncryptionLevel::Off)
+             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
+                 return Err(Error::Protocol(
+diff -ru a/src/client/connection.rs b/src/client/connection.rs
+--- a/src/client/connection.rs
++++ b/src/client/connection.rs
+@@ -878,6 +878,20 @@
+                     command_desync,
+                     ..
+                 } = self;
++                // Login-only encryption (`Off`) checks no certificate, as Microsoft.Data.SqlClient
++                // makes it: a server that forces encryption negotiates `On`, which does, and so
++                // does a sign-in with an access token.
++                let login_only;
++                let config = if matches!(encryption, EncryptionLevel::Off) && !matches!(config.auth, AuthMethod::AADToken(_)) {
++                    login_only = {
++                        let mut relaxed = config.clone();
++                        relaxed.trust.bypass = true;
++                        relaxed
++                    };
++                    &login_only
++                } else {
++                    config
++                };
+                 let mut stream = match transport.into_inner() {
+                     MaybeTlsStream::Raw(tcp) => {
+                         create_tls_stream(config, TlsPreloginWrapper::new(tcp)).await?
