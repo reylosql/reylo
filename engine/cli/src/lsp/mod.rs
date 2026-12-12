@@ -2,10 +2,11 @@
 //!
 //! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. A table's columns are read from the catalog, each type as its declaration writes it in the names a statement's hover uses ([`declared`]). Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
 //!
-//! Everything that can wait runs off the message loop, each on a thread of its own: finding a project (its URL may run a command), analyzing a statement, and reading the schema. So a locked table or a silent server never holds up the editor, and requests are answered from what was last read.
+//! Everything that can wait runs off the message loop: finding a project (its URL may run a command), analyzing a statement, and reading the schema. Analyses and schema reads have separate pools, each serving projects in turn.
 
 mod declared;
 pub(crate) mod reading;
+mod schedule;
 
 use crate::analyze::Session;
 use reading::{catalog_key, created_tables, for_grammar, items, key, output_column, scopes, select_list, tokens, Class, Created, Lines, Named, Scopes, Source, SourceKind, Tok, RESERVED};
@@ -15,11 +16,13 @@ use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect as Engine;
 use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
+use schedule::{Job, Pool};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
@@ -99,17 +102,18 @@ pub fn run(args: &[String]) -> i32 {
         let _ = from_client.send(Event::Closed);
     });
     let (locate, locate_jobs) = mpsc::channel();
-    let (analyze, analyze_jobs) = mpsc::channel();
-    let (read, read_jobs) = mpsc::channel();
+    // A session's connection driver must keep running even when the worker that opened
+    // it is busy with a different project. Only the drivers run on the runtime's thread.
+    let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("a runtime"));
+    let analyze = Pool::start(runtime.clone(), events.clone());
+    let read = Pool::start(runtime, events.clone());
     let locator = Locator { events: events.clone(), forced, allow_commands, analyze: analyze.clone(), read: read.clone(), places: HashMap::new() };
     std::thread::spawn(move || locator.run(locate_jobs));
-    let analyzer = Analyzer { events: events.clone(), places: HashMap::new() };
-    // The analyzer walks each analysis it gets back, as deep as the statement nests, so it works
-    // on the engine's stack, as the command itself does.
-    std::thread::spawn(move || reylo_engine_core::stack::host(|| analyzer.run(analyze_jobs)));
-    let reader = Reader { events, places: HashMap::new() };
-    std::thread::spawn(move || reader.run(read_jobs));
-    Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }.serve(inbox)
+    let mut server = Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false };
+    let code = server.serve(inbox);
+    server.analyze.stop();
+    server.read.stop();
+    code
 }
 
 /// Each dialect by the name a project's URL and `--dialect` give it. `USAGE` and the VS Code extension's `reylo.dialect` setting list these names, which a test holds them to.
@@ -219,14 +223,14 @@ enum LocateJob {
     Files { place: PathBuf },
 }
 
-/// What the analyzing thread is asked.
+/// What the analysis pool is asked.
 enum AnalyzeJob {
     Register { place: PathBuf, database: Option<(String, Engine)>, base: PathBuf, project: Option<Box<Project>> },
     /// `epoch`: which database of the project the text was sent for.
     Statement { uri: String, place: PathBuf, text: String, epoch: u64 },
 }
 
-/// What the schema-reading thread is asked.
+/// What the schema pool is asked.
 enum ReadJob {
     Register { place: PathBuf, dialect: Dialect, database: Option<(String, Engine)>, base: PathBuf },
     Schema { place: PathBuf },
@@ -269,8 +273,8 @@ struct Locator {
     forced: Option<Dialect>,
     /// Whether the user, outside the project, allowed a `$(command)` in its `direct_url`.
     allow_commands: bool,
-    analyze: Sender<AnalyzeJob>,
-    read: Sender<ReadJob>,
+    analyze: Arc<Pool<AnalyzeJob>>,
+    read: Arc<Pool<ReadJob>>,
     places: HashMap<PathBuf, Located>,
 }
 
@@ -328,15 +332,15 @@ impl Locator {
         if !(same_files && !moved) {
             let database = url.zip(named);
             let base = project.map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-            let _ = self.read.send(ReadJob::Register { place: key.clone(), dialect, database: database.clone(), base: base.clone() });
-            let _ = self.analyze.send(AnalyzeJob::Register { place: key.clone(), database, base, project: resolved.ok().map(Box::new) });
+            self.read.send(ReadJob::Register { place: key.clone(), dialect, database: database.clone(), base: base.clone() });
+            self.analyze.send(AnalyzeJob::Register { place: key.clone(), database, base, project: resolved.ok().map(Box::new) });
         }
         self.places.insert(key.clone(), entry);
         (Some((key, dialect)), moved)
     }
 }
 
-/// The analyzing thread's side of a project.
+/// A project's analysis sessions.
 struct AnalysisPlace {
     database: Option<(String, Engine)>,
     base: PathBuf,
@@ -348,37 +352,43 @@ struct AnalysisPlace {
 
 struct Analyzer {
     events: Sender<Event>,
-    places: HashMap<PathBuf, AnalysisPlace>,
+    place: Option<AnalysisPlace>,
 }
 
-impl Analyzer {
-    fn run(mut self, queue: Receiver<AnalyzeJob>) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        while let Ok(first) = queue.recv() {
-            // What piled up while the last one ran: only the newest text of each document.
-            let mut batch = vec![first];
-            batch.extend(queue.try_iter());
-            let mut seen = HashSet::new();
-            let mut wanted = Vec::with_capacity(batch.len());
-            for job in batch.into_iter().rev() {
-                if !matches!(&job, AnalyzeJob::Statement { uri, .. } if !seen.insert(uri.clone())) {
-                    wanted.push(job);
-                }
-            }
-            for job in wanted.into_iter().rev() {
-                match job {
-                    AnalyzeJob::Register { place, database, base, project } => {
-                        let kept = self.places.remove(&place).filter(|p| p.database == database);
-                        self.places.insert(place, AnalysisPlace { database, base, project, sessions: kept.map(|p| p.sessions).unwrap_or_default() });
-                    }
-                    AnalyzeJob::Statement { uri, place, text, epoch } => self.analyze(&runtime, uri, place, text, epoch),
-                }
-            }
+impl Job for AnalyzeJob {
+    type Worker = Analyzer;
+
+    fn worker(events: Sender<Event>) -> Analyzer {
+        Analyzer { events, place: None }
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Register { place, .. } | Self::Statement { place, .. } => place,
         }
     }
 
+    fn document(&self) -> Option<&str> {
+        match self {
+            Self::Register { .. } => None,
+            Self::Statement { uri, .. } => Some(uri),
+        }
+    }
+
+    fn run(self, worker: &mut Analyzer, runtime: &tokio::runtime::Runtime) {
+        match self {
+            Self::Register { database, base, project, .. } => {
+                let kept = worker.place.take().filter(|p| p.database == database);
+                worker.place = Some(AnalysisPlace { database, base, project, sessions: kept.map(|p| p.sessions).unwrap_or_default() });
+            }
+            Self::Statement { uri, place, text, epoch } => worker.analyze(runtime, uri, place, text, epoch),
+        }
+    }
+}
+
+impl Analyzer {
     fn unavailable(&mut self, key: &Path, why: String, keep_session: bool) {
-        if let Some(place) = self.places.get_mut(key) {
+        if let Some(place) = self.place.as_mut() {
             if !keep_session {
                 place.sessions.clear();
             }
@@ -388,7 +398,7 @@ impl Analyzer {
 
     /// Analyzes a file of one statement on its database.
     fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PathBuf, text: String, epoch: u64) {
-        let Some(place) = self.places.get_mut(&key) else { return };
+        let Some(place) = self.place.as_mut() else { return };
         let Some((url, name)) = place.database.clone() else { return };
         // The package of the file, whose app's SQLite engines its statements are read with.
         let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
@@ -448,7 +458,7 @@ impl Analyzer {
     }
 }
 
-/// The schema-reading thread's side of a project.
+/// A project's schema connection.
 struct ReadPlace {
     dialect: Dialect,
     database: Option<(String, Engine)>,
@@ -461,26 +471,37 @@ struct ReadPlace {
 
 struct Reader {
     events: Sender<Event>,
-    places: HashMap<PathBuf, ReadPlace>,
+    place: Option<ReadPlace>,
 }
 
-impl Reader {
-    fn run(mut self, queue: Receiver<ReadJob>) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        while let Ok(job) = queue.recv() {
-            match job {
-                ReadJob::Register { place, dialect, database, base } => {
-                    let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
-                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
-                    self.places.insert(place, ReadPlace { dialect, database, base, db, file });
-                }
-                ReadJob::Schema { place } => self.read(&runtime, place),
-            }
+impl Job for ReadJob {
+    type Worker = Reader;
+
+    fn worker(events: Sender<Event>) -> Reader {
+        Reader { events, place: None }
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Register { place, .. } | Self::Schema { place } => place,
         }
     }
 
+    fn run(self, worker: &mut Reader, runtime: &tokio::runtime::Runtime) {
+        match self {
+            Self::Register { dialect, database, base, .. } => {
+                let db = worker.place.take().filter(|p| p.database == database).and_then(|p| p.db);
+                let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
+                worker.place = Some(ReadPlace { dialect, database, base, db, file });
+            }
+            Self::Schema { place } => worker.read(runtime, place),
+        }
+    }
+}
+
+impl Reader {
     fn read(&mut self, runtime: &tokio::runtime::Runtime, key: PathBuf) {
-        let Some(place) = self.places.get_mut(&key) else { return };
+        let Some(place) = self.place.as_mut() else { return };
         let dialect = place.dialect;
         let Some((url, name)) = place.database.clone() else {
             let _ = self.events.send(Event::Read { place: key, tables: Vec::new(), reserved: Vec::new() });
@@ -716,8 +737,8 @@ impl Place {
 
 struct Server {
     locate: Sender<LocateJob>,
-    analyze: Sender<AnalyzeJob>,
-    read: Sender<ReadJob>,
+    analyze: Arc<Pool<AnalyzeJob>>,
+    read: Arc<Pool<ReadJob>>,
     docs: HashMap<String, Doc>,
     places: HashMap<PathBuf, Place>,
     /// The documents to analyze, each with when it's due.
@@ -872,7 +893,7 @@ impl Server {
             return;
         }
         place.reading = true;
-        let _ = self.read.send(ReadJob::Schema { place: key.to_path_buf() });
+        self.read.send(ReadJob::Schema { place: key.to_path_buf() });
         let _ = self.locate.send(LocateJob::Files { place: key.to_path_buf() });
     }
 
@@ -900,7 +921,7 @@ impl Server {
         if (exact && !reading.errors.is_empty()) || reading.statements.len() != 1 {
             return;
         }
-        let _ = self.analyze.send(AnalyzeJob::Statement { uri: uri.to_string(), place: key, text: doc.text.clone(), epoch });
+        self.analyze.send(AnalyzeJob::Statement { uri: uri.to_string(), place: key, text: doc.text.clone(), epoch });
     }
 
     /// Answers one message; the exit code, once the client says to exit.
@@ -943,6 +964,8 @@ impl Server {
             _ if !self.initialized => Err((-32002, "the server has not been initialized")),
             "shutdown" => {
                 self.shutting_down = true;
+                self.analyze.stop();
+                self.read.stop();
                 Ok(Value::Null)
             }
             "textDocument/hover" => Ok(self.hover(params)),

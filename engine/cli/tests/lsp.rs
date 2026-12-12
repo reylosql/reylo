@@ -580,10 +580,28 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let sqlite = Project::new("beside-lock");
     let mut client = Client::start(&project.0);
     let uri = project.uri("q.sql");
     let text = format!("select id, name from {table}\n");
     client.open(&uri, &text);
+    // Wait for the describe itself, not just the holder. The same request must still be
+    // waiting when the other project's database diagnostic arrives.
+    let waiting = format!("select 'wait' || 'ing-' || pid || '-' || waitstart as w from pg_locks where relation = '{table}'::regclass and mode = 'AccessShareLock' and not granted and waitstart is not null");
+    let until = Instant::now() + Duration::from_secs(30);
+    let before = loop {
+        let locks = run_in(&project.0, &waiting);
+        if locks.contains("waiting-") {
+            break locks;
+        }
+        assert!(Instant::now() < until, "the describe never waited for the lock");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let other = sqlite.uri("q.sql");
+    client.open(&other, "select nope from users");
+    client.wait_for(&other, "no such column: nope");
+    assert_eq!(run_in(&project.0, &waiting), before, "the other project's diagnostic waited for the lock");
+
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let message = client.receive(until).expect("no log of the lock");
