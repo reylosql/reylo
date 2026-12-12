@@ -1,0 +1,1 @@
+blob_cast_value.sql: JSON cannot hold BLOB values

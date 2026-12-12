@@ -394,6 +394,85 @@ fn packages_that_take_one_project_each_run_on_their_own_sqlite_engines() {
 }
 
 #[test]
+fn a_missing_database_does_not_offer_the_previous_databases_tables() {
+    let project = Project::new("missing");
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    let other = project.uri("other.sql");
+    let sql = "select nope from users";
+    client.open(&uri, sql);
+    client.open(&other, sql);
+    client.wait_for(&other, "no such column: nope");
+    assert!(labels(&client.complete(&uri, sql, "from ")).iter().any(|t| t == "users"));
+
+    // The untouched file losing its diagnostic tells us the new URL has been resolved.
+    client.diagnostics.clear();
+    std::fs::write(project.0.join(".env"), "DATABASE_URL=file:./missing.db\n").unwrap();
+    client.change(&uri, 2, sql);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !client.diagnostics.iter().any(|(u, ds)| u == &other && ds == &json!([])) {
+        client.receive(until).expect("the old diagnostic was not cleared");
+    }
+    for file in [&uri, &other] {
+        assert!(labels(&client.at("textDocument/completion", file, sql, "from ", true)).is_empty());
+    }
+    client.finish();
+}
+
+#[test]
+fn a_new_parent_project_reaches_unedited_sibling_directories() {
+    let project = Project::with("parent", "create table shared (id integer)");
+    std::fs::remove_file(project.0.join("package.json")).unwrap();
+    let mut client = Client::start(&project.0);
+    let files = [("a", "users"), ("b", "orders"), ("independent", "posts")].map(|(name, table)| {
+        let dir = project.0.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+        std::fs::write(dir.join("app.db"), "").unwrap();
+        if name == "independent" {
+            std::fs::write(dir.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
+        }
+        run_in(&dir, &format!("create table {table} (id integer)"));
+        let uri = project.uri(&format!("{name}/q.sql"));
+        let sql = format!("select id from {table}");
+        client.open(&uri, &sql);
+        assert_eq!(labels(&client.complete(&uri, &sql, "from ")), [table]);
+        (uri, sql)
+    });
+
+    std::fs::write(project.0.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
+    client.change(&files[0].0, 2, &files[0].1);
+    for (uri, sql) in &files[..2] {
+        client.wait_for(uri, "no such table");
+        assert_eq!(labels(&client.complete(uri, sql, "from ")), ["shared"]);
+    }
+    assert_eq!(labels(&client.at("textDocument/completion", &files[2].0, &files[2].1, "from ", true)), ["posts"]);
+    client.finish();
+}
+
+#[test]
+fn the_same_relative_url_in_a_new_project_names_another_database() {
+    let project = Project::new("roots");
+    let package = project.0.join("package");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("package.json"), "{}").unwrap();
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("package/q.sql");
+    let sql = "select nope from users";
+    client.open(&uri, sql);
+    client.wait_for(&uri, "no such column: nope");
+    assert!(labels(&client.complete(&uri, sql, "from ")).iter().any(|t| t == "users"));
+
+    std::fs::write(package.join("app.db"), "").unwrap();
+    std::fs::write(package.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+    run_in(&package, "create table orders (id integer)");
+    client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
+    client.wait_for(&uri, "no such table: users");
+    assert_eq!(labels(&client.complete(&uri, sql, "from ")), ["orders"]);
+    client.finish();
+}
+
+#[test]
 fn a_new_database_url_takes_effect_on_the_next_edit() {
     let project = Project::new("moved");
     let mut client = Client::start(&project.0);

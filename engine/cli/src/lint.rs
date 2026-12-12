@@ -3,7 +3,7 @@
 //! of each statement ([`reylo_engine::scans`]), with an exit of 1 when there is one, for CI; and
 //! with `--watch`, again on each save.
 
-use crate::analyze::{check, failed, reported, Sessions, Target};
+use crate::analyze::{check, failed, reported, Input, Sessions, Target};
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -15,10 +15,11 @@ use std::time::{Duration, SystemTime};
 pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch]
                   [--url <url>]
 
-Checks each statement against the database, printing each error as reylo analyze
-does. On Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN
-and reports filters or joins that read a whole table without an index. Nothing
-executes and no rows are needed, so a development database works.
+Checks each statement against the database, marking the files that pass with ✓
+and printing each error as reylo analyze does. On Postgres, MySQL, and SQLite,
+it also plans each statement with EXPLAIN and reports filters or joins that read
+a whole table without an index. Nothing executes and no rows are needed, so a
+development database works.
 
 Directories are searched for .sql files, quoted globs are expanded by Reylo, and
 - reads one statement from standard input. ClickHouse and SQL Server are checked
@@ -136,7 +137,10 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
             reported(input.file.as_deref(), &input.sql, &descriptor.diagnostics).into_iter().for_each(&mut *out);
             continue;
         }
-        let Some(analysis) = analysis.filter(|_| plans) else { continue };
+        let Some(analysis) = analysis.filter(|_| plans) else {
+            passed(input, out);
+            continue;
+        };
         // A plan stopped at another session's lock on a table the statement names checked nothing:
         // its line says so, and the run goes on, as for an analysis that met the lock.
         let planned = match session.scans(&input.sql, &analysis).await {
@@ -150,6 +154,8 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
         };
         if !planned.scans.is_empty() {
             scanning += 1;
+        } else if planned.unchecked.is_none() {
+            passed(input, out);
         }
         crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false).into_iter().for_each(&mut *out);
         if let Some(why) = planned.unchecked {
@@ -168,15 +174,25 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
         let read = if scanning == 1 { "reads" } else { "read" };
         out(format!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total)));
     }
-    if scanning + erring == 0 {
-        if !every_plan {
-            out(format!("{} No errors in {}", paint("green", "✓"), statements(total)));
-        } else if total > partial {
-            // A statement MySQL planned only in part is no statement every filter of which an index serves.
-            out(format!("{} No errors or missing indexes in {}", paint("green", "✓"), statements(total - partial)));
+    // A statement MySQL planned only in part is no statement every filter of which an index serves.
+    let checked = if every_plan { total - partial } else { total };
+    if scanning + erring == 0 && checked > 0 {
+        // The last line is set off from the files' own, where there are any.
+        if target.inputs.iter().any(|input| input.file.is_some()) {
+            out(String::new());
         }
+        let of = if every_plan { "No errors or missing indexes in" } else { "No errors in" };
+        out(format!("{} {of} {}", paint("green", "✓"), statements(checked)));
     }
     Ok(i32::from(scanning + erring > 0))
+}
+
+/// The line of a file whose statement has nothing to report. A statement of no file, as standard
+/// input's, has nothing to name, and the last line covers it.
+fn passed(input: &Input, out: &mut dyn FnMut(String)) {
+    if let Some(file) = &input.file {
+        out(format!("{} {}", paint("green", "✓"), paint("dim", file)));
+    }
 }
 
 /// How often a watch looks at the files it checks, and every how many looks it searches the paths

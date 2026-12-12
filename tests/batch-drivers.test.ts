@@ -1,12 +1,12 @@
 // batch() on each driver with a batch of its own, live: libSQL's Client and Transaction, Turso's
 // Database, Transaction and compat Database, Drizzle over libSQL and over Turso, and Neon's neon()
 // function against the test Postgres, through Neon's own client.
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batch, defineQuery } from "../src/index.ts";
+import { batch, count, defineQuery, orderBy, where } from "../src/index.ts";
 import { lite, pg } from "./descriptors.ts";
 import { driver, DRIVERS, pgLive, postgresDatabase } from "./helpers.ts";
 
@@ -53,20 +53,29 @@ async function exercise(client: any, count: () => Promise<number>) {
   assert.deepEqual(await batch(client, [1, 2].map((id) => findUser.bindParams({ email: id === 1 ? "a@x" : "z@x" }))), [{ id: 1, email: "a@x" }, null]);
 }
 
+// Each test's directory goes once every test has closed its clients, since Windows refuses to remove a file still open.
+const dirs: string[] = [];
+after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
 /** A fresh SQLite file in a directory of the test's own. */
-function file(t: { after(fn: () => void): void }) {
+function file() {
   const dir = mkdtempSync(join(tmpdir(), "reylo-batch-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  dirs.push(dir);
   return join(dir, "app.db");
 }
 
 test("batch() on @libsql/client runs one transaction, a read one where every statement only reads", { skip: sqliteSkip }, async (t) => {
-  const client = driver("@libsql/client").createClient({ url: `file:${file(t)}` });
+  const client = driver("@libsql/client").createClient({ url: `file:${file()}` });
   t.after(() => client.close());
   await client.execute(SCHEMA);
   const seen = modes(client);
   await exercise(client, async () => Number((await client.execute("select count(*) as n from users")).rows[0].n));
   assert.deepEqual(seen, ["write", "write", "read"]);
+  const users = defineQuery<{}, { id: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select id from users", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, readOnly: true });
+  const sorted = users.extend(orderBy`id`);
+  assert.deepEqual(await batch(client, [sorted.extend(count()).bindParams()]), [2]);
+  assert.deepEqual(await batch(client, [sorted.extend(where`id > 1`, count()).bindParams()]), [1]);
+  assert.deepEqual(seen.slice(3), ["read", "write"]);
   // On a Transaction, the batch runs in it, and goes when it rolls back.
   const tx = await client.transaction("write");
   assert.deepEqual(await batch(tx, [addUser.bindParams({ email: "t@x" }), countUsers.bindParams()]), [{ id: 3 }, { n: 3 }]);
@@ -78,7 +87,7 @@ test("batch() on @libsql/client runs one transaction, a read one where every sta
 });
 
 test("batch() on Turso's @tursodatabase/database runs one transaction, given a mode, on its Database, Transaction and compat Database", { skip: sqliteSkip }, async (t) => {
-  const path = file(t);
+  const path = file();
   const db = await driver("@tursodatabase/database").connect(path);
   t.after(() => db.close());
   await db.exec(SCHEMA);
@@ -99,7 +108,7 @@ test("batch() on Turso's @tursodatabase/database runs one transaction, given a m
   assert.deepEqual(await batch(drizzled, [addUser.bindParams({ email: "d@x" }), countUsers.bindParams()]), [{ id: 3 }, { n: 3 }]);
   await db.close();
   // The compat Database, whose batch() answers at once.
-  const compat = new (driver("@tursodatabase/database/compat").Database)(file(t));
+  const compat = new (driver("@tursodatabase/database/compat").Database)(file());
   t.after(() => compat.close());
   compat.exec(SCHEMA);
   const compatSeen = modes(compat);
@@ -108,7 +117,7 @@ test("batch() on Turso's @tursodatabase/database runs one transaction, given a m
 });
 
 test("batch() refuses Turso's 2^63, as .run() does, before anything is sent", { skip: sqliteSkip }, async (t) => {
-  const db = await driver("@tursodatabase/database").connect(file(t));
+  const db = await driver("@tursodatabase/database").connect(file());
   t.after(() => db.close());
   await db.exec("create table n (v real)");
   const put = defineQuery<{ v: number }, never, "none", "sqlite">({ dialect: "sqlite", sql: "insert into n values (?)", params: ["v"], cardinality: "none", source: "put.sql" });

@@ -117,6 +117,8 @@ The `.env` files Reylo reads, relative to `.reylo.yaml`. The first file that set
 env: [.env.development, .env]
 ```
 
+Watch builds track creation, deletion, and recreation of `.env.local` and `.reylo.yaml` in a package or its workspace root.
+
 Reylo reads them as `dotenv` does. A `#` outside quotes starts a comment, so quote a value that holds one:
 
 ```sh title=".env"

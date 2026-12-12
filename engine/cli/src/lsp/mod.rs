@@ -103,13 +103,13 @@ pub fn run(args: &[String]) -> i32 {
     let (read, read_jobs) = mpsc::channel();
     let locator = Locator { events: events.clone(), forced, allow_commands, analyze: analyze.clone(), read: read.clone(), places: HashMap::new() };
     std::thread::spawn(move || locator.run(locate_jobs));
-    let analyzer = Analyzer { events: events.clone(), places: HashMap::new() };
+    let analyzer = Analyzer { events: events.clone(), places: Places::new() };
     // The analyzer walks each analysis it gets back, as deep as the statement nests, so it works
     // on the engine's stack, as the command itself does.
     std::thread::spawn(move || reylo_engine_core::stack::host(|| analyzer.run(analyze_jobs)));
-    let reader = Reader { events, places: HashMap::new() };
+    let reader = Reader { events, places: Places::new() };
     std::thread::spawn(move || reader.run(read_jobs));
-    Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }.serve(inbox)
+    Server::new(locate, analyze, read).serve(inbox)
 }
 
 /// Each dialect by the name a project's URL and `--dialect` give it. `USAGE` and the VS Code extension's `reylo.dialect` setting list these names, which a test holds them to.
@@ -211,38 +211,75 @@ struct Column {
     nullable: bool,
 }
 
+/// A relative URL means something different under each root. Only the locator assigns
+/// generations, before it registers the project with either worker.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PlaceId {
+    root: PathBuf,
+    generation: u64,
+}
+
+/// One registration per root. A job queued across a registration must not run on
+/// the replacement connection, nor may its answer update the replacement's state.
+struct Places<T>(HashMap<PathBuf, (u64, T)>);
+
+impl<T> Places<T> {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    fn insert(&mut self, id: PlaceId, value: T) {
+        self.0.insert(id.root, (id.generation, value));
+    }
+
+    fn get(&self, id: &PlaceId) -> Option<&T> {
+        let (generation, value) = self.0.get(&id.root)?;
+        (*generation == id.generation).then_some(value)
+    }
+
+    fn get_mut(&mut self, id: &PlaceId) -> Option<&mut T> {
+        let (generation, value) = self.0.get_mut(&id.root)?;
+        (*generation == id.generation).then_some(value)
+    }
+
+    fn remove(&mut self, id: &PlaceId) -> Option<T> {
+        // Registration replaces the whole root. The worker can reuse its connection
+        // when the database is unchanged, but not results bearing the old generation.
+        self.0.remove(&id.root).map(|(_, value)| value)
+    }
+}
+
 /// What the locating thread is asked.
 enum LocateJob {
     /// `failed`: its database just failed, so the URL may be worth reading again.
-    Find { uri: String, dir: PathBuf, failed: bool },
+    Find { uri: String, dir: PathBuf, failed: bool, epoch: u64 },
     /// Read which tables the project's SQL files create.
-    Files { place: PathBuf },
+    Files { place: PlaceId },
 }
 
 /// What the analyzing thread is asked.
 enum AnalyzeJob {
-    Register { place: PathBuf, database: Option<(String, Engine)>, base: PathBuf, project: Option<Box<Project>> },
-    /// `epoch`: which database of the project the text was sent for.
-    Statement { uri: String, place: PathBuf, text: String, epoch: u64 },
+    Register { place: PlaceId, database: Option<(String, Engine)>, base: PathBuf, project: Option<Box<Project>> },
+    /// `epoch`: which submission of the document this is, even if its text hasn't changed.
+    Statement { uri: String, place: PlaceId, text: String, epoch: u64 },
 }
 
 /// What the schema-reading thread is asked.
 enum ReadJob {
-    Register { place: PathBuf, dialect: Dialect, database: Option<(String, Engine)>, base: PathBuf },
-    Schema { place: PathBuf },
+    Register { place: PlaceId, dialect: Dialect, database: Option<(String, Engine)>, base: PathBuf },
+    Schema { place: PlaceId },
 }
 
 /// What reaches the main thread.
 enum Event {
     Message(Result<Value, ()>),
     Closed,
-    Located { uri: String, place: Option<(PathBuf, Dialect)>, database_moved: bool },
-    Analyzed { uri: String, text: String, epoch: u64, analysis: Option<Box<Analysis>>, found: Vec<Value> },
-    Read { place: PathBuf, tables: Vec<Table>, reserved: Vec<String> },
-    Created { place: PathBuf, created: Vec<(PathBuf, Created)> },
-    /// The database didn't answer; what needs it is tried again later.
+    Located { uri: String, dir: PathBuf, epoch: u64, place: PlaceId, dialect: Option<Dialect> },
+    Analyzed { uri: String, place: PlaceId, epoch: u64, analysis: Option<Box<Analysis>>, found: Vec<Value> },
+    Read { place: PlaceId, tables: Vec<Table>, reserved: Vec<String> },
+    Created { place: PlaceId, created: Vec<(PathBuf, Created)> },
     /// A database failed. `lost`: not only a wait for a lock, so the URL may be worth reading again.
-    Unavailable { place: PathBuf, why: String, lost: bool, by_reader: bool },
+    Unavailable { place: PlaceId, why: String, lost: bool, statement: Option<(String, u64)> },
 }
 
 /// When the files a project's URL comes from last changed.
@@ -255,6 +292,7 @@ fn signature(project: Option<&Project>) -> Signature {
 
 /// What the locating thread knows of a project.
 struct Located {
+    generation: u64,
     signature: Signature,
     dialect: Option<Dialect>,
     home: PathBuf,
@@ -278,12 +316,12 @@ impl Locator {
     fn run(mut self, queue: Receiver<LocateJob>) {
         while let Ok(job) = queue.recv() {
             match job {
-                LocateJob::Find { uri, dir, failed } => {
-                    let (place, database_moved) = self.locate(&dir, failed);
-                    let _ = self.events.send(Event::Located { uri, place, database_moved });
+                LocateJob::Find { uri, dir, failed, epoch } => {
+                    let (place, dialect) = self.locate(&dir, failed);
+                    let _ = self.events.send(Event::Located { uri, dir, epoch, place, dialect });
                 }
                 LocateJob::Files { place } => {
-                    let Some(known) = self.places.get(&place) else { continue };
+                    let Some(known) = self.places.get(&place.root).filter(|p| p.generation == place.generation) else { continue };
                     let Some(dialect) = known.dialect else { continue };
                     let created = created_in(&known.home, dialect);
                     let _ = self.events.send(Event::Created { place, created });
@@ -292,8 +330,9 @@ impl Locator {
         }
     }
 
-    /// The project of a directory, and whether its database just changed. Its URL, which may run a command, is read again once a file it comes from has changed, and at most once per [`URL_RETRY`] while it fails or names nothing.
-    fn locate(&mut self, dir: &Path, failed: bool) -> (Option<(PathBuf, Dialect)>, bool) {
+    /// Read the URL, which may run a command, once a file it comes from has changed,
+    /// and at most once per [`URL_RETRY`] while it fails or names nothing.
+    fn locate(&mut self, dir: &Path, failed: bool) -> (PlaceId, Option<Dialect>) {
         let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
         let resolved = Project::resolve(dir, env);
         let project = resolved.as_ref().ok();
@@ -301,9 +340,8 @@ impl Locator {
         let now = signature(project);
         let known = self.places.get(&key);
         if let Some(k) = known.filter(|k| k.signature == now && !((failed || k.url.is_none()) && k.read_at.elapsed() >= URL_RETRY)) {
-            return (k.dialect.map(|d| (key.clone(), d)), false);
+            return (PlaceId { root: key, generation: k.generation }, k.dialect);
         }
-        let (before, said, same_files) = known.map_or((None, None, false), |k| (Some(k.url.clone()), k.said.clone(), k.signature == now));
         let refused = || format!("{}: direct_url runs a command, which reylo lsp runs only with --allow-url-command, so its files get no database", key.display());
         let read = project.map(|p| if p.url_runs_command() && !self.allow_commands { Err(refused()) } else { p.analysis_url() });
         let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned()));
@@ -315,24 +353,19 @@ impl Locator {
         let unrun = project.filter(|p| p.url_runs_command() && !self.allow_commands).and_then(|p| p.config.direct_url.as_deref()).and_then(project::dialect_of);
         let dialect = named.or(unrun).map(crate::scans::grammar).or(self.forced);
         let problem = problem.or_else(|| dialect.is_none().then(|| format!("{} names no database, so its files get no diagnostics: set DATABASE_URL, or pass --dialect", key.display())));
-        if let Some(why) = problem.as_ref().filter(|why| said.as_ref() != Some(*why)) {
+        if let Some(why) = problem.as_ref().filter(|why| known.and_then(|k| k.said.as_ref()) != Some(*why)) {
             log(why);
         }
-        let moved = before.as_ref().is_some_and(|b| *b != url);
-        let entry = Located { signature: now, dialect, home, url: url.clone(), read_at: Instant::now(), said: problem };
-        let Some(dialect) = dialect else {
-            self.places.insert(key, entry);
-            return (None, moved);
-        };
-        // The same files and the same URL: the threads' connections stand.
-        if !(same_files && !moved) {
+        let changed = known.is_none_or(|k| k.url != url || k.dialect != dialect || k.home != home || k.signature != now);
+        let generation = known.map_or(0, |k| k.generation + u64::from(changed));
+        let place = PlaceId { root: key.clone(), generation };
+        self.places.insert(key.clone(), Located { generation, signature: now, dialect, home, url: url.clone(), read_at: Instant::now(), said: problem });
+        if let Some(dialect) = dialect.filter(|_| changed) {
             let database = url.zip(named);
-            let base = project.map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-            let _ = self.read.send(ReadJob::Register { place: key.clone(), dialect, database: database.clone(), base: base.clone() });
-            let _ = self.analyze.send(AnalyzeJob::Register { place: key.clone(), database, base, project: resolved.ok().map(Box::new) });
+            let _ = self.read.send(ReadJob::Register { place: place.clone(), dialect, database: database.clone(), base: key.clone() });
+            let _ = self.analyze.send(AnalyzeJob::Register { place: place.clone(), database, base: key, project: resolved.ok().map(Box::new) });
         }
-        self.places.insert(key.clone(), entry);
-        (Some((key, dialect)), moved)
+        (place, dialect)
     }
 }
 
@@ -348,7 +381,7 @@ struct AnalysisPlace {
 
 struct Analyzer {
     events: Sender<Event>,
-    places: HashMap<PathBuf, AnalysisPlace>,
+    places: Places<AnalysisPlace>,
 }
 
 impl Analyzer {
@@ -377,17 +410,17 @@ impl Analyzer {
         }
     }
 
-    fn unavailable(&mut self, key: &Path, why: String, keep_session: bool) {
+    fn unavailable(&mut self, key: &PlaceId, uri: String, epoch: u64, why: String, keep_session: bool) {
         if let Some(place) = self.places.get_mut(key) {
             if !keep_session {
                 place.sessions.clear();
             }
         }
-        let _ = self.events.send(Event::Unavailable { place: key.to_path_buf(), why, lost: !keep_session, by_reader: false });
+        let _ = self.events.send(Event::Unavailable { place: key.clone(), why, lost: !keep_session, statement: Some((uri, epoch)) });
     }
 
     /// Analyzes a file of one statement on its database.
-    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PathBuf, text: String, epoch: u64) {
+    fn analyze(&mut self, runtime: &tokio::runtime::Runtime, uri: String, key: PlaceId, text: String, epoch: u64) {
         let Some(place) = self.places.get_mut(&key) else { return };
         let Some((url, name)) = place.database.clone() else { return };
         // The package of the file, whose app's SQLite engines its statements are read with.
@@ -400,11 +433,11 @@ impl Analyzer {
                     Ok(Ok(())) => {
                         place.sessions.insert(app.clone(), session);
                     }
-                    Ok(Err(why)) => return self.unavailable(&key, why, false),
-                    Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to set up a session", TIMEOUT.as_secs()), false),
+                    Ok(Err(why)) => return self.unavailable(&key, uri, epoch, why, false),
+                    Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to set up a session", TIMEOUT.as_secs()), false),
                 },
-                Ok(Err(failure)) => return self.unavailable(&key, failure.to_string(), false),
-                Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to connect", TIMEOUT.as_secs()), false),
+                Ok(Err(failure)) => return self.unavailable(&key, uri, epoch, failure.to_string(), false),
+                Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to connect", TIMEOUT.as_secs()), false),
             }
         }
         let session = place.sessions.get_mut(&app).expect("opened above");
@@ -439,12 +472,12 @@ impl Analyzer {
             }
             // A wait for another session's lock, given up on, says nothing of the statement: the
             // session stays, and the next analysis asks again.
-            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, message, true),
+            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, uri, epoch, message, true),
             Ok(Err(Failure::Error(message))) => (None, vec![diagnostic(&text, &lines, 0, text.len(), &message, None)]),
-            Ok(Err(failure)) => return self.unavailable(&key, failure.to_string(), false),
-            Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
+            Ok(Err(failure)) => return self.unavailable(&key, uri, epoch, failure.to_string(), false),
+            Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
         };
-        let _ = self.events.send(Event::Analyzed { uri, text, epoch, analysis, found });
+        let _ = self.events.send(Event::Analyzed { uri, place: key, epoch, analysis, found });
     }
 }
 
@@ -461,7 +494,7 @@ struct ReadPlace {
 
 struct Reader {
     events: Sender<Event>,
-    places: HashMap<PathBuf, ReadPlace>,
+    places: Places<ReadPlace>,
 }
 
 impl Reader {
@@ -479,7 +512,7 @@ impl Reader {
         }
     }
 
-    fn read(&mut self, runtime: &tokio::runtime::Runtime, key: PathBuf) {
+    fn read(&mut self, runtime: &tokio::runtime::Runtime, key: PlaceId) {
         let Some(place) = self.places.get_mut(&key) else { return };
         let dialect = place.dialect;
         let Some((url, name)) = place.database.clone() else {
@@ -511,7 +544,7 @@ impl Reader {
                     Ok(Err(e)) => (e.to_string(), !e.waited_for_a_lock()),
                     _ => (format!("the database took more than {} seconds to list its tables", TIMEOUT.as_secs()), true),
                 };
-                let _ = self.events.send(Event::Unavailable { place: key, why, lost, by_reader: true });
+                let _ = self.events.send(Event::Unavailable { place: key, why, lost, statement: None });
                 return;
             }
         };
@@ -684,11 +717,25 @@ struct Doc {
     version: i64,
     dir: Option<PathBuf>,
     /// The key of its [`Place`].
-    place: Option<PathBuf>,
+    place: Option<PlaceId>,
+    epoch: Option<u64>,
     reading: Option<Reading>,
     /// What the last analysis of this text found.
     analysis: Option<Box<Analysis>>,
     found: Vec<Value>,
+}
+
+impl Doc {
+    fn invalidate(&mut self) {
+        self.epoch = None;
+        self.reading = None;
+        self.analysis = None;
+        self.found.clear();
+    }
+
+    fn accepts(&self, place: &PlaceId, epoch: u64) -> bool {
+        self.place.as_ref() == Some(place) && self.epoch == Some(epoch)
+    }
 }
 
 /// What the main thread knows of a project.
@@ -703,14 +750,12 @@ struct Place {
     /// The failures last logged for the analysis and the schema read, so that a server that stays down is said once.
     said_by_analysis: Option<String>,
     said_by_read: Option<String>,
-    /// Counts the databases the project has named, so that an answer from an earlier one is dropped.
-    epoch: u64,
 }
 
 impl Place {
     fn new(dialect: Dialect) -> Place {
         let reserved = syntax::reserved_words(dialect).into_iter().map(str::to_ascii_lowercase).collect();
-        Place { dialect, tables: Vec::new(), created: Vec::new(), reserved, read_at: None, reading: false, said_by_analysis: None, said_by_read: None, epoch: 0 }
+        Place { dialect, tables: Vec::new(), created: Vec::new(), reserved, read_at: None, reading: false, said_by_analysis: None, said_by_read: None }
     }
 }
 
@@ -719,7 +764,10 @@ struct Server {
     analyze: Sender<AnalyzeJob>,
     read: Sender<ReadJob>,
     docs: HashMap<String, Doc>,
-    places: HashMap<PathBuf, Place>,
+    places: Places<Place>,
+    /// Last resolution per directory, independent of whether its document is still open.
+    roots: HashMap<PathBuf, PlaceId>,
+    next_epoch: u64,
     /// The documents to analyze, each with when it's due.
     pending: HashMap<String, Instant>,
     /// The documents whose database failed, whose project is looked at again when they next come due.
@@ -729,6 +777,10 @@ struct Server {
 }
 
 impl Server {
+    fn new(locate: Sender<LocateJob>, analyze: Sender<AnalyzeJob>, read: Sender<ReadJob>) -> Server {
+        Server { locate, analyze, read, docs: HashMap::new(), places: Places::new(), roots: HashMap::new(), next_epoch: 0, pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }
+    }
+
     fn serve(&mut self, inbox: Receiver<Event>) -> i32 {
         loop {
             let wait = self.pending.values().map(|at| at.saturating_duration_since(Instant::now())).min().unwrap_or(Duration::from_secs(3600));
@@ -754,71 +806,73 @@ impl Server {
 
     fn from_worker(&mut self, event: Event) {
         match event {
-            Event::Located { uri, place, database_moved } => {
-                let Some(doc) = self.docs.get_mut(&uri) else { return };
-                match place {
-                    Some((key, dialect)) => {
-                        let moved = doc.place.as_ref() != Some(&key);
-                        doc.place = Some(key.clone());
-                        let known = self.places.entry(key.clone()).or_insert_with(|| Place::new(dialect));
-                        let changed = known.dialect != dialect;
-                        if changed {
-                            let epoch = known.epoch;
-                            *known = Place::new(dialect);
-                            known.epoch = epoch + 1;
-                        }
-                        if database_moved {
-                            known.read_at = None;
-                            known.epoch += 1;
-                            doc.analysis = None;
-                            doc.found.clear();
-                        }
-                        if moved || changed || database_moved {
-                            doc.reading = None;
-                            self.publish(&uri);
-                        }
-                        self.read_schema(&key);
-                        self.send_analysis(&uri);
-                        // Every other open file of the project now answers to the new database, and one with no project yet may be in it.
-                        if database_moved {
-                            let now = Instant::now();
-                            let others: Vec<String> = self.docs.iter().filter(|(u, d)| **u != uri && (d.place.is_none() || d.place.as_ref() == Some(&key))).map(|(u, _)| u.clone()).collect();
-                            for other in others {
-                                if let Some(d) = self.docs.get_mut(&other) {
-                                    d.analysis = None;
-                                    d.found.clear();
-                                }
-                                self.publish(&other);
-                                self.pending.insert(other, now);
+            Event::Located { uri, dir, epoch, place, dialect } => {
+                if self.docs.get(&uri).is_some_and(|d| d.place.as_ref() == Some(&place)) && self.roots.get(&dir) == Some(&place) {
+                    if self.docs[&uri].epoch == Some(epoch) {
+                        self.read_schema(&place);
+                        self.send_analysis(&uri, epoch);
+                    }
+                    return;
+                }
+                // The locator reports in registration order, even if the document that
+                // prompted a lookup has closed. Its siblings still need the new identity.
+                if let Some(dialect) = dialect {
+                    if self.places.get(&place).is_none() {
+                        self.places.insert(place.clone(), Place::new(dialect));
+                    }
+                } else {
+                    self.places.remove(&place);
+                }
+                let previous = self.roots.insert(dir.clone(), place.clone());
+                let moved = previous.as_ref() != Some(&place);
+                let mut changed = Vec::new();
+                for (file, doc) in &mut self.docs {
+                    if doc.place.as_ref() == Some(&place) {
+                        continue;
+                    }
+                    let current = *file == uri && doc.epoch == Some(epoch);
+                    if current {
+                        doc.invalidate();
+                        doc.epoch = Some(epoch);
+                        doc.place = Some(place.clone());
+                    } else {
+                        // A package can start or stop inheriting the project above it. Only
+                        // revisit other roots on a transition, not on the resulting lookups.
+                        let Some(old) = &doc.place else { continue };
+                        if old.root != place.root {
+                            let under_root = doc.dir.as_ref().is_some_and(|d| d.starts_with(&place.root));
+                            if !moved || !(previous.as_ref() == Some(old) || under_root) {
+                                continue;
+                            }
+                            // Another directory under the new root may still have its own
+                            // project. Keep its answers until its own lookup says otherwise.
+                            if doc.dir.as_ref() != Some(&dir) {
+                                self.pending.insert(file.clone(), Instant::now());
+                                continue;
                             }
                         }
+                        doc.invalidate();
+                        doc.place = None;
+                        self.pending.insert(file.clone(), Instant::now());
                     }
-                    None => {
-                        if doc.place.take().is_some() {
-                            doc.reading = None;
-                        }
-                        // What a database said of this text no longer stands.
-                        doc.analysis = None;
-                        doc.found.clear();
-                        self.publish(&uri);
-                        if database_moved {
-                            let now = Instant::now();
-                            let others: Vec<String> = self.docs.iter().filter(|(u, d)| **u != uri && d.place.is_some()).map(|(u, _)| u.clone()).collect();
-                            for other in others {
-                                self.pending.insert(other, now);
-                            }
-                        }
-                    }
+                    self.retrying.remove(file);
+                    changed.push(file.clone());
+                }
+                for file in changed {
+                    self.publish(&file);
+                }
+                if self.docs.get(&uri).is_some_and(|d| d.accepts(&place, epoch)) {
+                    self.read_schema(&place);
+                    self.send_analysis(&uri, epoch);
                 }
             }
-            Event::Analyzed { uri, text, epoch, analysis, found } => {
-                let Some(known) = self.docs.get(&uri).and_then(|d| d.place.as_ref()).and_then(|key| self.places.get_mut(key)).filter(|p| p.epoch == epoch) else { return };
+            Event::Analyzed { uri, place, epoch, analysis, found } => {
+                let Some(doc) = self.docs.get_mut(&uri).filter(|d| d.accepts(&place, epoch)) else { return };
+                let Some(known) = self.places.get_mut(&place) else { return };
                 known.said_by_analysis = None;
-                if let Some(doc) = self.docs.get_mut(&uri).filter(|d| d.text == text) {
-                    doc.analysis = analysis;
-                    doc.found = found;
-                    self.publish(&uri);
-                }
+                doc.analysis = analysis;
+                doc.found = found;
+                self.publish(&uri);
             }
             Event::Read { place, tables, reserved } => {
                 let Some(known) = self.places.get_mut(&place) else { return };
@@ -842,15 +896,20 @@ impl Server {
                     known.created = created;
                 }
             }
-            Event::Unavailable { place, why, lost, by_reader } => {
-                if let Some(known) = self.places.get_mut(&place) {
+            Event::Unavailable { place, why, lost, statement } => {
+                let Some(known) = self.places.get_mut(&place) else { return };
+                if let Some((uri, epoch)) = &statement {
+                    if !self.docs.get(uri).is_some_and(|d| d.accepts(&place, *epoch)) {
+                        return;
+                    }
+                } else {
                     known.reading = false;
                     known.read_at = Some(Instant::now());
-                    if known.said_by_analysis.as_ref() != Some(&why) && known.said_by_read.as_ref() != Some(&why) {
-                        log(&why);
-                    }
-                    *(if by_reader { &mut known.said_by_read } else { &mut known.said_by_analysis }) = Some(why);
                 }
+                if known.said_by_analysis.as_ref() != Some(&why) && known.said_by_read.as_ref() != Some(&why) {
+                    log(&why);
+                }
+                *(if statement.is_none() { &mut known.said_by_read } else { &mut known.said_by_analysis }) = Some(why);
                 // Try again later, for a server that comes back or a `.env` that was fixed.
                 let retry = Instant::now() + RETRY;
                 let mine: Vec<String> = self.docs.iter().filter(|(_, d)| d.place.as_ref() == Some(&place)).map(|(uri, _)| uri.clone()).collect();
@@ -866,33 +925,36 @@ impl Server {
     }
 
     /// Asks for the schema and the project's files, unless a read is recent or under way.
-    fn read_schema(&mut self, key: &Path) {
+    fn read_schema(&mut self, key: &PlaceId) {
         let Some(place) = self.places.get_mut(key) else { return };
         if place.reading || place.read_at.is_some_and(|at| at.elapsed() < FRESH) {
             return;
         }
         place.reading = true;
-        let _ = self.read.send(ReadJob::Schema { place: key.to_path_buf() });
-        let _ = self.locate.send(LocateJob::Files { place: key.to_path_buf() });
+        let _ = self.read.send(ReadJob::Schema { place: key.clone() });
+        let _ = self.locate.send(LocateJob::Files { place: key.clone() });
     }
 
     /// A document that's due: its project is looked at first, since the database it names may have changed, and answers with the analysis to run.
     fn analyze(&mut self, uri: &str) {
-        let Some(dir) = self.docs.get(uri).map(|doc| doc.dir.clone()) else { return };
+        let Some(doc) = self.docs.get_mut(uri) else { return };
+        self.next_epoch += 1;
+        let epoch = self.next_epoch;
+        doc.epoch = Some(epoch);
         let failed = self.retrying.remove(uri);
-        match dir {
+        match doc.dir.clone() {
             Some(dir) => {
-                let _ = self.locate.send(LocateJob::Find { uri: uri.to_string(), dir, failed });
+                let _ = self.locate.send(LocateJob::Find { uri: uri.to_string(), dir, failed, epoch });
             }
-            None => self.send_analysis(uri),
+            None => self.send_analysis(uri, epoch),
         }
     }
 
-    fn send_analysis(&mut self, uri: &str) {
+    fn send_analysis(&mut self, uri: &str, epoch: u64) {
         let Some(doc) = self.docs.get_mut(uri) else { return };
         let Some(key) = doc.place.clone() else { return };
         let Some(place) = self.places.get(&key) else { return };
-        let (dialect, epoch) = (place.dialect, place.epoch);
+        let dialect = place.dialect;
         let exact = matches!(dialect, Dialect::Postgres | Dialect::Sqlite);
         let text = &doc.text;
         let reading = doc.reading.get_or_insert_with(|| Reading::of(dialect, text));
@@ -963,11 +1025,9 @@ impl Server {
                 let d = &params["textDocument"];
                 let uri = d["uri"].as_str().unwrap_or("").to_string();
                 let dir = path_of(&uri).and_then(|p| p.parent().map(Path::to_path_buf));
-                let doc = Doc { text: d["text"].as_str().unwrap_or("").to_string(), version: d["version"].as_i64().unwrap_or(0), dir: dir.clone(), place: None, reading: None, analysis: None, found: Vec::new() };
+                let doc = Doc { text: d["text"].as_str().unwrap_or("").to_string(), version: d["version"].as_i64().unwrap_or(0), dir, place: None, epoch: None, reading: None, analysis: None, found: Vec::new() };
                 self.docs.insert(uri.clone(), doc);
-                if let Some(dir) = dir {
-                    let _ = self.locate.send(LocateJob::Find { uri, dir, failed: false });
-                }
+                self.analyze(&uri);
             }
             "textDocument/didChange" => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
@@ -977,16 +1037,18 @@ impl Server {
                         doc.text = text.to_string();
                     }
                     doc.version = params["textDocument"]["version"].as_i64().unwrap_or(doc.version);
-                    doc.reading = None;
-                    doc.analysis = None;
-                    doc.found.clear();
+                    doc.invalidate();
                     self.publish(&uri);
                     self.pending.insert(uri, Instant::now() + QUIET);
                 }
             }
             "textDocument/didSave" => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
-                let Some(key) = self.docs.get(uri).and_then(|d| d.place.clone()) else { return };
+                let Some(doc) = self.docs.get(uri) else { return };
+                let Some(key) = doc.place.clone() else {
+                    self.analyze(uri);
+                    return;
+                };
                 // A save may have changed the schema: every open file of the project is read again.
                 if let Some(place) = self.places.get_mut(&key) {
                     place.read_at = None;
@@ -1029,7 +1091,7 @@ impl Server {
     }
 
     /// The document a request names, read, with the byte offset of its position.
-    fn at(&mut self, params: &Value) -> Option<(String, PathBuf, usize)> {
+    fn at(&mut self, params: &Value) -> Option<(String, PlaceId, usize)> {
         let uri = params["textDocument"]["uri"].as_str()?.to_string();
         let doc = self.docs.get_mut(&uri)?;
         let key = doc.place.clone()?;
@@ -1044,7 +1106,7 @@ impl Server {
 
     fn hover(&mut self, params: &Value) -> Value {
         let Some((uri, key, offset)) = self.at(params) else { return Value::Null };
-        let (doc, place) = (&self.docs[&uri], &self.places[&key]);
+        let (doc, place) = (&self.docs[&uri], self.places.get(&key).expect("located above"));
         let reading = doc.reading.as_ref().expect("read above");
         let Some(index) = reading.token_at(offset) else { return Value::Null };
         let (from, to) = reading.statement_of(offset);
@@ -1061,7 +1123,7 @@ impl Server {
     fn completion(&mut self, params: &Value) -> Value {
         let empty = json!({ "isIncomplete": false, "items": [] });
         let Some((uri, home, offset)) = self.at(params) else { return empty };
-        let (doc, place) = (&self.docs[&uri], &self.places[&home]);
+        let (doc, place) = (&self.docs[&uri], self.places.get(&home).expect("located above"));
         let reading = doc.reading.as_ref().expect("read above");
         let dialect = place.dialect;
         if in_comment_or_string(dialect, &doc.text, reading, offset) {
@@ -1177,7 +1239,7 @@ impl Server {
 
     fn definition(&mut self, params: &Value) -> Value {
         let Some((uri, key_of_place, offset)) = self.at(params) else { return Value::Null };
-        let (doc, place) = (&self.docs[&uri], &self.places[&key_of_place]);
+        let (doc, place) = (&self.docs[&uri], self.places.get(&key_of_place).expect("located above"));
         let reading = doc.reading.as_ref().expect("read above");
         let Some(index) = reading.token_at(offset) else { return Value::Null };
         let (from, to) = reading.statement_of(offset);
@@ -1586,6 +1648,159 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_cannot_submit_an_edit_or_a_reopened_document() {
+        let (locate, lookups) = mpsc::channel();
+        let (analyze, jobs) = mpsc::channel();
+        let mut server = Server::new(locate, analyze, mpsc::channel().0);
+        let uri = "file:///app/q.sql";
+        let open = json!({ "textDocument": { "uri": uri, "text": "select 1", "version": 1 } });
+        let answer = || {
+            let LocateJob::Find { uri, dir, epoch, .. } = lookups.try_recv().unwrap() else { panic!("expected a lookup") };
+            Event::Located { uri, dir, epoch, place: PlaceId { root: "/app".into(), generation: 0 }, dialect: Some(Dialect::Sqlite) }
+        };
+        server.notified("textDocument/didOpen", &open);
+        let first = answer();
+        server.notified("textDocument/didChange", &json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": "select 2" }] }));
+        server.from_worker(first);
+        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        server.analyze(uri);
+        let second = answer();
+        server.notified("textDocument/didClose", &open);
+        server.notified("textDocument/didOpen", &open);
+        server.from_worker(second);
+        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        let before_save = answer();
+        server.notified("textDocument/didSave", &open);
+        server.from_worker(before_save);
+        assert!(server.docs[uri].place.is_none() && jobs.try_recv().is_err());
+        server.from_worker(answer());
+        assert!(matches!(jobs.try_recv(), Ok(AnalyzeJob::Statement { text, .. }) if text == "select 1"));
+    }
+
+    #[test]
+    fn a_closed_files_lookup_can_still_relocate_a_sibling() {
+        let (analyze, jobs) = mpsc::channel();
+        let mut server = Server::new(mpsc::channel().0, analyze, mpsc::channel().0);
+        let dir = PathBuf::from("/app/package");
+        let sibling = "file:///app/package/a.sql";
+        let trigger = "file:///app/package/b.sql";
+        let open = |uri: &str| json!({ "textDocument": { "uri": uri, "text": "select 1" } });
+        server.notified("textDocument/didOpen", &open(sibling));
+        let parent = PlaceId { root: "/app".into(), generation: 0 };
+        server.from_worker(Event::Located { uri: sibling.into(), dir: dir.clone(), epoch: server.next_epoch, place: parent.clone(), dialect: Some(Dialect::Sqlite) });
+        let AnalyzeJob::Statement { epoch, .. } = jobs.try_recv().unwrap() else { panic!("expected a statement") };
+        server.notified("textDocument/didOpen", &open(trigger));
+        server.notified("textDocument/didClose", &open(trigger));
+        let package = PlaceId { root: dir.clone(), generation: 0 };
+        server.from_worker(Event::Located { uri: trigger.into(), dir, epoch: server.next_epoch, place: package, dialect: Some(Dialect::Sqlite) });
+        server.from_worker(Event::Analyzed { uri: sibling.into(), place: parent, epoch, analysis: None, found: vec![json!("late")] });
+        assert!(server.docs[sibling].place.is_none() && server.docs[sibling].found.is_empty());
+        assert!(server.pending.contains_key(sibling));
+    }
+
+    #[test]
+    fn moving_one_package_rechecks_its_previous_siblings_once() {
+        let mut server = Server::new(mpsc::channel().0, mpsc::channel().0, mpsc::channel().0);
+        let resolve = |server: &mut Server, dir: &str, root: &str| {
+            let uri = format!("file://{dir}/q.sql");
+            server.pending.remove(&uri);
+            if server.docs.contains_key(&uri) {
+                server.analyze(&uri);
+            } else {
+                server.notified("textDocument/didOpen", &json!({ "textDocument": { "uri": uri, "text": "select 1" } }));
+            }
+            let place = PlaceId { root: root.into(), generation: 0 };
+            server.from_worker(Event::Located { uri, dir: dir.into(), epoch: server.next_epoch, place, dialect: Some(Dialect::Sqlite) });
+        };
+        resolve(&mut server, "/app/a", "/app");
+        resolve(&mut server, "/app/b", "/app");
+        resolve(&mut server, "/app/a", "/app/a");
+        assert!(server.pending.contains_key("file:///app/b/q.sql"));
+        resolve(&mut server, "/app/b", "/app/b");
+        assert!(server.pending.is_empty());
+
+        // A misplaced project file can leave a nested package inheriting the
+        // parent while its enclosing directory has no usable project.
+        resolve(&mut server, "/app/a/sub", "/app");
+        resolve(&mut server, "/app/a", "/app/a");
+        resolve(&mut server, "/app/b", "/app/b");
+        assert!(server.pending.is_empty());
+
+        // Restoring a package's .env can change its generation without changing
+        // its last recorded root. The nested file no longer inherits /app.
+        let uri = "file:///app/a/q.sql";
+        server.analyze(uri);
+        let place = PlaceId { root: "/app/a".into(), generation: 1 };
+        server.from_worker(Event::Located { uri: uri.into(), dir: "/app/a".into(), epoch: server.next_epoch, place, dialect: Some(Dialect::Sqlite) });
+        assert!(server.pending.contains_key("file:///app/a/sub/q.sql"));
+    }
+
+    #[test]
+    fn late_replies_cannot_replace_the_new_projects_answers() {
+        let (analyze, jobs) = mpsc::channel();
+        let mut server = Server::new(mpsc::channel().0, analyze, mpsc::channel().0);
+        let uri = "file:///app/q.sql".to_string();
+        server.notified("textDocument/didOpen", &json!({ "textDocument": { "uri": uri, "text": "select 1" } }));
+        let first = PlaceId { root: "/app".into(), generation: 0 };
+        let next = PlaceId { root: "/app".into(), generation: 1 };
+        let other = PlaceId { root: "/".into(), generation: 1 };
+        let locate = |server: &mut Server, place: &PlaceId| {
+            server.analyze(&uri);
+            server.from_worker(Event::Located { uri: uri.clone(), dir: "/app".into(), epoch: server.next_epoch, place: place.clone(), dialect: Some(Dialect::Sqlite) });
+            let AnalyzeJob::Statement { epoch, .. } = jobs.try_recv().unwrap() else { panic!("expected a statement") };
+            epoch
+        };
+        let analyzed = |place: &PlaceId, epoch, message| Event::Analyzed { uri: uri.clone(), place: place.clone(), epoch, analysis: None, found: vec![json!(message)] };
+        let read = |place: &PlaceId, name: &str| Event::Read {
+            place: place.clone(),
+            tables: vec![Table { schema: "main".into(), rank: Some(0), name: name.into(), key: name.into(), columns: Vec::new() }],
+            reserved: vec![name.into()],
+        };
+        let created = |place: &PlaceId, name: &str| Event::Created {
+            place: place.clone(),
+            created: vec![("schema.sql".into(), Created { schema: None, key: name.into(), at: (0, 1), columns: Vec::new() })],
+        };
+        let old = locate(&mut server, &first);
+        server.from_worker(read(&first, "users"));
+        server.from_worker(created(&first, "users"));
+        server.from_worker(analyzed(&first, old, "old"));
+        let current = locate(&mut server, &next);
+        let known = server.places.get(&next).unwrap();
+        assert!(known.reading && known.tables.is_empty() && known.created.is_empty() && !known.reserved.contains("users"));
+        assert!(server.docs[&uri].found.is_empty());
+        server.from_worker(read(&next, "orders"));
+        server.from_worker(created(&next, "orders"));
+        server.from_worker(analyzed(&next, current, "current"));
+        server.from_worker(read(&first, "users"));
+        server.from_worker(created(&first, "users"));
+        server.from_worker(analyzed(&first, old, "late"));
+        for statement in [None, Some((uri.clone(), old))] {
+            server.from_worker(Event::Unavailable { place: first.clone(), why: "late".into(), lost: true, statement });
+        }
+        let known = server.places.get(&next).unwrap();
+        assert_eq!(known.tables[0].name, "orders");
+        assert_eq!(known.created[0].1.key, "orders");
+        assert!(known.reserved.contains("orders") && !known.reserved.contains("users"));
+        assert!(known.said_by_read.is_none() && known.said_by_analysis.is_none());
+        assert_eq!(server.docs[&uri].found, [json!("current")]);
+        assert!(server.retrying.is_empty() && server.pending.is_empty());
+
+        // Both roots still exist and have the same generation. Neither the old
+        // root nor an earlier submission at the new root may answer for this file.
+        let earlier = locate(&mut server, &other);
+        let latest = locate(&mut server, &other);
+        server.from_worker(analyzed(&other, latest, "latest"));
+        for (place, epoch) in [(next, current), (other, earlier)] {
+            server.from_worker(analyzed(&place, epoch, "late"));
+            server.from_worker(Event::Unavailable { place, why: "late".into(), lost: true, statement: Some((uri.clone(), epoch)) });
+        }
+        assert_eq!(server.docs[&uri].found, [json!("latest")]);
+        assert!(server.retrying.is_empty() && server.pending.is_empty());
+    }
+
     #[test]
     fn every_dialect_is_listed_where_users_pick_one() {
         let names: Vec<&str> = super::DIALECTS.iter().map(|(n, _)| *n).collect();
@@ -1595,8 +1810,6 @@ mod tests {
         let listed: Vec<&str> = manifest["contributes"]["configuration"]["properties"]["reylo.dialect"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert_eq!(listed, [&[""][..], &names].concat(), "editors/vscode/package.json's reylo.dialect");
     }
-
-    use super::*;
 
     #[test]
     fn a_comment_is_read_as_its_dialect_reads_it() {

@@ -111,6 +111,7 @@ export class Session {
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
   #busy = 0;
+  #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** What `reylo/.cache/queries` held when this session first looked. */
   #listing: string[] | undefined;
@@ -282,11 +283,21 @@ export class Session {
   async analyze(sql: string, options: { force?: boolean; store?: boolean } = {}): Promise<Outcome> {
     clearTimeout(this.#timer);
     this.#busy++;
+    // Keep each live request's forget and analyze together. Wait before checking the schema:
+    // the previous request may have lost the connection and recorded why.
+    const previous = this.#live;
+    const live = options.store === false ? Promise.withResolvers<void>() : undefined;
+    if (live) this.#live = live.promise;
     try {
+      if (previous) await previous;
       await this.#reread();
       const outcome = await this.#analyze(sql, options);
       return outcome.ok && this.project.dialect === "sqlite" ? await this.#onDrivers(sql, outcome) : outcome;
     } finally {
+      if (live) {
+        if (this.#live === live.promise) this.#live = undefined;
+        live.resolve();
+      }
       if (--this.#busy === 0 && this.#io && Number.isFinite(this.#idle)) this.#timer = setTimeout(() => this.#release(), this.#idle).unref();
     }
   }
@@ -326,10 +337,11 @@ export class Session {
 
   async #analyze(sql: string, options: { force?: boolean; store?: boolean }): Promise<Outcome> {
     if (this.project.error) return { ok: false, message: this.project.error, code: DIAGNOSTIC.project };
+    const canRead = options.store !== false && !options.force;
     // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
-      const hit = this.#engine instanceof MissingEngine || options.force ? undefined : this.#offlineEntry(sql);
+      const hit = canRead && !(this.#engine instanceof MissingEngine) ? this.#offlineEntry(sql) : undefined;
       return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry) } : { ok: false, message: this.project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
     // The URL names the database, whose engine reylo has to be able to run.
@@ -339,15 +351,16 @@ export class Session {
     let schema = await this.schema();
     if (schema.fatal) return { ok: false, message: schema.error!, code: DIAGNOSTIC.unreachable };
     if (schema.value === null) {
-      const hit = options.force ? undefined : this.#offlineEntry(sql);
+      if (options.store === false) return { ok: false, message: this.cannotConnect(schema.error), code: DIAGNOSTIC.unreachable };
+      const hit = canRead ? this.#offlineEntry(sql) : undefined;
       if (hit) return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, schema.error) };
       // Another database's analysis is no answer for the one the URL names.
-      const elsewhere = !options.force && this.#offlineEntry(sql, true) !== undefined;
+      const elsewhere = canRead && this.#offlineEntry(sql, true) !== undefined;
       const cache = this.#cacheName();
       const next = elsewhere ? `${cache} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL` : `${cache} has no analysis of this statement, so run the type check or a build where the database can be reached first`;
       return { ok: false, message: `${this.cannotConnect(schema.error)}; ${next}.`, code: DIAGNOSTIC.unreachable };
     }
-    const entry = options.force || options.store === false ? undefined : readEntry(file);
+    const entry = canRead ? readEntry(file) : undefined;
     // An entry for another fingerprint, written since this session read its own, is another
     // process's analysis of a schema that changed since (the type check's after a migration, while
     // a build step still trusts the fingerprint it read): the fingerprint is read again before
@@ -360,7 +373,7 @@ export class Session {
     }
     if (entry && entry.schema === schema.value) return { ok: true, analysis: entry.analysis, source: "cache", entry: file };
     // A database with this schema, at another URL: a fresh one built by the same migrations.
-    const shared = options.force || options.store === false ? undefined : this.#sameSchema(sql, schema.value);
+    const shared = canRead ? this.#sameSchema(sql, schema.value) : undefined;
     if (shared) return { ok: true, analysis: shared.entry.analysis, source: "cache", entry: shared.file };
     let analysis: Analysis;
     let replicas = true;
@@ -371,8 +384,11 @@ export class Session {
     for (let tries = 1; ; tries++) {
       const io = this.#connection();
       try {
+        const connection = await io;
+        // Within the schema TTL a repeat could otherwise replay entirely from memory.
+        if (options.store === false) await connection.forget();
         // The label goes with the analysis only where it may be kept under it.
-        ({ analysis, kept: replicas, after, again } = await (await io).analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
+        ({ analysis, kept: replicas, after, again } = await connection.analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
       } catch (e) {
         // A dead connection is reopened by the next call; a server error is reported.
         if (e instanceof Unreachable) {

@@ -6,8 +6,7 @@
 // no value is ever written into the text. A filter only removes rows, so the file's types hold for every row the
 // query around it returns.
 //
-// A query's `.extend` knows nothing of any clause: it hands the clauses to the `assemble` each one
-// carries, so an app that imports no clause bundles none of this.
+// Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.ts";
 import { ParameterError, type Kind } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
@@ -157,6 +156,23 @@ export function columnsOf(module: QueryModule): Record<`$${string}`, Column> {
 const RANK: Record<Stage, number> = { where: 0, order: 0, limit: 1, offset: 1, count: 2 };
 const NAME: Record<Stage, string> = { where: "A filter", order: "A sort", limit: "limit()", offset: "offset()", count: "count()" };
 
+// Which fragments contribute SQL the engine hasn't read. A count drops the sorts, not the filters.
+function fragmentStage(clause: Clause, counting: boolean) {
+  const stage = clause[CLAUSE].stage;
+  return stage === "where" || (stage === "order" && !counting) ? stage : undefined;
+}
+
+/** The first clause can come from another copy whose assembler copies the base's readOnly.
+ * Decide here, from every clause of the final statement, before any driver or query sees it. */
+export function extendModule<D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]): QueryModule<D> {
+  const assembled = clauses[0]![CLAUSE].assemble(module, clauses);
+  const { composed } = assembled;
+  if (!assembled.readOnly) return assembled;
+  const counting = assembled.cardinality === "one";
+  if (composed && !composed.clauses.some((c) => fragmentStage(c, counting))) return assembled;
+  return { ...assembled, readOnly: false };
+}
+
 // The query module of `module` with `clauses`: the clauses `module` already holds, from an earlier
 // `.extend`, and these after them, all in one query around the statement of the module they were
 // first given to.
@@ -283,13 +299,13 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     return out;
   };
   const own = (fragment: Fragment, stage: string) => closed(write(fragment, stage), stage);
-  const filters = clauses.filter((c) => c[CLAUSE].stage === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
+  const filters = clauses.filter((c) => fragmentStage(c, counting) === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
   if (filters.length) text += ` where ${filters.join(" and ")}`;
   // A sort leaves the count of the rows as it is, so a count takes none. A value that is a whole
   // sort key is the same for every row, so it sorts nothing: the database's own analysis refuses one
   // in a statement, and a clause does too.
   const sorts = clauses
-    .filter((c) => !counting && c[CLAUSE].stage === "order")
+    .filter((c) => fragmentStage(c, counting) === "order")
     .map((c) => {
       const sort = own(c[CLAUSE].fragment!, "sort");
       if (sortKeys(sort, dialect).some((key) => key === STAND_IN)) reject("A sort binds a value as a whole sort key, which is the same for every row and sorts nothing: sort by a column, or choose a sql fragment by the value.");

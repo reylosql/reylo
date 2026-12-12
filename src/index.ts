@@ -22,7 +22,7 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { CLAUSE, columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
+import { columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
 export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
@@ -128,7 +128,8 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   readonly cardinality: C;
   /**
    * Whether the engine finds nothing in the statement that could write, so that it can be run again after a lost
-   * connection. False for any write, and for a query that locks rows or may call a volatile function.
+   * connection. False for any write, a query that locks rows or may call a volatile function, or
+   * a query with a filter or sort from `.extend()` in the final SQL. A count omits sorts.
    */
   readonly readOnly: boolean;
   /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as `.run()`. A ClickHouse query maps no values, and runs through `.run()` alone (src/standard-query.ts). */
@@ -459,19 +460,19 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     valueChecks: def.valueChecks,
     dimensions: def.dimensions,
   };
-  return queryOf<Params, Row, C, D>(module, def.readOnly ?? false);
+  return queryOf<Params, Row, C, D>(module);
 }
 
 /** The key of each query's module, which its clauses are assembled over (src/clauses.ts): a registered symbol, so that a query another copy of reylo built has one too. */
 const MODULE: unique symbol = Symbol.for("reylo.module") as never;
 
 /** The query object of a module: `define`'s, and one with clauses. */
-function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>, readOnly: boolean): Query<Params, Row, C, D> & QueryColumns<Row> {
+function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   const { dialect, runtime } = module;
   const cardinality = (module.cardinality ?? "many") as C;
   // Reylo's own errors about the query start with its file.
   const where = module.source ? `${module.source}: ` : "";
-  const def = { sql: module.sql, params: module.params, source: module.source, readOnly, value: module.value };
+  const def = { sql: module.sql, params: module.params, source: module.source, value: module.value };
   const query: Query<Params, Row, C, D> = {
     dialect,
     sql: compile(module).text,
@@ -479,7 +480,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     params: def.params,
     source: def.source,
     cardinality,
-    readOnly: def.readOnly ?? false,
+    readOnly: module.readOnly === true,
     "~standard": {
       version: 1,
       vendor: "reylo",
@@ -527,7 +528,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      return queryOf(clauses[0]![CLAUSE].assemble(module, clauses), readOnly);
+      return queryOf(extendModule(module, clauses));
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
@@ -570,9 +571,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   // `.watch()`, and the `.watch()` of a query with its client or its parameters bound. The client owns
   // everything about watching, so its own errors and its result pass through as they are.
   function watchOn(client: unknown, params: Params | undefined, options: unknown): unknown {
-    const watch = watcherOf(client, dialect, where);
-    // A client runs the statement again as the data changes, which would repeat a write.
-    if (!readOnly) throw new TypeError(`${where}.watch() takes a query that only reads, and this one may write, lock rows or call a volatile function, which each run would do again: run it with .run().`);
+    const watch = watcherOf(client, module, where);
     return watch.subscribe(query as never, params, options);
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, `.run()` and `.try()` with the options after the parameters.
