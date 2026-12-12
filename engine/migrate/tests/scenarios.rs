@@ -5360,6 +5360,21 @@ async fn a_change_that_cant_hold_a_value_fails_on_it_whatever_the_sql_mode() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn mysql_introspects_and_replays_a_trigger_with_an_unquoted_unicode_name() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.exec("create table t (名 integer); create trigger tr before insert on t for each row set NEW.名 = 1").await;
+    let text = introspect(&p.opts()).await;
+    assert!(text.contains("NEW.名 = 1"), "{text}");
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+
+    let q = P::new(p.d).await.unwrap();
+    p.url = q.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    q.exec("insert into t values (0)").await;
+    assert_eq!(q.rows("select cast(名 as char) as n from t").await[0].text("n"), "1");
+}
+
 /// MySQL has no `create or replace trigger`: a trigger that changes is dropped and made again in one
 /// migration, under `lock tables` on its table, so that no write to the table runs between the two
 /// without it. A change to the table it needs goes in a migration before. A migration of that shape
