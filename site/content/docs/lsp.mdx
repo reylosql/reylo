@@ -45,7 +45,9 @@ name = "sql"
 language-servers = ["reylo"]
 ```
 
-The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo` first, falling back to `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, or run **Reylo: Restart the language server**. Each file resolves its project and database from its own directory, just like `reylo analyze`.
+The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo` first, falling back to `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, or run **Reylo: Restart the language server**.
+
+Each file resolves its project and database from its own directory, just like `reylo analyze`. When a SQL edit resolves a different project root or database URL, `reylo lsp` discards the previous database's schema, diagnostics, and inferred types even if the new database is unreachable.
 
 ## Features
 
