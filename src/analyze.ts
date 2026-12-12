@@ -373,8 +373,12 @@ export class Session {
     for (let tries = 1; ; tries++) {
       const io = this.#connection();
       try {
+        // Within the schema TTL the engine could replay a statement entirely from memory,
+        // even after the database went away.
+        const connection = await io;
+        if (options.store === false) await connection.forget();
         // The label goes with the analysis only where it may be kept under it.
-        ({ analysis, kept: replicas, after, again } = await (await io).analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
+        ({ analysis, kept: replicas, after, again } = await connection.analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
       } catch (e) {
         // A dead connection is reopened by the next call; a server error is reported.
         if (e instanceof Unreachable) {
