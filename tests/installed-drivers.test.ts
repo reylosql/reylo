@@ -145,14 +145,31 @@ test("a build validates a recursive workspace once across apps and queries, and 
   syncBuiltinESMExports();
   try {
     run(["pgDriver"]);
-    // One validation of the shared inputs (directories and candidate manifests), plus owner probes.
-    assert.ok(stats.callCount() < 2000, String(stats.callCount()));
+    // Check the shared directory listings once, without probing a missing manifest per listing.
+    assert.ok(stats.callCount() < 1000, String(stats.callCount()));
+    stats.resetCalls();
+    const result = installedDrivers("postgres", web)!;
+    assert.ok(stats.callCount() < 700, String(stats.callCount()));
+    assert.ok(result.missing.includes(join(worker, "0", "package.json")));
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }
-  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(worker, "0"));
   run(["pgDriver", "postgresJsDriver"]);
+});
+
+test("a listed manifest symlink can gain a target without changing its directory", () => {
+  if (process.platform === "win32") return; // File symlinks require a privilege on Windows.
+  const root = pkg({ workspaces: ["packages/**"] });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "web"));
+  const db = join(root, "packages", "db");
+  mkdirSync(db);
+  const target = join(root, "db.json");
+  fs.symlinkSync(target, join(db, "package.json"));
+  assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver"]);
+  writeFileSync(target, JSON.stringify({ name: "db", dependencies: { postgres: "*" } }));
+  assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver", "postgresJsDriver"]);
 });
 
 test("a wildcard within a segment only watches its parent listing", () => {

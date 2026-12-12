@@ -135,6 +135,7 @@ type Watches = { watched: string[]; missing: string[]; directories: string[] };
 class Inputs {
   stamps = new Map<string, string | undefined>();
   directories = new Set<string>();
+  absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
   private validated = new WeakSet<object>();
 
@@ -143,7 +144,7 @@ class Inputs {
   }
 
   record(path: string): boolean {
-    if (!this.stamps.has(path)) this.stamps.set(path, stamp(path));
+    if (!this.stamps.has(path)) this.stamps.set(path, this.absentFromListing.has(path) ? undefined : stamp(path));
     return this.stamps.get(path) !== undefined;
   }
 
@@ -169,7 +170,9 @@ class Inputs {
   current(build?: object): boolean {
     if (build && this.validated.has(build)) return true;
     for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
-    for (const [path, before] of this.stamps) if (stamp(path) !== before) return false;
+    for (const [path, before] of this.stamps) {
+      if (!this.absentFromListing.has(path) && stamp(path) !== before) return false;
+    }
     if (build) this.validated.add(build);
     return true;
   }
@@ -432,7 +435,11 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
     files.directories.add(dir);
     files.record(dir);
     try {
-      names = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+      const entries = readdirSync(dir, { withFileTypes: true });
+      // The directory stamp already covers creation. Keep the missing path for watchers, but
+      // stat a listed entry even if it's a dangling symlink: its target can appear elsewhere.
+      if (!entries.some((e) => e.name.toLowerCase() === "package.json")) files.absentFromListing.add(join(dir, "package.json"));
+      names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
     } catch {
       return [];
     }
