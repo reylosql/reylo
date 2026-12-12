@@ -332,10 +332,14 @@ function duplicate(values: unknown[]): [number, number] | undefined {
 
 // Only the input-order scan may call a getter: an earlier duplicate can make the read unnecessary.
 const unordered = Symbol();
-function element(a: unknown[], i: number) {
-  const property = Object.getOwnPropertyDescriptor(a, i);
-  if (property ? property.get : i in a) throw unordered;
-  return item(property?.value);
+function checkRead(o: object, key: string | number): void {
+  try {
+    const property = Object.getOwnPropertyDescriptor(o, key);
+    if (property ? !property.get : !(key in o)) return;
+  } catch {
+    // A proxy may refuse inspection even when indexed reads work.
+  }
+  throw unordered;
 }
 
 /** Sort positions, not values. Equal items are neighbours, in input order (a stable sort), so
@@ -343,12 +347,21 @@ function element(a: unknown[], i: number) {
 function indexedDuplicate(values: unknown[], start: number): [number, number] | undefined {
   const n = values.length;
   const keys = new Map<object, string[]>();
+  const checked = new Map<unknown[], number>();
   function names(o: Object_) {
     let result = keys.get(o);
     if (!result) {
       // holds() can find a non-enumerable property too. Such objects need the direct comparison.
-      const own = Object.keys(o);
-      if (Object.getOwnPropertyNames(o).length !== own.length || own.some((k) => Object.getOwnPropertyDescriptor(o, k)?.get)) throw unordered;
+      let own: string[];
+      let count: number;
+      try {
+        own = Object.keys(o);
+        count = Object.getOwnPropertyNames(o).length;
+      } catch {
+        throw unordered;
+      }
+      if (count !== own.length) throw unordered;
+      for (const k of own) checkRead(o, k);
       // Compare scalar fields before descending into potentially large shared payloads.
       const nested = (k: string) => (o[k] !== null && typeof o[k] === "object" ? 1 : 0);
       result = writtenKeys(o, own).sort((a, b) => nested(a) - nested(b) || (a < b ? -1 : a > b ? 1 : 0));
@@ -382,11 +395,20 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     if (Array.isArray(a)) {
       if (!Array.isArray(b)) return -1;
       if (a.length !== b.length) return a.length - b.length;
-      for (let i = 0; i < a.length; i++) {
-        const order = compare(element(a, i), element(b, i), depth + 1);
-        if (order) return order;
+      // Comparisons always start at zero. Remember how far each array is safe to read,
+      // not the values: a proxy can return something different from the descriptor.
+      const left = checked.get(a) ?? 0;
+      const right = checked.get(b) ?? 0;
+      let order = 0;
+      let i = 0;
+      for (; i < a.length && !order; i++) {
+        if (i >= left) checkRead(a, i);
+        if (i >= right) checkRead(b, i);
+        order = compare(item(a[i]), item(b[i]), depth + 1);
       }
-      return 0;
+      if (i > left) checked.set(a, i);
+      if (i > right) checked.set(b, i);
+      return order;
     }
     if (Array.isArray(b)) return 1;
     const ka = names(a as Object_);
@@ -400,24 +422,21 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     }
     return 0;
   }
+  const order = (i: number, j: number) => compare(item(values[i]), item(values[j]), 0);
+  const match = (i: number, j: number) => order(i, j) === 0 && equal(item(values[i]), item(values[j]));
   const end = Math.min(16, Math.floor(Math.sqrt(n)));
-  for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) {
-    const a = element(values, i);
-    const b = element(values, j);
-    if (compare(a, b, 0) === 0 && equal(a, b)) return scan(values, start, n);
-  }
-  // Check each position for a getter once, not on every comparison the sort makes.
+  for (let i = start; i < end; i++) checkRead(values, i);
+  for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) if (match(i, j)) return scan(values, start, n);
   const positions = Array.from({ length: n - start }, (_, i) => {
-    element(values, i + start);
+    if (i + start >= end) checkRead(values, i + start);
     return i + start;
   });
-  const order = (i: number, j: number) => compare(item(values[i]), item(values[j]), 0);
   positions.sort(order);
   let pair: [number, number] | undefined;
   for (let k = 1; k < positions.length; k++) {
     const i = positions[k - 1]!;
     const j = positions[k]!;
-    if ((!pair || i < pair[0]) && order(i, j) === 0 && equal(item(values[i]), item(values[j]))) pair = [i, j];
+    if ((!pair || i < pair[0]) && match(i, j)) pair = [i, j];
   }
   return pair;
 }

@@ -145,6 +145,20 @@ test("only the input-order comparison calls a getter, whether in the prefix or i
   }
 });
 
+test("uniqueItems compares array elements by indexed reads, not descriptors", () => {
+  const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+  values[61] = new Proxy([1], { get: (a, k) => k === "0" ? 2 : Reflect.get(a, k) });
+  values[62] = [2];
+  values[63] = [1.5];
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(61 and 62\)/);
+  values[61] = new Proxy([2], { getOwnPropertyDescriptor() { throw new Error("no inspection"); } });
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(61 and 62\)/);
+  values[60] = 2;
+  values[61] = new Proxy({ x: 2 }, { getOwnPropertyDescriptor() { throw new Error("no inspection"); } });
+  values[62] = { x: 3 };
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 60\)/);
+});
+
 test("uniqueItems compares a scalar field before a nested payload, whatever their alphabetical order", () => {
   let reads = 0;
   const values = Array.from({ length: 64 }, (_, id) => ({ id, attributes: { get name() { reads++; return "same"; } } }));
