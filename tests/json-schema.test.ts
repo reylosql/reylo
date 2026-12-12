@@ -129,18 +129,19 @@ test("a repeat in the prefix can have an earlier match outside it", () => {
   assert.equal(reads, 0);
 });
 
-test("a getter reached out of order cannot hide a duplicate or turn a failed read into a pass", () => {
-  for (const index of [5, 61]) {
+test("only the input-order comparison calls a getter, whether in the prefix or in the sorted tail", () => {
+  for (const index of [5, 61]) for (const array of [false, true]) {
     const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
-    const error = new Error("failed read");
-    values[index] = { get x(): number { throw error; } };
-    values[index + 1] = { x: 3 };
+    let reads = 0;
+    const get = () => { throw new Error("failed read " + ++reads); };
+    values[index] = Object.defineProperty(array ? [] : {}, "0", { get, enumerable: true });
+    values[index + 1] = array ? [3] : { 0: 3 };
     values[60] = 2;
     assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 60\)/);
     values[60] = 60;
-    let reads = 0;
-    values[index] = { get x() { if (!reads++) throw error; return 4; } };
-    assert.throws(() => validate({ uniqueItems: true }, values), error);
+    assert.equal(reads, 0);
+    assert.throws(() => validate({ uniqueItems: true }, values), /failed read 1/);
+    assert.equal(reads, 1);
   }
 });
 
@@ -153,9 +154,8 @@ test("uniqueItems compares a scalar field before a nested payload, whatever thei
 
 test("uniqueItems does not compare every pair of objects with the same keys and a common prefix", () => {
   let reads = 0;
-  const rows = Object.freeze(Array.from({ length: 256 }, (_, i) => ({
-    a: ["same", null],
-    get b() { reads++; return (i * 73) % 256; },
+  const rows = Object.freeze(Array.from({ length: 256 }, (_, i) => new Proxy({ a: ["same", null], b: (i * 73) % 256 }, {
+    get(target, key) { reads++; return Reflect.get(target, key); },
   })));
   assert.equal(validate({ uniqueItems: true }, rows), undefined);
   assert.ok(reads < rows.length * (rows.length - 1) / 2, `${reads} reads`);

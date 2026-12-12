@@ -323,33 +323,32 @@ function duplicate(values: unknown[]): [number, number] | undefined {
   const early = scan(values, 0, n, start);
   if (early) return early;
   try {
-    const pair = indexedDuplicate(values, start);
-    if (pair !== false) return pair;
+    return indexedDuplicate(values, start);
   } catch (error) {
-    // The index can reach a throwing getter past a duplicate. Only the direct scan decides
-    // which comes first. A failed read must never turn into a successful check.
-    const pair = scan(values, start, n);
-    if (pair) return pair;
-    throw error;
+    if (error !== unordered) throw error;
+    return scan(values, start, n);
   }
-  return scan(values, start, n);
+}
+
+// Only the input-order scan may call a getter: an earlier duplicate can make the read unnecessary.
+const unordered = Symbol();
+function element(a: unknown[], i: number) {
+  const property = Object.getOwnPropertyDescriptor(a, i);
+  if (property ? property.get : i in a) throw unordered;
+  return item(property?.value);
 }
 
 /** Sort positions, not values. Equal items are neighbours, in input order (a stable sort), so
- * the pair with the lowest first position is the one the direct scan would report. Return false
- * to use the direct scan instead. */
-function indexedDuplicate(values: unknown[], start: number): [number, number] | undefined | false {
+ * the pair with the lowest first position is the one the direct scan would report. */
+function indexedDuplicate(values: unknown[], start: number): [number, number] | undefined {
   const n = values.length;
-  if (scan(values, start, Math.min(16, Math.floor(Math.sqrt(n))))) return false;
-
   const keys = new Map<object, string[]>();
-  let ordered = true;
   function names(o: Object_) {
     let result = keys.get(o);
     if (!result) {
       // holds() can find a non-enumerable property too. Such objects need the direct comparison.
       const own = Object.keys(o);
-      if (Object.getOwnPropertyNames(o).length !== own.length) ordered = false;
+      if (Object.getOwnPropertyNames(o).length !== own.length || own.some((k) => Object.getOwnPropertyDescriptor(o, k)?.get)) throw unordered;
       // Compare scalar fields before descending into potentially large shared payloads.
       const nested = (k: string) => (o[k] !== null && typeof o[k] === "object" ? 1 : 0);
       result = writtenKeys(o, own).sort((a, b) => nested(a) - nested(b) || (a < b ? -1 : a > b ? 1 : 0));
@@ -368,7 +367,7 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
         if (!Number.isNaN(b)) return -1;
         // NaNs never match, but two references to the same object holding one do. A different
         // object holding NaN could sort between them, so don't rely on adjacency in that case.
-        if (depth) ordered = false;
+        if (depth) throw unordered;
         return 0;
       }
       if (Number.isNaN(b)) return 1;
@@ -379,15 +378,12 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1;
     if (typeof a === "boolean") return a ? 1 : -1;
     // Don't recurse unboundedly into values a direct comparison might never reach.
-    if (depth > 128) {
-      ordered = false;
-      return 1;
-    }
+    if (depth > 128) throw unordered;
     if (Array.isArray(a)) {
       if (!Array.isArray(b)) return -1;
       if (a.length !== b.length) return a.length - b.length;
       for (let i = 0; i < a.length; i++) {
-        const order = compare(item(a[i]), item(b[i]), depth + 1);
+        const order = compare(element(a, i), element(b, i), depth + 1);
         if (order) return order;
       }
       return 0;
@@ -404,14 +400,24 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     }
     return 0;
   }
-  const positions = Array.from({ length: n - start }, (_, i) => i + start);
-  positions.sort((i, j) => (ordered ? compare(item(values[i]), item(values[j]), 0) : 0));
-  if (!ordered) return false;
+  const end = Math.min(16, Math.floor(Math.sqrt(n)));
+  for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) {
+    const a = element(values, i);
+    const b = element(values, j);
+    if (compare(a, b, 0) === 0 && equal(a, b)) return scan(values, start, n);
+  }
+  // Check each position for a getter once, not on every comparison the sort makes.
+  const positions = Array.from({ length: n - start }, (_, i) => {
+    element(values, i + start);
+    return i + start;
+  });
+  const order = (i: number, j: number) => compare(item(values[i]), item(values[j]), 0);
+  positions.sort(order);
   let pair: [number, number] | undefined;
   for (let k = 1; k < positions.length; k++) {
     const i = positions[k - 1]!;
     const j = positions[k]!;
-    if ((!pair || i < pair[0]) && equal(item(values[i]), item(values[j]))) pair = [i, j];
+    if ((!pair || i < pair[0]) && order(i, j) === 0 && equal(item(values[i]), item(values[j]))) pair = [i, j];
   }
   return pair;
 }
