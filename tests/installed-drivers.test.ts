@@ -1,7 +1,8 @@
 // The drivers a module passes, by what the app being built declares (src/installed-drivers.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CARRIERS, DRIVERS, driverNames, installedDrivers } from "../src/installed-drivers.ts";
@@ -21,6 +22,108 @@ function pkg(manifest: object, files: Record<string, string> = {}, dir = mkdtemp
 /** The drivers of an app that declares `dependencies` (and `devDependencies`). */
 const of = (dialect: "postgres" | "mysql" | "sqlite", dependencies: string[], devDependencies: string[] = [], files?: Record<string, string>) =>
   installedDrivers(dialect, pkg({ dependencies: Object.fromEntries(dependencies.map((d) => [d, "*"])), devDependencies: Object.fromEntries(devDependencies.map((d) => [d, "*"])) }, files))!.drivers;
+
+let lookup = 0;
+/** Compare both the drivers and the inputs a bundler watches against a fresh module's empty caches. */
+async function check(app: string, expected: string[], options: { dir?: string; workspace?: boolean } = {}) {
+  const warm = installedDrivers("postgres", app, options)!;
+  const cold: typeof import("../src/installed-drivers.ts") = await import(`../src/installed-drivers.ts?cold=${lookup++}`);
+  assert.deepEqual(warm, cold.installedDrivers("postgres", app, options));
+  assert.deepEqual(warm.drivers, expected);
+  return warm;
+}
+
+test("workspace membership follows new directories, manifests, names and patterns", async () => {
+  const root = pkg({ workspaces: ["packages/*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "workspace:*" } }, {}, join(root, "packages", "app"));
+  const db = join(root, "packages", "db");
+  const pg = ["pgDriver"], both = [...pg, "postgresJsDriver"];
+  assert.deepEqual((await check(app, pg)).directories, [join(root, "packages")]);
+  mkdirSync(db);
+  assert.ok((await check(app, pg)).missing.includes(join(db, "package.json")));
+  const member = { name: "db", dependencies: { postgres: "*" } };
+  pkg(member, {}, db);
+  await check(app, both);
+  pkg({ ...member, name: "other" }, {}, db);
+  await check(app, pg);
+  await check(app, both, { workspace: true });
+  pkg(member, {}, db);
+  await check(app, both);
+  renameSync(db, join(root, "outside"));
+  await check(app, pg);
+  writeFileSync(join(root, "pnpm-workspace.yaml"), "packages: [outside]");
+  await check(app, both);
+  rmSync(join(root, "outside", "package.json"));
+  await check(app, pg);
+});
+
+test("a new workspace selector and a missing literal prefix can each change membership", async () => {
+  const root = pkg({});
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "apps", "web"));
+  const yaml = join(root, "pnpm-workspace.yaml");
+  const pg = ["pgDriver"];
+  assert.ok((await check(app, pg)).missing.includes(yaml));
+  writeFileSync(yaml, "packages: [apps/*, libs/**]");
+  assert.ok((await check(app, pg)).missing.includes(join(root, "libs")));
+  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "libs", "sql", "db"));
+  await check(app, [...pg, "postgresJsDriver"]);
+  rmSync(yaml);
+  await check(app, pg);
+});
+
+test("fallbacks, nearer owners, path dependencies and Bun markers are not permanent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-drivers-"));
+  const all = installedDrivers("postgres", null)!.drivers;
+  assert.ok((await check(root, all)).missing.includes(join(root, "package.json")));
+  const app = { dependencies: { pg: "*", lib: "file:lib" } };
+  pkg({ ...app, workspaces: ["packages/*"] }, {}, root);
+  assert.ok((await check(root, all)).watched.includes(join(root, "package.json")));
+  pkg(app, {}, root);
+  const pg = ["pgDriver"];
+  await check(root, pg);
+  const dir = join(root, "queries");
+  assert.ok((await check(root, pg, { dir })).missing.includes(join(dir, "package.json")));
+  pkg({ dependencies: { postgres: "*" } }, {}, dir);
+  await check(root, [...pg, "postgresJsDriver"], { dir });
+  rmSync(join(dir, "package.json"));
+  await check(root, pg, { dir });
+  pkg({ dependencies: { postgres: "*" } }, {}, join(root, "lib"));
+  await check(root, [...pg, "postgresJsDriver"]);
+  writeFileSync(join(root, "lib", "package.json"), "{");
+  await check(root, pg);
+  writeFileSync(join(root, "bun.lock"), "");
+  await check(root, [...pg, "bunPostgresDriver"]);
+  rmSync(join(root, "bun.lock"));
+  await check(root, pg);
+});
+
+test("forty query directories share one package decision and two apps share one workspace walk", (t) => {
+  const root = pkg({ workspaces: ["packages/*"] });
+  const web = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "web"));
+  const worker = pkg({ dependencies: { postgres: "*" } }, {}, join(root, "packages", "worker"));
+  const queries = Array.from({ length: 40 }, (_, i) => join(web, "src", String(i), "queries"));
+  for (const dir of queries) mkdirSync(dir, { recursive: true });
+  const files = t.mock.method(fs, "readFileSync").mock;
+  const dirs = t.mock.method(fs, "readdirSync").mock;
+  syncBuiltinESMExports();
+  try {
+    const run = () => {
+      for (const dir of queries) assert.deepEqual(installedDrivers("postgres", web, { dir })!.drivers, ["pgDriver"]);
+    };
+    run();
+    assert.ok(dirs.callCount() > 0 && dirs.callCount() <= 2, String(dirs.callCount()));
+    assert.ok(files.callCount() > 0 && files.callCount() < 20, String(files.callCount()));
+    dirs.resetCalls();
+    files.resetCalls();
+    run();
+    assert.equal(files.callCount(), 0);
+    assert.deepEqual(installedDrivers("postgres", worker)!.drivers, ["postgresJsDriver"]);
+    assert.equal(dirs.callCount(), 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 test("a module passes the drivers its app depends on, in the order they are tried", () => {
   assert.deepEqual(of("postgres", ["pg"]), ["pgDriver"]);

@@ -14,7 +14,7 @@
 // an app that declares no driver of the dialect (one that declares only a wrapper such as
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
 
@@ -129,14 +129,60 @@ function withCarried(dialect: Dialect, names: Iterable<string>): Set<string> {
 
 type Manifest = { name?: string; packageManager?: string; engines?: Record<string, string>; workspaces?: string[] | { packages?: string[] }; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
 
-/** What was read for an app, kept while none of the files it read has changed. */
-const cache = new Map<string, { read: Read; stamps: string }>();
+type Watches = { watched: string[]; missing: string[]; directories: string[] };
+
+/** Keep the inputs even where a file is missing, doesn't parse, or the answer is undefined. */
+class Inputs {
+  stamps = new Map<string, string | undefined>();
+  directories = new Set<string>();
+  prefixes = new Map<string, boolean>();
+
+  record(path: string): boolean {
+    if (!this.stamps.has(path)) this.stamps.set(path, stamp(path));
+    return this.stamps.get(path) !== undefined;
+  }
+
+  text(file: string): string {
+    if (!this.record(file)) return "";
+    try {
+      return readFileSync(file, "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  manifest(dir: string): Manifest | undefined {
+    try {
+      return JSON.parse(this.text(join(dir, "package.json"))) as Manifest;
+    } catch {
+      return undefined;
+    }
+  }
+
+  current(): boolean {
+    for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
+    for (const [path, before] of this.stamps) if (stamp(path) !== before) return false;
+    return true;
+  }
+}
+
+function stamp(path: string): string | undefined {
+  try {
+    const s = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return s && `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+const cache = new Map<string, { read: Read; inputs: Inputs[] }>();
+const workspaces = new Map<string, { packages: ReturnType<typeof workspacePackages>; inputs: Inputs }>();
 /**
  * The names an app declares, those it declares for its run time apart (a runtime dependency, or
  * Cloudflare's drivers by any of its tools: not a devDependency otherwise), and whether it runs on
  * Bun; undefined where nothing says (no package.json, or an app that is a workspace's root).
  */
-type Read = { names: Set<string>; runtime: Set<string>; bun: boolean; watched: string[] } | undefined;
+type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefined;
 
 /**
  * The drivers of `dialect` the app at `app` declares, in the order they are tried, and the files
@@ -148,11 +194,17 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean; watched: s
  * bundler builds (Node's preload, Jest), whose size is nothing to anyone: it passes every driver.
  * Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean } = {}): { drivers: string[]; watched: string[] } | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean } = {}): ({ drivers: string[] } & Watches) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
-  const read = app === null ? undefined : readApp(resolve(app), dir === undefined ? undefined : resolve(dir), workspace);
+  const owners = new Inputs();
+  const inputs = [owners];
+  const appDir = app === null ? undefined : nearest(resolve(app), owners);
+  const sqlDir = appDir && dir !== undefined ? nearest(resolve(dir), owners) : undefined;
+  const result = appDir === undefined ? undefined : readApp(appDir, sqlDir, workspace);
+  if (result) inputs.push(...result.inputs);
+  const read = result?.read;
   const names = withCarried(dialect, read?.names ?? []);
   const has = (name: string) => names.has(name) || UNPACKAGED[name] === "always" || (read?.bun === true && UNPACKAGED[name] === "bun");
   const keep = (() => {
@@ -167,52 +219,55 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
     const evidence = read !== undefined && all.some(([, from, wrapper]) => !wrapper && from.some((n) => runtime.has(n)));
     return evidence ? all.filter(([, from]) => from.some(has)) : all;
   })();
-  return { drivers: keep.map(([driver]) => driver), watched: read?.watched ?? [] };
+  const watched = new Set<string>(), missing = new Set<string>(), directories = new Set<string>();
+  for (const input of inputs) {
+    for (const [path, present] of input.prefixes) if (!present) missing.add(path);
+    for (const [path, value] of input.stamps) {
+      if (value === undefined) missing.add(path);
+      else if (input.directories.has(path)) directories.add(path);
+      else watched.add(path);
+    }
+  }
+  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], directories: [...directories] };
 }
 
-function readOr(file: string): string {
-  try {
-    return readFileSync(file, "utf8");
-  } catch {
-    return "";
+/** Resolve owners afresh: a nearer manifest can appear under a cached package. */
+function nearest(from: string, inputs: Inputs): string | undefined {
+  for (let d = from; ; d = dirname(d)) {
+    if (inputs.record(join(d, "package.json"))) return d;
+    if (dirname(d) === d) return undefined;
   }
 }
 
-/** What the app at `app` depends on, with the package of the `.sql` file in `dir` (`Read`), kept while none of the files read has changed. */
-function readApp(app: string, dir: string | undefined, workspace: boolean): Read {
-  const key = `${app}\0${dir ?? ""}\0${workspace}`;
+/** One decision per pair of packages. Decisions in the same workspace share its membership and inputs. */
+function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean) {
+  const key = `${appDir}\0${sqlDir ?? appDir}\0${workspace}`;
   const hit = cache.get(key);
-  if (hit && hit.stamps === stamps(hit.read?.watched ?? [])) return hit.read;
-  const read = readAppNow(app, dir, workspace);
-  cache.set(key, { read, stamps: stamps(read?.watched ?? []) });
-  return read;
+  if (hit && hit.inputs.every((input) => input.current())) return hit;
+  const files = new Inputs();
+  const inputs = [files];
+  const found = workspaceRoot(appDir, files);
+  let members = undefined;
+  if (found !== undefined && (found !== appDir || workspace)) {
+    let entry = workspaces.get(found);
+    if (!entry?.inputs.current()) {
+      const inputs = new Inputs();
+      entry = { packages: workspacePackages(found, inputs), inputs };
+      workspaces.set(found, entry);
+    }
+    inputs.push(entry.inputs);
+    members = entry.packages;
+  }
+  // A workspace whose packages don't include the app, as one in a directory above its repository, isn't its.
+  const root = found === appDir || members?.member(appDir) ? found : undefined;
+  // A build rooted at a workspace's root builds whichever of its apps it is given, which the root does not say.
+  const read = root === appDir && !workspace ? undefined : dependencies(appDir, sqlDir, workspace, files, root, members);
+  const result = { read, inputs };
+  cache.set(key, result);
+  return result;
 }
 
-function readAppNow(app: string, dir: string | undefined, workspace: boolean): Read {
-  const nearest = (from: string): string | undefined => {
-    for (let d = from; ; d = dirname(d)) {
-      if (existsSync(join(d, "package.json"))) return d;
-      if (dirname(d) === d) return undefined;
-    }
-  };
-  const appDir = nearest(app);
-  if (appDir === undefined) return undefined;
-  const watched = new Set<string>();
-  const manifest = (d: string): Manifest | undefined => {
-    try {
-      const m = JSON.parse(readFileSync(join(d, "package.json"), "utf8")) as Manifest;
-      watched.add(join(d, "package.json"));
-      return m;
-    } catch {
-      return undefined;
-    }
-  };
-  const found = workspaceRoot(appDir);
-  const members = found === undefined ? undefined : workspacePackages(found, watched);
-  // A workspace whose packages don't include the app, as one in a directory above its repository, isn't its.
-  const root = found !== undefined && (found === appDir || members!.member(appDir)) ? found : undefined;
-  // A build rooted at a workspace's root builds whichever of its apps it is given, which the root does not say.
-  if (root === appDir && !workspace) return undefined;
+function dependencies(appDir: string, sqlDir: string | undefined, workspace: boolean, files: Inputs, root: string | undefined, members: ReturnType<typeof workspacePackages> | undefined): Read {
   const packages = root ? members!.byName : new Map<string, string>();
   const names = new Set<string>();
   const runtime = new Set<string>();
@@ -226,7 +281,7 @@ function readAppNow(app: string, dir: string | undefined, workspace: boolean): R
   const add = (d: string) => {
     if (seen.has(d)) return;
     seen.add(d);
-    const m = manifest(d);
+    const m = files.manifest(d);
     if (!m) return;
     if (m.packageManager?.startsWith("bun@") || m.engines?.bun !== undefined) bun = true;
     for (const [deps, isRuntime] of [[m.dependencies, true], [m.optionalDependencies, true], [m.peerDependencies, true], [m.devDependencies, false]] as const) {
@@ -248,7 +303,6 @@ function readAppNow(app: string, dir: string | undefined, workspace: boolean): R
   };
   add(appDir);
   // The `.sql` file's own package, which an app may reach by a path rather than a dependency.
-  const sqlDir = dir === undefined ? undefined : nearest(dir);
   if (sqlDir !== undefined) add(sqlDir);
   // A file every package of the workspace may import is each one's, named or not.
   if (workspace && root) for (const d of members!.dirs) add(d);
@@ -259,46 +313,31 @@ function readAppNow(app: string, dir: string | undefined, workspace: boolean): R
   if (names.has("@types/bun") || names.has("bun-types")) bun = true;
   for (const d of new Set([appDir, ...(root === undefined ? [] : [root])])) {
     for (const f of ["bun.lock", "bun.lockb", "bunfig.toml"]) {
-      if (existsSync(join(d, f))) {
-        bun = true;
-        watched.add(join(d, f));
-      }
+      if (files.record(join(d, f))) bun = true;
     }
   }
-  return { names, runtime, bun, watched: [...watched] };
+  return { names, runtime, bun };
 }
 
 /** The root of the workspace `dir` is in: the nearest directory at or above it with a pnpm-workspace.yaml, a package.json that lists workspaces, or a deno.json that does. */
-function workspaceRoot(dir: string): string | undefined {
+function workspaceRoot(dir: string, files: Inputs): string | undefined {
   for (let d = dir; ; d = dirname(d)) {
     // pnpm keeps a lone package's settings in a pnpm-workspace.yaml too, with no packages.
-    if (/^packages\s*:/m.test(readOr(join(d, "pnpm-workspace.yaml")))) return d;
-    try {
-      if ((JSON.parse(readFileSync(join(d, "package.json"), "utf8")) as Manifest).workspaces !== undefined) return d;
-    } catch {}
+    if (/^packages\s*:/m.test(files.text(join(d, "pnpm-workspace.yaml")))) return d;
+    if (files.manifest(d)?.workspaces !== undefined) return d;
     for (const deno of ["deno.json", "deno.jsonc"]) {
-      try {
-        if (/"workspace"\s*:/.test(readFileSync(join(d, deno), "utf8"))) return d;
-      } catch {}
+      if (/"workspace"\s*:/.test(files.text(join(d, deno)))) return d;
     }
     if (dirname(d) === d) return undefined;
   }
 }
 
 /** The packages of the workspace at `root`, from the globs its pnpm-workspace.yaml, package.json or deno.json lists: their directories, and those with a name by it. */
-function workspacePackages(root: string, watched: Set<string>): { byName: Map<string, string>; dirs: string[]; member: (dir: string) => boolean } {
+function workspacePackages(root: string, files: Inputs) {
   const globs: string[] = [];
-  const text = (f: string) => {
-    try {
-      const t = readFileSync(join(root, f), "utf8");
-      watched.add(join(root, f));
-      return t;
-    } catch {
-      return undefined;
-    }
-  };
+  const text = (f: string) => files.text(join(root, f));
   const yaml = text("pnpm-workspace.yaml");
-  if (yaml !== undefined) {
+  if (yaml) {
     // `packages:` as a block list, indented or not, comments between its items, or as a flow list.
     const at = yaml.search(/^packages\s*:/m);
     if (at >= 0) {
@@ -315,7 +354,7 @@ function workspacePackages(root: string, watched: Set<string>): { byName: Map<st
   }
   for (const f of ["package.json", "deno.json", "deno.jsonc"]) {
     const t = text(f);
-    if (t === undefined) continue;
+    if (!t) continue;
     try {
       const m = JSON.parse(f === "package.json" ? t : t.replace(/^\s*\/\/.*$/gm, "")) as { workspaces?: string[] | { packages?: string[] }; workspace?: string[] };
       const ws = Array.isArray(m.workspaces) ? m.workspaces : (m.workspaces?.packages ?? m.workspace ?? []);
@@ -330,17 +369,15 @@ function workspacePackages(root: string, watched: Set<string>): { byName: Map<st
   const member = (dir: string) => {
     const file = `${relative(root, dir).split(sep).join("/")}/package.json`;
     const matches = (glob: string) => matchesGlob(file, `${glob}/package.json`);
-    return included.some(matches) && !excluded.some(matches) && existsSync(join(dir, "package.json"));
+    return included.some(matches) && !excluded.some(matches);
   };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
-  for (const d of directories(root, 10)) {
-    if (!member(d)) continue;
+  for (const d of directories(root, 10, included, files)) {
+    if (!member(d) || !files.record(join(d, "package.json"))) continue;
     dirs.push(d);
-    try {
-      const name = (JSON.parse(readFileSync(join(d, "package.json"), "utf8")) as Manifest).name;
-      if (name) byName.set(name, d);
-    } catch {}
+    const name = files.manifest(d)?.name;
+    if (name) byName.set(name, d);
   }
   return { byName, dirs, member };
 }
@@ -353,25 +390,41 @@ function clean(glob: string): string {
 /** Directories a workspace's packages never sit in: dependencies and build output. */
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
 
-/** The directories under `dir`, `depth` levels down at most, past `SKIPPED` and hidden ones. */
-function directories(dir: string, depth: number): string[] {
-  if (depth === 0) return [];
-  let names: string[];
+/** Like a directory entry, without following symbolic links. */
+function isDirectory(path: string): boolean {
   try {
-    names = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !SKIPPED.has(e.name) && !e.name.startsWith(".")).map((e) => e.name);
+    return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
   } catch {
-    return [];
+    return false;
   }
-  return names.flatMap((name) => [join(dir, name), ...directories(join(dir, name), depth - 1)]);
 }
 
-/** When each of `files` last changed, so that what was read from them is read again after any changes. */
-function stamps(files: readonly string[]): string {
-  return files.map((f) => {
+/** Walk literal prefixes directly: packages/* needs only the listing of packages, not the root
+ * or the trees below its members. Leave complex globs to the full walk and matchesGlob. */
+function directories(dir: string, depth: number, patterns: string[], files: Inputs): string[] {
+  if (!depth || !patterns.length) return [];
+  const parts = patterns.map((pattern) => /^([\w@-][\w@.-]*|\*)(?:\/(.*))?$/.exec(pattern));
+  let names: string[];
+  if (parts.every((part) => part && part[1] !== "*")) {
+    names = [...new Set(parts.map((part) => part![1]!))].filter((name) => {
+      const path = join(dir, name);
+      const present = isDirectory(path);
+      files.prefixes.set(path, present);
+      return present;
+    });
+  } else {
+    files.directories.add(dir);
+    files.record(dir);
     try {
-      return statSync(f).mtimeMs;
+      names = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
     } catch {
-      return "-";
+      return [];
     }
-  }).join(",");
+  }
+  return names.flatMap((name) => {
+    if (SKIPPED.has(name) || name.startsWith(".")) return [];
+    const rest = parts.flatMap((part) => !part ? ["**"] : part[2] && (part[1] === "*" || matchesGlob(name, part[1]!)) ? [part[2]] : []);
+    const path = join(dir, name);
+    return [path, ...directories(path, depth - 1, rest, files)];
+  });
 }
