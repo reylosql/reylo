@@ -290,7 +290,7 @@ test("a $(command) that is a whole value of a SQL Server connection string is wr
   assert.equal(r.url, `Server=db;User ID=sa;Password='a;b"c';Database=app`);
   assert.equal(r.dialect, "sqlserver");
   // The engine's reader of a connection string writes a value back the same way (engine/core/src/url/sqlserver.rs).
-  const written: [string, string][] = [["plain", "plain"], ["a;b", '"a;b"'], ["it's", '"it\'s"'], ['say "hi"', `'say "hi"'`], [" padded ", '" padded "'], ["", '""'], [`both ' and "`, `"both ' and """`]];
+  const written: [string, string][] = [["=starts", '"=starts"'], ["plain", "plain"], ["a;b", '"a;b"'], ["it's", '"it\'s"'], ['say "hi"', `'say "hi"'`], [" padded ", '" padded "'], ["", '""'], [`both ' and "`, `"both ' and """`]];
   for (const [value, quoted] of written) assert.equal(connectionStringValue(value), quoted, value);
 });
 

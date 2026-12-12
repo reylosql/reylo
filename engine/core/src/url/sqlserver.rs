@@ -337,7 +337,8 @@ pub fn with_database(text: &str, name: &str) -> String {
 /// holds a `;`, a quote or space at either end, with a `"` in it doubled, or in single quotes
 /// where it holds a `"` and no `'`.
 pub fn quoted(value: &str) -> String {
-    let plain = !value.is_empty() && !value.contains([';', '"', '\'']) && value.trim() == value && !value.starts_with(['"', '\'']);
+    // A value that opens with `=` reads as the keyword's own `==` unless it is quoted.
+    let plain = !value.is_empty() && !value.contains([';', '"', '\'']) && value.trim() == value && !value.starts_with(['"', '\'', '=']);
     if plain {
         value.to_string()
     } else if value.contains('"') && !value.contains('\'') {
@@ -1076,11 +1077,11 @@ mod tests {
     #[test]
     fn writes_a_value_back_as_it_reads() {
         // `connectionStringValue` in src/project.ts writes them the same way (tests/project.test.ts).
-        let written = [("plain", "plain"), ("a;b", "\"a;b\""), ("it's", "\"it's\""), ("say \"hi\"", "'say \"hi\"'"), (" padded ", "\" padded \""), ("", "\"\""), ("both ' and \"", "\"both ' and \"\"\"")];
+        let written = [("=starts", "\"=starts\""), ("plain", "plain"), ("a;b", "\"a;b\""), ("it's", "\"it's\""), ("say \"hi\"", "'say \"hi\"'"), (" padded ", "\" padded \""), ("", "\"\""), ("both ' and \"", "\"both ' and \"\"\"")];
         for (value, quoted_as) in written {
             assert_eq!(quoted(value), quoted_as);
         }
-        for value in ["plain", "a;b", "it's", "say \"hi\"", " padded ", "", "both ' and \""] {
+        for value in ["=starts", "plain", "a;b", "it's", "say \"hi\"", " padded ", "", "both ' and \""] {
             let text = format!("Server=h;User ID=sa;Password={}", quoted(value));
             assert_eq!(Connection::parse(&text).unwrap().login, Login::SqlServer { user: "sa".into(), password: value.into() }, "{text}");
         }

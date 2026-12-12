@@ -473,7 +473,8 @@ function wholeValues(parts: UrlPart[]): Set<UrlPart> {
  * and no `'` (`quoted` in engine/core/src/url/sqlserver.rs).
  */
 export function connectionStringValue(value: string): string {
-  if (value !== "" && !/[;"']/.test(value) && value.trim() === value) return value;
+  // A value that opens with `=` reads as the keyword's own `==` unless it is quoted.
+  if (value !== "" && !/[;"']/.test(value) && value.trim() === value && !value.startsWith("=")) return value;
   if (value.includes('"') && !value.includes("'")) return `'${value}'`;
   return `"${value.replaceAll('"', '""')}"`;
 }

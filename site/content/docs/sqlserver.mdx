@@ -82,7 +82,7 @@ DATABASE_URL="Server=localhost;Database=app;Integrated Security=true;TrustServer
 
 ```sh title=".env" tab="Named pipe"
 # or Server=np:. or \\host\pipe\sql\query
-DATABASE_URL="Server=np:localhost\SQLEXPRESS;Database=app;Integrated Security=true"
+DATABASE_URL="Server=np:localhost\SQLEXPRESS;Database=app;Integrated Security=true;TrustServerCertificate=true"
 ```
 
 ```sh title=".env" tab="LocalDB"

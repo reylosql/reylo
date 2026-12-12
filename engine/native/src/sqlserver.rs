@@ -351,12 +351,18 @@ fn configure(setting: &Setting) -> Result<(Config, Option<crate::entra::Entra>),
         config.packet_size(size);
     }
     // As SqlClient: LocalDB encrypts nothing, so `Encrypt=true` asks it for no more than it has, and
-    // a strict connection always checks the server's certificate.
+    // a strict connection always checks the server's certificate. A sign-in with Microsoft Entra ID
+    // sends an access token, which goes over nothing but TLS, whatever `Encrypt` says.
+    let entra = matches!(setting.login, Login::Entra { .. });
     config.encryption(match (setting.encrypt, &setting.server) {
+        (Encrypt::Strict, _) => EncryptionLevel::Strict,
+        _ if entra => EncryptionLevel::Required,
         (Encrypt::Mandatory, Server::LocalDb(_)) | (Encrypt::Optional, _) => EncryptionLevel::Off,
         (Encrypt::Mandatory, _) => EncryptionLevel::Required,
-        (Encrypt::Strict, _) => EncryptionLevel::Strict,
     });
+    // The connection's one deadline is `Connect Timeout`'s, which `connect` holds it to: tiberius's
+    // own, 15 seconds for the handshake, would cut a longer one short.
+    config.handshake_timeout(None);
     if let Some(name) = &setting.host_name_in_certificate {
         config.hostname_in_certificate(name);
     }
