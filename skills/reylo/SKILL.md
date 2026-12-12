@@ -1,6 +1,6 @@
 ---
 name: reylo
-description: "Use in a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: writing or changing a .sql query, calling its .run(), .runSync(), .bindClient(), or .bindParams(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma."
+description: "Use in a Rust crate that depends on reylo or a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: switching databases, writing or changing a query, calling its .run(), .runSync(), .bindClient(), or .bindParams(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma."
 ---
 
 # Reylo
@@ -84,6 +84,7 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 
 ## After a change
 
+- In Rust, Cargo can reuse old query types or migration settings after changing `DATABASE_URL`, `.env`, `REYLO_CONFIG`, the selected project file (including `direct_url`, `dir` or `migrate.exclude`), or the schema by hand. Clean each affected package with matching `--release` or `--profile`, `--target` and `--target-dir` flags. Rerun the check or build with its original features, e.g. `cargo clean -p my-app && cargo check -p my-app`.
 - Run the type check. An error in a `.sql` file shows at its line and column alongside TypeScript errors, and a query whose statement the database refuses types as `any` until fixed, so fix the SQL first (https://reylo.dev/docs/typescript#editors).
 - Run `npx reylo lint <dir>` (or pass a `.sql` file, quoted glob, or `-` for stdin; add `--watch` to check again on each save) to check every `.sql` statement against your dev database for errors, untyped parameters included, on every dialect, plus unindexed filters and joins via `EXPLAIN` on Postgres, MySQL, and SQLite (https://reylo.dev/docs/cli#reylo-lint). Nothing executes and no rows are needed; it exits 1 on any error, missing-index finding, or table locked by another session (giving up after 1 s rather than waiting), skips queries asking for every row and `order by` sorts, and checks ClickHouse and SQL Server for errors only. Add the missing index to the schema when a finding is real; `reylo analyze` prints the same index warnings on stderr, and a query's hover (and generated modules from `reylo generate -g typescript`) shows them without failing the type check (omitting the note instead of waiting if a table is locked).
 - After a migration, the type check reads the new schema: a dropped column is an error in each `.sql` file that names it and in the code that reads it.

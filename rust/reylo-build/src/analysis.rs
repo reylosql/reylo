@@ -147,7 +147,7 @@ impl Dialect {
     fn of(url: &str) -> Result<Dialect, String> {
         match reylo_engine::project::dialect_of(url) {
             Some(engine) => Dialect::of_engine(engine).map_err(|why| format!("{why}: type {}'s statements with the npm package `reylo`", engine.title())),
-            None => Err(format!("cannot tell the database from the URL's scheme {:?}: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs", url.split(':').next().unwrap_or_default().to_ascii_lowercase())),
+            None => Err("cannot tell the database from the URL's scheme: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs".into()),
         }
     }
 }
@@ -251,7 +251,10 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
     // command in `direct_url` nor a variable it names can fail.
     let (url, source) = match given {
         Some(url) => (Some(url.to_string()), "--url".to_string()),
-        None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
+        // A command failure can quote both the command and its stderr in a compiler diagnostic.
+        None => project.analysis_url().map_err(|why| {
+            if project.url_runs_command() { "Could not resolve direct_url. Check its variables and run its command separately.".to_string() } else { why }
+        })?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
     let located = Located {
@@ -496,15 +499,20 @@ async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> R
 #[cfg(feature = "sqlite")]
 fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Value, String> {
     let statement = statement_key(Dialect::Sqlite, sql).expect("the feature builds the engine");
-    let path = PathBuf::from(reylo_engine::project::sqlite_path(url, &located.root).map_err(|why| format!("Cannot read the SQLite URL {url}: {why}."))?);
+    let invalid = |_| format!("Cannot read the SQLite URL ({}). Check the host and path.", located.source);
+    let path = PathBuf::from(reylo_engine::project::sqlite_path(url, &located.root).map_err(invalid)?);
     let server = path.to_string_lossy().to_string();
     // A file that is gone is a database that cannot be reached: the entries are used as they are.
     if !path.exists() {
         return offline(located, queries, &statement, &server, !located.given, &located.cannot_connect(url, "it does not exist"));
     }
-    let target = reylo_engine::project::sqlite_target(url, &located.root).map_err(|why| format!("Cannot read the SQLite URL {url}: {why}."))?;
+    let target = reylo_engine::project::sqlite_target(url, &located.root).map_err(invalid)?;
     let file = reylo_engine::sqlite::ReadableFile::new(&target);
-    let conn = file.open().map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // rusqlite can append the full URI, including its query, to an open error.
+    let conn = file.open().map_err(|e| match e.sqlite_error() {
+        Some(code) => format!("cannot open {}: {code}", path.display()),
+        None => format!("cannot open {}", path.display()),
+    })?;
     let mut schema = sqlite_schema(&conn)?;
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     if let Some(entry) = current(&own, &schema.fingerprint) {
@@ -563,7 +571,7 @@ impl Located {
     /// Where the database was looked for, and where its URL came from; never the credentials.
     fn cannot_connect(&self, url: &str, why: &str) -> String {
         match Dialect::of(url) {
-            Ok(Dialect::Sqlite) => format!("cannot open the database {} ({}): {why}", reylo_engine::project::sqlite_path(url, &self.root).unwrap_or_else(|_| url.to_string()), self.source),
+            Ok(Dialect::Sqlite) => format!("cannot open the database {} ({}): {why}", reylo_engine::project::sqlite_path(url, &self.root).unwrap_or_default(), self.source),
             Ok(Dialect::Postgres | Dialect::Mysql) | Err(_) => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
         }
     }
