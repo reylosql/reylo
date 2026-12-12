@@ -137,7 +137,7 @@ await runJob(meta, async () => {
     if (driver === "neon-serverless") return { ...meta, dialect: "postgres", count, shapes: all("drizzle(pool)", drizzle(pool)), close: () => pool.end() };
     const db = drizzle(lib.neon(url));
     const noTx = "drizzle-orm/neon-http has no transaction: neon()'s transaction() takes an array of queries";
-    return { ...meta, dialect: "postgres", count, shapes: [{ name: "drizzle(neon())", kind: "async", scope: (fn) => fn(db), skip: { S7: noTx } }] satisfies Shape[], close: () => pool.end() };
+    return { ...meta, dialect: "postgres", count, shapes: [{ name: "drizzle(neon())", kind: "async", batch: true, scope: (fn) => fn(db), skip: { S7: noTx } }] satisfies Shape[], close: () => pool.end() };
   }
   if (driver === "pglite") {
     const client = new lib.PGlite();
@@ -179,7 +179,7 @@ await runJob(meta, async () => {
       ...meta,
       dialect: "sqlite",
       count: async (tag) => (await d1.prepare("select count(*) as n from scratch where tag = ?").bind(tag).first()).n,
-      shapes: [{ name: "drizzle(d1)", kind: "async", scope: (fn) => fn(drizzle(d1)), skip: { S7: noTx } }] satisfies Shape[],
+      shapes: [{ name: "drizzle(d1)", kind: "async", batch: true, scope: (fn) => fn(drizzle(d1)), skip: { S7: noTx } }] satisfies Shape[],
       close: () => mf.dispose(),
     };
   }
@@ -206,9 +206,9 @@ await runJob(meta, async () => {
       dialect: "sqlite",
       count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
       shapes: [
-        { name: "drizzle(client)", kind: "async", scope: (fn) => fn(db) },
-        { name: "db.transaction(tx)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
-        { name: "tx.transaction(sp) (savepoint)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
+        { name: "drizzle(client)", kind: "async", batch: true, scope: (fn) => fn(db) },
+        { name: "db.transaction(tx)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
+        { name: "tx.transaction(sp) (savepoint)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
       ] satisfies Shape[],
       close: async () => client.close(),
     };

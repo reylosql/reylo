@@ -22,7 +22,7 @@ await runJob(meta, async () => {
     const db = new turso.Database(a.file!);
     const counter = db.prepare("select count(*) as n from scratch where tag = ?");
     const shapes: Shape[] = [
-      { name: "compat Database", kind: "sync", scope: (fn) => fn(db) },
+      { name: "compat Database", kind: "sync", batch: typeof db.batch === "function", scope: (fn) => fn(db) },
       // A transaction function called inside another fails, where better-sqlite3's runs as a savepoint.
       { name: "compat db.transaction(fn)", kind: "sync", syncTx: db, skip: { S7c: "the compat Database's db.transaction(fn) inside another fails (\"cannot start a transaction within a transaction\"), where better-sqlite3's runs as a savepoint" } },
     ];
@@ -30,10 +30,11 @@ await runJob(meta, async () => {
   }
   const db = await turso.connect(a.file!);
   const shapes: Shape[] = [
-    { name: "Database (connect())", kind: "async", scope: (fn) => fn(db) },
+    { name: "Database (connect())", kind: "async", batch: typeof db.batch === "function", scope: (fn) => fn(db) },
     {
       name: "Database in BEGIN/COMMIT (exec)",
       kind: "async",
+      batch: typeof db.batch === "function",
       inTransaction: true,
       scope: async (fn) => {
         await db.exec("BEGIN");
@@ -59,6 +60,7 @@ await runJob(meta, async () => {
     shapes.push({
       name: "db.transactionAsync(fn) Transaction",
       kind: "async",
+      batch: true,
       inTransaction: true,
       scope: (fn) => begin(fn),
       tx: callbackTx(begin, rawSavepoint((tx, sql) => tx.exec(sql))),

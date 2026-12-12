@@ -44,8 +44,8 @@ await runJob(meta, async () => {
     dialect: "sqlite",
     count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
     shapes: [
-      { name: "Client", kind: "async", scope: (fn) => fn(client) },
-      { name: 'client.transaction("write")', kind: "async", inTransaction: true, scope: (fn) => inTx(fn, "commit"), tx },
+      { name: "Client", kind: "async", batch: true, scope: (fn) => fn(client) },
+      { name: 'client.transaction("write")', kind: "async", batch: true, inTransaction: true, scope: (fn) => inTx(fn, "commit"), tx },
     ],
     close: async () => client.close(),
   };

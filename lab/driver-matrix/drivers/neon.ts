@@ -82,8 +82,8 @@ await runJob(meta, async () => {
           exec: (c, sql) => c.query(sql),
         }),
       },
-      { name: "neon() HTTP function", kind: "async", scope: (fn) => fn(http), skip: { S7: noTx } },
-      { name: "neon(url, { fullResults: true })", kind: "async", scope: (fn) => fn(httpFull) },
+      { name: "neon() HTTP function", kind: "async", batch: true, scope: (fn) => fn(http), skip: { S7: noTx } },
+      { name: "neon(url, { fullResults: true })", kind: "async", batch: true, scope: (fn) => fn(httpFull) },
     ],
     close: async () => {
       await pool.end();

@@ -20,8 +20,8 @@ await runJob(meta, async () => {
   const db = await mf.getD1Database("DB");
   await db.batch(statements(seedSql("sqlite")).map((s) => db.prepare(s)));
   const noTx = "D1 has no interactive transaction: batch() takes prepared statements, not a client";
-  const shapes: any[] = [{ name: "D1Database", kind: "async", scope: (fn: any) => fn(db), skip: { S7: noTx } }];
-  if (typeof db.withSession === "function") shapes.push({ name: "db.withSession()", kind: "async", scope: (fn: any) => fn(db.withSession()) });
+  const shapes: any[] = [{ name: "D1Database", kind: "async", batch: true, scope: (fn: any) => fn(db), skip: { S7: noTx } }];
+  if (typeof db.withSession === "function") shapes.push({ name: "db.withSession()", kind: "async", batch: true, scope: (fn: any) => fn(db.withSession()) });
   return {
     ...meta,
     dialect: "sqlite",
