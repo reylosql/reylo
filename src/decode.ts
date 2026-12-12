@@ -1533,7 +1533,6 @@ const deferred = { getTypeParser: (oid: number, format?: string) => (text: strin
 // raw() and a client is a Knex instance, whose call starts a query builder: never Neon's.
 const isNeon = (c: AnyClient) => isNeonFunction(c) && (typeof c.query === "function" || (typeof c.unsafe !== "function" && typeof c.raw !== "function"));
 
-
 /**
  * postgres.js, whose clients, transactions, savepoints and reserved connections have typed(). It
  * reads a string for a date or time parameter through `new Date(x)` and binds its toISOString(), so

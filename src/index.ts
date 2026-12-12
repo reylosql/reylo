@@ -226,7 +226,7 @@ type DialectOf<T extends readonly Batchable<any, any, Cardinality, Dialect>[]> =
  * resolves to each one's result as its `.run()` would: Neon's neon() function runs them as one
  * transaction(), and Cloudflare D1's, @libsql/client's and Turso's clients as one batch(). Each
  * value is checked before anything is sent. A statement that fails rejects with the driver's error,
- * and nothing is written.
+ * and nothing is written; inside a transaction, the transaction decides what is kept.
  */
 export function batch<const T extends readonly Batchable<any, any, Cardinality, Dialect>[]>(db: [DialectOf<T>] extends [never] ? BatchClient : Dialect extends DialectOf<T> ? BatchClient : BatchClientFor<DialectOf<T>>, queries: T): Promise<BatchResults<T>> {
   try {

@@ -6,8 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { batch, defineQuery, defineSqliteQuery, type BoundQuery, type MysqlClient, type QueryTrace } from "../src/index.ts";
-import type { PostgresBatchClient, SqliteBatchClient } from "../src/execute.ts";
+import { batch, defineQuery, defineSqliteQuery, type BatchClient, type BoundQuery, type MysqlClient, type QueryTrace } from "../src/index.ts";
 import { d1Driver, sqlite3Driver, syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { checkNonFinite } from "../src/value-checks.ts";
 import { lite } from "./descriptors.ts";
@@ -144,7 +143,7 @@ const postgresQuery = defineQuery<{}, { n: number }, "one", "postgres">({ dialec
 const mysqlQuery = defineQuery<{}, { n: number }, "one", "mysql">({ dialect: "mysql", sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });
 
 // The types: each parameter is checked where it is bound, and each result has its query's shape.
-async function types(db: SqliteBatchClient, neon: PostgresBatchClient, pool: MysqlClient) {
+async function types(db: BatchClient<"sqlite">, neon: BatchClient<"postgres">, pool: MysqlClient) {
   const [changed, ended, account] = await batch(db, [changeEmail.bindParams({ email: "a@x", id: 1 }), endOtherSessions.bindParams({ account_id: 1, kept_id: 10 }), getAccount.bindParams({ id: 1 })]);
   const c: void = changed;
   const e: { id: number }[] = ended;
@@ -166,9 +165,18 @@ async function types(db: SqliteBatchClient, neon: PostgresBatchClient, pool: Mys
   await batch(pool, [mysqlQuery.bindParams()]);
   // @ts-expect-error a batch of two databases' statements
   await batch(db, [getAccount.bindParams({ id: 1 }), postgresQuery.bindParams()]);
-  // A wrapper that takes batch()'s client as its signature leaves it unresolved.
-  const anyClient: Parameters<typeof batch>[0] = db;
-  void anyClient;
+  // A client of every database is a BatchClient, and batch()'s own parameter, left unresolved, is one.
+  const anyClient: BatchClient = Math.random() > 0.5 ? db : neon;
+  const unresolved: Parameters<typeof batch>[0] = anyClient;
+  void unresolved;
+  // A wrapper over the SQLite clients passes its client on.
+  const save = (client: BatchClient<"sqlite">) => batch(client, [changeEmail.bindParams({ email: "a@x", id: 1 })]);
+  await save(db);
+  // @ts-expect-error a client of every database runs no SQLite statement for certain
+  await batch(anyClient, [changeEmail.bindParams({ email: "a@x", id: 1 })]);
+  // @ts-expect-error no MySQL driver has a batch of its own
+  const none: BatchClient<"mysql"> = pool;
+  void none;
   const [n] = await batch(neon, [postgresQuery.bindParams()]);
   const pn: { n: number } = n;
   return [c, e, a, many, u, notOne, pn];

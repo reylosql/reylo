@@ -202,14 +202,19 @@ type LibsqlBatch = LibsqlClient & { batch(statements: any[], mode?: any): Promis
 /** Turso's `@tursodatabase/database` from 0.7, whose batch() runs its statements in one transaction where it is given a mode, as Reylo gives it: its Database, the Transaction `transactionAsync()` hands its callback, and its compat Database. */
 type TursoBatch = (TursoClient & { batch(statements: any[], options?: any): Promise<unknown[]> }) | (SyncSqliteClient & { batch(statements: any[], options?: any): unknown[]; maxWriteReplicationIndex(): unknown });
 type SqliteBatch = D1Batch | LibsqlBatch | TursoBatch;
-/** The Postgres clients `batch()` takes: Neon's neon() function, and a Drizzle database over one. */
-export type PostgresBatchClient = NeonBatch | DrizzleDatabase<NeonBatch>;
-/** The SQLite clients `batch()` takes: Cloudflare D1's, @libsql/client's and Turso's, each of whose batch runs the statements as one transaction, and a Drizzle database over one or a transaction it hands out. */
-export type SqliteBatchClient = SqliteBatch | DrizzleDatabase<SqliteBatch> | (DrizzleSqliteTransaction & { all(query: any): PromiseLike<unknown> });
-/** The clients `batch()` takes for statements of `D`: none for a database whose drivers have no batch of their own. */
-export type BatchClientFor<D extends Dialect> = [D] extends ["postgres"] ? PostgresBatchClient : [D] extends ["sqlite"] ? SqliteBatchClient : never;
-/** Every client `batch()` takes. */
-export type BatchClient = PostgresBatchClient | SqliteBatchClient;
+/**
+ * The clients `batch()` takes for statements of `D`, and every one where `D` is left out: on Postgres,
+ * Neon's neon() function; on SQLite, Cloudflare D1's, @libsql/client's and Turso's, each of whose
+ * batch runs the statements as one transaction, or a transaction Drizzle hands out over one; on
+ * either, a Drizzle database over one. None for a database whose drivers have no batch of their own.
+ */
+export type BatchClient<D extends Dialect = Dialect> = D extends "postgres"
+  ? NeonBatch | DrizzleDatabase<NeonBatch>
+  : D extends "sqlite"
+    ? SqliteBatch | DrizzleDatabase<SqliteBatch> | (DrizzleSqliteTransaction & { all(query: any): PromiseLike<unknown> })
+    : never;
+/** The clients `batch()` takes for the statements of one database `D`: none for statements of several. */
+export type BatchClientFor<D extends Dialect> = [D] extends ["postgres"] ? BatchClient<"postgres"> : [D] extends ["sqlite"] ? BatchClient<"sqlite"> : never;
 /** Every SQLite client `run` takes, or a transaction taken from one. */
 export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
