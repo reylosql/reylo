@@ -38,6 +38,18 @@ pub mod users_by_role {}
 #[reylo::query("select id, title from posts where user_id = coalesce(:user_id::nullable(int), user_id) order by id")]
 pub mod posts_of {}
 
+#[derive(Clone)]
+pub struct UserId(pub i32);
+
+impl From<UserId> for i32 {
+    fn from(id: UserId) -> i32 { id.0 }
+}
+
+#[reylo::query("select id, title from posts where user_id = :user_id::int order by id")]
+pub mod posts_by {
+    pub struct Params { pub user_id: crate::UserId }
+}
+
 // Enums.
 #[reylo::query("select id, status from posts order by id")]
 pub mod post_statuses {}
@@ -123,6 +135,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admins = users_by_role::Query { role }.run(&pool).await?;
     let everyone = posts_of::Query { user_id: None }.run(&pool).await?;
     let ada_s = posts_of::Query { user_id: Some(1) }.run(&pool).await?;
+    let ada_by_key = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
+    assert_eq!(ada_by_key.len(), ada_s.len());
     println!("params      {admins:?} {} {}", everyone.len(), ada_s.len());
 
     let mut posts = posts_by_user::Query { user_id: 1 }.stream(&pool);

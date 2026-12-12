@@ -121,8 +121,10 @@ pgvector = "=0.4.0"
 # The pgvector feature of reylo, forwarded through a feature of the project, which the generator
 # in the build script reads from Cargo as the macro does.
 [features]
-default = ["vector"]
+default = ["vector", "networks"]
 vector = ["reylo/pgvector"]
+# Both network features of reylo: the macro and the build script write the type of ipnetwork.
+networks = ["reylo/ipnetwork", "reylo/ipnet"]
 
 [build-dependencies]
 reylo-build = "='"$version"'"' > "$project/Cargo.toml"
@@ -132,12 +134,17 @@ create table users (id int primary key, name text not null, nickname text, embed
 create table posts (id serial primary key, author_id int not null references users (id), title text not null);
 insert into users values (1, 'ada', 'countess', '[1,2]'), (2, 'bob', null, null);
 insert into posts (author_id, title) values (1, 'hello');
+create table hosts (id int primary key, addr inet not null);
+insert into hosts values (1, '10.0.0.5/8');
 EOF
 cat > "$project/queries/titles.sql" <<'EOF'
 select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.id
 EOF
 cat > "$project/queries/nearest.sql" <<'EOF'
 select id from users where embedding is not null order by embedding <-> :near limit 1
+EOF
+cat > "$project/queries/address.sql" <<'EOF'
+select addr from hosts where id = 1
 EOF
 cat > "$project/build.rs" <<'EOF'
 fn main() {
@@ -154,6 +161,9 @@ mod count_users {}
 
 #[reylo::query("select id, embedding from users where embedding = :embedding")]
 mod by_embedding {}
+
+#[reylo::query("select addr from hosts where addr <<= :net::cidr")]
+mod within {}
 
 mod queries {
     include!(concat!(env!("OUT_DIR"), "/queries.rs"));
@@ -176,6 +186,11 @@ $(migrate_main PgPool)
     assert_eq!(nearest.map(|r| r.id), Some(1));
     let found = by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
     assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    // With ipnetwork and ipnet both on, ipnetwork's type, as sqlx's own macros prefer it.
+    let net: sqlx::types::ipnetwork::IpNetwork = "10.0.0.0/8".parse()?;
+    let found: Vec<sqlx::types::ipnetwork::IpNetwork> = within::Query { net }.run(&pool).await?.into_iter().map(|r| r.addr).collect();
+    let addr: sqlx::types::ipnetwork::IpNetwork = queries::address::Query.run(&pool).await?.expect("a host").addr;
+    assert_eq!((found, addr.to_string()), (vec![addr], "10.0.0.5/8".to_string()));
     println!("a project outside the workspace built Reylo from its packages, ran its queries and migrated a database");
     Ok(())
 }
@@ -190,17 +205,27 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08"
 mkdir -p "$project/src"
 manifest fresh-sqlx08 '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "rust_decimal", "chrono", "pgvector"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "rust_decimal", "chrono", "pgvector", "ipnet", "mac_address", "bit-vec"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "rust_decimal", "chrono"] }
-# The pgvector of the project, whose Vector the queries take, with its sqlx support on, which Cargo
-# resolves to sqlx 0.9: the vectors go through the codec of reylo on sqlx 0.8 all the same.
-pgvector = { version = "0.4", features = ["sqlx"] }
+# The pgvector of the project, whose Vector and HalfVector the queries take, with its sqlx support on,
+# which Cargo resolves to sqlx 0.9: the vectors go through the codec of reylo on sqlx 0.8 all the same.
+pgvector = { version = "0.4", features = ["sqlx", "halfvec"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = { version = "0.3", default-features = false }' > "$project/Cargo.toml"
 cat > "$project/schema.sql" <<'EOF'
 create extension vector;
 create table items (id int primary key, name text not null, status text not null check (status in ('draft', 'done')), price numeric, due date, embedding vector(2));
 insert into items values (1, 'a', 'draft', 1.50, '2026-11-17', '[1,2]'), (2, 'b', 'done', 1e40, 'infinity', null);
+create table hosts (id int primary key, addr inet not null, net cidr not null, mac macaddr not null, flags bit(3) not null, half halfvec(2) not null);
+insert into hosts values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', '[1,2.5]');
+create domain address as inet;
+create domain network as cidr;
+create domain hardware as macaddr;
+create domain flag_bits as bit(3);
+create domain half_embedding as halfvec(2);
+create domain embedding as vector(2);
+create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
+insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8}', '{08:00:2b:01:02:03}', '{101}', '{"[1,2.5]"}', '{"[1,2]"}');
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
@@ -220,6 +245,15 @@ mod due {}
 
 #[reylo::query("select id, embedding from items where embedding = :embedding")]
 mod item_by_embedding {}
+
+#[reylo::query("select addr, net, mac, flags, half from hosts where net = :net::cidr and mac = :mac and flags = :flags and half = :half")]
+mod host {}
+
+#[reylo::query("select addrs, nets, macs, flags, halves, embeddings from domain_arrays where id = 1")]
+mod domain_arrays {}
+
+#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
+mod set_domain_arrays {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -243,6 +277,34 @@ $(migrate_main PgPool)
     // A vector on sqlx 0.8, beside a pgvector whose own sqlx support is on 0.9.
     let found = item_by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
     assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    // An inet and a cidr as ipnet's type, a macaddr, a bit string and a halfvec, on sqlx 0.8.
+    let net: sqlx::types::ipnet::IpNet = "10.0.0.0/8".parse()?;
+    let mac: sqlx::types::mac_address::MacAddress = "08:00:2b:01:02:03".parse()?;
+    let flags = sqlx::types::BitVec::from_fn(3, |i| i != 1);
+    let half = pgvector::HalfVector::from_f32_slice(&[1.0, 2.5]);
+    let found = host::Query { net, mac, flags: flags.clone(), half: half.clone() }.run(&pool).await?;
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].addr.to_string(), found[0].net, found[0].mac, &found[0].flags, &found[0].half), ("10.0.0.5/8".to_string(), net, mac, &flags, &half));
+    // A cidr parameter with bits set past its prefix is refused, not compared as 10.0.0.0/8.
+    assert!(host::Query { net: "10.0.0.5/8".parse()?, mac, flags, half }.run(&pool).await.is_err());
+    // Arrays of a domain over each, read and written back on sqlx 0.8.
+    let a = domain_arrays::Query.run(&pool).await?.expect("a row");
+    assert_eq!((a.addrs[0].map(|n| n.to_string()), a.nets[0], a.embeddings[0].as_ref().map(|e| e.to_vec())), (Some("10.0.0.5/8".to_string()), Some(net), Some(vec![1.0, 2.0])));
+    let flat = |v: &Vec<Option<sqlx::types::ipnet::IpNet>>| v.iter().flatten().copied().collect::<Vec<_>>();
+    let mut tx = pool.begin().await?;
+    let changed = set_domain_arrays::Query {
+        addrs: flat(&a.addrs),
+        nets: flat(&a.nets),
+        macs: a.macs.iter().flatten().copied().collect(),
+        flags: a.flags.iter().flatten().cloned().collect(),
+        halves: a.halves.iter().flatten().cloned().collect(),
+        embeddings: a.embeddings.iter().flatten().cloned().collect(),
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!(changed, 1);
+    assert_eq!(domain_arrays::Query.run(&mut *tx).await?.expect("a row"), a);
+    tx.rollback().await?;
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its Postgres queries and migrated a database");
     Ok(())
 }

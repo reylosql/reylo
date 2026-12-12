@@ -6,7 +6,7 @@
 // cannot reach the database runs on what an earlier type check or build wrote.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
 import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
@@ -159,18 +159,24 @@ export class Session {
     // the file's own, where a project file below the manifest is refused as every host refuses it.
     const dir = packageDir(from, env);
     const { project, engine } = await openProject(dir, env, url, from);
-    // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
-    // cache) is part of the key, so a change to it in the project file reaches a running watch process.
-    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null]);
+    // The whole project as resolved is the key, every setting a build step reads from it (`js.codecs`,
+    // `sqlcommenter`, `dir`, which places the cache, and the rest) included, so a change to any of them in
+    // the project file or an env file reaches a running watch process. Its `refreshUrl`, a function, is
+    // no part of the key.
+    const key = JSON.stringify([project, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
     if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
     return session;
   }
 
-  /** A session of its own, for a caller that must not share one (the type check, a test); it keeps its connection until closed. */
-  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity): Promise<Session> {
-    const { project, engine } = await openProject(from, env);
-    return new Session(engine, project, idle, from, env);
+  /**
+   * A session of its own, for a caller that must not share one (the type check, a test); it keeps its
+   * connection until closed. The project is resolved from `dir`, and a project file below its manifest
+   * is refused from `from`, as `for` resolves a file's project from its package's directory and its own.
+   */
+  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
+    const { project, engine } = await openProject(dir, env, undefined, from);
+    return new Session(engine, project, idle, dir, env, undefined, from);
   }
 
   /** Every build-step session this process opened, for a caller that ends them (a test). */
@@ -483,7 +489,7 @@ export class Session {
    */
   async identity(): Promise<string> {
     const value = this.project.url ? (await this.schema()).value : null;
-    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.root, this.project.drivers) : [];
+    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.project.package, this.project.drivers) : [];
     return JSON.stringify([REYLO_VERSION, this.#engineFingerprint, value ?? `offline ${process.pid} ${Date.now()}`, drivers]);
   }
 
@@ -672,14 +678,14 @@ export class Session {
     const target = dialect === "sqlite" ? sqliteTarget(url, root) : url;
     // The app's drivers open the file by its path, the options the engine's URI carries being SQLite's.
     const file = dialect === "sqlite" ? sqlitePath(url, root) : url;
-    // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
-    const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
+    // On SQLite the package's directory too, whose package.json names the SQLite engines the app runs.
+    const c = await this.#engine.open(target, dialect === "sqlite" ? { project: this.project.package } : {});
     let drivers: SqliteDriver[] | undefined;
     // The drivers are opened again once the package.json that names them changes, so a build step's
     // session that outlives an edit of it asks the drivers the app has now.
-    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root, this.project.drivers)) : "";
+    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(root, file, this.project.drivers) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(this.project.package, file, this.project.drivers) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -689,10 +695,10 @@ export class Session {
     const current = async (): Promise<SqliteDriver[]> => {
       // A refresh that failed (a package moved as it was read) leaves the next to try again.
       refreshed = refreshed.catch(() => {}).then(async () => {
-        const now = JSON.stringify(projectDriverVersions(root, this.project.drivers));
+        const now = JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(root, file, this.project.drivers);
+        drivers = await openProjectDrivers(this.project.package, file, this.project.drivers);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });
@@ -781,13 +787,17 @@ function readEntry(file: string): Entry | undefined {
 // `reylo/` directory whose other files are committed. The cache is only for speed, so a directory
 // that cannot be written (a read-only checkout) is not an error.
 function writeEntry(cache: string, file: string, entry: Entry): void {
-  const dir = cache;
+  writeCache(cache, file, JSON.stringify(entry) + "\n");
+}
+
+/** Writes `text` to `file` in the cache at `cache`, whole or not at all, as `writeEntry` writes an entry. */
+export function writeCache(cache: string, file: string, text: string): void {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    mkdirSync(join(dir, "queries"), { recursive: true });
-    const ignore = join(dir, ".gitignore");
+    mkdirSync(dirname(file), { recursive: true });
+    const ignore = join(cache, ".gitignore");
     if (!existsSync(ignore)) writeFileSync(ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
-    writeFileSync(tmp, JSON.stringify(entry) + "\n");
+    writeFileSync(tmp, text);
     renameSync(tmp, file);
   } catch {
     rmSync(tmp, { force: true });

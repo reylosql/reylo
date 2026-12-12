@@ -101,7 +101,25 @@ async function typeCheck(dir: string, tsconfig: string): Promise<void> {
   const { code, output } = await run([tsc, ...args], dir);
   // Next's spinner pauses for console output, and not for a write to stdout.
   if (output.trim()) console.log(output.trimEnd());
-  if (code !== 0) throw stackless("Failed to type check (tsc --runExternalCode).");
+  if (code !== 0) {
+    const hint = readsManifestExtensions(version) ? "" : ` TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1.1-rc or later.`;
+    throw stackless(`Failed to type check (tsc --runExternalCode).${hint}`);
+  }
+}
+
+// Whether a TypeScript 7.1 or later reads a content mapper's extensions from its package's
+// manifest, so that a tsconfig entry naming only the package loads it: from the 2026-11-12 nightly
+// on. An earlier build, 7.1.0-beta among them, refuses that entry (TS5024,
+// `contentMapper.extensions`) and resolves no .sql import (TS2307), while an entry that lists the
+// extensions still loads.
+function readsManifestExtensions(version: string): boolean {
+  const [core = "", prerelease] = version.split(/-(.*)/s);
+  const [major = 0, minor = 0, patch = 0] = core.split(".").map(Number);
+  if (major !== 7) return major > 7;
+  if (minor !== 1) return minor > 1;
+  if (patch > 0 || !prerelease) return true;
+  const nightly = /^dev\.(\d{8})\./.exec(prerelease);
+  return nightly !== null && Number(nightly[1]) >= 20261112;
 }
 
 // A child Node process's exit code and its output, stdout and stderr in the order they came. A

@@ -1,11 +1,16 @@
 ---
 title: LSP
-description: Live syntax and database errors, inferred types on hover, schema completion, and go-to-definition in SQL files through Reylo's language server.
+description: Configure Reylo's SQL language server (reylo lsp) in VS Code, Zed, Neovim, and Helix for diagnostics, hover types, completion, and go-to-definition.
 ---
 
-<p className="dk-subheader">Live types, diagnostics, and completion in SQL files</p>
+<p className="dk-subheader">Language server for SQL files</p>
 
-Edit `.sql` files with live database errors, inferred types, and schema completion through `reylo lsp`.
+Run `reylo lsp` in your editor for live database diagnostics, inferred types on hover, schema completion, and go-to-definition.
+
+<video className="lsp-demo not-prose" controls muted playsInline preload="none" poster="/demo/reylo-lsp-first.webp" width={1344} height={756} aria-label="reylo lint prints two database errors in a terminal; then, in an editor, hovering a table shows its schema, hovering a column or the query shows inferred types, and go-to-definition jumps to create table">
+  <source src="/demo/reylo-lsp.av1.mp4" type="video/mp4; codecs=av01.0.08M.08" />
+  <source src="/demo/reylo-lsp.mp4" type="video/mp4; codecs=avc1.64002A" />
+</video>
 
 ## Setup
 
@@ -50,6 +55,8 @@ What `reylo lsp` provides as you edit a `.sql` file:
 - **Inferred types on hover.** Hover a column to see its inferred type (`posts.published_at timestamptz?`) and result type. Hover a table to list its declared columns (`posts ( id int4, … )`). Hover `select` to see the query's cardinality (`-- SELECT (many)`) alongside its parameters and columns.
 - **Schema completion.** Completion suggests tables and columns along with their types.
 - **Go to definition.** Jump from a table or column to its `create table` in `reylo/`. Jump from an alias to its definition, or from a parameter to its first use.
+
+Run [`reylo lint`](/docs/cli#reylo-lint) with `--watch` to see the same database errors in your terminal or CI loop.
 
 Analysis runs off the editor's message loop, so a locked table or unreachable server doesn't block edits.
 

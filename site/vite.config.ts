@@ -75,7 +75,7 @@ const routes = (command: 'build' | 'serve') => {
   route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
   route('migrate', 'routes/migrate.tsx'),
-  // Database Deslop: copyable memo at /deslop, 18 dedicated stack packs at /deslop/<slug>,
+  // Database Deslop: copyable memo at /deslop, 19 dedicated stack packs at /deslop/<slug>,
   // and standalone Markdown mirrors at /deslop.md and /deslop/<slug>.md.
   route('deslop', 'routes/deslop.tsx'),
   route('deslop/:slug', 'routes/deslop-pack.tsx', { prerender: DESLOP_PACK_SLUGS.map((slug) => `/deslop/${slug}`) }),

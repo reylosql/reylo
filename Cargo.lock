@@ -216,6 +216,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bit-vec"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "349f9b6a179ed607305526ca489b34ad0a41aed5f7980fa90eb03160b69598fb"
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -490,6 +502,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -648,7 +666,7 @@ dependencies = [
  "futures",
  "glob",
  "monch",
- "nix",
+ "nix 0.29.0",
  "path-dedot",
  "sys_traits",
  "thiserror 2.0.20",
@@ -1098,6 +1116,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,6 +1496,24 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "ipnetwork"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf466541e9d546596ee94f9f69590f89473455f88372423e0008fc1a7daf100e"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
 
 [[package]]
 name = "itoa"
@@ -1629,6 +1676,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mac_address"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3d0581a75c45969c63afd2bb87b1d8b25cfcc556c7a918cf9bb13b0fe8d2381"
+dependencies = [
+ "nix 0.31.3",
+ "serde",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "manyhow"
 version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1682,6 +1740,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -1802,6 +1869,19 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1954,7 +2034,9 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
 dependencies = [
+ "half",
  "serde",
+ "sqlx 0.9.1",
 ]
 
 [[package]]
@@ -2385,6 +2467,9 @@ dependencies = [
  "chrono",
  "futures-core",
  "futures-util",
+ "half",
+ "ipnet",
+ "mac_address",
  "reylo-macros",
  "reylo-migrate",
  "rust_decimal",
@@ -3162,6 +3247,7 @@ checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
+ "bit-vec 0.6.3",
  "bytes",
  "crc",
  "crossbeam-queue",
@@ -3174,7 +3260,10 @@ dependencies = [
  "hashbrown 0.15.5",
  "hashlink 0.10.0",
  "indexmap",
+ "ipnet",
+ "ipnetwork 0.20.0",
  "log",
+ "mac_address",
  "memchr",
  "once_cell",
  "percent-encoding",
@@ -3198,6 +3287,7 @@ checksum = "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
+ "bit-vec 0.8.0",
  "bytes",
  "cfg-if",
  "chrono",
@@ -3212,7 +3302,10 @@ dependencies = [
  "hashbrown 0.16.1",
  "hashlink 0.11.1",
  "indexmap",
+ "ipnet",
+ "ipnetwork 0.21.1",
  "log",
+ "mac_address",
  "memchr",
  "percent-encoding",
  "rust_decimal",
@@ -3390,6 +3483,7 @@ dependencies = [
  "atoi",
  "base64 0.22.1",
  "bigdecimal",
+ "bit-vec 0.6.3",
  "bitflags 2.13.1",
  "byteorder",
  "crc",
@@ -3402,8 +3496,11 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "home",
+ "ipnet",
+ "ipnetwork 0.20.0",
  "itoa",
  "log",
+ "mac_address",
  "md-5 0.10.6",
  "memchr",
  "num-bigint",
@@ -3430,6 +3527,7 @@ dependencies = [
  "atoi",
  "base64 0.22.1",
  "bigdecimal",
+ "bit-vec 0.8.0",
  "bitflags 2.13.1",
  "byteorder",
  "chrono",
@@ -3442,8 +3540,11 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "ipnet",
+ "ipnetwork 0.21.1",
  "itoa",
  "log",
+ "mac_address",
  "md-5 0.11.0",
  "memchr",
  "num-bigint",

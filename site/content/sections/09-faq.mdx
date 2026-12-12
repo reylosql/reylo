@@ -56,7 +56,7 @@ Cached types match the schema from that run, so later migrations won't show unti
 </Accordion>
 <Accordion title="Why are dates strings, and 64-bit integers bigints?" id="faq-value-types">
 
-Reylo decodes its own queries' values itself, so every driver gives the same types. A 64-bit integer is a `bigint`, since a `number` loses precision past 2^53. A decimal is a string, and an instant is an ISO 8601 string in UTC. No value is a `Date`, which a driver reads in a time zone nobody chose. Every SQL type's TypeScript type is in [Inference](/docs/inference#primitives). To read dates as `Temporal` values, or decimals as a decimal library's, set [`js.codecs`](/docs/configuration#jscodecs).
+Reylo decodes its own queries' values itself, so every driver gives the same types. A 64-bit integer is a `bigint`, since a `number` loses precision past 2^53. A decimal is a string, and an instant is an ISO 8601 string in UTC. No value is a `Date`, avoiding driver- and host-dependent time zone conversions. Every SQL type's TypeScript type is in [Inference](/docs/inference#primitives). To read dates as `Temporal` values, or decimals as a decimal library's, set [`js.codecs`](/docs/configuration#jscodecs).
 
 </Accordion>
 <Accordion title="How do I make a parameter nullable or optional?" id="faq-nullable-parameters">

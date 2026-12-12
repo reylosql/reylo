@@ -32,6 +32,11 @@ time = { version = "0.3", optional = true, features = ["serde"] }
 uuid = { version = "1.12", optional = true, features = ["serde"] }
 rust_decimal = { version = "1.36", optional = true, default-features = false, features = ["serde"] }
 bigdecimal = { version = "0.4", optional = true, default-features = false, features = ["serde"] }
+ipnet = { version = "2.3", optional = true, features = ["serde"] }
+mac_address = { version = "1.1.5", optional = true, features = ["serde"] }
+# A halfvec's values, which reylo's codec reads and writes and the crate's own `pgvector::HalfVector`
+# is made from and gives back: the `half` the pgvector crate takes.
+half = { version = "2", optional = true, default-features = false }
 # `reylo::migrate!()`: `reylo migrate deploy` and `reylo migrate status` run from the app, on its
 # pool, as the command line's own code without the clients, shadows and diff engine it carries.
 reylo-migrate = { workspace = true, optional = true }
@@ -61,6 +66,15 @@ time = ["dep:time", "sqlx?/time", "reylo-macros/time"]
 uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros/uuid"]
 rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros/rust_decimal"]
 bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros/bigdecimal"]
-# pgvector's `vector` as the crate's own `pgvector::Vector`, whatever its version, read and bound
-# through reylo's codec (src/vector.rs) on the sqlx the queries run on.
-pgvector = ["reylo-macros/pgvector"]
+# pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`
+# (the pgvector crate's halfvec feature), whatever its version, read and bound through reylo's codec
+# (src/vector.rs) on the sqlx the queries run on.
+pgvector = ["dep:half", "reylo-macros/pgvector"]
+# Rust types for Postgres's inet and cidr (ipnetwork or ipnet; ipnetwork's where both are on, as sqlx
+# prefers it; ipnet on sqlx 0.8.4 and later), macaddr (mac_address) and bit and varbit (bit-vec): each
+# turns on sqlx's support for the type and tells the macro to write it. ipnetwork's and bit-vec's
+# versions differ between sqlx 0.8 and 0.9, so a row that holds one derives no `Serialize`.
+ipnetwork = ["sqlx?/ipnetwork", "sqlx08?/ipnetwork", "reylo-macros/ipnetwork"]
+ipnet = ["dep:ipnet", "sqlx?/ipnet", "sqlx08?/ipnet", "reylo-macros/ipnet"]
+mac_address = ["dep:mac_address", "sqlx?/mac_address", "sqlx08?/mac_address", "reylo-macros/mac_address"]
+bit-vec = ["sqlx?/bit-vec", "sqlx08?/bit-vec", "reylo-macros/bit-vec"]

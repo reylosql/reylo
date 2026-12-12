@@ -1073,6 +1073,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                 forms.push((text.clone(), "; written into the text", true));
             }
             for (text, how, written) in &forms {
+                let from = tally.timed_out;
                 if tally.refused.is_some() {
                     break;
                 }
@@ -1135,6 +1136,9 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         all.truncate(1);
                     }
                     let Some(values) = all.get(r) else { break };
+                    if scenario != Scenario::Empty && tally.skips_seeded(from) {
+                        break;
+                    }
                     r += 1;
                     // Each `?` is the n-th name of `order`, and the value is that parameter's.
                     let bind = |values: &[Bound]| -> Vec<My> { order.iter().map(|name| params.iter().position(|p| p["name"].as_str() == Some(name)).and_then(|i| values.get(i)).map_or(My::NULL, |b| b.value.clone())).collect() };

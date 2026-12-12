@@ -1,6 +1,6 @@
 import { loadPackMarkdown } from '@/lib/deslop-loader';
 
-// /deslop/<slug>.md: standalone canonical Markdown for each of the 18 stack packs.
+// /deslop/<slug>.md: standalone canonical Markdown for each of the 19 stack packs.
 // Written to build/client/deslop/<slug>.md at build time; vercel.json also serves it at
 // /deslop/<slug> when a client sends `Accept: text/markdown`.
 export function loader({ request }: { request: Request }) {

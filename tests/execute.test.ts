@@ -49,6 +49,25 @@ test("a parameter left out binds NULL whatever its name: what every object answe
   assert.deepEqual(calls, [["Senna", null, null, null], ["Prost", null, null, null], ["Senna", "McLaren", "s", "p"]]);
 });
 
+// The run time works out what a query's columns and JSON numbers call for once (src/execute.ts,
+// `jsonPlans`; src/decode.ts, `pairing`), so defineQuery keeps its own copy of them.
+test("defineQuery keeps its own copy of the columns and JSON numbers it is given: a later change to the caller's arrays changes no run", async () => {
+  const db = pgPool(async () => ({ rows: [{ doc: { a: 1.25 } }], rowCount: 1 }));
+  // A decimal at /a, which this document holds as a JavaScript number already, so every run refuses it.
+  const refused = /Column "doc" holds, inside its JSON at \/a, the decimal 1\.25/;
+  const define = () => {
+    const columns: [string, "json"][] = [["doc", "json"]];
+    const nonFinite: (object | null)[] = [{ keys: [["a", "decimal"]] }];
+    const q = defineQuery({ dialect: "postgres", sql: "select doc from t", params: [], columns, nonFinite } as never) as { run(c: unknown): Promise<unknown> };
+    return { q, columns, nonFinite };
+  };
+  const renamed = define();
+  renamed.columns[0] = ["other", "json"];
+  const cleared = define();
+  cleared.nonFinite[0] = null;
+  for (const { q } of [renamed, cleared]) for (let i = 0; i < 2; i++) await assert.rejects(q.run(db), refused);
+});
+
 test("postgres: a query() that resolves to the rows, as Neon's neon() from 1.0 and pg-promise do", async () => {
   const neon = neonSql(() => Promise.reject(new Error("not a template")), {
     query: async () => [row],

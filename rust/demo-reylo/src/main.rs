@@ -166,5 +166,134 @@ async fn main() -> Result<(), sqlx::Error> {
     println!("26. dimensions  {}", serde_json::to_string(&row).expect("json"));
     let by_values = nearest_item_by_values::Query { near: vec![0.0, 0.0, 1.0] }.run(&pool).await?;
     assert_eq!(by_values.map(|r| r.id), Some(2));
+
+    use reylo::sqlx::types::{ipnetwork::IpNetwork, mac_address::MacAddress, BitVec};
+    let host = get_host::Query { id: 1 }.run(&pool).await?.expect("host 1");
+    let (addr, net, mac): (IpNetwork, Option<IpNetwork>, MacAddress) = (host.addr, host.net, host.mac);
+    let (flags, mask, nets): (&BitVec, &Option<BitVec>, &Vec<Option<IpNetwork>>) = (&host.flags, &host.mask, &host.nets);
+    assert_eq!((addr.to_string(), net.map(|n| n.to_string()), mac.to_string()), ("10.0.0.5/8".into(), Some("10.0.0.0/8".into()), "08:00:2B:01:02:03".into()));
+    assert_eq!((flags.iter().collect::<Vec<_>>(), mask.as_ref().map(|m| m.len())), (vec![true, false, true], Some(2)));
+    assert_eq!(nets.iter().map(|n| n.map(|n| n.to_string())).collect::<Vec<_>>(), [Some("192.168.0.0/16".to_string())]);
+    println!("27. inet        {host:?}");
+    let within: IpNetwork = "10.0.0.0/8".parse().expect("a network");
+    let found = hosts_matching::Query { within, mac, flags: flags.clone() }.run(&pool).await?;
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+    let mut tx = pool.begin().await?;
+    let net: IpNetwork = "172.16.0.0/12".parse().expect("a network");
+    let changed = set_networks::Query { net: Some(net), nets: vec![net, within], id: 2 }.run(&mut *tx).await?;
+    let set = get_host::Query { id: 2 }.run(&mut *tx).await?.expect("host 2");
+    assert_eq!((changed, set.net, set.nets), (1, Some(net), vec![Some(net), Some(within)]));
+    // A cidr with bits set past its prefix: refused, not stored as 172.16.0.0/12.
+    let host_bits: IpNetwork = "172.16.0.1/12".parse().expect("a network");
+    assert!(set_networks::Query { net: Some(host_bits), nets: vec![], id: 2 }.run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    assert!(set_networks::Query { net: None, nets: vec![host_bits], id: 2 }.run(&pool).await.is_err());
+    assert!(cidr_text::Query { net: host_bits }.run(&pool).await.is_err());
+    let shown = cidr_text::Query { net }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("\"172.16.0.0/12\""), "{shown:?}");
+    let macs = macs::Query.run(&pool).await?;
+    println!("28. macaddr     {}", serde_json::to_string(&macs).expect("json"));
+
+    let near = pgvector::HalfVector::from_f32_slice(&[1.0, 2.0, -3.0]);
+    let row = nearest_half::Query { near: near.clone() }.run(&pool).await?.expect("a halfvec");
+    let half: pgvector::HalfVector = row.half;
+    assert_eq!((row.id, half.to_vec().into_iter().map(f32::from).collect::<Vec<_>>()), (1, vec![1.0, 2.5, -3.0]));
+    let shown = halfvec_text::Query { near: near.clone() }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("\"[1,2,-3]\""), "{shown:?}");
+    let none = halfvecs_text::Query { near: None }.run(&pool).await?.shown;
+    let some = halfvecs_text::Query { near: Some(vec![near]) }.run(&pool).await?.shown;
+    assert!(none.is_none() && format!("{some:?}").contains("[1,2,-3]"), "{none:?} {some:?}");
+    let shown = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("[1,2]"), "{shown:?}");
+    // Statements of the same text on one connection, which sqlx keeps prepared by their text: a value
+    // and a text bound to each, in both orders, each declared the parameter's own type.
+    let mut conn = pool.acquire().await?;
+    let from_values = halfvec_text::Query { near: pgvector::HalfVector::from_f32_slice(&[1.0, 2.0]) }.run(&mut *conn).await?.shown;
+    let from_text = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&mut *conn).await?.shown;
+    assert_eq!(format!("{from_values:?}"), format!("{from_text:?}"));
+    let from_text = vector_from_text::Query { v: "[1,2]".to_string() }.run(&mut *conn).await?.shown;
+    let from_values = vector_text::Query { near: vec![1.0, 2.0] }.run(&mut *conn).await?.near;
+    assert_eq!(format!("{from_values:?}"), format!("{from_text:?}"));
+    drop(conn);
+    println!("29. halfvec     {:?}", half.to_vec());
+
+    let d = get_domained::Query { id: 1 }.run(&pool).await?.expect("domained 1");
+    let (addr, net, mac): (IpNetwork, IpNetwork, MacAddress) = (d.addr, d.net, d.mac);
+    let (flags, mask, half, embedding): (&BitVec, &BitVec, &pgvector::HalfVector, &pgvector::Vector) = (&d.flags, &d.mask, &d.half, &d.embedding);
+    assert_eq!((addr.to_string(), net.to_string(), mac.to_string()), ("10.0.0.5/8".into(), "10.0.0.0/8".into(), "08:00:2B:01:02:03".into()));
+    assert_eq!((flags.len(), mask.len(), half.to_vec().len(), embedding.to_vec()), (3, 2, 3, vec![1.0, 2.5, -3.0]));
+    let set = |addr: IpNetwork, net: IpNetwork| set_domained::Query { addr, net, mac, flags: flags.clone(), mask: mask.clone(), half: half.clone(), embedding: embedding.clone(), id: 1 };
+    let mut tx = pool.begin().await?;
+    assert_eq!(set(addr, net).run(&mut *tx).await?, 1);
+    tx.rollback().await?;
+    // The domain's own check, run by the database: an IPv6 address refused.
+    let mut tx = pool.begin().await?;
+    assert!(set("::1".parse().expect("an address"), net).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    // A cidr domain bound as a cidr: host bits refused, not zeroed.
+    let mut tx = pool.begin().await?;
+    assert!(set(addr, "10.0.0.5/8".parse().expect("a network")).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    println!("30. domains     {d:?}");
+
+    let a = get_domain_arrays::Query { id: 1 }.run(&pool).await?.expect("domain_arrays 1");
+    let (addrs, nets, macs): (&Vec<Option<IpNetwork>>, &Vec<Option<IpNetwork>>, &Vec<Option<MacAddress>>) = (&a.addrs, &a.nets, &a.macs);
+    let (flags, masks): (&Vec<Option<BitVec>>, &Vec<Option<BitVec>>) = (&a.flags, &a.masks);
+    let (halves, embeddings): (&Vec<Option<pgvector::HalfVector>>, &Vec<Option<pgvector::Vector>>) = (&a.halves, &a.embeddings);
+    let shown = |v: &Vec<Option<IpNetwork>>| v.iter().map(|n| n.map(|n| n.to_string())).collect::<Vec<_>>();
+    assert_eq!((shown(addrs), shown(nets)), (vec![Some("10.0.0.5/8".to_string())], vec![Some("10.0.0.0/8".to_string()), Some("192.168.0.0/16".to_string())]));
+    assert_eq!((macs.len(), flags.len(), masks.len(), halves.len()), (1, 1, 2, 1));
+    assert_eq!(embeddings.iter().map(|e| e.as_ref().map(|e| e.to_vec())).collect::<Vec<_>>(), [Some(vec![1.0, 2.5, -3.0]), Some(vec![0.0, 0.0, 1.0])]);
+    let all = |v: &Vec<Option<IpNetwork>>| v.iter().flatten().copied().collect::<Vec<_>>();
+    let set = |nets: Vec<IpNetwork>| set_domain_arrays::Query {
+        addrs: all(addrs),
+        nets,
+        macs: macs.iter().flatten().copied().collect(),
+        flags: flags.iter().flatten().cloned().collect(),
+        masks: masks.iter().flatten().cloned().collect(),
+        halves: halves.iter().flatten().cloned().collect(),
+        embeddings: embeddings.iter().flatten().cloned().collect(),
+        id: 1,
+    };
+    let mut tx = pool.begin().await?;
+    assert_eq!(set(all(nets)).run(&mut *tx).await?, 1);
+    let written = get_domain_arrays::Query { id: 1 }.run(&mut *tx).await?.expect("domain_arrays 1");
+    tx.rollback().await?;
+    assert_eq!(written, a);
+    // A cidr in an array of a cidr domain, bound as a cidr: host bits refused, not zeroed.
+    let mut tx = pool.begin().await?;
+    assert!(set(vec!["10.0.0.5/8".parse().expect("a network")]).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    println!("31. domain[]    {a:?}");
+
+    // Statements of the same text with their parameters declared as other types, on one connection,
+    // in both orders: each is bound as the parameter's own type, so the statement sqlx keeps prepared
+    // for the first reads every later one's value right.
+    let mut conn = pool.acquire().await?;
+    let plain = next_id::Query { id: 41 }.run(&mut *conn).await?.next;
+    let own = next_user_id::Query { id: UserId(41) }.run(&mut *conn).await?.next;
+    let small = next_small_id::Query { id: 41 }.run(&mut *conn).await?.next;
+    assert_eq!((format!("{plain:?}"), format!("{own:?}"), format!("{small:?}")), ("42".into(), "42".into(), "42".into()));
+    drop(conn);
+    let mut conn = pool.acquire().await?;
+    let small = next_small_id::Query { id: 6 }.run(&mut *conn).await?.next;
+    let plain = next_id::Query { id: 6 }.run(&mut *conn).await?.next;
+    assert_eq!((format!("{small:?}"), format!("{plain:?}")), ("7".into(), "7".into()));
+    let own = user_doc_name::Query { doc: Profile { name: "ada".into() } }.run(&mut *conn).await?.name;
+    let plain = doc_name::Query { doc: serde_json::json!({ "name": "bob" }) }.run(&mut *conn).await?.name;
+    assert_eq!((own.as_deref(), plain.as_deref()), (Some("ada"), Some("bob")));
+    drop(conn);
+    let ids: Ids = vec![2, 1];
+    let found = users_in::Query { ids }.run(&pool).await?;
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+    let mut tx = pool.begin().await?;
+    let cleared: MaybeName = None;
+    assert_eq!(rename_nickname::Query { nickname: cleared, id: 1 }.run(&mut *tx).await?, 1);
+    assert_eq!(set_nickname::Query { nickname: Some("ada"), id: 1 }.run(&mut *tx).await?, 1);
+    tx.rollback().await?;
+    let moods: Moods = vec![Mood::Sad];
+    let sad = users_by_moods::Query { moods }.run(&pool).await?;
+    assert_eq!(sad.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+    println!("32. declared    {plain:?} {found:?} {sad:?}");
     Ok(())
 }

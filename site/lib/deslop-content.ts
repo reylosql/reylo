@@ -101,7 +101,7 @@ export const DESLOP_PACK_GROUP_LABELS: Record<DeslopPackGroup, { title: string }
 
 export const DESLOP_PACK_GROUP_ORDER: readonly DeslopPackGroup[] = ['orm', 'driver', 'dialect', 'runtime'];
 
-/** Canonical 18 split stack packs from `reylosql/database-deslop/skills/database-deslop/references/`. */
+/** Canonical 19 split stack packs from `reylosql/database-deslop/skills/database-deslop/references/`. */
 export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
   // ORMs (8)
   {
@@ -160,7 +160,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     file: 'orm/reylo.md',
     scope: 'Reylo .sql imports & Migrate — Postgres, MySQL, SQLite',
   },
-  // Drivers (7)
+  // Drivers (8)
   {
     slug: 'pg',
     label: 'pg',
@@ -216,6 +216,14 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     group: 'driver',
     file: 'driver/supabase-js.md',
     scope: '@supabase/supabase-js 2.x — PostgREST & Postgres',
+  },
+  {
+    slug: 'planetscale',
+    label: 'PlanetScale',
+    monoLabel: false,
+    group: 'driver',
+    file: 'driver/planetscale.md',
+    scope: '@planetscale/database 1.19 / 2.0 — Vitess MySQL',
   },
   // Dialects (2)
   {
@@ -286,7 +294,7 @@ export const DESLOP_INSTALL_TABS: InstallTab[] = [
     id: 'skills',
     label: 'npx skills',
     command: 'npx skills add reylosql/database-deslop',
-    note: 'Installs the skill + all 6 core guides and 18 stack packs via the Skills CLI.',
+    note: 'Installs the skill + all 6 core guides and 19 stack packs via the Skills CLI.',
   },
   {
     id: 'claude',

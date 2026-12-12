@@ -20,6 +20,8 @@ mod enums;
 mod exact;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 mod vector;
+#[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
+mod network;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
 
@@ -52,7 +54,34 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
-    pub use crate::vector::PgVector;
+    pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
+    #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
+    pub use crate::network::PgCidr;
+
+    /// A Postgres array column, checked by its element `E` as sqlx checks one value, the element's
+    /// domains resolved to their base. sqlx checks an array by the array type's oid, and a domain's
+    /// array has an oid of its own (`network[]` for `create domain network as cidr`), which no
+    /// decoder lists. Any other column is checked by sqlx, whose error names it.
+    #[cfg(feature = "postgres")]
+    pub fn array<'r, A, E>(row: &'r sqlx::postgres::PgRow, index: usize) -> sqlx::Result<A>
+    where
+        A: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+        E: sqlx::Type<sqlx::Postgres>,
+    {
+        use sqlx::postgres::PgTypeKind;
+        use sqlx::{Column, Row};
+        let ty = row.column(index).type_info();
+        if let PgTypeKind::Array(element) = ty.kind() {
+            let mut element = element;
+            while let PgTypeKind::Domain(base) = element.kind() {
+                element = base;
+            }
+            if E::compatible(element) {
+                return row.try_get_unchecked(index);
+            }
+        }
+        row.try_get(index)
+    }
 
     /// Whether a value of the enum of `a_type` and `a_labels` casts into the enum of `b_type` and
     /// `b_labels`, in a constant: a Postgres enum type's into the same type with the same values in

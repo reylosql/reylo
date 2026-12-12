@@ -817,7 +817,7 @@ $ reylo migrate new add_bio
 $ reylo migrate deploy --dry-run
 ```
 
-Reylo Migrate diffs MySQL schemas and guards against table-copying `ALTER` statements and lock hazards ([MySQL migrations](/docs/migrate/mysql)).
+Reylo Migrate diffs MySQL schemas, flags table-copying `ALTER` statements, and deploys in strict mode ([MySQL migrations](/docs/migrate/mysql)).
 
 ## Limits
 

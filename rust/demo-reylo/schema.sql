@@ -18,3 +18,21 @@ insert into items values (1, '[1,2.5,-3]'), (2, '[0,0,1]');
 -- An enum type whose name is quoted mixed case, as Prisma writes every enum type.
 create type "ResourceKind" as enum ('MOVIE', 'BOOK');
 create table resources (id serial primary key, kind "ResourceKind" not null default 'BOOK');
+-- Network and MAC addresses and bit strings, each sqlx's own type, and pgvector's halfvecs.
+create table hosts (id int primary key, addr inet not null, net cidr, mac macaddr not null, flags bit(3) not null, mask varbit, nets cidr[] not null default '{}');
+insert into hosts values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '{192.168.0.0/16}'), (2, '::1', null, '00:00:00:00:00:01', B'000', null, '{}');
+create table halves (id int primary key, half halfvec(3) not null);
+insert into halves values (1, '[1,2.5,-3]'), (2, '[0,0,1]');
+-- A domain over each, typed as its base, its own check run by the database.
+create domain address as inet check (family(value) = 4);
+create domain network as cidr;
+create domain hardware as macaddr;
+create domain flag_bits as bit(3);
+create domain mask_bits as varbit;
+create domain half_embedding as halfvec(3);
+create domain embedding as vector(3);
+create table domained (id int primary key, addr address not null, net network not null, mac hardware not null, flags flag_bits not null, mask mask_bits not null, half half_embedding not null, embedding embedding not null);
+insert into domained values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '[1,2.5,-3]', '[1,2.5,-3]');
+-- Arrays of each domain, whose array type has an oid of its own.
+create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, masks mask_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
+insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8,192.168.0.0/16}', '{08:00:2b:01:02:03}', '{101}', '{11,0}', '{"[1,2.5,-3]"}', '{"[1,2.5,-3]","[0,0,1]"}');

@@ -55,6 +55,8 @@ pub(crate) struct Checked {
     /// The statements that ran only on empty tables, every run on a seeded state failing: each
     /// with its first error.
     pub empty_only: Vec<(String, String)>,
+    /// The statements some of whose seeded runs were skipped after timing out.
+    pub cut_off: Vec<String>,
 }
 
 impl Checked {
@@ -83,6 +85,7 @@ impl Checked {
         self.problems.extend(report.problems);
         self.unchecked = report.unchecked;
         self.empty_only = report.empty_only;
+        self.cut_off = report.cut_off;
     }
 }
 
@@ -314,6 +317,7 @@ struct Tally {
     ran: usize,
     /// Of those that ran, the ones that ran only on empty tables.
     empty_only: usize,
+    cut_off: usize,
     failures: usize,
     /// The engine's errors on statements the database took, by kind: a count and the first statement.
     engine_errors: BTreeMap<String, (usize, String)>,
@@ -455,6 +459,7 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
         tally.failed += checked.failed.len();
         tally.ran += checked.analyzed.len() - checked.unchecked.len().min(checked.analyzed.len());
         tally.empty_only += checked.empty_only.len();
+        tally.cut_off += checked.cut_off.len();
         for (file, why) in &checked.refused {
             *tally.refusals.entry(error_kind(why)).or_default() += 1;
             if o.show_refused {
@@ -512,7 +517,7 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             println!("  kept as drawn in {}", kept(o, k, "case", &setup, &statements, p).display());
         }
     }
-    println!("{} case(s) in {:.0?}: {} statement(s), {} the database refused, {} the engine could not analyze, {} ran ({} only on empty tables, every seeded run failing); {} setup(s) refused", tally.cases, started.elapsed(), tally.statements, tally.refused, tally.failed, tally.ran, tally.empty_only, tally.setups_refused);
+    println!("{} case(s) in {:.0?}: {} statement(s), {} the database refused, {} the engine could not analyze, {} ran ({} only on empty tables, every seeded run failing), {} with seeded runs skipped after {} timed out; {} setup(s) refused", tally.cases, started.elapsed(), tally.statements, tally.refused, tally.failed, tally.ran, tally.empty_only, tally.cut_off, crate::seed::TIMEOUTS_BEFORE_SKIPPING, tally.setups_refused);
     if !tally.engine_errors.is_empty() {
         println!("the engine's errors on statements the database took:");
         for (e, (n, sql)) in &tally.engine_errors {

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// The crates the shown types name: chrono's dates, uuid and rust_decimal, as a crate with those of
 /// `reylo`'s features on writes them.
-pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false };
+pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false };
 
 /// A statement's parameters, `Query { id: i32 }`, and what `.run()` returns, each followed by the
 /// items it names.

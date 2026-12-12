@@ -180,6 +180,18 @@
   height: 100%;
 }
 
+/* The LSP page's demo (content/docs/lsp.mdx): the column's width at the video's 16:9 shape, so the
+   still it shows before playing takes the same box the video will. */
+#nd-page .lsp-demo {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  margin: 1.5rem 0;
+  border-radius: 12px;
+  background: #111;
+}
+
 #nd-page .hero-badges {
   display: flex;
   flex-wrap: wrap;

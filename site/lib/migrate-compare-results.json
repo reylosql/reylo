@@ -127,11 +127,11 @@
         },
         "drift": {
           "state": "n",
-          "note": "On a database with a hand-added column, `prisma migrate deploy` ran the pending migration without a word, and `prisma migrate status` listed only the pending migration."
+          "note": "On a database with a hand-added column, `prisma migrate deploy` ran the pending migration without warning, and `prisma migrate status` listed only the pending migration."
         },
         "out-of-order": {
           "state": "n",
-          "note": "A merged migration that sorts before one already run was run by `prisma migrate deploy` without a word."
+          "note": "A merged migration that sorts before one already run was run by `prisma migrate deploy` without warning."
         },
         "open-source": {
           "state": "y"
@@ -198,7 +198,7 @@
         },
         "drift": {
           "state": "p",
-          "note": "A hand change to a column the contract declares fails the check `prisma db migrate` runs after the migration, which rolls it back, but on a database with a hand-added column it ran the pending migration without a word."
+          "note": "A hand change to a column the contract declares fails the check `prisma db migrate` runs after the migration, which rolls it back, but on a database with a hand-added column it ran the pending migration without warning."
         },
         "out-of-order": {
           "state": "y"
@@ -267,11 +267,11 @@
         },
         "drift": {
           "state": "n",
-          "note": "On a database with a hand-added column, `drizzle-kit migrate` ran the pending migration without a word."
+          "note": "On a database with a hand-added column, `drizzle-kit migrate` ran the pending migration without warning."
         },
         "out-of-order": {
           "state": "n",
-          "note": "A merged migration that sorts before one already run was run by `drizzle-kit migrate` without a word, even when the two migrations end in different schemas in each order."
+          "note": "A merged migration that sorts before one already run was run by `drizzle-kit migrate` without warning, even when the two migrations end in different schemas in each order."
         },
         "open-source": {
           "state": "y"
@@ -330,7 +330,7 @@
         },
         "renames": {
           "state": "p",
-          "note": "A rename keeps its rows only when answered at a prompt in a terminal or marked with `-- atlas:renamed_from`. Otherwise, as in CI or an agent's shell, `atlas migrate diff` writes a drop and an add without a word."
+          "note": "A rename keeps its rows only when answered at a prompt in a terminal or marked with `-- atlas:renamed_from`. Otherwise, as in CI or an agent's shell, `atlas migrate diff` writes a drop and an add without warning."
         },
         "view-dependencies": {
           "state": "p",
@@ -486,11 +486,11 @@
         },
         "drift": {
           "state": "n",
-          "note": "On a database with a hand-added column, `liquibase update` ran the pending changeset without a word."
+          "note": "On a database with a hand-added column, `liquibase update` ran the pending changeset without warning."
         },
         "out-of-order": {
           "state": "n",
-          "note": "A changeset that sorts before ones already run was run by `liquibase update` without a word."
+          "note": "A changeset that sorts before ones already run was run by `liquibase update` without warning."
         },
         "open-source": {
           "state": "n",
@@ -564,7 +564,7 @@
         },
         "drift": {
           "state": "p",
-          "note": "Flyway Enterprise only: Community refuses `flyway check -drift`, and `flyway migrate` ran the pending migration on a database with a hand-added column without a word."
+          "note": "Flyway Enterprise only: Community refuses `flyway check -drift`, and `flyway migrate` ran the pending migration on a database with a hand-added column without warning."
         },
         "out-of-order": {
           "state": "y"
