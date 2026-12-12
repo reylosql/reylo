@@ -184,6 +184,7 @@ Checks every `.sql` statement against your dev database for errors and missing i
 
 ```terminal
 $ reylo lint queries
+✓ queries/get_user.sql
 queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
     u.emial
     ^^^^^^^
@@ -201,9 +202,11 @@ $ reylo lint q
 q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
   select id, at from calls where status = :status
                      ^^^^^
+✓ q/recent_calls.sql
 q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
   from workspaces w
        ^^^^^^^^^^
+✓ q/workspaces.sql
 
 ✗ Missing indexes: 2 of 4 statements read every row of a table
 ```
@@ -212,6 +215,11 @@ After adding indexes on `calls (status)` and `workspaces (name)`:
 
 ```terminal
 $ reylo lint q
+✓ q/calls_by_status.sql
+✓ q/recent_calls.sql
+✓ q/workspace_calls.sql
+✓ q/workspaces.sql
+
 ✓ No errors or missing indexes in 4 statements
 ```
 
@@ -222,13 +230,19 @@ $ reylo lint queries --watch
 Watching queries (checks on save, Ctrl-C to stop)
 
 06:39:15
+✓ queries/get_user.sql
 queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
     u.emial
     ^^^^^^^
+✓ queries/post.sql
 
 ✗ Errors in 1 of 3 statements
 
 06:39:19
+✓ queries/get_user.sql
+✓ queries/latest-posts.sql
+✓ queries/post.sql
+
 ✓ No errors or missing indexes in 3 statements
 ```
 
