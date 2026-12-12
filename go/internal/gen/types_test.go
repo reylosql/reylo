@@ -9,6 +9,15 @@ import (
 	"testing"
 )
 
+func TestEnumSuffixes(t *testing.T) {
+	decl := enumDecl(&enum{name: "Color", values: []EnumValue{{Value: "青"}, {Value: "X青"}}})
+	for _, want := range []string{`Color青 Color = "青"`, `ColorX青 Color = "X青"`} {
+		if !strings.Contains(decl, want) {
+			t.Errorf("missing %s in:\n%s", want, decl)
+		}
+	}
+}
+
 // TestPostgresTextInJSON holds postgresTextInJSON to engine/core/src/schema.rs's POSTGRES_TEXT_IN_JSON.
 func TestPostgresTextInJSON(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "core", "src", "schema.rs"))

@@ -84,10 +84,20 @@ impl Session {
     /// The tables the statement reads every row of where an index could narrow the read
     /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
     /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls
-    /// a function only the app's driver has) reports none.
+    /// a function only the app's driver has) is unchecked, with SQLite's error.
     pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        Ok(crate::scans::Planned { scans: sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default(), unchecked: None })
+        Ok(match sqlite_scans(&db, &analysis.rewritten.sql) {
+            Ok(scans) => crate::scans::Planned { scans, unchecked: None },
+            Err(e) => {
+                // The message alone: an input error's own text repeats the whole statement.
+                let message = match e {
+                    rusqlite::Error::SqlInputError { msg, .. } => msg,
+                    other => other.to_string(),
+                };
+                crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")) }
+            }
+        })
     }
 
     /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema` does.

@@ -78,8 +78,12 @@ pub(super) struct Pool<J: Job> {
 }
 
 impl<J: Job> Pool<J> {
+    pub(super) fn new(events: Sender<Event>) -> Arc<Self> {
+        Arc::new(Self { events, queue: Mutex::new(Some(Queue::new())), ready: Condvar::new() })
+    }
+
     pub(super) fn start(runtime: Arc<Runtime>, events: Sender<Event>) -> Arc<Self> {
-        let pool = Arc::new(Self { events, queue: Mutex::new(Some(Queue::new())), ready: Condvar::new() });
+        let pool = Self::new(events);
         for _ in 0..2 {
             let pool = pool.clone();
             let runtime = runtime.clone();
@@ -87,6 +91,16 @@ impl<J: Job> Pool<J> {
             std::thread::spawn(move || reylo_engine_core::stack::host(|| pool.work(&runtime)));
         }
         pool
+    }
+
+    /// Inspect a submission without running the database workers.
+    #[cfg(test)]
+    pub(super) fn take(&self) -> Option<J> {
+        let mut guard = self.queue.lock().unwrap();
+        let queue = guard.as_mut()?;
+        let (root, worker, job) = queue.take()?;
+        queue.finish(root, worker);
+        Some(job)
     }
 
     pub(super) fn send(&self, job: J) {
@@ -122,16 +136,21 @@ impl<J: Job> Pool<J> {
 #[cfg(test)]
 mod tests {
     use super::super::AnalyzeJob::{Register, Statement};
+    use super::super::PlaceId;
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn place(root: &str) -> PlaceId {
+        PlaceId { root: root.into(), generation: 0 }
+    }
 
     #[test]
     fn a_busy_project_waits_its_turn_with_only_the_latest_text() {
         let (events, _) = mpsc::channel();
         let mut queue = Queue::new();
-        let register = |root: &str| Register { place: root.into(), database: None, base: root.into(), project: None };
-        let statement = |uri: &str, text: &str| Statement { place: "a".into(), uri: uri.into(), text: text.into(), epoch: 0 };
+        let register = |root: &str| Register { place: place(root), database: None, base: root.into(), project: None };
+        let statement = |uri: &str, text: &str| Statement { place: place("a"), uri: uri.into(), text: text.into(), epoch: 0 };
         queue.push(register("a"), &events);
         let (a, owner, _) = queue.take().unwrap();
         queue.push(statement("x", "old"), &events);
@@ -160,7 +179,7 @@ mod tests {
         let (events, _) = mpsc::channel();
         let mut queue = Queue::new();
         for root in ["a", "b", "a"] {
-            queue.push(Statement { place: root.into(), uri: "x".into(), text: root.into(), epoch: 0 }, &events);
+            queue.push(Statement { place: place(root), uri: "x".into(), text: root.into(), epoch: 0 }, &events);
         }
         let (root, owner, job) = queue.take().unwrap();
         assert_eq!(root, Path::new("a"));

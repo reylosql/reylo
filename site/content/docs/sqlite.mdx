@@ -402,6 +402,7 @@ Built JSON read through a subquery's column, a view or `lag` loses SQLite's JSON
 
 - An aggregate's JSON loses the marker too in a query with a window function. Wrap the aggregate in `json(…)` to nest it as JSON.
 - A `VIRTUAL` generated column that calls a function is computed where it's read, so it may keep the marker. Inside built JSON, Reylo types it `unknown`.
+- The `value` column of `json_each` and `json_tree` can keep the marker for objects and arrays, even cast to text. Inside built JSON, Reylo types it `unknown`.
 
 <Pairs>
 

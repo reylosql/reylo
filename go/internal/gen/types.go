@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // target is the Go database library a package's statements run on: pgx for Postgres, and the
@@ -433,10 +434,27 @@ func set(names ...string) map[string]bool {
 	return m
 }
 
+// jsonTag accepts only names encoding/json reads literally. An invalid name falls back
+// to the Go field name, a comma starts options, and "-" alone hides the field.
+func jsonTag(key string, omitEmpty bool) (string, error) {
+	invalid := strings.IndexFunc(key, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", r)
+	})
+	if key == "" || invalid >= 0 {
+		return "", fmt.Errorf("encoding/json cannot represent %q as a struct tag name", key)
+	}
+	if omitEmpty {
+		key += ",omitempty"
+	} else if key == "-" {
+		key += ","
+	}
+	return fmt.Sprintf("`json:%q`", key), nil
+}
+
 // structType declares a struct for an object inside JSON or a row of a rows parameter, named after
 // the statement and the field that holds it.
 func (m *mapper) structType(fields []Slot, at place) (string, error) {
-	goName := m.fresh(m.query + exported(at.name))
+	goName := m.fresh(m.query + nameSuffix(at.name))
 	var b strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
@@ -453,14 +471,17 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		tag := f.Name
-		if at.param && f.Optional && !f.Nullable {
+		omitEmpty := at.param && f.Optional && !f.Nullable
+		tag, err := jsonTag(f.Name, omitEmpty)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", at.where, err)
+		}
+		if omitEmpty {
 			// A `?` member, not null with a default: nil leaves the key out, so the default applies. A
 			// member that may be null is nil for NULL.
 			if m.pkg.dialect == "mysql" {
 				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
 			}
-			tag += ",omitempty"
 			if strings.HasPrefix(ft, "[]") {
 				// omitempty leaves out an empty slice too, which a row gives to mean an empty array.
 				ft = "*" + ft
@@ -469,7 +490,7 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 		if f.Comment != "" {
 			b.WriteString(comment(f.Comment, "\t"))
 		}
-		fmt.Fprintf(&b, "\t%s %s `json:%q`\n", field, ft, tag)
+		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
 	}
 	b.WriteString("}\n")
 	m.file.decls = append(m.file.decls, b.String())
@@ -510,7 +531,7 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	goName := m.fresh(m.query + exported(name))
+	goName := m.fresh(m.query + nameSuffix(name))
 	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
 	return goName, nil
 }
@@ -525,7 +546,7 @@ func enumDecl(e *enum) string {
 	fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
 	used := map[string]bool{}
 	for _, v := range e.values {
-		c := e.name + exported(v.Value)
+		c := e.name + nameSuffix(v.Value)
 		if v.Value == "" {
 			c = e.name + "Empty"
 		}

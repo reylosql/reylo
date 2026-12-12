@@ -186,7 +186,7 @@ fn open_version_comments(text: &str) -> String {
             i += 1;
             continue;
         }
-        if text[i..].starts_with("/*!") {
+        if b[i..].starts_with(b"/*!") {
             let mut j = i + 3;
             while j < b.len() && b[j].is_ascii_digit() {
                 j += 1;
@@ -200,7 +200,7 @@ fn open_version_comments(text: &str) -> String {
         }
         i += 1;
     }
-    out.push_str(&text[copied.min(text.len())..]);
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -917,9 +917,11 @@ fn parse_table(ctx: &Ctx, text: &str, table: &str, infos: &BTreeMap<(String, Str
             let name = name_of(head).unwrap_or_default();
             let info = infos.get(&(table.to_string(), name.clone()));
             let rest = element[head.end..].trim();
-            let ty = info.map(|i| i.text("type").to_string()).unwrap_or_default();
-            let after = if !ty.is_empty() && rest.len() >= ty.len() && rest[..ty.len()].eq_ignore_ascii_case(&ty) { &rest[ty.len()..] } else { rest };
-            let ty = if after.len() == rest.len() { String::new() } else { ty };
+            let ty = info.map(|i| i.text("type")).unwrap_or_default();
+            let (ty, after) = match rest.split_at_checked(ty.len()) {
+                Some((prefix, after)) if prefix.eq_ignore_ascii_case(ty) => (ty, after),
+                _ => ("", rest),
+            };
             let after = match info.map(|i| i.text("gen")).filter(|g| !g.is_empty()) {
                 Some(gen) => generated_from(after, &stored_text(gen)),
                 None => after.to_string(),
@@ -934,7 +936,7 @@ fn parse_table(ctx: &Ctx, text: &str, table: &str, infos: &BTreeMap<(String, Str
             body.columns.push(Column {
                 q: ctx.ident(&name),
                 name,
-                ty: ctx.tidy(&ty, Tidy { collapse: false, ..TABLE_TEXT }),
+                ty: ctx.tidy(ty, Tidy { collapse: false, ..TABLE_TEXT }),
                 // The catalog names no collation for an ENUM or a SET of the binary character set,
                 // which the definition still writes: the column's is the one it writes.
                 collation: info.and_then(|i| i.get("collation")).filter(|c| !c.is_empty()).map(str::to_string).or_else(|| written_collation(&after)).unwrap_or_default(),
@@ -2154,6 +2156,21 @@ mod tests {
 
     fn ctx() -> Ctx {
         Ctx { db: "app".into(), reserved: ["SELECT", "KEY", "ORDER"].iter().map(|s| s.to_string()).collect(), user: "root@localhost".into(), engine: "InnoDB".into(), collation: "utf8mb4_0900_ai_ci".into() }
+    }
+
+    #[test]
+    fn opens_version_comments_among_unicode_names_but_not_inside_quotes() {
+        let text = r#"名 /* café 🍵 */ /*!80023 INVISIBLE */ `名/*!字*/` 'é/*!字*/' "字" /*! 字 */名"#;
+        assert_eq!(open_version_comments(text), r#"名 /* café 🍵 */ INVISIBLE `名/*!字*/` 'é/*!字*/' "字" 字名"#);
+    }
+
+    #[test]
+    fn keeps_the_written_type_when_the_catalog_length_splits_a_character() {
+        let info = Row::new(vec!["type".into()], vec![Some("enum('')".into())]);
+        let infos = BTreeMap::from([(("t".into(), "v".into()), info)]);
+        let body = parse_table(&ctx(), "create table t (`v` enum('名'))", "t", &infos, &BTreeMap::new());
+        assert_eq!(body.columns[0].ty, "");
+        assert_eq!(body.columns[0].rest, "enum('名')");
     }
 
     #[test]

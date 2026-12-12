@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"go/token"
 	"strings"
 	"unicode"
 )
@@ -43,16 +44,23 @@ func words(s string) []string {
 
 // exported writes a name as an exported Go identifier: get_user_id is GetUserID.
 func exported(s string) string {
+	name := nameSuffix(s)
+	if !token.IsExported(name) {
+		return "X" + name
+	}
+	return name
+}
+
+// A suffix follows an already exported name. Keep its spelling stable: adding X
+// before 青 would give the enum constant for X青 to a different value.
+func nameSuffix(s string) string {
 	var b strings.Builder
 	for _, w := range words(s) {
 		b.WriteString(word(w))
 	}
 	name := b.String()
-	if name == "" {
-		return "X"
-	}
-	if unicode.IsDigit([]rune(name)[0]) {
-		name = "X" + name
+	if name == "" || unicode.IsDigit([]rune(name)[0]) {
+		return "X" + name
 	}
 	return name
 }
@@ -75,7 +83,7 @@ func unexported(s string) string {
 	name := exported(s)
 	ws := words(s)
 	if len(ws) > 0 {
-		if first := word(ws[0]); first != exported(ws[0][:1])+ws[0][1:] {
+		if first := word(ws[0]); strings.HasPrefix(name, first) && initialisms[strings.TrimSuffix(first, "s")] {
 			return strings.ToLower(first) + name[len(first):]
 		}
 	}
