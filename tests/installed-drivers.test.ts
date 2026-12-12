@@ -125,6 +125,43 @@ test("forty query directories share one package decision and two apps share one 
   }
 });
 
+test("a build validates a recursive workspace once across apps and queries, and the next build checks again", (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const app = { dependencies: { pg: "*", db: "*" } };
+  const web = pkg(app, {}, join(root, "packages", "web"));
+  const worker = pkg(app, {}, join(root, "packages", "worker"));
+  const queries = Array.from({ length: 40 }, (_, i) => join(web, "src", String(i), "queries"));
+  for (const dir of queries) mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 500; i++) mkdirSync(join(worker, String(i)));
+  const run = (expected: string[]) => {
+    const build = {};
+    for (const [i, dir] of queries.entries()) {
+      const options = { dir, build };
+      assert.deepEqual(installedDrivers("postgres", i % 2 ? worker : web, options)!.drivers, expected);
+    }
+  };
+  run(["pgDriver"]);
+  const stats = t.mock.method(fs, "statSync").mock;
+  syncBuiltinESMExports();
+  try {
+    run(["pgDriver"]);
+    // One validation of the shared inputs (directories and candidate manifests), plus owner probes.
+    assert.ok(stats.callCount() < 2000, String(stats.callCount()));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+  run(["pgDriver", "postgresJsDriver"]);
+});
+
+test("a parent segment in a workspace glob can select a sibling of its literal prefix", () => {
+  const root = pkg({ workspaces: ["apps/*", "apps/../packages/*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "apps", "web"));
+  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+  assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver", "postgresJsDriver"]);
+});
+
 test("a module passes the drivers its app depends on, in the order they are tried", () => {
   assert.deepEqual(of("postgres", ["pg"]), ["pgDriver"]);
   assert.deepEqual(of("postgres", ["drizzle-orm", "postgres"], ["@electric-sql/pglite"]), ["drizzlePostgresDriver", "pgliteDriver", "postgresJsDriver"]);

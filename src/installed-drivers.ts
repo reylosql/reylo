@@ -136,6 +136,11 @@ class Inputs {
   stamps = new Map<string, string | undefined>();
   directories = new Set<string>();
   prefixes = new Map<string, boolean>();
+  private validated = new WeakSet<object>();
+
+  constructor(build?: object) {
+    if (build) this.validated.add(build);
+  }
 
   record(path: string): boolean {
     if (!this.stamps.has(path)) this.stamps.set(path, stamp(path));
@@ -159,9 +164,13 @@ class Inputs {
     }
   }
 
-  current(): boolean {
+  /** A recursive workspace may have thousands of inputs. Check this snapshot once per build,
+   * or on every lookup where the host has no build boundary. */
+  current(build?: object): boolean {
+    if (build && this.validated.has(build)) return true;
     for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
     for (const [path, before] of this.stamps) if (stamp(path) !== before) return false;
+    if (build) this.validated.add(build);
     return true;
   }
 }
@@ -192,9 +201,10 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefin
  * typescript`'s). `declared`, the project file's `js.drivers`, names the drivers outright, and a
  * wrapper is still kept where a package brings it, or where nothing says. `null` is a module no
  * bundler builds (Node's preload, Jest), whose size is nothing to anyone: it passes every driver.
- * Undefined for a dialect whose module names no drivers.
+ * A host with a bounded build passes a fresh `build` object for each build, never a dev server's
+ * lifetime. Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean } = {}): ({ drivers: string[] } & Watches) | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined } = {}): ({ drivers: string[] } & Watches) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
@@ -202,7 +212,7 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
   const inputs = [owners];
   const appDir = app === null ? undefined : nearest(resolve(app), owners);
   const sqlDir = appDir && dir !== undefined ? nearest(resolve(dir), owners) : undefined;
-  const result = appDir === undefined ? undefined : readApp(appDir, sqlDir, workspace);
+  const result = appDir === undefined ? undefined : readApp(appDir, sqlDir, workspace, options.build);
   if (result) inputs.push(...result.inputs);
   const read = result?.read;
   const names = withCarried(dialect, read?.names ?? []);
@@ -240,18 +250,18 @@ function nearest(from: string, inputs: Inputs): string | undefined {
 }
 
 /** One decision per pair of packages. Decisions in the same workspace share its membership and inputs. */
-function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean) {
+function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean, build?: object) {
   const key = `${appDir}\0${sqlDir ?? appDir}\0${workspace}`;
   const hit = cache.get(key);
-  if (hit && hit.inputs.every((input) => input.current())) return hit;
-  const files = new Inputs();
+  if (hit && hit.inputs.every((input) => input.current(build))) return hit;
+  const files = new Inputs(build);
   const inputs = [files];
   const found = workspaceRoot(appDir, files);
   let members = undefined;
   if (found !== undefined && (found !== appDir || workspace)) {
     let entry = workspaces.get(found);
-    if (!entry?.inputs.current()) {
-      const inputs = new Inputs();
+    if (!entry?.inputs.current(build)) {
+      const inputs = new Inputs(build);
       entry = { packages: workspacePackages(found, inputs), inputs };
       workspaces.set(found, entry);
     }
@@ -373,7 +383,9 @@ function workspacePackages(root: string, files: Inputs) {
   };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
-  for (const d of directories(root, 10, included, files)) {
+  // matchesGlob normalizes parent segments, so a literal prefix before one needn't be an ancestor.
+  const walk = included.map((pattern) => pattern.split("/").includes("..") ? "**" : pattern);
+  for (const d of directories(root, 10, walk, files)) {
     if (!member(d) || !files.record(join(d, "package.json"))) continue;
     dirs.push(d);
     const name = files.manifest(d)?.name;
