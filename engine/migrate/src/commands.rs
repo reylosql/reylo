@@ -11549,7 +11549,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         }
         other => other.map(|r| r.map(|(plan, assumed, _)| (plan, assumed))),
     };
-    // On Aurora DSQL, each statement as DSQL runs it, and no validation it can't run.
+    // On Aurora DSQL, split constraint additions from their asynchronous validations.
     let dsql = d == Dialect::Postgres && db.is_dsql();
     let settled = settled.map(|r| {
         r.map(|(mut plan, assumed)| {

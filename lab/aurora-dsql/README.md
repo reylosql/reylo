@@ -1,6 +1,6 @@
 # Aurora DSQL
 
-A live check of Reylo on Amazon Aurora DSQL: `reylo migrate deploy` and `status` on a cluster, an index built `async` waited for, a schema DSQL refuses refused before any change, the queries in `queries/` typed against the cluster and run with `pg`, whose password is a fresh IAM token for each connection, two deploys at once running a migration once, and a unique index whose build fails leaving nothing behind.
+A live check of Reylo on Amazon Aurora DSQL: `reylo migrate deploy` and `status` on a cluster, an index built `async` waited for, a schema DSQL refuses refused before any change, the queries in `queries/` typed against the cluster and run with `pg`, whose password is a fresh IAM token for each connection, two deploys at once running a migration once, a failed unique index build leaving nothing behind, and a failed constraint validation retried after correcting the rows.
 
 It needs a cluster, so it runs by hand, or in `.github/workflows/aurora-dsql.yml` when a maintainer dispatches it, never on a pull request.
 
