@@ -67,7 +67,7 @@
 
 use crate::analysis::KeyClause;
 use crate::dialect::Dialect;
-use crate::infer::{self, Trust};
+use crate::infer::{self, group_keys, Trust};
 use crate::resolution::{Kind, Operand};
 use crate::jsonshape::last_string;
 use crate::levels::{Columns, Level, Withs};
@@ -1121,13 +1121,6 @@ fn cte_passthrough(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Ca
         Ok(Cardinality::One) if s.where_clause.is_some() => Ok(Cardinality::AtMostOne),
         other => other,
     })
-}
-
-/// A bare () is the identity in the product of grouping sets. Keep GROUPING SETS ((), ())
-/// intact: it produces two groups. Keep the original clause to distinguish GROUP BY () from
-/// no grouping at all, including in nested queries.
-fn group_keys(s: &SelectStmt, dialect: Dialect) -> impl Iterator<Item = &protobuf::Node> {
-    s.group_clause.iter().filter(move |g| dialect != Dialect::Postgres || !matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(set)) if set.kind == protobuf::GroupingSetKind::GroupingSetEmpty as i32))
 }
 
 /// The grouped form of the proof: one group at most when every input row carries the same value
