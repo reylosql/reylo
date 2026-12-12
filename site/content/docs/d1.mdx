@@ -121,7 +121,7 @@ export default {
 update users set email = :email where id = :id
 ```
 
-Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. The batch resolves to a tuple of each query's `.run()` result, or an array when built with `.map()`. If a statement fails, `batch()` rejects with D1's error and writes nothing. An error that starts with "The batch committed" came after every write landed.
+Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. See [`batch()`](/docs/typescript#batch) for return types, error handling, and other supported drivers.
 
 <Callout title="Blocked functions">
 

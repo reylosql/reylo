@@ -105,8 +105,8 @@ returning id
 
 Transactions on Neon:
 
-- The `transaction()` of `neon()` takes queries built with Neon's own `sql` tag, so a Reylo query can't join one.
-- [Drizzle](/docs/postgres#drizzle) over Neon's driver has transactions over a `Pool`, and none over HTTP.
+- Over HTTP, pass bound queries to [`batch()`](/docs/typescript#batch) with a `neon()` function (`@neondatabase/serverless` 0.9.5+) or a Drizzle `neon-http` client. Reylo sends them as one `sql.transaction([...])` request.
+- With `.run()`, [Drizzle](/docs/postgres#drizzle) over Neon's driver supports transactions over a `Pool`, and none over HTTP.
 
 ## TCP drivers
 
