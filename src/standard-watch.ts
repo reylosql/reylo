@@ -130,8 +130,8 @@ export function watcherOf(client: unknown, module: QueryModule, where: string): 
     throw new TypeError(`${where}.watch() takes a client that watches queries, one with ~standard.watch (Standard Watch); this one has none: run the query with .run().`);
   }
   if (watch.dialect !== module.dialect) throw new TypeError(`${where}This query is written for ${module.dialect}, and the client watches ${String(watch.dialect)} queries.`);
-  // A poller could repeat a write. Kyber's own watch checks the final SQL for side effects
-  // and runs it read-only. It can take clauses, but never relax the check on the base statement.
+  // A poller could repeat a write. Kyber runs the final SQL read-only and clears session
+  // state between runs. It can take clauses, but never relax the check on the base statement.
   if (module.readOnly !== true) {
     const enforced = module.composed?.base.readOnly === true && module.dialect === "postgres" && standard?.vendor === "kybersql" && live?.watch === watch.subscribe;
     if (!enforced) throw new TypeError(`${where}.watch() takes a query that only reads, and this one may write, lock rows or call a volatile function, which each run would do again: run it with .run().`);

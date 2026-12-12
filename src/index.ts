@@ -22,7 +22,7 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { CLAUSE, columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
+import { columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
 export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
@@ -528,10 +528,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      const assembled = clauses[0]![CLAUSE].assemble(module, clauses);
-      // An older copy's assembler inherits the base flag but doesn't report the SQL it added.
-      if (assembled.readOnly && assembled.composed?.fragments === undefined) return queryOf({ ...assembled, readOnly: false });
-      return queryOf(assembled);
+      return queryOf(extendModule(module, clauses));
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>

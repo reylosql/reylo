@@ -167,20 +167,23 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.close();
 });
 
-test("a clause from an older copy cannot pass the base query's readOnly through", () => {
+test("an older assembler that copies readOnly keeps it only for the SQL that adds no fragments", () => {
   const q = posts("sqlite");
-  const filter = where`id > 0`[CLAUSE];
-  const older: Clause = {
+  const older = <Out extends "rows" | "count">(clause: Clause<unknown, Out>): Clause<unknown, Out> => ({
     [CLAUSE]: {
-      ...filter,
+      ...clause[CLAUSE],
       assemble(module, clauses) {
-        const result = filter.assemble(module, clauses);
-        return { ...result, readOnly: module.readOnly, composed: { base: module, clauses } };
+        const result = clause[CLAUSE].assemble(module, clauses);
+        const { base, clauses: all } = result.composed!;
+        return { ...result, readOnly: base.readOnly, composed: { base, clauses: all } };
       },
     },
-  };
-  assert.equal(q.extend(older).readOnly, false);
-  assert.equal(q.extend(older).extend(count()).readOnly, false);
+  });
+  const filtered = q.extend(older(where`id > 0`));
+  assert.equal(filtered.readOnly, false);
+  assert.equal(filtered.extend(older(count())).readOnly, false);
+  assert.equal(q.extend(older(limit(1))).readOnly, true);
+  assert.equal(q.extend(orderBy`id`).extend(older(count())).readOnly, true);
 });
 
 test("a query takes clauses where it returns any number of rows and leaves sorting and paging to them", () => {
