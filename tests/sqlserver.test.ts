@@ -315,6 +315,8 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
       "a connection string": `Server=tcp:${url.hostname},${port};Initial Catalog=${database};${signIn};${tls}`,
       "a connection string naming an instance": `Data Source=${url.hostname}\\SQLEXPRESS;Database=${database};${signIn};${tls};Application Name=reylo-test`,
       "a URL naming an instance": `sqlserver://${login}:${encodeURIComponent(password)}@${url.hostname}/SQLEXPRESS/${database}${url.search}`,
+      // Encryption of the login alone checks no certificate, as SqlClient's does: the test server's is self-signed.
+      "a connection string encrypting the login alone": `Server=${url.hostname},${port};Database=${database};${signIn};Encrypt=False`,
     };
     for (const [label, connection] of Object.entries(connections)) {
       const out = await declarations(project(connection), { "row.sql": "select id, name, nick from t where id = :id" });

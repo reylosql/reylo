@@ -75,12 +75,13 @@ pub struct Reached {
 pub async fn reach(server: &Server, preference: IpPreference, every_address: bool) -> Result<Reached, String> {
     match server {
         Server::Tcp { host, port, instance } => {
-            let port = match (port, instance) {
-                (Some(port), _) => *port,
-                (None, Some(instance)) => browse(host, instance, BROWSER_PORT, preference).await?,
-                (None, None) => 1433,
+            let (stream, port) = match (port, instance) {
+                (None, Some(instance)) => named(host, instance, BROWSER_PORT, preference, every_address).await?,
+                (port, _) => {
+                    let port = port.unwrap_or(1433);
+                    (tcp(host, port, preference, every_address).await.map_err(|e| local_hint(host, e))?, port)
+                }
             };
-            let stream = tcp(host, port, preference, every_address).await.map_err(|e| local_hint(host, e))?;
             Ok(Reached { stream: Stream::Tcp(stream), host: host.clone(), port })
         }
         Server::Pipe(path) => pipe(path).await,
@@ -147,25 +148,77 @@ async fn addresses(host: &str, port: u16, preference: IpPreference) -> Result<Ve
     Ok(addresses)
 }
 
-/// The TCP port of `instance` on `host`, as its SQL Server Browser gives it (the SQL Server
-/// Resolution Protocol, MC-SQLR): one `CLNT_UCAST_INST` ask, sent again once if no answer comes.
-async fn browse(host: &str, instance: &str, browser_port: u16, preference: IpPreference) -> Result<u16, String> {
-    let no_answer = || format!("SQL Server Browser on {host} (UDP port {browser_port}) gave no port for the instance {instance}: start the SQL Server Browser service there, or name the instance's port, as Server={host},port");
+/// A named instance on `host`, reached: each address the name resolves to asks its own SQL Server
+/// Browser for the instance's port and is connected to at that port, in the order `preference`
+/// gives them, or all at once, as SqlClient reaches one. A port one address's Browser gives is
+/// never tried on another address.
+async fn named(host: &str, instance: &str, browser_port: u16, preference: IpPreference, every_address: bool) -> Result<(TcpStream, u16), String> {
     let addresses = addresses(host, browser_port, preference).await?;
-    let Some(address) = addresses.first() else { return Err(no_answer()) };
-    let socket = UdpSocket::bind(if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|e| e.to_string())?;
-    let ask = [&[0x04u8][..], instance.as_bytes(), &[0]].concat();
+    let attempt = |address: SocketAddr| {
+        let (host, instance) = (host.to_string(), instance.to_string());
+        async move {
+            let port = ask(address, &host, &instance).await?;
+            let to = SocketAddr::new(address.ip(), port);
+            let stream = TcpStream::connect(to).await.map_err(|e| Missed::Other(format!("{to}: {e}")))?;
+            let _ = stream.set_nodelay(true);
+            Ok::<_, Missed>((stream, port))
+        }
+    };
+    let mut missed = vec![];
+    if every_address && addresses.len() > 1 {
+        let mut attempts = tokio::task::JoinSet::new();
+        for address in addresses {
+            attempts.spawn(attempt(address));
+        }
+        while let Some(done) = attempts.join_next().await {
+            match done {
+                Ok(Ok(reached)) => {
+                    attempts.abort_all();
+                    return Ok(reached);
+                }
+                Ok(Err(why)) => missed.push(why),
+                Err(e) => missed.push(Missed::Other(e.to_string())),
+            }
+        }
+    } else {
+        for address in addresses {
+            match attempt(address).await {
+                Ok(reached) => return Ok(reached),
+                Err(why) => missed.push(why),
+            }
+        }
+    }
+    // What the addresses said, the one that knew of the instance first: a Browser that answered
+    // says more than one that didn't.
+    Err(match missed.into_iter().find(|m| !matches!(m, Missed::NoAnswer)) {
+        Some(Missed::Other(why)) => why,
+        _ => format!("SQL Server Browser on {host} (UDP port {browser_port}) gave no port for the instance {instance}: start the SQL Server Browser service there, or name the instance's port, as Server={host},port"),
+    })
+}
+
+/// Why an address of a named instance's host was not reached.
+enum Missed {
+    /// Its SQL Server Browser gave no answer, or none for the instance.
+    NoAnswer,
+    Other(String),
+}
+
+/// The TCP port of `instance` that the SQL Server Browser at `address` gives (the SQL Server
+/// Resolution Protocol, MC-SQLR): one `CLNT_UCAST_INST` ask, sent again once if no answer comes.
+async fn ask(address: SocketAddr, host: &str, instance: &str) -> Result<u16, Missed> {
+    let socket = UdpSocket::bind(if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|e| Missed::Other(e.to_string()))?;
+    let question = [&[0x04u8][..], instance.as_bytes(), &[0]].concat();
     let mut buf = vec![0u8; 4096];
     for _ in 0..2 {
-        socket.send_to(&ask, *address).await.map_err(|e| format!("cannot ask SQL Server Browser on {host}: {e}"))?;
+        socket.send_to(&question, address).await.map_err(|e| Missed::Other(format!("cannot ask SQL Server Browser on {host}: {e}")))?;
         let Ok(Ok(len)) = tokio::time::timeout(BROWSER_WAIT, socket.recv(&mut buf)).await else { continue };
         return match instance_port(&buf[..len], instance) {
             Some(Some(port)) => Ok(port),
-            Some(None) => Err(format!("SQL Server Browser on {host} knows the instance {instance}, but it takes no TCP connections: enable TCP/IP for it in SQL Server Configuration Manager, and restart it")),
-            None => Err(no_answer()),
+            Some(None) => Err(Missed::Other(format!("SQL Server Browser on {host} knows the instance {instance}, but it takes no TCP connections: enable TCP/IP for it in SQL Server Configuration Manager, and restart it"))),
+            None => Err(Missed::NoAnswer),
         };
     }
-    Err(no_answer())
+    Err(Missed::NoAnswer)
 }
 
 /// The TCP port SQL Server Browser's answer (`SVR_RESP`) gives `instance`: none where the answer
@@ -347,10 +400,13 @@ mod tests {
                 browser.send_to(&answer, from).await.unwrap();
             }
         });
-        assert_eq!(browse("127.0.0.1", "SQLEXPRESS", port, IpPreference::Ipv4First).await, Ok(14333));
-        // Nothing answers on a port with no browser.
+        let at = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(matches!(ask(at(port), "127.0.0.1", "SQLEXPRESS").await, Ok(14333)));
+        // Nothing answers on a port with no browser, and the instance is named with what to do.
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let none = browse("127.0.0.1", "SQLEXPRESS", silent.local_addr().unwrap().port(), IpPreference::Ipv4First).await.unwrap_err();
-        assert!(none.starts_with("SQL Server Browser on 127.0.0.1 (UDP port"), "{none}");
+        let silent_port = silent.local_addr().unwrap().port();
+        assert!(matches!(ask(at(silent_port), "127.0.0.1", "SQLEXPRESS").await, Err(Missed::NoAnswer)));
+        let none = named("127.0.0.1", "SQLEXPRESS", silent_port, IpPreference::Ipv4First, false).await.err().unwrap();
+        assert!(none.starts_with(&format!("SQL Server Browser on 127.0.0.1 (UDP port {silent_port}) gave no port for the instance SQLEXPRESS")), "{none}");
     }
 }

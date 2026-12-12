@@ -54,7 +54,7 @@ DATABASE_URL="sqlserver://reylo:secret@localhost:1433/app?trustServerCertificate
 DATABASE_URL="Server=localhost;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
 ```
 
-Connections are encrypted by default. Set `encrypt=false` to encrypt the login alone, or `encrypt=strict` for TDS 8.0 strict encryption. Strict encryption ignores `TrustServerCertificate`. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker. In a URL, put the database in the path or override it with `database=`.
+Connections are encrypted by default. Set `encrypt=false` to encrypt the login alone, with no check of the server's certificate, or `encrypt=strict` for TDS 8.0 strict encryption. Strict encryption ignores `TrustServerCertificate`. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker. In a URL, put the database in the path or override it with `database=`.
 
 ### Named instances
 

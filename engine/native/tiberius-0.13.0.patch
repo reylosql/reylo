@@ -389,3 +389,27 @@ diff -ru a/src/tds/codec/pre_login.rs b/src/tds/codec/pre_login.rs
              (EncryptionLevel::On, EncryptionLevel::Off)
              | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
                  return Err(Error::Protocol(
+diff -ru a/src/client/connection.rs b/src/client/connection.rs
+--- a/src/client/connection.rs
++++ b/src/client/connection.rs
+@@ -878,6 +878,20 @@
+                     command_desync,
+                     ..
+                 } = self;
++                // Login-only encryption (`Off`) checks no certificate, as Microsoft.Data.SqlClient
++                // makes it: a server that forces encryption negotiates `On`, which does, and so
++                // does a sign-in with an access token.
++                let login_only;
++                let config = if matches!(encryption, EncryptionLevel::Off) && !matches!(config.auth, AuthMethod::AADToken(_)) {
++                    login_only = {
++                        let mut relaxed = config.clone();
++                        relaxed.trust.bypass = true;
++                        relaxed
++                    };
++                    &login_only
++                } else {
++                    config
++                };
+                 let mut stream = match transport.into_inner() {
+                     MaybeTlsStream::Raw(tcp) => {
+                         create_tls_stream(config, TlsPreloginWrapper::new(tcp)).await?

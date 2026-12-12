@@ -119,10 +119,13 @@ impl Dialect {
     /// The database a URL's scheme names, or SQL Server for an ADO.NET connection string.
     pub fn of_url(url: &str) -> Result<Dialect, Error> {
         use reylo_engine_core::dialect::Dialect as Core;
-        if reylo_engine_core::url::sqlserver::is_connection_string(url) {
+        let lower = url.to_ascii_lowercase();
+        // A bare SQLite path whose name holds a `=` (`team=local.db`) is a file, as the migrations
+        // have always read it: a connection string of SQL Server's ends in no SQLite file's name.
+        let sqlite_file = !url.contains(';') && [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e));
+        if reylo_engine_core::url::sqlserver::is_connection_string(url) && !sqlite_file {
             return Ok(Dialect::Sqlserver);
         }
-        let lower = url.to_ascii_lowercase();
         let scheme = lower.split_once(':').map(|(s, _)| s).unwrap_or_default();
         // The schemes the type check reads, from the engine's one table of them, then those only
         // the migrations read.
@@ -280,6 +283,7 @@ mod tests {
         assert_eq!(Dialect::of_url("sqlserver://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("mssql://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("Server=localhost;Database=app;Integrated Security=true").unwrap(), Dialect::Sqlserver);
+        assert_eq!(Dialect::of_url("team=local.db").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url("libsql://app-acme.turso.io").unwrap(), Dialect::Sqlite);
         assert!(Dialect::of_url("duckdb:./app.db").is_err());
         assert_eq!(percent_decode("a%20b%2"), "a b%2");
