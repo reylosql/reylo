@@ -166,6 +166,9 @@ async function types(db: SqliteBatchClient, neon: PostgresBatchClient, pool: Mys
   await batch(pool, [mysqlQuery.bindParams()]);
   // @ts-expect-error a batch of two databases' statements
   await batch(db, [getAccount.bindParams({ id: 1 }), postgresQuery.bindParams()]);
+  // A wrapper that takes batch()'s client as its signature leaves it unresolved.
+  const anyClient: Parameters<typeof batch>[0] = db;
+  void anyClient;
   const [n] = await batch(neon, [postgresQuery.bindParams()]);
   const pn: { n: number } = n;
   return [c, e, a, many, u, notOne, pn];

@@ -228,7 +228,7 @@ type DialectOf<T extends readonly Batchable<any, any, Cardinality, Dialect>[]> =
  * value is checked before anything is sent. A statement that fails rejects with the driver's error,
  * and nothing is written.
  */
-export function batch<const T extends readonly Batchable<any, any, Cardinality, Dialect>[]>(db: [DialectOf<T>] extends [never] ? BatchClient : BatchClientFor<DialectOf<T>>, queries: T): Promise<BatchResults<T>> {
+export function batch<const T extends readonly Batchable<any, any, Cardinality, Dialect>[]>(db: [DialectOf<T>] extends [never] ? BatchClient : Dialect extends DialectOf<T> ? BatchClient : BatchClientFor<DialectOf<T>>, queries: T): Promise<BatchResults<T>> {
   try {
     const each = queries.map((bound) => {
       const b = batched.get(bound?.query);

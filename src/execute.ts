@@ -644,10 +644,18 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
       if (own === undefined) throw refuseBatch(query);
       batcher ??= own;
       checkParams(query, params);
-      if (query.runtime.before) await query.runtime.before(c!, query);
       const p = { query, bound: statement(query, params) };
       statements.push(batcher.statement(p));
       prepared.push(p);
+    } catch (error) {
+      throw named(error);
+    }
+  }
+  // What a query checks on the client first (Postgres's lc_monetary, for a money parameter) may ask
+  // the database, so it waits until every statement is bound: a value refused sends nothing.
+  for (const { query, named } of items) {
+    try {
+      if (query.runtime.before) await query.runtime.before(c!, query);
     } catch (error) {
       throw named(error);
     }

@@ -186,6 +186,9 @@ test("batch() on Neon's neon() function runs one transaction() in one request, a
   // A value is refused before anything is sent.
   const before = requests.length;
   await assert.rejects(batch(sql, [count.bindParams(), add.bindParams({ email: "d@x" } as never)]), /^TypeError: add\.sql: /);
+  // So is one beside a money parameter, whose check of the session's lc_monetary would ask the database first.
+  const pay = defineQuery<{ m: string }, { m: string }, "one", "postgres">({ dialect: "postgres", sql: "select $1::money::text as m", params: ["m"], cardinality: "one", inputs: { m: { type: pg("money"), kind: "money", nullable: false } }, columns: [["m", "text"]], source: "pay.sql" });
+  await assert.rejects(batch(sql, [pay.bindParams({ m: "1.00" }), add.bindParams({ email: "d@x" } as never)]), /^TypeError: add\.sql: /);
   assert.equal(requests.length, before);
   // Reylo reads Neon's results after the transaction committed: a value it can't read rejects saying so, and the write is kept.
   await sql.query(`alter database ${new URL(url).pathname.slice(1)} set datestyle = 'SQL, DMY'`);
