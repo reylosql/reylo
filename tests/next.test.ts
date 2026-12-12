@@ -137,14 +137,48 @@ test("on a first build the type check runs next typegen, which writes next-env.d
   assert.equal(readFileSync(join(root, "next-env.d.ts"), "utf8"), `// typegen ${root}\n`);
 });
 
-test("the type check refuses a TypeScript older than 7.1, which has no content mappers", async () => {
+/** A project whose TypeScript is `version`, its tsc.js a stand-in that exits with `code`. */
+function withTypeScript(version: string, code = 0): string {
   const root = mkdtempSync(join(tmpdir(), "reylo-next-"));
   writeFileSync(join(root, "package.json"), "{}");
-  mkdirSync(join(root, "node_modules", "typescript"), { recursive: true });
-  writeFileSync(join(root, "node_modules", "typescript", "package.json"), `{ "name": "typescript", "version": "6.0.3" }`);
-  await assert.rejects(
-    afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
-    /needs TypeScript 7\.1 or later, whose content mappers type \.sql imports; the project has TypeScript 6\.0\.3/,
-  );
-  assert.equal(existsSync(join(root, "next-env.d.ts")), false);
-});
+  writeFileSync(join(root, "next-env.d.ts"), "");
+  mkdirSync(join(root, "node_modules", "typescript", "lib"), { recursive: true });
+  writeFileSync(join(root, "node_modules", "typescript", "package.json"), JSON.stringify({ name: "typescript", version }));
+  writeFileSync(join(root, "node_modules", "typescript", "lib", "tsc.js"), `process.exit(${code});\n`);
+  return root;
+}
+
+for (const version of ["6.0.3", "7.0.2"]) {
+  test(`the type check refuses TypeScript ${version}, which has no content mappers`, async () => {
+    const root = withTypeScript(version);
+    rmSync(join(root, "next-env.d.ts"));
+    await assert.rejects(
+      afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
+      new RegExp(`needs TypeScript 7\\.1 or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\.$`),
+    );
+    assert.equal(existsSync(join(root, "next-env.d.ts")), false);
+  });
+}
+
+// 7.1 builds before the 2026-11-12 nightly load Reylo from an entry that lists its extensions, and
+// not from one that names only the package, so a failed check says which TypeScript reads that one.
+for (const version of ["7.1.0-beta", "7.1.0-dev.20261111.1"]) {
+  test(`the type check runs on TypeScript ${version}, and a failure names the TypeScript that reads the package's extensions`, async () => {
+    await afterCompile({})({ projectDir: withTypeScript(version), distDir: "" });
+    const root = withTypeScript(version, 2);
+    await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), (error: Error) => {
+      assert.equal(
+        error.message,
+        `Failed to type check (tsc --runExternalCode). TypeScript ${version} loads a content mapper only from a tsconfig entry that lists its extensions, so { "package": "reylo" } types no .sql import: install TypeScript 7.1.1-rc or later.`,
+      );
+      return true;
+    });
+  });
+}
+
+for (const version of ["7.1.0-dev.20261112.1", "7.1.0", "7.1.1-rc", "7.2.0-dev.20261211.1", "8.0.0"]) {
+  test(`a failed check on TypeScript ${version} says only that it failed`, async () => {
+    const root = withTypeScript(version, 2);
+    await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), /^Error: Failed to type check \(tsc --runExternalCode\)\.$/);
+  });
+}

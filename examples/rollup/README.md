@@ -53,7 +53,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo postgres` and `npm install -D rollup @rollup/plugin-node-resolve @rollup/plugin-sucrase typescript@next @types/node`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo postgres` and `npm install -D rollup @rollup/plugin-node-resolve @rollup/plugin-sucrase typescript@rc @types/node`.
 
 ## Notes
 

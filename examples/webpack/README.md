@@ -45,10 +45,10 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo mysql2` and `npm install -D typescript@next`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo mysql2` and `npm install -D typescript@rc`.
 
 ## Notes
 
 - ts-loader does not work with TypeScript 7: the `typescript` package of the Go port has no JavaScript API, and ts-loader fails with `TypeError: Cannot read properties of undefined (reading 'fileExists')`. swc-loader only strips the types, and `tsc` checks them.
 - MySQL's `last_insert_id()` is a `BIGINT UNSIGNED`, which Reylo gives as a `bigint`. JavaScript's `JSON.stringify` refuses a BigInt, so `send` writes one as its text, and the `POST` answers `{"id":"3"}`.
-- The `typescript` package is pinned to one nightly, `7.1.0-dev.20261118.1`: a range such as `^7.1.0-dev.20261118.1`, which `npm install -D typescript@next` writes, also takes every later nightly.
+- The `typescript` package is pinned to an exact 7.1 build, `7.1.0-dev.20261118.1`: a range such as `^7.1.1-rc`, which `npm install -D typescript@rc` writes, also takes newer releases.

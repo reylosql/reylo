@@ -42,7 +42,7 @@ Each run of `start` adds a post; `nub run setup` starts over. The tests roll the
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `bun add reylo` and `bun add -d typescript@next @types/bun`.
+- Install from npm instead of the `link:` dependencies: `bun add reylo` and `bun add -d typescript@rc @types/bun`.
 
 ## Notes
 
