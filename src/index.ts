@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -218,12 +218,17 @@ type Batchable<Params, Row, C extends Cardinality, D extends Dialect> = Pick<Bou
 type Batched = { readonly module: QueryModule; named(error: unknown): unknown; result(client: unknown, params: Record<string, unknown>, rows: () => Promise<unknown[]>): Promise<unknown> };
 const batched = new WeakMap<object, Batched>();
 
+/** The database of a batch's bound queries, which picks the clients `batch()` takes: none for queries of several databases. */
+type DialectOf<T extends readonly Batchable<any, any, Cardinality, Dialect>[]> = [T[number]] extends [never] ? never : T[number] extends Batchable<any, any, Cardinality, infer D> ? D : never;
+
 /**
- * Runs the bound queries on Cloudflare D1 as one batch, which writes all of them or none, and
- * resolves to each one's result as its `.run()` would. Each value is checked before anything is
- * sent. A statement that fails rejects with D1's error, and nothing is written.
+ * Runs the bound queries as one batch of the driver's own, which writes all of them or none, and
+ * resolves to each one's result as its `.run()` would: Neon's neon() function runs them as one
+ * transaction(), and Cloudflare D1's, @libsql/client's and Turso's clients as one batch(). Each
+ * value is checked before anything is sent. A statement that fails rejects with the driver's error,
+ * and nothing is written.
  */
-export function batch<const T extends readonly Batchable<any, any, Cardinality, "sqlite">[]>(db: BatchClient, queries: T): Promise<BatchResults<T>> {
+export function batch<const T extends readonly Batchable<any, any, Cardinality, Dialect>[]>(db: [DialectOf<T>] extends [never] ? BatchClient : BatchClientFor<DialectOf<T>>, queries: T): Promise<BatchResults<T>> {
   try {
     const each = queries.map((bound) => {
       const b = batched.get(bound?.query);
@@ -234,7 +239,7 @@ export function batch<const T extends readonly Batchable<any, any, Cardinality, 
     // statement inside its own. An error before the commit fails the batch, so each query's trace
     // reports it; each query's rows are read in its own.
     let all: Promise<(() => Promise<unknown[]>)[]> | undefined;
-    const sent = () => (all ??= executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
+    const sent = () => (all ??= executeBatch(db as BatchClient, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
     return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((read) => read[i]!())))) as Promise<BatchResults<T>>;
   } catch (error) {
     return Promise.reject(error);
