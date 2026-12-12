@@ -283,11 +283,21 @@ export class Session {
   async analyze(sql: string, options: { force?: boolean; store?: boolean } = {}): Promise<Outcome> {
     clearTimeout(this.#timer);
     this.#busy++;
+    // Keep each live request's forget and analyze together. Wait before checking the schema:
+    // the previous request may have lost the connection and recorded why.
+    const previous = this.#live;
+    const live = options.store === false ? Promise.withResolvers<void>() : undefined;
+    if (live) this.#live = live.promise;
     try {
+      if (previous) await previous;
       await this.#reread();
       const outcome = await this.#analyze(sql, options);
       return outcome.ok && this.project.dialect === "sqlite" ? await this.#onDrivers(sql, outcome) : outcome;
     } finally {
+      if (live) {
+        if (this.#live === live.promise) this.#live = undefined;
+        live.resolve();
+      }
       if (--this.#busy === 0 && this.#io && Number.isFinite(this.#idle)) this.#timer = setTimeout(() => this.#release(), this.#idle).unref();
     }
   }
@@ -373,15 +383,10 @@ export class Session {
     let stamp = this.#schema?.stamp;
     for (let tries = 1; ; tries++) {
       const io = this.#connection();
-      const live = options.store === false ? Promise.withResolvers<void>() : undefined;
       try {
         const connection = await io;
-        // No other analysis may refill the engine's answers between forget and analyze:
-        // within the schema TTL a repeat could otherwise replay entirely from memory.
-        const previous = this.#live;
-        if (live) this.#live = live.promise;
-        if (previous) await previous;
-        if (live) await connection.forget();
+        // Within the schema TTL a repeat could otherwise replay entirely from memory.
+        if (options.store === false) await connection.forget();
         // The label goes with the analysis only where it may be kept under it.
         ({ analysis, kept: replicas, after, again } = await connection.analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
       } catch (e) {
@@ -397,11 +402,6 @@ export class Session {
           return { ok: false, message: this.#schema.error!, code: DIAGNOSTIC.unreachable };
         }
         return { ok: false, message: (e as Error).message, code: DIAGNOSTIC.unreachable };
-      } finally {
-        if (live) {
-          if (this.#live === live.promise) this.#live = undefined;
-          live.resolve();
-        }
       }
       // A fingerprint the server refused to compute is this session's own, and labels nothing another reads.
       if (options.store === false || label.startsWith("unverified ")) break;

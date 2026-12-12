@@ -331,7 +331,8 @@ async function withConnections<T>(dialect: "sqlite", change: (c: Connection) => 
   }
 }
 
-test("overlapping live analyses each clear the engine's answers immediately before their own query", async () => {
+test("overlapping live analyses clear answers in turn and preserve a lost connection's cause", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const { root, env } = project();
   const calls: string[] = [];
   await withConnections(
@@ -344,6 +345,7 @@ test("overlapping live analyses each clear the engine's answers immediately befo
       },
       analyzeFor: (sql, label) => {
         calls.push("analyze");
+        if (calls.length === 4) throw new Unreachable(new Error("database went away"));
         return c.analyzeFor(sql, label);
       },
     }),
@@ -352,8 +354,11 @@ test("overlapping live analyses each clear the engine's answers immediately befo
       try {
         await session.schema();
         const live = () => session.analyze(SELECT, { store: false });
-        const results = await Promise.all([live(), live()]);
-        assert.ok(results.every((result) => result.ok));
+        const [first, lost, queued] = await Promise.all([live(), live(), live()]);
+        assert.ok(first.ok);
+        assert.ok(!lost.ok);
+        assert.match(lost.message, /database went away/);
+        assert.deepEqual(queued, lost);
         assert.deepEqual(calls, ["forget", "analyze", "forget", "analyze"]);
       } finally {
         await session.close();
