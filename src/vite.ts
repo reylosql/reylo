@@ -203,7 +203,7 @@ export default function reylo() {
           const signals = this.meta.rolldownVersion || ("error" in result && !filtered);
           if (!signals) {
             for (const file of missing) this.addWatchFile(file);
-            transforms.set(id, missing);
+            transforms.set(id, missing.sort());
           }
           for (const file of watchChanges(id, signals ? missing : [], directories)) this.addWatchFile(file);
         } else for (const file of missing) this.addWatchFile(file);
@@ -214,15 +214,25 @@ export default function reylo() {
     },
     // Rollup gives each transform dependency its own watcher. A single shared watcher can miss
     // sibling creations on Linux. Keep the real paths so watch.include and watch.exclude apply.
-    // Even identical JS can come from different selectors, so refresh those dependencies too.
-    shouldTransformCachedModule({ id }: { id: string }) {
-      return transforms.has(id) ? true : null;
+    // Identical JS can have different dependencies. Check before another plugin accepts the
+    // cached transform, but leave it alone when it still watches the same paths.
+    shouldTransformCachedModule: {
+      order: "pre" as const,
+      handler({ id, meta }: { id: string; meta: Record<string, unknown> }) {
+        const files = transforms.get(id);
+        if (!files) return null;
+        const cached = meta.reylo;
+        if (!Array.isArray(cached) || cached.length !== files.length || files.some((file, i) => file !== cached[i])) return true;
+        return null;
+      },
     },
     transform: {
       filter: { id: /\.sql$/ },
       handler(this: { addWatchFile(id: string): void }, _code: string, id: string) {
-        for (const file of transforms.get(id) ?? []) this.addWatchFile(file);
-        return null;
+        const files = transforms.get(id);
+        if (!files) return null;
+        for (const file of files) this.addWatchFile(file);
+        return { meta: { reylo: files } };
       },
     },
     // Vitest keeps a transformed module across runs (`fsModuleCache`, on by default from Vitest

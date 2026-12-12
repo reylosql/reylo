@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sqlModule } from "../../src/loader.ts";
 import { releaseConnections } from "../../src/analyze.ts";
 
-async function watch(host, root, built, { include, disabled }) {
+async function watch(host, root, built, { include, disabled, cache }) {
   const input = join(root, "q.sql");
   const file = join(root, "out.js");
   const external = /^reylo(\/|$)/;
@@ -39,7 +39,7 @@ async function watch(host, root, built, { include, disabled }) {
     return () => server.close();
   }
   const { watch } = await import(host);
-  const watcher = await watch({ input, external: [external], plugins: [reylo()], output: { file, format: "es" }, ...(include && { watch: { include } }) });
+  const watcher = await watch({ input: cache?.entry ?? input, external: [external], plugins: cache ? [cache.plugin, reylo()] : [reylo()], output: { file, format: "es" }, ...(include && { watch: { include } }) });
   watcher.on("event", event => {
     if (event.code === "ERROR") built(String(event.error));
     if (event.code === "BUNDLE_END") {
@@ -83,12 +83,23 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rolldown", 
     }
     let builds = 0;
     let next = Promise.withResolvers();
+    const entry = join(app, "index.js");
+    const source = 'export { default } from "./q.sql";';
+    let transforms = 0;
+    let cacheDecision = null;
+    const plugin = {
+      name: "cache",
+      shouldTransformCachedModule() { return cacheDecision; },
+      transform(_code, id) { if (id === query) transforms++; },
+    };
+    if (name === "rollup") writeFileSync(entry, source);
     const close = await watch(host, app, code => {
       builds++;
       next.resolve(code);
     }, {
       include: name === "rollup filtered" ? [query, join(repo, ".env"), ...selectors.map(([path]) => path)] : undefined,
       disabled: name === "vite disabled",
+      cache: name === "rollup" ? { entry, plugin } : undefined,
     });
     t.after(async () => {
       await close();
@@ -107,12 +118,22 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rolldown", 
       return;
     }
     await expect("email");
+    if (name === "rollup") {
+      assert.equal(transforms, 1);
+      writeFileSync(entry, source + "\n");
+      await expect("email");
+      assert.equal(transforms, 1, "an unrelated JavaScript edit reuses the SQL transform");
+      // An earlier plugin that accepts cached transforms must not hide a dependency change.
+      cacheDecision = false;
+    }
     if (host === "rollup") {
       // Removing an override with the same URL leaves Rollup's generated JavaScript identical.
       writeFileSync(join(repo, ".env.local"), "DATABASE_URL=file:./email.db\n");
       await expect("email");
+      const before = transforms;
       unlinkSync(join(repo, ".env.local"));
       await expect("email");
+      if (name === "rollup") assert.ok(transforms > before, "deleting an override refreshes the SQL transform");
     }
     if (name === "vite disabled") {
       writeFileSync(...selectors[0]);
