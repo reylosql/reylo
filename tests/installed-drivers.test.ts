@@ -156,10 +156,12 @@ test("a build validates a recursive workspace once across apps and queries, and 
 });
 
 test("a parent segment in a workspace glob can select a sibling of its literal prefix", () => {
-  const root = pkg({ workspaces: ["apps/*", "apps/../packages/*"] });
-  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "apps", "web"));
-  pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
-  assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver", "postgresJsDriver"]);
+  for (const pattern of ["apps/../packages/*", "apps/{../packages,web}/*"]) {
+    const root = pkg({ workspaces: ["apps/*", pattern] });
+    const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "apps", "web"));
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+    assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver", "postgresJsDriver"], pattern);
+  }
 });
 
 test("a module passes the drivers its app depends on, in the order they are tried", () => {

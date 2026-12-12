@@ -383,8 +383,12 @@ function workspacePackages(root: string, files: Inputs) {
   };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
-  // matchesGlob normalizes parent segments, so a literal prefix before one needn't be an ancestor.
-  const walk = included.map((pattern) => pattern.split("/").includes("..") ? "**" : pattern);
+  // Prune only simple patterns. Expansion and normalization can erase a literal prefix,
+  // as in apps/{../packages,web}/*, so decide before descending into any part of a pattern.
+  const walk = included.map((pattern) => {
+    const parts = pattern.split("/");
+    return parts.every((part) => /^[\w@-][\w@.-]*$/.test(part) || part === "*" || part === "**") ? parts : ["**"];
+  });
   for (const d of directories(root, 10, walk, files)) {
     if (!member(d) || !files.record(join(d, "package.json"))) continue;
     dirs.push(d);
@@ -413,12 +417,12 @@ function isDirectory(path: string): boolean {
 
 /** Walk literal prefixes directly: packages/* needs only the listing of packages, not the root
  * or the trees below its members. Leave complex globs to the full walk and matchesGlob. */
-function directories(dir: string, depth: number, patterns: string[], files: Inputs): string[] {
+function directories(dir: string, depth: number, patterns: string[][], files: Inputs): string[] {
   if (!depth || !patterns.length) return [];
-  const parts = patterns.map((pattern) => /^([\w@-][\w@.-]*|\*)(?:\/(.*))?$/.exec(pattern));
+  const heads = new Set(patterns.map((parts) => parts[0]!));
   let names: string[];
-  if (parts.every((part) => part && part[1] !== "*")) {
-    names = [...new Set(parts.map((part) => part![1]!))].filter((name) => {
+  if (!heads.has("*") && !heads.has("**")) {
+    names = [...heads].filter((name) => {
       const path = join(dir, name);
       const present = isDirectory(path);
       files.prefixes.set(path, present);
@@ -435,7 +439,9 @@ function directories(dir: string, depth: number, patterns: string[], files: Inpu
   }
   return names.flatMap((name) => {
     if (SKIPPED.has(name) || name.startsWith(".")) return [];
-    const rest = parts.flatMap((part) => !part ? ["**"] : part[2] && (part[1] === "*" || matchesGlob(name, part[1]!)) ? [part[2]] : []);
+    const rest = heads.has("**") ? [["**"]] : patterns
+      .filter((parts) => parts.length > 1 && (parts[0] === "*" || matchesGlob(name, parts[0]!)))
+      .map((parts) => parts.slice(1));
     const path = join(dir, name);
     return [path, ...directories(path, depth - 1, rest, files)];
   });
