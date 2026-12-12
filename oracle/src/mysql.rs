@@ -1073,6 +1073,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                 forms.push((text.clone(), "; written into the text", true));
             }
             for (text, how, written) in &forms {
+                let from = tally.timed_out;
                 if tally.refused.is_some() {
                     break;
                 }
@@ -1135,7 +1136,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         all.truncate(1);
                     }
                     let Some(values) = all.get(r) else { break };
-                    if scenario != Scenario::Empty && tally.skips_seeded() {
+                    if scenario != Scenario::Empty && tally.skips_seeded(from) {
                         break;
                     }
                     r += 1;

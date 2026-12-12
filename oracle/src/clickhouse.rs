@@ -553,9 +553,10 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
             let mut differed: Vec<(usize, String, String)> = Vec::new();
             let mut held: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
             let runs: Vec<(usize, &Http, &Vec<String>)> = if writes { all.iter().take(if read.is_some() { all.len() } else { 1 }).map(|values| (0, &states[0], values)).collect() } else { states.iter().enumerate().flat_map(|(state, http)| all.iter().map(move |values| (state, http, values))).collect() };
+            let from = tally.timed_out;
             for (state, http, values) in runs {
                 // The seeded database is the first state, the empty one the second.
-                if state == 0 && tally.skips_seeded() {
+                if state == 0 && tally.skips_seeded(from) {
                     continue;
                 }
                 let mut request = fields.clone();

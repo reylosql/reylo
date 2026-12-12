@@ -67,6 +67,9 @@ pub struct Report {
     /// none stopped by the timeout, and that returned rows on a seeded state: each value tried, on
     /// every state, has the database's answer.
     pub ran_whole: Vec<String>,
+    /// The statements some of whose runs over a seeded state were skipped after timing out
+    /// ([`TIMEOUTS_BEFORE_SKIPPING`]): checked on fewer values than the others.
+    pub cut_off: Vec<String>,
 }
 
 /// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
@@ -124,18 +127,26 @@ pub(crate) struct Tally {
     pub(crate) first_error: Option<String>,
     /// Why the statement was not run at all.
     pub(crate) refused: Option<String>,
+    /// Whether some of its runs over seeded rows were skipped ([`Tally::skips_seeded`]).
+    pub(crate) cut_off: bool,
 }
 
-/// How many runs of one statement the timeout may stop before its other runs over seeded rows are
-/// skipped: a run the timeout stopped checks nothing and costs the whole timeout, so a statement too
-/// slow for its seeded rows would spend its case's time, a run per value of each parameter, on runs
-/// that check nothing. Its run over empty tables still runs.
+/// How many of one statement's runs over a seeded state the timeout may stop before its other runs
+/// there are skipped: a run the timeout stopped checks nothing and costs the whole timeout, so a
+/// statement too slow for its seeded rows would spend its case's time, a run per value of each
+/// parameter, on runs that check nothing. Each seeded state, and on MySQL each way of sending the
+/// statement, has a budget of its own, since one may run fast where another does not, and the run
+/// over empty tables always runs.
 pub(crate) const TIMEOUTS_BEFORE_SKIPPING: usize = 4;
 
 impl Tally {
-    /// Whether the statement's next run over seeded rows is skipped ([`TIMEOUTS_BEFORE_SKIPPING`]).
-    pub(crate) fn skips_seeded(&self) -> bool {
-        self.timed_out >= TIMEOUTS_BEFORE_SKIPPING
+    /// Whether the statement's next run over a seeded state is skipped: [`TIMEOUTS_BEFORE_SKIPPING`]
+    /// of its runs have timed out since `from`, the count when this state's runs (and on MySQL,
+    /// this way's) began.
+    pub(crate) fn skips_seeded(&mut self, from: usize) -> bool {
+        let skips = self.timed_out - from >= TIMEOUTS_BEFORE_SKIPPING;
+        self.cut_off |= skips;
+        skips
     }
 
     pub(crate) fn fail(&mut self, error: String) {
@@ -150,7 +161,12 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     let mut unchecked = Vec::new();
     let mut empty_only = Vec::new();
     let mut ran_whole = Vec::new();
+    let mut cut_off = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
+        if tally.cut_off {
+            cut_off.push(file.clone());
+            notes.push(format!("{file}: runs over a seeded state were skipped after {TIMEOUTS_BEFORE_SKIPPING} of them timed out there"));
+        }
         if tally.refused.is_none() && tally.timed_out == 0 && tally.ran > tally.ran_empty {
             ran_whole.push(file.clone());
         }
@@ -169,7 +185,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only, ran_whole }
+    Report { problems, notes, unchecked, empty_only, ran_whole, cut_off }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -760,8 +776,9 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                 // writes rows of is one they say it writes, and a table it scans one they name.
                 let named = analysis["capabilities"]["tables"].as_object().cloned();
                 let runs = if scenario == Scenario::Empty { vec![first_values(&bound.pools, &"NULL".to_string())] } else { assignments(&bound.pools, &"NULL".to_string()) };
+                let from = tally.timed_out;
                 for values in runs {
-                    if scenario != Scenario::Empty && tally.skips_seeded() {
+                    if scenario != Scenario::Empty && tally.skips_seeded(from) {
                         break;
                     }
                     let shown = format!("{}{}", values.join(", "), scenario.shown());
@@ -1906,8 +1923,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     order.iter().map(|name| params.iter().position(|p| p["name"].as_str() == Some(name)).and_then(|i| values.get(i).cloned()).unwrap_or(rusqlite::types::Value::Null)).collect()
                 };
                 let runs = if scenario == Scenario::Empty { vec![first_values(&pools, &rusqlite::types::Value::Null)] } else { assignments(&pools, &rusqlite::types::Value::Null) };
+                let from = tally.timed_out;
                 for values in runs {
-                    if scenario != Scenario::Empty && tally.skips_seeded() {
+                    if scenario != Scenario::Empty && tally.skips_seeded(from) {
                         break;
                     }
                     let bound = bind(&values);
@@ -2768,6 +2786,18 @@ mod tests {
         let report = super::report(&statements[..1], &[empty], 250, Vec::new(), Vec::new());
         assert!(report.unchecked.is_empty());
         assert_eq!(report.empty_only, [("ran.sql".to_string(), "division by zero".to_string())]);
+        // Each seeded state's runs have a budget of timeouts of their own: four timed out before
+        // this state's runs began leave it its own four, after which the rest are skipped, and the
+        // statement is named among those checked on fewer values.
+        let mut slow = Tally { timed_out: 4, ..Tally::default() };
+        let from = slow.timed_out;
+        slow.timed_out += 3;
+        assert!(!slow.skips_seeded(from));
+        slow.timed_out += 1;
+        assert!(slow.skips_seeded(from));
+        let report = super::report(&statements[..1], &[slow], 250, Vec::new(), Vec::new());
+        assert_eq!(report.cut_off, ["ran.sql"]);
+        assert!(report.notes.contains(&"ran.sql: runs over a seeded state were skipped after 4 of them timed out there".to_string()));
     }
 
     #[test]
