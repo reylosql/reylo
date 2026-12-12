@@ -1216,6 +1216,7 @@ import getUser from "./get_user.sql";
 const db = createClient({
   url: process.env.DATABASE_URL!,
   authToken: process.env.DATABASE_AUTH_TOKEN,
+  intMode: "bigint",
 });
 
 const [, user] = await batch(db, [
@@ -1224,7 +1225,7 @@ const [, user] = await batch(db, [
 ]);
 ```
 
-The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are checked and encoded before sending. If any statement fails, `batch()` rejects with the driver's error and writes nothing. An error starting with "The batch committed" happened while reading a result after every write landed.
+The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are checked and encoded before sending. If any statement fails, `batch()` rejects with the driver's error and writes nothing. An error starting with "The batch committed" happened while reading a result after every write landed. On libSQL, set `intMode: "bigint"`: with the default, an integer past 2^53 throws a `RangeError`, which over `libsql://` can come after the commit.
 
 Supported clients:
 
@@ -1234,7 +1235,7 @@ Supported clients:
 - **Cloudflare D1:** A D1 binding or a session from `.withSession()` ([D1 batches](/docs/d1#batches)).
 - **Drizzle:** A Drizzle connection over any client above, or a Drizzle transaction over libSQL or Turso.
 
-Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. Every other client is refused. Use `.run()` inside the driver's own transaction instead. Passing a MySQL, ClickHouse or SQL Server query is a type error. So is mixing two databases' queries.
+Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. There, "The batch committed" means the batch ran in it. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. Every other client is refused. Use `.run()` inside the driver's own transaction instead. Passing a MySQL, ClickHouse or SQL Server query is a type error. So is mixing two databases' queries.
 
 ### `.watch()` [preview]
 
