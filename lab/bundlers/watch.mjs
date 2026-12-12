@@ -50,7 +50,7 @@ async function watch(host, root, built, { include, disabled }) {
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rolldown", "webpack", "rspack", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rolldown", "webpack", "rspack", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -70,13 +70,17 @@ for (const name of ["rollup", "rollup filtered", "rolldown", "webpack", "rspack"
     const selectors = [[join(repo, ".env.local"), "DATABASE_URL=file:./phone.db\n"], [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"]];
     // Creating a cache entry during compilation is itself a watch event on webpack and Rspack.
     // Prepare all three entries before measuring rebuilds caused by selector changes alone.
-    await sqlModule(query, sql, app);
-    for (const [path, text] of selectors) {
-      writeFileSync(path, text);
+    if (name === "rollup recovery") {
+      unlinkSync(join(repo, ".env"));
+    } else {
       await sqlModule(query, sql, app);
-      unlinkSync(path);
+      for (const [path, text] of selectors) {
+        writeFileSync(path, text);
+        await sqlModule(query, sql, app);
+        unlinkSync(path);
+      }
+      await releaseConnections();
     }
-    await releaseConnections();
     let builds = 0;
     let next = Promise.withResolvers();
     const close = await watch(host, app, code => {
@@ -96,7 +100,20 @@ for (const name of ["rollup", "rollup filtered", "rolldown", "webpack", "rspack"
       await delay(450);
       next = Promise.withResolvers();
     };
+    if (name === "rollup recovery") {
+      await expect("DATABASE_URL");
+      writeFileSync(...selectors[0]);
+      await expect("phone");
+      return;
+    }
     await expect("email");
+    if (host === "rollup") {
+      // Removing an override with the same URL leaves Rollup's generated JavaScript identical.
+      writeFileSync(join(repo, ".env.local"), "DATABASE_URL=file:./email.db\n");
+      await expect("email");
+      unlinkSync(join(repo, ".env.local"));
+      await expect("email");
+    }
     if (name === "vite disabled") {
       writeFileSync(...selectors[0]);
       await delay(800);

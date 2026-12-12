@@ -59,6 +59,7 @@ export default function reylo() {
   let root = process.cwd();
   let build: object | undefined;
   let disabled = false;
+  let filtered = false;
   const transforms = new Map<string, string[]>();
   // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
   // entry added to or removed from it changes them.
@@ -130,6 +131,10 @@ export default function reylo() {
   return {
     name: "reylo",
     enforce: "pre" as const,
+    options(options: { watch?: false | { include?: unknown; exclude?: unknown } | undefined }) {
+      const watch = options.watch;
+      filtered = !!watch && (watch.include != null || watch.exclude != null);
+    },
     configResolved(config: { root: string; server?: { watch?: unknown } }) {
       root = config.root;
       disabled = config.server?.watch === null;
@@ -193,12 +198,14 @@ export default function reylo() {
           watchChanges(id, outside, []);
           for (const dir of directories) this.addWatchFile(dir);
         } else if (!dev && this.meta?.watchMode) {
-          const rolldown = this.meta.rolldownVersion;
-          if (!rolldown) {
+          // An error stops Rollup before transform. Its shared watcher misses siblings on
+          // Linux, so use signals too unless a filter requires the original paths.
+          const signals = this.meta.rolldownVersion || ("error" in result && !filtered);
+          if (!signals) {
             for (const file of missing) this.addWatchFile(file);
             transforms.set(id, missing);
           }
-          for (const file of watchChanges(id, rolldown ? missing : [], directories)) this.addWatchFile(file);
+          for (const file of watchChanges(id, signals ? missing : [], directories)) this.addWatchFile(file);
         } else for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
@@ -207,6 +214,10 @@ export default function reylo() {
     },
     // Rollup gives each transform dependency its own watcher. A single shared watcher can miss
     // sibling creations on Linux. Keep the real paths so watch.include and watch.exclude apply.
+    // Even identical JS can come from different selectors, so refresh those dependencies too.
+    shouldTransformCachedModule({ id }: { id: string }) {
+      return transforms.has(id) ? true : null;
+    },
     transform: {
       filter: { id: /\.sql$/ },
       handler(this: { addWatchFile(id: string): void }, _code: string, id: string) {
