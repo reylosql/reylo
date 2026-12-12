@@ -39,7 +39,7 @@ app/.server/queries/get_user.sql(1,12): error reylo6: column "nmae" does not exi
 
 ## In your own project
 
-- Run `npm install reylo pg` and `npm install -D typescript@next` instead of the `link:` dependencies on `../../dist/`.
+- Run `npm install reylo pg` and `npm install -D typescript@rc` instead of the `link:` dependencies on `../../dist/`.
 - Nothing else here exists only because Reylo is linked from this repository.
 
 ## Notes

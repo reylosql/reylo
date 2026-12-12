@@ -39,7 +39,7 @@ Each run of `start` adds a post; `nub run setup` starts over. The tests roll the
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `nub add reylo` and `nub add -D typescript@next --minimum-release-age-exclude=typescript '--minimum-release-age-exclude=@typescript/*'`. The exemptions are for the `next` tag's nightly and its platform package, which are always less than a day old, the age nub's release-age gate asks of a version before it installs it.
+- Install from npm instead of the `link:` dependencies: `nub add reylo` and `nub add -D typescript@rc`.
 
 ## Notes
 

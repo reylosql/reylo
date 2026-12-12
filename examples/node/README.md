@@ -41,7 +41,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript@next`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript@rc`.
 
 ## Notes
 

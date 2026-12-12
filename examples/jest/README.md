@@ -35,7 +35,7 @@ Each test runs inside a transaction that it rolls back, so `app.db` stays as `se
 
 ## In your own project
 
-- Install the packages instead of linking them: `npm install reylo better-sqlite3`, then `npm install -D typescript@next jest @jest/globals @types/better-sqlite3 @types/node`, and for the CommonJS run `npm install -D babel-jest @babel/core @babel/preset-env @babel/preset-typescript`.
+- Install the packages instead of linking them: `npm install reylo better-sqlite3`, then `npm install -D typescript@rc jest @jest/globals @types/better-sqlite3 @types/node`, and for the CommonJS run `npm install -D babel-jest @babel/core @babel/preset-env @babel/preset-typescript`.
 - Keep the configuration of the mode you run, as `jest.config.js`. The ES module run needs no Babel. In a package without `"type": "module"`, write the configuration with `module.exports =`.
 - Nothing else here exists only for the link. Linked, Reylo sits outside any `node_modules` (Jest sees its real path, `dist/reylo/`), so `transformIgnorePatterns` changes nothing in this repository; installed, it is what lets Babel compile Reylo, and its pattern matches both `node_modules/reylo/` (npm) and a store such as `node_modules/.pnpm/reylo@…/node_modules/reylo/` (pnpm, nub, Bun).
 

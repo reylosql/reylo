@@ -42,7 +42,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo @clickhouse/client` and `npm install -D typescript@beta`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo @clickhouse/client` and `npm install -D typescript@rc`.
 - An app whose queries run on another server than the one its type check reads keeps a variable of its own for the client, beside `DATABASE_URL`.
 
 ## Notes
