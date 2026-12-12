@@ -9,6 +9,33 @@ import { closeSessions } from "./helpers.ts";
 
 const SQL = "select id, email from users where id = :id";
 
+test("webpack registers exact missing inputs, with a file fallback for loader hosts without addMissingDependency", async () => {
+  const { root } = project("id integer primary key, email text");
+  try {
+    const turbo = (await import("reylo/turbopack")).default;
+    assert.equal(turbo, loader);
+    for (const native of [true, false]) {
+      const files: string[] = [];
+      const missing: string[] = [];
+      await new Promise<void>((resolve, reject) => turbo.call({
+        resourcePath: join(root, "q.sql"), rootContext: root,
+        addDependency(file) { files.push(file); },
+        ...(native && { addMissingDependency(file: string) { missing.push(file); } }),
+        async: () => (error) => error ? reject(error) : resolve(),
+      }, SQL));
+      for (const name of [".env", ".env.local", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]) {
+        assert.equal(missing.includes(join(root, name)), native);
+        assert.equal(files.includes(join(root, name)), !native);
+      }
+      assert.ok(files.includes(join(root, ".reylo.yaml")));
+      assert.ok(!files.includes(root));
+    }
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /** A project on a SQLite file holding `users` as `columns` declares it, and its one query. */
 function project(columns: string): { root: string; migrate(columns: string): void } {
   const root = mkdtempSync(join(tmpdir(), "reylo-webpack-"));

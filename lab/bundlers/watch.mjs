@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+async function watch(host, root, built) {
+  const input = join(root, "q.sql");
+  const file = join(root, "out.js");
+  const external = /^reylo(\/|$)/;
+  const output = () => built(readFileSync(file, "utf8"));
+  if (host === "webpack" || host === "rspack") {
+    const compile = host === "webpack" ? (await import("webpack")).default : (await import("@rspack/core")).rspack;
+    const compiler = compile({
+      mode: "development", devtool: false, context: root, entry: input, externals: [external],
+      output: { path: root, filename: "out.js" },
+      module: { rules: [{ test: /\.sql$/, use: fileURLToPath(import.meta.resolve("reylo/webpack")) }] },
+    });
+    const watcher = compiler.watch({ aggregateTimeout: 30 }, (err, stats) => {
+      if (err || stats.hasErrors()) built(String(err ?? stats.toString()));
+      else output();
+    });
+    return () => new Promise(resolve => watcher.close(resolve));
+  }
+  const { default: reylo } = await import("reylo/" + host);
+  if (host === "vite") {
+    const { createServer } = await import("vite");
+    const server = await createServer({ root, configFile: false, envFile: false, server: { middlewareMode: true, hmr: false }, plugins: [reylo()] });
+    const load = async () => built((await server.transformRequest("/q.sql", { ssr: true })).code);
+    server.watcher.on("change", path => {
+      if (path === input) setImmediate(load);
+    });
+    await load();
+    return () => server.close();
+  }
+  const { watch } = await import(host);
+  const watcher = await watch({ input, external: [external], plugins: [reylo()], output: { file, format: "es" } });
+  watcher.on("event", event => {
+    if (event.code === "ERROR") built(String(event.error));
+    if (event.code === "BUNDLE_END") {
+      output();
+      event.result?.close();
+    }
+  });
+  return () => watcher.close();
+}
+
+for (const host of ["rollup", "rolldown", "webpack", "rspack", "vite"]) {
+  test(host, async t => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
+    const app = join(repo, "app");
+    mkdirSync(app);
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ workspaces: ["app"] }));
+    writeFileSync(join(app, "package.json"), "{}");
+    for (const column of ["email", "phone"]) {
+      const db = new DatabaseSync(join(repo, column + ".db"));
+      db.exec("create table users (" + column + " text not null) strict");
+      db.close();
+    }
+    writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./email.db\n");
+    writeFileSync(join(app, "q.sql"), "select * from users");
+    let builds = 0;
+    let next = Promise.withResolvers();
+    const close = await watch(host, app, code => {
+      builds++;
+      next.resolve(code);
+    });
+    t.after(async () => {
+      await close();
+      rmSync(repo, { recursive: true, force: true });
+    });
+    const expect = async column => {
+      const code = await Promise.race([next.promise, delay(5000, "", { ref: false })]);
+      assert.ok(code.includes(column), host + " build " + builds + " expected " + column + ": " + code.slice(0, 700));
+      await delay(450);
+      next = Promise.withResolvers();
+    };
+    await expect("email");
+    for (const [path, text] of [[join(repo, ".env.local"), "DATABASE_URL=file:./phone.db\n"], [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"]]) {
+      const before = builds;
+      writeFileSync(join(app, "other.txt"), "unrelated");
+      await delay(400);
+      assert.equal(builds, before);
+      for (let i = 0; i < 2; i++) {
+        writeFileSync(path, text);
+        await expect("phone");
+        unlinkSync(path);
+        await expect("email");
+      }
+    }
+  });
+}

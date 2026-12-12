@@ -3,9 +3,71 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
-import { context } from "esbuild";
+import { context, type Plugin } from "esbuild";
 import reylo from "../src/esbuild.ts";
+
+test("esbuild follows a workspace query between databases as project files appear and disappear", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-project-"));
+  const app = join(root, "app");
+  mkdirSync(app);
+  for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
+  for (const name of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, name + ".db"));
+    db.exec(`create table users (${name} text not null) strict`);
+    db.close();
+  }
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./email.db\n");
+  writeFileSync(join(app, "q.sql"), "select * from users");
+  const builds: string[] = [];
+  const results: Plugin = {
+    name: "results",
+    setup(build) {
+      build.onEnd(({ outputFiles, errors }) => {
+        builds.push(outputFiles?.[0]?.text ?? errors.map((e) => e.text).join("\n"));
+      });
+    },
+  };
+  const ctx = await context({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], format: "esm", write: false, logLevel: "silent", plugins: [reylo(), results] });
+  const expect = async (pattern: RegExp) => {
+    for (const deadline = Date.now() + 15_000; !pattern.test(builds.at(-1) ?? ""); await sleep(50)) {
+      if (Date.now() > deadline) assert.match(builds.at(-1) ?? "", pattern);
+    }
+  };
+  try {
+    await ctx.watch();
+    await expect(/email/);
+    const count = builds.length;
+    writeFileSync(join(app, "notes.txt"), "unrelated");
+    await sleep(500);
+    assert.equal(builds.length, count);
+    for (const [file, text] of [
+      [join(root, ".env.local"), "DATABASE_URL=file:./phone.db\n"],
+      [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"],
+    ] as const) {
+      for (let i = 0; i < 2; i++) {
+        writeFileSync(file, text);
+        await expect(/phone/);
+        rmSync(file);
+        await expect(/email/);
+      }
+    }
+    const config = join(app, ".reylo.yml");
+    writeFileSync(join(app, "base.env"), "DATABASE_URL=file:../phone.db\n");
+    writeFileSync(config, "env: [override.env, base.env]\n");
+    await expect(/phone/);
+    writeFileSync(join(app, "override.env"), "DATABASE_URL=file:../email.db\n");
+    await expect(/email/);
+    writeFileSync(config, "unknown_key: true\n");
+    await expect(/unknown_key/);
+    rmSync(config);
+    await expect(/email/);
+  } finally {
+    await ctx.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // The placeholder lists the migrations directory, which esbuild's watch mode watches as a
 // directory: a migration added or removed rebuilds the bundle, as an edit to one does.
