@@ -597,10 +597,12 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
         settings.push((k, n));
     }
     let get = |k: Keyword| settings.iter().find(|(other, _)| *other == k).map(|(_, n)| (*n, &pairs[*n]));
-    // Why a setting's value can't be read, or `hidden` for the setting after the password.
+    // A known keyword right after the password is named, its value never: `Failover Partner=…`.
+    let value = |n: usize| if after_password(n) { "…".to_string() } else { pairs[n].value.clone() };
+    // Why the server's own value can't be read, which only the whole message can say: hidden after the password.
     let wrong = |n: usize, why: String| if after_password(n) { hidden.to_string() } else { why };
-    let truth_of = |n: usize, p: &Pair| truth(&p.key, &p.value).map_err(|why| wrong(n, why));
-    let refused = |n: usize, p: &Pair, why: &str| Err(wrong(n, format!("{}={} is not a setting Reylo can connect with: {why}", p.key, p.value)));
+    let truth_of = |n: usize, p: &Pair| truth(&p.key, &p.value).map_err(|_| format!("{}={} is not true or false", p.key, value(n)));
+    let refused = |n: usize, p: &Pair, why: &str| Err(format!("{}={} is not a setting Reylo can connect with: {why}", p.key, value(n)));
     for (k, n) in &settings {
         let p = &pairs[*n];
         match k {
@@ -629,7 +631,7 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
     let user = get(K::UserId).map_or("", |(_, p)| p.value.as_str()).to_string();
     let password = get(K::Password).map_or("", |(_, p)| p.value.as_str()).to_string();
     let login = match (get(K::Authentication), integrated) {
-        (Some((n, p)), true) => return Err(wrong(n, format!("{}={} and Integrated Security=true each name a sign-in: keep one", p.key, p.value))),
+        (Some((n, p)), true) => return Err(format!("{}={} and Integrated Security=true each name a sign-in: keep one", p.key, value(n))),
         (_, true) => Login::Integrated,
         (Some((n, p)), false) => match entra(&p.value).map_err(|why| wrong(n, why))? {
             Some(method) => Login::Entra { method, user, password, tenant: None },
@@ -643,17 +645,17 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
             "true" | "yes" | "mandatory" => Encrypt::Mandatory,
             "false" | "no" | "optional" => Encrypt::Optional,
             "strict" => Encrypt::Strict,
-            _ => return Err(wrong(n, format!("{}={} is not true, false or strict", p.key, p.value))),
+            _ => return Err(format!("{}={} is not true, false or strict", p.key, value(n))),
         },
     };
-    let number = |k: Keyword| -> Result<Option<u32>, String> { get(k).map(|(n, p)| p.value.trim().parse::<u32>().map_err(|_| wrong(n, format!("{}={} is not a number", p.key, p.value)))).transpose() };
+    let number = |k: Keyword| -> Result<Option<u32>, String> { get(k).map(|(n, p)| p.value.trim().parse::<u32>().map_err(|_| format!("{}={} is not a number", p.key, value(n)))).transpose() };
     let flag = |k: Keyword| -> Result<bool, String> { get(k).map(|(n, p)| truth_of(n, p)).transpose().map(|b| b.unwrap_or(false)) };
     let read_only = match get(K::ApplicationIntent) {
         None => false,
         Some((n, p)) => match p.value.trim().to_ascii_lowercase().as_str() {
             "readonly" => true,
             "readwrite" => false,
-            _ => return Err(wrong(n, format!("{}={} is not ReadOnly or ReadWrite", p.key, p.value))),
+            _ => return Err(format!("{}={} is not ReadOnly or ReadWrite", p.key, value(n))),
         },
     };
     let ip_preference = match get(K::IpAddressPreference) {
@@ -662,7 +664,7 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
             "ipv4first" => IpPreference::Ipv4First,
             "ipv6first" => IpPreference::Ipv6First,
             "useplatformdefault" => IpPreference::PlatformDefault,
-            _ => return Err(wrong(n, format!("{}={} is not IPv4First, IPv6First or UsePlatformDefault", p.key, p.value))),
+            _ => return Err(format!("{}={} is not IPv4First, IPv6First or UsePlatformDefault", p.key, value(n))),
         },
     };
     let text_of = |k: Keyword| get(k).map(|(_, p)| p.value.clone()).filter(|v| !v.is_empty());
@@ -980,6 +982,8 @@ mod tests {
         let refused = |text: &str| Connection::parse(text).unwrap_err();
         assert_eq!(refused("Host=localhost;Database=app;Username=me"), "Host is not a keyword of SQL Server's connection strings, so Reylo can't read Database=app: an ADO.NET connection string is SQL Server's, and every other database is named by its URL");
         assert!(refused("Server=h;Failover Partner=h2;User ID=sa").starts_with("Failover Partner=h2 is not a setting"));
+        // Right after the password, the keyword is named and its value is not.
+        assert!(refused("Server=h;User ID=sa;Password=p;Failover Partner=h2").starts_with("Failover Partner=… is not a setting"));
         assert!(refused("Server=h;Column Encryption Setting=Enabled;User ID=sa").starts_with("Column Encryption Setting=Enabled"));
         assert!(Connection::parse("Server=h;Column Encryption Setting=Disabled;User ID=sa").is_ok());
         assert!(refused("Server=h;Network Library=dbnmpntw;User ID=sa").starts_with("Network Library=dbnmpntw"));

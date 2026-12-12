@@ -41,7 +41,8 @@ test("a SQL Server connection string Reylo can't honor is refused by what it can
   const root = tree({ "package.json": "{}" });
   const r = resolveProject(e, root, { DATABASE_URL: "Server=db;Database=app;User ID=sa;Password=S3cret;Failover Partner=db2" });
   assert.equal(r.dialect, "sqlserver");
-  assert.equal(r.error, "Cannot read the SQL Server connection (DATABASE_URL in the environment): Failover Partner=db2 is not a setting Reylo can connect with: Reylo connects to the one server Server= names, and fails over to no partner.");
+  // Right after the password, which an unquoted ; may have cut short, the keyword is named and its value is not.
+  assert.equal(r.error, "Cannot read the SQL Server connection (DATABASE_URL in the environment): Failover Partner=… is not a setting Reylo can connect with: Reylo connects to the one server Server= names, and fails over to no partner.");
   // Another database's connection string is not SQL Server's, and says so by the keyword SQL Server doesn't have.
   const npgsql = resolveProject(e, root, { DATABASE_URL: "Host=db;Database=app;Username=me;Password=S3cret" });
   assert.match(npgsql.error!, /Host is not a keyword of SQL Server's connection strings/);
