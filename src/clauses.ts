@@ -322,7 +322,9 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   }
   text = written;
   // A statement with no parameters needs no marks of its own for the clauses' to hold.
-  const composed: QueryModule<D> = { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, composed: { base: query, clauses } };
+  // Only the filters and sorts written into this statement add SQL the engine hasn't read.
+  const readOnly = query.readOnly === true && filters.length === 0 && sorts.length === 0;
+  const composed: QueryModule<D> = { ...query, readOnly, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, composed: { base: query, clauses } };
   if (!counting) return composed;
   // A count is one row of one number: none of the statement's columns, or what reads them.
   return { ...composed, columns: [["count", dialect === "sqlite" ? "int" : "float"]], row: undefined, codecs: undefined, nonFinite: undefined, key: undefined, value: true, cardinality: "one" };
