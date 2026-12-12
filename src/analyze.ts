@@ -111,6 +111,7 @@ export class Session {
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
   #busy = 0;
+  #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** What `reylo/.cache/queries` held when this session first looked. */
   #listing: string[] | undefined;
@@ -372,11 +373,15 @@ export class Session {
     let stamp = this.#schema?.stamp;
     for (let tries = 1; ; tries++) {
       const io = this.#connection();
+      const live = options.store === false ? Promise.withResolvers<void>() : undefined;
       try {
-        // Within the schema TTL the engine could replay a statement entirely from memory,
-        // even after the database went away.
         const connection = await io;
-        if (options.store === false) await connection.forget();
+        // No other analysis may refill the engine's answers between forget and analyze:
+        // within the schema TTL a repeat could otherwise replay entirely from memory.
+        const previous = this.#live;
+        if (live) this.#live = live.promise;
+        if (previous) await previous;
+        if (live) await connection.forget();
         // The label goes with the analysis only where it may be kept under it.
         ({ analysis, kept: replicas, after, again } = await connection.analyze(sql, options.store === false || label.startsWith("unverified ") ? undefined : label));
       } catch (e) {
@@ -392,6 +397,11 @@ export class Session {
           return { ok: false, message: this.#schema.error!, code: DIAGNOSTIC.unreachable };
         }
         return { ok: false, message: (e as Error).message, code: DIAGNOSTIC.unreachable };
+      } finally {
+        if (live) {
+          if (this.#live === live.promise) this.#live = undefined;
+          live.resolve();
+        }
       }
       // A fingerprint the server refused to compute is this session's own, and labels nothing another reads.
       if (options.store === false || label.startsWith("unverified ")) break;

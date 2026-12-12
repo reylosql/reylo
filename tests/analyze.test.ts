@@ -331,6 +331,37 @@ async function withConnections<T>(dialect: "sqlite", change: (c: Connection) => 
   }
 }
 
+test("overlapping live analyses each clear the engine's answers immediately before their own query", async () => {
+  const { root, env } = project();
+  const calls: string[] = [];
+  await withConnections(
+    "sqlite",
+    (c) => ({
+      ...c,
+      forget: () => {
+        calls.push("forget");
+        return c.forget();
+      },
+      analyzeFor: (sql, label) => {
+        calls.push("analyze");
+        return c.analyzeFor(sql, label);
+      },
+    }),
+    async () => {
+      const session = await Session.open(root, env);
+      try {
+        await session.schema();
+        const live = () => session.analyze(SELECT, { store: false });
+        const results = await Promise.all([live(), live()]);
+        assert.ok(results.every((result) => result.ok));
+        assert.deepEqual(calls, ["forget", "analyze", "forget", "analyze"]);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
 test("on SQLite, a schema changed and changed back while a statement is analyzed leaves no entry of the schema in between", async () => {
   const { root, env } = project();
   const exec = (sql: string) => {
