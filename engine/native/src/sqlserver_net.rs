@@ -158,7 +158,9 @@ async fn named(host: &str, instance: &str, browser_port: u16, preference: IpPref
         let (host, instance) = (host.to_string(), instance.to_string());
         async move {
             let port = ask(address, &host, &instance).await?;
-            let to = SocketAddr::new(address.ip(), port);
+            // The address the Browser answered on, its IPv6 scope kept, at the port it gave.
+            let mut to = address;
+            to.set_port(port);
             let stream = TcpStream::connect(to).await.map_err(|e| Missed::Other(format!("{to}: {e}")))?;
             let _ = stream.set_nodelay(true);
             Ok::<_, Missed>((stream, port))
