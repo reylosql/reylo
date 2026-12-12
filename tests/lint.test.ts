@@ -73,6 +73,8 @@ test("lint reports each table a statement reads whole to filter or join, and pas
   const clean = lint(root, ["q"]);
   assert.equal(clean.status, 0, clean.out);
   assert.equal(clean.out, `${PASSED}\n✓ No errors or missing indexes in 4 statements\n`);
+  // A file that two of the paths name is read once.
+  assert.equal(lint(root, ["q", "q/recent_calls.sql", "q/*.sql"]).out, clean.out);
 });
 
 test("lint marks no line for a statement of no file, which the last line covers", () => {

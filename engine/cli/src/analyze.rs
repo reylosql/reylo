@@ -286,6 +286,10 @@ impl Target {
     /// each directory, and a database once for each project.
     pub(crate) fn add(&mut self, inputs: Vec<Input>) -> Result<(), String> {
         for mut input in inputs {
+            // A file that two of the paths name, as a directory and a file in it, is one statement.
+            if input.path.is_some() && self.inputs.iter().any(|read| read.path == input.path) {
+                continue;
+            }
             let dir = input.path.as_deref().and_then(Path::parent).unwrap_or(&self.cwd).to_path_buf();
             input.database = match self.dirs.iter().find(|(d, _)| *d == dir) {
                 Some(&(_, at)) => at,
