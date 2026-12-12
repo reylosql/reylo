@@ -54,7 +54,7 @@ DATABASE_URL="sqlserver://reylo:secret@localhost:1433/app?trustServerCertificate
 DATABASE_URL="Server=localhost;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
 ```
 
-Connections are encrypted by default. Set `encrypt=false` to encrypt the login alone, or `encrypt=strict` for TDS 8.0 strict encryption. Strict encryption ignores `TrustServerCertificate`. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker. With `encrypt=false`, the certificate is checked only where the server forces encryption or Entra ID signs in. In a URL, put the database in the path or override it with `database=`.
+Connections are encrypted by default. Set `encrypt=false` to encrypt the login alone, or `encrypt=strict` for TDS 8.0 strict encryption. Strict encryption ignores `TrustServerCertificate`. Add `trustServerCertificate=true` for a server whose certificate your machine doesn't trust, such as one in Docker. With `encrypt=false`, the certificate is checked only where the server forces encryption. A Microsoft Entra ID sign-in is always encrypted, and its certificate checked. In a URL, put the database in the path or override it with `database=`.
 
 ### Named instances
 
@@ -105,7 +105,7 @@ Supported keywords:
 | `User ID` | `UID` | SQL login or Entra ID client ID |
 | `Password` | `PWD` | SQL login password or Entra ID client secret |
 | `Integrated Security` | `Trusted_Connection` | `true`, `yes`, or `SSPI` for Windows integrated sign-in |
-| `Encrypt` | — | `true` (default), `false` (login only), or `strict` (TDS 8.0) |
+| `Encrypt` | — | `true` (default), `false` (login only, but all of an Entra ID sign-in), or `strict` (TDS 8.0) |
 | `TrustServerCertificate` | — | Skip certificate verification (ignored when `Encrypt=strict`) |
 | `Authentication` | — | Same values as URL [`authentication=`](#entra-id) |
 | `Connect Timeout` | — | Connection timeout in seconds |
