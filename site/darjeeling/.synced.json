@@ -1,6 +1,6 @@
 {
-  "from": "/Users/colin/Documents/docs-kit/.frizz/worktrees/twoslash-mounted-fs",
-  "commit": "c243926",
+  "from": "/Users/colin/Documents/docs-kit",
+  "commit": "f4c7bdb",
   "source": "7f631c733be7a2a3fe0b0e944316e1ad7eeef1f54de01894c1c61663097710ec",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
