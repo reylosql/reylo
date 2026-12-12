@@ -11,7 +11,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { EngineType } from "../../../src/engine-type.ts";
-import { defineQuery } from "../../../src/index.ts";
+import { batch, defineQuery } from "../../../src/index.ts";
 import { columnKind } from "../../../src/values.ts";
 import { handWritten } from "./hand-written.ts";
 
@@ -53,6 +53,8 @@ export type Shape = {
   untyped?: boolean;
   /** reylo refuses any statement with parameters on this client, with a TypeError matching this whose cause is the driver's error. */
   paramsRefused?: RegExp;
+  /** The client has a batch of its own that `batch()` runs (S12); on any other, `batch()` must refuse it before calling it. */
+  batch?: boolean;
 };
 
 export type Job = {
@@ -808,6 +810,40 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    id: "S13 batch(): on a client with a batch of its own, one batch that writes all of it or none; on any other, refused before the client is called",
+    on: "client",
+    params: false,
+    async run(ctx, client, q) {
+      const tag = newTag(ctx, "S13");
+      const via = spy(client);
+      let results: unknown;
+      try {
+        results = await batch(client, [literalInsert(ctx.job.dialect, tag, 13).bindParams(), q.many.bindParams()]);
+      } catch (e) {
+        const called = via.stop();
+        if (ctx.shape.batch) throw e;
+        if (!(e instanceof TypeError) || !/batch\(\) (takes|runs no)/.test(e.message)) throw new Violation(`batch() on a client with no batch of its own did not reject with reylo's TypeError: ${describe(e)}`);
+        if (!called.startsWith("no method") && !called.startsWith("the client as a function")) throw new Violation(`batch() called ${called} before refusing the client`);
+        return `refused: ${oneLine(e.message, 200)}`;
+      }
+      const called = via.stop();
+      if (!ctx.shape.batch) throw new Violation(`batch() ran on a client it should refuse (reylo called ${called})`);
+      eq(results, [undefined, PEOPLE], "each result");
+      // Inside a transaction the batch is the transaction's, which decides what is kept.
+      if (ctx.shape.inTransaction) return `reylo called ${called}`;
+      eq(await ctx.job.count(tag), 1, "raw count");
+      const failed = newTag(ctx, "S13f");
+      try {
+        await batch(client, [literalInsert(ctx.job.dialect, failed, 1).bindParams(), q.syntax.bindParams()]);
+      } catch (e) {
+        expectDriverError(e, ctx.job.dialect, "syntax");
+        eq(await ctx.job.count(failed), 0, "raw count after a batch whose second statement failed");
+        return `reylo called ${called}; a failing statement left the batch unwritten`;
+      }
+      throw new Mismatch("expected the batch to reject with a syntax error");
+    },
+  },
+  {
     id: "S3n write without parameters (none), then a separate read",
     on: "client",
     params: false,
@@ -1227,7 +1263,7 @@ export const SCENARIOS: Scenario[] = [
 
 /** Records which of the client's methods reylo calls, by shadowing them with own properties until stop(). */
 function spy(client: Client): { stop(): string } {
-  const names = ["query", "unsafe", "execute", "all", "prepare", "batch", "promise", "manyOrNone"];
+  const names = ["query", "unsafe", "execute", "all", "prepare", "batch", "transaction", "promise", "manyOrNone"];
   const calls: string[] = [];
   const restore: (() => void)[] = [];
   for (const name of names) {

@@ -46,6 +46,8 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
+When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key.
+
 A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
 
 ## Types

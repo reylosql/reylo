@@ -112,8 +112,6 @@ export type DurableObjectStorage = { readonly sql: DurableObjectSql };
 export type D1Client = {
   prepare(sql: string): { bind(...values: any[]): { all(): Promise<{ results: unknown[] }> } };
 };
-/** The clients `batch()` takes: Cloudflare D1's database and sessions, whose batch() runs D1's statements as one, and a Drizzle database over one. */
-export type BatchClient = (D1Client & { batch(statements: any[]): Promise<unknown[]> }) | DrizzleDatabase<D1Client & { batch(statements: any[]): Promise<unknown[]> }>;
 /** @libsql/client's Client and Transaction: execute({ sql, args }) → { rows }. */
 export type LibsqlClient = {
   execute(statement: { sql: string; args: any[] }): Promise<{ rows: unknown[] }>;
@@ -195,6 +193,28 @@ export type ClickhouseClient = { exec(params: any): PromiseLike<unknown>; query(
 export type MssqlClient = { request(): unknown; begin?(...args: any[]): unknown; connect?(...args: any[]): unknown } | { input(name: string, ...args: any[]): unknown; query(text: string): PromiseLike<unknown>; batch(text: string): PromiseLike<unknown> };
 /** Every SQL Server client `run` takes, or a transaction or a request taken from one. */
 export type SqlserverClient = MssqlClient;
+/** Neon's neon() function, whose transaction() runs its queries as one transaction in one HTTP request; with `fullResults: true`, its query() resolves to `{ rows }` as pg's does. */
+type NeonBatch = (NeonHttpClient | CallableClient | (PgQueryClient & ((...args: any[]) => unknown))) & { transaction(queries: any[], options?: any): Promise<unknown[]> };
+/** Cloudflare D1's database and sessions, whose batch() runs its statements as one: D1 has no other transaction. */
+type D1Batch = D1Client & { batch(statements: any[]): Promise<unknown[]> };
+/** @libsql/client's Client, whose batch() runs its statements in one transaction, and its Transaction, whose batch() runs them in its own. */
+type LibsqlBatch = LibsqlClient & { batch(statements: any[], mode?: any): Promise<unknown[]> };
+/** Turso's `@tursodatabase/database` from 0.7, whose batch() runs its statements in one transaction where it is given a mode, as Reylo gives it: its Database, the Transaction `transactionAsync()` hands its callback, and its compat Database. */
+type TursoBatch = (TursoClient & { batch(statements: any[], options?: any): Promise<unknown[]> }) | (SyncSqliteClient & { batch(statements: any[], options?: any): unknown[]; maxWriteReplicationIndex(): unknown });
+type SqliteBatch = D1Batch | LibsqlBatch | TursoBatch;
+/**
+ * The clients `batch()` takes for statements of `D`, and every one where `D` is left out: on Postgres,
+ * Neon's neon() function; on SQLite, Cloudflare D1's, @libsql/client's and Turso's, each of whose
+ * batch runs the statements as one transaction, or a transaction Drizzle hands out over one; on
+ * either, a Drizzle database over one. None for a database whose drivers have no batch of their own.
+ */
+export type BatchClient<D extends Dialect = Dialect> = D extends "postgres"
+  ? NeonBatch | DrizzleDatabase<NeonBatch>
+  : D extends "sqlite"
+    ? SqliteBatch | DrizzleDatabase<SqliteBatch> | (DrizzleSqliteTransaction & { all(query: any): PromiseLike<unknown> })
+    : never;
+/** The clients `batch()` takes for the statements of one database `D`: none for statements of several. */
+export type BatchClientFor<D extends Dialect> = [D] extends ["postgres"] ? BatchClient<"postgres"> : [D] extends ["sqlite"] ? BatchClient<"sqlite"> : never;
 /** Every SQLite client `run` takes, or a transaction taken from one. */
 export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
@@ -287,8 +307,10 @@ export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
   atOnce?(c: AnyClient): boolean;
   /** The rows of the statement on a client `atOnce` took: at once, or a promise where its statement answers with one. */
   runSync?(c: AnyClient, prepared: P): unknown[] | Promise<unknown[]>;
-  /** How `c` runs statements as one batch of the driver's own (Cloudflare D1's batch()), or undefined where `c` is not this driver's or runs no batch. */
+  /** How `c` runs statements as one batch of the driver's own (Cloudflare D1's batch(), Neon's transaction(), libSQL's and Turso's batch()), or undefined where `c` is not this driver's or runs no batch. */
   batch?(c: AnyClient): Batcher<P> | undefined;
+  /** The clients of this driver's that `batch` takes, as the refusal of any other client names them, where they are fewer than `label` says. */
+  readonly batchLabel?: string;
   /** The rows of `run` on a connection a wrapper lends (a Knex instance's), or undefined where `c` is no such wrapper. */
   lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
@@ -583,7 +605,7 @@ function finished(query: QueryModule, rows: unknown[]): unknown[] | Promise<unkn
 export type Batcher<P> = {
   statement(prepared: P): unknown;
   run(statements: unknown[]): Promise<readonly unknown[]>;
-  rows(prepared: P, result: unknown): unknown[];
+  rows(prepared: P, result: unknown): unknown[] | Promise<unknown[]>;
 };
 
 const COMMITTED = "The batch committed, and a result could not be read: ";
@@ -627,10 +649,18 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
       if (own === undefined) throw refuseBatch(query);
       batcher ??= own;
       checkParams(query, params);
-      if (query.runtime.before) await query.runtime.before(c!, query);
       const p = { query, bound: statement(query, params) };
       statements.push(batcher.statement(p));
       prepared.push(p);
+    } catch (error) {
+      throw named(error);
+    }
+  }
+  // What a query checks on the client first (Postgres's lc_monetary, for a money parameter) may ask
+  // the database, so it waits until every statement is bound: a value refused sends nothing.
+  for (const { query, named } of items) {
+    try {
+      if (query.runtime.before) await query.runtime.before(c!, query);
     } catch (error) {
       throw named(error);
     }
@@ -639,7 +669,7 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
   // Each query's rows are read when its result is, so that an error reading one names it alone.
   return prepared.map((p, i) => async () => {
     try {
-      const rows = batcher!.rows(p, results[i]);
+      const rows = await batcher!.rows(p, results[i]);
       return await readingRetyped(retypedOf(rows), () => finished(p.query, rows));
     } catch (error) {
       throw committed(items[i]!.named(error));
@@ -649,9 +679,9 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
 
 /** A client the query's drivers run no batch on, naming the ones that do. */
 function refuseBatch(query: QueryModule): TypeError {
-  const takes = (query.drivers ?? []).filter((d) => d.batch).map((d) => d.label);
+  const takes = (query.drivers ?? []).filter((d) => d.batch).map((d) => d.batchLabel ?? d.label);
   const where = query.source ? `${query.source}: ` : "";
-  if (!takes.length) return new TypeError(`${where}batch() runs no ${query.dialect} statement${query.dialect === "sqlite" ? " on the drivers this query's app depends on" : ""}: run each query with .run() inside the driver's own transaction.`);
+  if (!takes.length) return new TypeError(`${where}batch() runs no ${query.dialect} statement${query.runtime.batch ? " on the drivers this query's app depends on" : ""}: run each query with .run() inside the driver's own transaction.`);
   return new TypeError(`${where}batch() takes ${takes.concat("a Drizzle database over one of them").join("; ")}, whose batch runs the statements as one. On any other client, run each query with .run() inside the driver's own transaction.`);
 }
 

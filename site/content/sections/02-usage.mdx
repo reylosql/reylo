@@ -1166,6 +1166,8 @@ getUser.readOnly;
 
 A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
+When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting preserve the original flag. A count drops sorts, even across chained calls, but keeps filters.
+
 ### `.bindClient()`
 
 To bind the query to a client, call `.bindClient()`:
@@ -1187,7 +1189,55 @@ import getUser from "./get_user.sql";
 const bound = getUser.bindParams({ id: 1 });
 ```
 
-Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.
+Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](#batch) to run them atomically in one request.
+
+### `batch()` [preview]
+
+To run bound queries atomically on a driver with native batching, pass them to `batch()`:
+
+```ts twoslash tab="Neon" dialect="postgres"
+import { neon } from "@neondatabase/serverless";
+import { batch } from "reylo";
+import createUser from "./create_user.sql";
+import getUser from "./get_user.sql";
+
+const sql = neon(process.env.DATABASE_URL!);
+
+const [, user] = await batch(sql, [
+  createUser.bindParams({ name: "Ada" }),
+  getUser.bindParams({ id: 1 }),
+]);
+```
+
+```ts twoslash tab="libSQL" dialect="sqlite"
+import { createClient } from "@libsql/client";
+import { batch } from "reylo";
+import createUser from "./create_user.sql";
+import getUser from "./get_user.sql";
+
+const db = createClient({
+  url: process.env.DATABASE_URL!,
+  authToken: process.env.DATABASE_AUTH_TOKEN,
+  intMode: "bigint",
+});
+
+const [, user] = await batch(db, [
+  createUser.bindParams({ name: "Ada" }),
+  getUser.bindParams({ id: 1 }),
+]);
+```
+
+The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are checked and encoded before sending. If any statement fails, `batch()` rejects with the driver's error and writes nothing. An error starting with "The batch committed" happened while reading a result after every write landed. On libSQL, set `intMode: "bigint"`: with the default, an integer past 2^53 throws a `RangeError`, which over `libsql://` can come after the commit.
+
+Supported clients:
+
+- **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` HTTP request.
+- **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or a transaction from `client.transaction()`.
+- **Turso's engine (`@tursodatabase/database` 0.7+):** The `connect()` database, a `.transactionAsync()` transaction, or the synchronous `Database` from `@tursodatabase/database/compat`.
+- **Cloudflare D1:** A D1 binding or a session from `.withSession()` ([D1 batches](/docs/d1#batches)).
+- **Drizzle:** A Drizzle connection over any client above, or a Drizzle transaction over libSQL or Turso.
+
+Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. There, "The batch committed" means the batch ran in it. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. Every other client is refused. Use `.run()` inside the driver's own transaction instead. Passing a MySQL, ClickHouse or SQL Server query is a type error. So is mixing two databases' queries.
 
 ### `.watch()` [preview]
 
@@ -1206,7 +1256,7 @@ import getUser from "./get_user.sql";
 const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
 ```
 
-Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client accepts any query. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
+Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client can accept any order. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
 
 #### Binding and dynamic queries
 
@@ -1229,7 +1279,7 @@ const bound = getUser.bindParams({ id: 1 });
 const sameStream = bound.watch(live, { every: 5000 });
 ```
 
-Dynamic queries built with `.extend()` support `.watch()` too, and `count()` narrows a list query to one row.
+You can watch a read-only query with paging or a count. A count narrows a list query to one row. On polling clients, `.watch()` throws a `TypeError` if the SQL includes a filter or sort from `.extend()`, even on a bound query.
 
 #### Implementing a client
 

@@ -2658,7 +2658,7 @@ impl Analyzer<'_> {
                     None => plain(),
                 }
             }
-            // `cast(json_array(1) as text)` kept the subtype on 3.53.4, `as integer` gave 0.
+            // `cast(json_array(1) as text)` kept the subtype on 3.53.4 ([`Analyzer::carry`]).
             "cast" | "column" => if self.carry(n, scope) == Carry::No { plain() } else { any },
             _ => plain(),
         }
@@ -2720,6 +2720,9 @@ impl Analyzer<'_> {
                 }
             }
             "collate" | "pos" => n.left.as_deref().map_or(Carry::No, |l| self.carry(l, scope)),
+            // A cast to TEXT leaves a text as it is, subtype and all; any other makes the value a
+            // number or a blob, which carries none: `cast(json_array(1) as integer)` is 0.
+            "cast" if n.affinity.as_deref() != Some("text") => Carry::No,
             "cast" => match n.left.as_deref().map_or(Carry::No, |l| self.carry(l, scope)) {
                 Carry::No => Carry::No,
                 _ => Carry::Maybe,
@@ -2737,6 +2740,14 @@ impl Analyzer<'_> {
                     if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                         if let Some(sub) = f.subquery.as_deref() {
                             return if self.select_carry(sub, n.index.max(0) as usize, scope) == Carry::No { Carry::No } else { Carry::Maybe };
+                        }
+                        // `json_each`'s and `json_tree`'s `value` is an element of the document, which
+                        // may carry the subtype where it is an object or an array: `json_object('k',
+                        // value) from json_each('[{"a":1}]')` is `{"k":{"a":1}}`. So it is where the
+                        // document is given through the hidden `json` column, `from json_each where
+                        // json = …`, which reads the same table without a call.
+                        if (f.tab_func || f.virtual_) && matches!(f.table.as_deref(), Some("json_each" | "json_tree")) && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) {
+                            return Carry::Maybe;
                         }
                         break;
                     }
@@ -6670,6 +6681,13 @@ mod tests {
         let schema = vec!["create table d (id integer primary key, a integer not null, j text as (json_object('a', a)) virtual, js text as (json_object('a', a)) stored, jj text as (j) virtual, label text as ('#' || a) virtual)".to_string()];
         assert_eq!(shown(&analyze_ddl("select json_array(j, js, jj, label) as v from d", &schema, &Extras::default()).analysis), "v: [unknown, string | null, unknown, string | null]");
         assert_eq!(shown(&analyze_ddl("select json_object('j', j) as v from (select j from d)", &schema, &Extras::default()).analysis), "v: { j: unknown }");
+        // `json_each`'s and `json_tree`'s `value` carries the subtype where the element is an object
+        // or an array, and a cast to text of a text keeps it: `{"k":{"a":1}}`.
+        assert_eq!(json_typed("select json_object('k', cast(value as text)) as v from json_tree('{\"a\": 1}')"), "v: { k: unknown }");
+        assert_eq!(json_typed("select json_array(cast(e.value as text)) as v from json_each('[{\"a\": 1}]') as e"), "v: [unknown]");
+        assert_eq!(json_typed("select json_object('k', cast(e.value as text)) as v from json_each as e where e.json = '[{\"a\": 1}]'"), "v: { k: unknown }");
+        // Any other cast makes a number or a blob of the value, which carries none: `{"k":0}`.
+        assert_eq!(json_typed("select json_object('k', cast(value as integer), 'j', cast(json_array(1) as real)) as v from json_each('[3]')"), "v: { k: number | null; j: number }");
     }
 
     #[test]

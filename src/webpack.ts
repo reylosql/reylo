@@ -14,7 +14,9 @@ type LoaderContext = {
   resourcePath: string;
   /** The directory the build takes as its root, webpack's `context` (Turbopack's project root): the app whose drivers a module passes. */
   rootContext?: string;
+  _compilation?: object;
   addDependency(file: string): void;
+  addMissingDependency?(file: string): void;
   /** A directory whose files, added or removed, rebuild the module; absent on a host that has none. */
   addContextDependency?(dir: string): void;
   /** A warning the build prints; absent on a host that has none. */
@@ -66,12 +68,16 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
   } catch (error) {
     return done(error as Error);
   }
-  tooling(dirname(this.resourcePath)).then((t) => t.sqlModule(this.resourcePath, sql, root)).then(
-    ({ code, entry, watched }) => {
+  tooling(dirname(this.resourcePath)).then((t) => t.bundledModule(this.resourcePath, sql, root, this._compilation)).then(
+    (result) => {
       // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
       // and so does a change to the project file or a `.env` file, which the module's text reads.
-      for (const file of [entry, ...watched]) this.addDependency(file);
-      done(null, code);
+      for (const file of result.watched) this.addDependency(file);
+      for (const file of result.missing) (this.addMissingDependency ?? this.addDependency).call(this, file);
+      for (const dir of result.directories) this.addDependency(dir);
+      if ("error" in result) return done(result.error);
+      this.addDependency(result.entry);
+      done(null, result.code);
     },
     (error: Error) => done(error),
   );

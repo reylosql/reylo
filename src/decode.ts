@@ -31,7 +31,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, readsExactJson, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
@@ -515,6 +515,7 @@ function pgTypes(key: object, exact = false) {
   };
   return { table, sawBinary: () => binary, sawPending: () => pending };
 }
+type PgTypes = ReturnType<typeof pgTypes>;
 
 const refuseBinary = () =>
   new TypeError(`Reylo cannot read this pg client's results: it was set up with binary: true (or pg.defaults.binary), which pg 8 reads wrong (an int8 comes back as another number). Reylo decodes every value from the server's text; leave binary off.`);
@@ -539,7 +540,11 @@ type PgResult = { rows: Record<string, unknown>[]; fields?: { name: string; data
  */
 async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, columns: Columns | undefined, load: Load, exact = false): Promise<unknown[]> {
   const types = pgTypes(key, exact);
-  const result = await run(types.table);
+  return pgFamilyRows(key, types, await run(types.table), columns, load, exact);
+}
+
+/** The rows of a result pg's family read with `types`, Reylo's decoder table (`pgTypes`), decoded as `pgFamily` decodes them. */
+async function pgFamilyRows(key: object, types: PgTypes, result: PgResult, columns: Columns | undefined, load: Load, exact: boolean): Promise<unknown[]> {
   const rows = Array.isArray(result) ? (result as Record<string, unknown>[]) : result.rows;
   if (types.sawBinary()) throw refuseBinary();
   // The table goes by oid, which says nothing of a built-in row's fields, so those are still text,
@@ -1371,6 +1376,35 @@ type PostgresDriver = DriverClient<"postgres", Prepared>;
 
 /** A Postgres statement's rows on the first of the module's drivers that takes `c`, or undefined where none does. */
 async function runPostgres(c: Client, query: QueryModule<"postgres">, bound: Bound): Promise<unknown[] | undefined> {
+  const prepared = postgresPrepared(query, bound);
+  for (const driver of driversOf(query)) {
+    const rows = driver.run?.(c, prepared);
+    if (rows !== undefined) return await rows;
+  }
+  return undefined;
+}
+
+/** How `c` runs Postgres statements as one batch, by the first of the module's drivers that runs one there, each statement bound as `runPostgres` binds it; undefined where none does. */
+function batchPostgres(c: Client, query: QueryModule<"postgres">): Batcher<{ readonly query: QueryModule<"postgres">; readonly bound: Bound }> | undefined {
+  for (const driver of driversOf(query)) {
+    const batcher = driver.batch?.(c);
+    if (batcher === undefined) continue;
+    const prepared = new WeakMap<object, Prepared>();
+    return {
+      statement(p) {
+        const q = postgresPrepared(p.query, p.bound);
+        prepared.set(p, q);
+        return batcher.statement(q);
+      },
+      run: (statements) => batcher.run(statements),
+      rows: (p, result) => batcher.rows(prepared.get(p)!, result),
+    };
+  }
+  return undefined;
+}
+
+/** A Postgres statement bound for its drivers (`Prepared`). */
+function postgresPrepared(query: QueryModule<"postgres">, bound: Bound): Prepared {
   const { text, values, names, marks } = bound;
   const type = (i: number) => query.inputs?.[names[i]!]?.type;
   // An array for a SQL array parameter goes as its literal text, which the server reads as
@@ -1383,12 +1417,7 @@ async function runPostgres(c: Client, query: QueryModule<"postgres">, bound: Bou
     const t = type(i);
     return Array.isArray(v) && t?.kind === "array" && !isJsonValue(query, names[i]!, v) ? arrayLiteral(t.element.type.kind === "json" ? jsonElements(query, v, names[i]!) : v, query.inputs?.[names[i]!]?.delimiter) : v;
   });
-  const prepared: Prepared = { query, text, marks, names, values: mapped, take: (readOnly) => takeSignal(query, bound, readOnly) };
-  for (const driver of driversOf(query)) {
-    const rows = driver.run?.(c, prepared);
-    if (rows !== undefined) return await rows;
-  }
-  return undefined;
+  return { query, text, marks, names, values: mapped, take: (readOnly) => takeSignal(query, bound, readOnly) };
 }
 
 /**
@@ -1449,19 +1478,60 @@ export const pgDriver: PostgresDriver = {
 export const neonDriver: PostgresDriver = {
   label: "Neon's neon() function",
   run(c, p) {
-    if (!isNeonFunction(c)) return undefined;
+    if (!isNeon(c)) return undefined;
     if (typeof c.query === "function") {
       const load: Load = async (sql) => (await c.query(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
       // Its fetchOptions go to the HTTP request, whose signal aborts it (`takeSignal`).
       const signal = p.take(true);
       return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load, readsExactJson(p.query.nonFinite));
     }
-    // A function with unsafe() and no query() is a wrapper around postgres.js or Bun.sql, and one
-    // with raw() and a client is a Knex instance, whose call starts a query builder: never Neon's.
-    if (typeof c.unsafe === "function" || typeof c.raw === "function") return undefined;
     return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, p.take(true), readsExactJson(p.query.nonFinite));
   },
+  // transaction() runs the queries as one transaction, in one HTTP request: all of them or none. Each
+  // query is built as run() builds it, and runs only inside the transaction. Neon reads the results
+  // once the server has committed, so there each value is kept as its text (`Deferred`), which
+  // rows() reads with Reylo's table, where an error says the batch committed. The results are in
+  // the queries' order.
+  batch: (c) =>
+    isNeon(c)
+      ? {
+          statement(p) {
+            const options = { fullResults: true, arrayMode: false, types: deferred };
+            // Neon's query runs when it is awaited, so it is held in an object nothing awaits until transaction() takes it.
+            return { query: typeof c.query === "function" ? c.query(p.text, withJson(p), options) : c(p.text, withJson(p).map(asByteaHex), options) };
+          },
+          run: (statements) => c.transaction((statements as { query: unknown }[]).map((s) => s.query)),
+          rows(p, r) {
+            const result = r as PgResult & { rows: Record<string, unknown>[] };
+            const types = pgTypes(c, readsExactJson(p.query.nonFinite));
+            for (const row of result.rows) for (const name in row) if (row[name] instanceof Deferred) row[name] = (row[name] as Deferred).read(types);
+            const load: Load = typeof c.query === "function" ? async (sql) => (await c.query(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows : async (sql) => (await c(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
+            return pgFamilyRows(c, types, result, p.query.columns, load, readsExactJson(p.query.nonFinite));
+          },
+        }
+      : undefined,
 };
+
+/** A value of a batch's result as Neon read it: its text, which `read` decodes with Reylo's table once the batch has committed. */
+class Deferred {
+  readonly oid: number;
+  readonly format: string | undefined;
+  readonly text: string;
+  constructor(oid: number, format: string | undefined, text: string) {
+    this.oid = oid;
+    this.format = format;
+    this.text = text;
+  }
+  read(types: PgTypes): unknown {
+    return types.table.getTypeParser(this.oid, this.format)(this.text);
+  }
+}
+/** A decoder table that keeps each value as its text, with the type it is read by (`Deferred`). */
+const deferred = { getTypeParser: (oid: number, format?: string) => (text: string) => new Deferred(oid, format, text) };
+
+// A function with unsafe() and no query() is a wrapper around postgres.js or Bun.sql, and one with
+// raw() and a client is a Knex instance, whose call starts a query builder: never Neon's.
+const isNeon = (c: AnyClient) => isNeonFunction(c) && (typeof c.query === "function" || (typeof c.unsafe !== "function" && typeof c.raw !== "function"));
 
 /**
  * postgres.js, whose clients, transactions, savepoints and reserved connections have typed(). It
@@ -1614,6 +1684,7 @@ const missingDimensions = (source?: string): never => {
 export const postgres: Runtime<"postgres"> = {
   dialect: "postgres",
   run: runPostgres,
+  batch: batchPostgres,
   before: beforePostgres,
   after: postgresRows,
   readError: readPostgresError,

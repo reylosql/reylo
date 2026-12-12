@@ -64,7 +64,7 @@ import type { PostgresAuroraTransaction } from "drizzle-orm-1/postgres/aurora";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { Database as SqliteWasmDb, OpfsDatabase, OpfsSAHPoolDatabase } from "@sqlite.org/sqlite-wasm";
 import type * as SqlJs from "sql.js";
-import { defineQuery } from "../../../src/index.ts";
+import { batch, defineQuery } from "../../../src/index.ts";
 
 type Params = { id: number };
 type Row = { id: number; name: string };
@@ -80,902 +80,1029 @@ declare const c0: pg8.Pool; // pg@8 (@types/pg 8.23.1) Pool
 /*@2*/ sqQ.run(c0, { id: 1 });
 /*@3*/ { const k: "promise" = kind(pgQ.run(c0, { id: 1 })); void k; }
 /*@4*/ { const k: "promise" = kind(pgQ.bindClient(c0)({ id: 1 })); void k; }
-/*@5*/ pgQ.runSync(c0, { id: 1 });
+/*@5*/ void batch(c0, [pgQ.bindParams({ id: 1 })]);
+/*@6*/ pgQ.runSync(c0, { id: 1 });
 declare const c1: pg8.Client; // pg@8 (@types/pg 8.23.1) Client
-/*@6*/ pgQ.run(c1, { id: 1 });
-/*@7*/ myQ.run(c1, { id: 1 });
-/*@8*/ sqQ.run(c1, { id: 1 });
-/*@9*/ { const k: "promise" = kind(pgQ.run(c1, { id: 1 })); void k; }
-/*@10*/ { const k: "promise" = kind(pgQ.bindClient(c1)({ id: 1 })); void k; }
-/*@11*/ pgQ.runSync(c1, { id: 1 });
+/*@7*/ pgQ.run(c1, { id: 1 });
+/*@8*/ myQ.run(c1, { id: 1 });
+/*@9*/ sqQ.run(c1, { id: 1 });
+/*@10*/ { const k: "promise" = kind(pgQ.run(c1, { id: 1 })); void k; }
+/*@11*/ { const k: "promise" = kind(pgQ.bindClient(c1)({ id: 1 })); void k; }
+/*@12*/ void batch(c1, [pgQ.bindParams({ id: 1 })]);
+/*@13*/ pgQ.runSync(c1, { id: 1 });
 declare const c2: pg8.PoolClient; // pg@8 (@types/pg 8.23.1) PoolClient
-/*@12*/ pgQ.run(c2, { id: 1 });
-/*@13*/ myQ.run(c2, { id: 1 });
-/*@14*/ sqQ.run(c2, { id: 1 });
-/*@15*/ { const k: "promise" = kind(pgQ.run(c2, { id: 1 })); void k; }
-/*@16*/ { const k: "promise" = kind(pgQ.bindClient(c2)({ id: 1 })); void k; }
-/*@17*/ pgQ.runSync(c2, { id: 1 });
+/*@14*/ pgQ.run(c2, { id: 1 });
+/*@15*/ myQ.run(c2, { id: 1 });
+/*@16*/ sqQ.run(c2, { id: 1 });
+/*@17*/ { const k: "promise" = kind(pgQ.run(c2, { id: 1 })); void k; }
+/*@18*/ { const k: "promise" = kind(pgQ.bindClient(c2)({ id: 1 })); void k; }
+/*@19*/ void batch(c2, [pgQ.bindParams({ id: 1 })]);
+/*@20*/ pgQ.runSync(c2, { id: 1 });
 declare const c3: pg7.Pool; // pg@7 (@types/pg 7.14.11) Pool
-/*@18*/ pgQ.run(c3, { id: 1 });
-/*@19*/ myQ.run(c3, { id: 1 });
-/*@20*/ sqQ.run(c3, { id: 1 });
-/*@21*/ { const k: "promise" = kind(pgQ.run(c3, { id: 1 })); void k; }
-/*@22*/ { const k: "promise" = kind(pgQ.bindClient(c3)({ id: 1 })); void k; }
-/*@23*/ pgQ.runSync(c3, { id: 1 });
+/*@21*/ pgQ.run(c3, { id: 1 });
+/*@22*/ myQ.run(c3, { id: 1 });
+/*@23*/ sqQ.run(c3, { id: 1 });
+/*@24*/ { const k: "promise" = kind(pgQ.run(c3, { id: 1 })); void k; }
+/*@25*/ { const k: "promise" = kind(pgQ.bindClient(c3)({ id: 1 })); void k; }
+/*@26*/ void batch(c3, [pgQ.bindParams({ id: 1 })]);
+/*@27*/ pgQ.runSync(c3, { id: 1 });
 declare const c4: pg7.Client; // pg@7 (@types/pg 7.14.11) Client
-/*@24*/ pgQ.run(c4, { id: 1 });
-/*@25*/ myQ.run(c4, { id: 1 });
-/*@26*/ sqQ.run(c4, { id: 1 });
-/*@27*/ { const k: "promise" = kind(pgQ.run(c4, { id: 1 })); void k; }
-/*@28*/ { const k: "promise" = kind(pgQ.bindClient(c4)({ id: 1 })); void k; }
-/*@29*/ pgQ.runSync(c4, { id: 1 });
+/*@28*/ pgQ.run(c4, { id: 1 });
+/*@29*/ myQ.run(c4, { id: 1 });
+/*@30*/ sqQ.run(c4, { id: 1 });
+/*@31*/ { const k: "promise" = kind(pgQ.run(c4, { id: 1 })); void k; }
+/*@32*/ { const k: "promise" = kind(pgQ.bindClient(c4)({ id: 1 })); void k; }
+/*@33*/ void batch(c4, [pgQ.bindParams({ id: 1 })]);
+/*@34*/ pgQ.runSync(c4, { id: 1 });
 declare const c5: pg7.PoolClient; // pg@7 (@types/pg 7.14.11) PoolClient
-/*@30*/ pgQ.run(c5, { id: 1 });
-/*@31*/ myQ.run(c5, { id: 1 });
-/*@32*/ sqQ.run(c5, { id: 1 });
-/*@33*/ { const k: "promise" = kind(pgQ.run(c5, { id: 1 })); void k; }
-/*@34*/ { const k: "promise" = kind(pgQ.bindClient(c5)({ id: 1 })); void k; }
-/*@35*/ pgQ.runSync(c5, { id: 1 });
+/*@35*/ pgQ.run(c5, { id: 1 });
+/*@36*/ myQ.run(c5, { id: 1 });
+/*@37*/ sqQ.run(c5, { id: 1 });
+/*@38*/ { const k: "promise" = kind(pgQ.run(c5, { id: 1 })); void k; }
+/*@39*/ { const k: "promise" = kind(pgQ.bindClient(c5)({ id: 1 })); void k; }
+/*@40*/ void batch(c5, [pgQ.bindParams({ id: 1 })]);
+/*@41*/ pgQ.runSync(c5, { id: 1 });
 declare const c6: postgres.Sql<{}>; // postgres@3.4.9 Sql
-/*@36*/ pgQ.run(c6, { id: 1 });
-/*@37*/ myQ.run(c6, { id: 1 });
-/*@38*/ sqQ.run(c6, { id: 1 });
-/*@39*/ { const k: "promise" = kind(pgQ.run(c6, { id: 1 })); void k; }
-/*@40*/ { const k: "promise" = kind(pgQ.bindClient(c6)({ id: 1 })); void k; }
-/*@41*/ pgQ.runSync(c6, { id: 1 });
+/*@42*/ pgQ.run(c6, { id: 1 });
+/*@43*/ myQ.run(c6, { id: 1 });
+/*@44*/ sqQ.run(c6, { id: 1 });
+/*@45*/ { const k: "promise" = kind(pgQ.run(c6, { id: 1 })); void k; }
+/*@46*/ { const k: "promise" = kind(pgQ.bindClient(c6)({ id: 1 })); void k; }
+/*@47*/ void batch(c6, [pgQ.bindParams({ id: 1 })]);
+/*@48*/ pgQ.runSync(c6, { id: 1 });
 declare const c7: postgres.TransactionSql<{}>; // postgres@3.4.9 TransactionSql (begin, savepoint)
-/*@42*/ pgQ.run(c7, { id: 1 });
-/*@43*/ myQ.run(c7, { id: 1 });
-/*@44*/ sqQ.run(c7, { id: 1 });
-/*@45*/ { const k: "promise" = kind(pgQ.run(c7, { id: 1 })); void k; }
-/*@46*/ { const k: "promise" = kind(pgQ.bindClient(c7)({ id: 1 })); void k; }
-/*@47*/ pgQ.runSync(c7, { id: 1 });
+/*@49*/ pgQ.run(c7, { id: 1 });
+/*@50*/ myQ.run(c7, { id: 1 });
+/*@51*/ sqQ.run(c7, { id: 1 });
+/*@52*/ { const k: "promise" = kind(pgQ.run(c7, { id: 1 })); void k; }
+/*@53*/ { const k: "promise" = kind(pgQ.bindClient(c7)({ id: 1 })); void k; }
+/*@54*/ void batch(c7, [pgQ.bindParams({ id: 1 })]);
+/*@55*/ pgQ.runSync(c7, { id: 1 });
 declare const c8: postgres.ReservedSql<{}>; // postgres@3.4.9 ReservedSql (reserve)
-/*@48*/ pgQ.run(c8, { id: 1 });
-/*@49*/ myQ.run(c8, { id: 1 });
-/*@50*/ sqQ.run(c8, { id: 1 });
-/*@51*/ { const k: "promise" = kind(pgQ.run(c8, { id: 1 })); void k; }
-/*@52*/ { const k: "promise" = kind(pgQ.bindClient(c8)({ id: 1 })); void k; }
-/*@53*/ pgQ.runSync(c8, { id: 1 });
+/*@56*/ pgQ.run(c8, { id: 1 });
+/*@57*/ myQ.run(c8, { id: 1 });
+/*@58*/ sqQ.run(c8, { id: 1 });
+/*@59*/ { const k: "promise" = kind(pgQ.run(c8, { id: 1 })); void k; }
+/*@60*/ { const k: "promise" = kind(pgQ.bindClient(c8)({ id: 1 })); void k; }
+/*@61*/ void batch(c8, [pgQ.bindParams({ id: 1 })]);
+/*@62*/ pgQ.runSync(c8, { id: 1 });
 declare const c9: PGlite05; // @electric-sql/pglite@0.5.8 PGlite
-/*@54*/ pgQ.run(c9, { id: 1 });
-/*@55*/ myQ.run(c9, { id: 1 });
-/*@56*/ sqQ.run(c9, { id: 1 });
-/*@57*/ { const k: "promise" = kind(pgQ.run(c9, { id: 1 })); void k; }
-/*@58*/ { const k: "promise" = kind(pgQ.bindClient(c9)({ id: 1 })); void k; }
-/*@59*/ pgQ.runSync(c9, { id: 1 });
+/*@63*/ pgQ.run(c9, { id: 1 });
+/*@64*/ myQ.run(c9, { id: 1 });
+/*@65*/ sqQ.run(c9, { id: 1 });
+/*@66*/ { const k: "promise" = kind(pgQ.run(c9, { id: 1 })); void k; }
+/*@67*/ { const k: "promise" = kind(pgQ.bindClient(c9)({ id: 1 })); void k; }
+/*@68*/ void batch(c9, [pgQ.bindParams({ id: 1 })]);
+/*@69*/ pgQ.runSync(c9, { id: 1 });
 declare const c10: PGliteTx05; // @electric-sql/pglite@0.5.8 Transaction
-/*@60*/ pgQ.run(c10, { id: 1 });
-/*@61*/ myQ.run(c10, { id: 1 });
-/*@62*/ sqQ.run(c10, { id: 1 });
-/*@63*/ { const k: "promise" = kind(pgQ.run(c10, { id: 1 })); void k; }
-/*@64*/ { const k: "promise" = kind(pgQ.bindClient(c10)({ id: 1 })); void k; }
-/*@65*/ pgQ.runSync(c10, { id: 1 });
+/*@70*/ pgQ.run(c10, { id: 1 });
+/*@71*/ myQ.run(c10, { id: 1 });
+/*@72*/ sqQ.run(c10, { id: 1 });
+/*@73*/ { const k: "promise" = kind(pgQ.run(c10, { id: 1 })); void k; }
+/*@74*/ { const k: "promise" = kind(pgQ.bindClient(c10)({ id: 1 })); void k; }
+/*@75*/ void batch(c10, [pgQ.bindParams({ id: 1 })]);
+/*@76*/ pgQ.runSync(c10, { id: 1 });
 declare const c11: PGlite04; // @electric-sql/pglite@0.4.6 PGlite
-/*@66*/ pgQ.run(c11, { id: 1 });
-/*@67*/ myQ.run(c11, { id: 1 });
-/*@68*/ sqQ.run(c11, { id: 1 });
-/*@69*/ { const k: "promise" = kind(pgQ.run(c11, { id: 1 })); void k; }
-/*@70*/ { const k: "promise" = kind(pgQ.bindClient(c11)({ id: 1 })); void k; }
-/*@71*/ pgQ.runSync(c11, { id: 1 });
+/*@77*/ pgQ.run(c11, { id: 1 });
+/*@78*/ myQ.run(c11, { id: 1 });
+/*@79*/ sqQ.run(c11, { id: 1 });
+/*@80*/ { const k: "promise" = kind(pgQ.run(c11, { id: 1 })); void k; }
+/*@81*/ { const k: "promise" = kind(pgQ.bindClient(c11)({ id: 1 })); void k; }
+/*@82*/ void batch(c11, [pgQ.bindParams({ id: 1 })]);
+/*@83*/ pgQ.runSync(c11, { id: 1 });
 declare const c12: PGliteTx04; // @electric-sql/pglite@0.4.6 Transaction
-/*@72*/ pgQ.run(c12, { id: 1 });
-/*@73*/ myQ.run(c12, { id: 1 });
-/*@74*/ sqQ.run(c12, { id: 1 });
-/*@75*/ { const k: "promise" = kind(pgQ.run(c12, { id: 1 })); void k; }
-/*@76*/ { const k: "promise" = kind(pgQ.bindClient(c12)({ id: 1 })); void k; }
-/*@77*/ pgQ.runSync(c12, { id: 1 });
+/*@84*/ pgQ.run(c12, { id: 1 });
+/*@85*/ myQ.run(c12, { id: 1 });
+/*@86*/ sqQ.run(c12, { id: 1 });
+/*@87*/ { const k: "promise" = kind(pgQ.run(c12, { id: 1 })); void k; }
+/*@88*/ { const k: "promise" = kind(pgQ.bindClient(c12)({ id: 1 })); void k; }
+/*@89*/ void batch(c12, [pgQ.bindParams({ id: 1 })]);
+/*@90*/ pgQ.runSync(c12, { id: 1 });
 declare const c13: PGlite03; // @electric-sql/pglite@0.3.16 PGlite
-/*@78*/ pgQ.run(c13, { id: 1 });
-/*@79*/ myQ.run(c13, { id: 1 });
-/*@80*/ sqQ.run(c13, { id: 1 });
-/*@81*/ { const k: "promise" = kind(pgQ.run(c13, { id: 1 })); void k; }
-/*@82*/ { const k: "promise" = kind(pgQ.bindClient(c13)({ id: 1 })); void k; }
-/*@83*/ pgQ.runSync(c13, { id: 1 });
+/*@91*/ pgQ.run(c13, { id: 1 });
+/*@92*/ myQ.run(c13, { id: 1 });
+/*@93*/ sqQ.run(c13, { id: 1 });
+/*@94*/ { const k: "promise" = kind(pgQ.run(c13, { id: 1 })); void k; }
+/*@95*/ { const k: "promise" = kind(pgQ.bindClient(c13)({ id: 1 })); void k; }
+/*@96*/ void batch(c13, [pgQ.bindParams({ id: 1 })]);
+/*@97*/ pgQ.runSync(c13, { id: 1 });
 declare const c14: PGliteTx03; // @electric-sql/pglite@0.3.16 Transaction
-/*@84*/ pgQ.run(c14, { id: 1 });
-/*@85*/ myQ.run(c14, { id: 1 });
-/*@86*/ sqQ.run(c14, { id: 1 });
-/*@87*/ { const k: "promise" = kind(pgQ.run(c14, { id: 1 })); void k; }
-/*@88*/ { const k: "promise" = kind(pgQ.bindClient(c14)({ id: 1 })); void k; }
-/*@89*/ pgQ.runSync(c14, { id: 1 });
+/*@98*/ pgQ.run(c14, { id: 1 });
+/*@99*/ myQ.run(c14, { id: 1 });
+/*@100*/ sqQ.run(c14, { id: 1 });
+/*@101*/ { const k: "promise" = kind(pgQ.run(c14, { id: 1 })); void k; }
+/*@102*/ { const k: "promise" = kind(pgQ.bindClient(c14)({ id: 1 })); void k; }
+/*@103*/ void batch(c14, [pgQ.bindParams({ id: 1 })]);
+/*@104*/ pgQ.runSync(c14, { id: 1 });
 declare const c15: PGlite02; // @electric-sql/pglite@0.2.17 PGlite
-/*@90*/ pgQ.run(c15, { id: 1 });
-/*@91*/ myQ.run(c15, { id: 1 });
-/*@92*/ sqQ.run(c15, { id: 1 });
-/*@93*/ { const k: "promise" = kind(pgQ.run(c15, { id: 1 })); void k; }
-/*@94*/ { const k: "promise" = kind(pgQ.bindClient(c15)({ id: 1 })); void k; }
-/*@95*/ pgQ.runSync(c15, { id: 1 });
+/*@105*/ pgQ.run(c15, { id: 1 });
+/*@106*/ myQ.run(c15, { id: 1 });
+/*@107*/ sqQ.run(c15, { id: 1 });
+/*@108*/ { const k: "promise" = kind(pgQ.run(c15, { id: 1 })); void k; }
+/*@109*/ { const k: "promise" = kind(pgQ.bindClient(c15)({ id: 1 })); void k; }
+/*@110*/ void batch(c15, [pgQ.bindParams({ id: 1 })]);
+/*@111*/ pgQ.runSync(c15, { id: 1 });
 declare const c16: PGliteTx02; // @electric-sql/pglite@0.2.17 Transaction
-/*@96*/ pgQ.run(c16, { id: 1 });
-/*@97*/ myQ.run(c16, { id: 1 });
-/*@98*/ sqQ.run(c16, { id: 1 });
-/*@99*/ { const k: "promise" = kind(pgQ.run(c16, { id: 1 })); void k; }
-/*@100*/ { const k: "promise" = kind(pgQ.bindClient(c16)({ id: 1 })); void k; }
-/*@101*/ pgQ.runSync(c16, { id: 1 });
+/*@112*/ pgQ.run(c16, { id: 1 });
+/*@113*/ myQ.run(c16, { id: 1 });
+/*@114*/ sqQ.run(c16, { id: 1 });
+/*@115*/ { const k: "promise" = kind(pgQ.run(c16, { id: 1 })); void k; }
+/*@116*/ { const k: "promise" = kind(pgQ.bindClient(c16)({ id: 1 })); void k; }
+/*@117*/ void batch(c16, [pgQ.bindParams({ id: 1 })]);
+/*@118*/ pgQ.runSync(c16, { id: 1 });
 declare const c17: neon1.Pool; // @neondatabase/serverless@1.1.0 Pool
-/*@102*/ pgQ.run(c17, { id: 1 });
-/*@103*/ myQ.run(c17, { id: 1 });
-/*@104*/ sqQ.run(c17, { id: 1 });
-/*@105*/ { const k: "promise" = kind(pgQ.run(c17, { id: 1 })); void k; }
-/*@106*/ { const k: "promise" = kind(pgQ.bindClient(c17)({ id: 1 })); void k; }
-/*@107*/ pgQ.runSync(c17, { id: 1 });
+/*@119*/ pgQ.run(c17, { id: 1 });
+/*@120*/ myQ.run(c17, { id: 1 });
+/*@121*/ sqQ.run(c17, { id: 1 });
+/*@122*/ { const k: "promise" = kind(pgQ.run(c17, { id: 1 })); void k; }
+/*@123*/ { const k: "promise" = kind(pgQ.bindClient(c17)({ id: 1 })); void k; }
+/*@124*/ void batch(c17, [pgQ.bindParams({ id: 1 })]);
+/*@125*/ pgQ.runSync(c17, { id: 1 });
 declare const c18: neon1.Client; // @neondatabase/serverless@1.1.0 Client
-/*@108*/ pgQ.run(c18, { id: 1 });
-/*@109*/ myQ.run(c18, { id: 1 });
-/*@110*/ sqQ.run(c18, { id: 1 });
-/*@111*/ { const k: "promise" = kind(pgQ.run(c18, { id: 1 })); void k; }
-/*@112*/ { const k: "promise" = kind(pgQ.bindClient(c18)({ id: 1 })); void k; }
-/*@113*/ pgQ.runSync(c18, { id: 1 });
+/*@126*/ pgQ.run(c18, { id: 1 });
+/*@127*/ myQ.run(c18, { id: 1 });
+/*@128*/ sqQ.run(c18, { id: 1 });
+/*@129*/ { const k: "promise" = kind(pgQ.run(c18, { id: 1 })); void k; }
+/*@130*/ { const k: "promise" = kind(pgQ.bindClient(c18)({ id: 1 })); void k; }
+/*@131*/ void batch(c18, [pgQ.bindParams({ id: 1 })]);
+/*@132*/ pgQ.runSync(c18, { id: 1 });
 declare const c19: neon1.PoolClient; // @neondatabase/serverless@1.1.0 PoolClient
-/*@114*/ pgQ.run(c19, { id: 1 });
-/*@115*/ myQ.run(c19, { id: 1 });
-/*@116*/ sqQ.run(c19, { id: 1 });
-/*@117*/ { const k: "promise" = kind(pgQ.run(c19, { id: 1 })); void k; }
-/*@118*/ { const k: "promise" = kind(pgQ.bindClient(c19)({ id: 1 })); void k; }
-/*@119*/ pgQ.runSync(c19, { id: 1 });
+/*@133*/ pgQ.run(c19, { id: 1 });
+/*@134*/ myQ.run(c19, { id: 1 });
+/*@135*/ sqQ.run(c19, { id: 1 });
+/*@136*/ { const k: "promise" = kind(pgQ.run(c19, { id: 1 })); void k; }
+/*@137*/ { const k: "promise" = kind(pgQ.bindClient(c19)({ id: 1 })); void k; }
+/*@138*/ void batch(c19, [pgQ.bindParams({ id: 1 })]);
+/*@139*/ pgQ.runSync(c19, { id: 1 });
 declare const c20: neon1.NeonQueryFunction<false, false>; // @neondatabase/serverless@1.1.0 neon()
-/*@120*/ pgQ.run(c20, { id: 1 });
-/*@121*/ myQ.run(c20, { id: 1 });
-/*@122*/ sqQ.run(c20, { id: 1 });
-/*@123*/ { const k: "promise" = kind(pgQ.run(c20, { id: 1 })); void k; }
-/*@124*/ { const k: "promise" = kind(pgQ.bindClient(c20)({ id: 1 })); void k; }
-/*@125*/ pgQ.runSync(c20, { id: 1 });
+/*@140*/ pgQ.run(c20, { id: 1 });
+/*@141*/ myQ.run(c20, { id: 1 });
+/*@142*/ sqQ.run(c20, { id: 1 });
+/*@143*/ { const k: "promise" = kind(pgQ.run(c20, { id: 1 })); void k; }
+/*@144*/ { const k: "promise" = kind(pgQ.bindClient(c20)({ id: 1 })); void k; }
+/*@145*/ void batch(c20, [pgQ.bindParams({ id: 1 })]);
+/*@146*/ pgQ.runSync(c20, { id: 1 });
 declare const c21: neon1.NeonQueryFunction<false, true>; // @neondatabase/serverless@1.1.0 neon(url, { fullResults: true })
-/*@126*/ pgQ.run(c21, { id: 1 });
-/*@127*/ myQ.run(c21, { id: 1 });
-/*@128*/ sqQ.run(c21, { id: 1 });
-/*@129*/ { const k: "promise" = kind(pgQ.run(c21, { id: 1 })); void k; }
-/*@130*/ { const k: "promise" = kind(pgQ.bindClient(c21)({ id: 1 })); void k; }
-/*@131*/ pgQ.runSync(c21, { id: 1 });
+/*@147*/ pgQ.run(c21, { id: 1 });
+/*@148*/ myQ.run(c21, { id: 1 });
+/*@149*/ sqQ.run(c21, { id: 1 });
+/*@150*/ { const k: "promise" = kind(pgQ.run(c21, { id: 1 })); void k; }
+/*@151*/ { const k: "promise" = kind(pgQ.bindClient(c21)({ id: 1 })); void k; }
+/*@152*/ void batch(c21, [pgQ.bindParams({ id: 1 })]);
+/*@153*/ pgQ.runSync(c21, { id: 1 });
 declare const c22: neon010.Pool; // @neondatabase/serverless@0.10.4 Pool
-/*@132*/ pgQ.run(c22, { id: 1 });
-/*@133*/ myQ.run(c22, { id: 1 });
-/*@134*/ sqQ.run(c22, { id: 1 });
-/*@135*/ { const k: "promise" = kind(pgQ.run(c22, { id: 1 })); void k; }
-/*@136*/ { const k: "promise" = kind(pgQ.bindClient(c22)({ id: 1 })); void k; }
-/*@137*/ pgQ.runSync(c22, { id: 1 });
+/*@154*/ pgQ.run(c22, { id: 1 });
+/*@155*/ myQ.run(c22, { id: 1 });
+/*@156*/ sqQ.run(c22, { id: 1 });
+/*@157*/ { const k: "promise" = kind(pgQ.run(c22, { id: 1 })); void k; }
+/*@158*/ { const k: "promise" = kind(pgQ.bindClient(c22)({ id: 1 })); void k; }
+/*@159*/ void batch(c22, [pgQ.bindParams({ id: 1 })]);
+/*@160*/ pgQ.runSync(c22, { id: 1 });
 declare const c23: neon010.Client; // @neondatabase/serverless@0.10.4 Client
-/*@138*/ pgQ.run(c23, { id: 1 });
-/*@139*/ myQ.run(c23, { id: 1 });
-/*@140*/ sqQ.run(c23, { id: 1 });
-/*@141*/ { const k: "promise" = kind(pgQ.run(c23, { id: 1 })); void k; }
-/*@142*/ { const k: "promise" = kind(pgQ.bindClient(c23)({ id: 1 })); void k; }
-/*@143*/ pgQ.runSync(c23, { id: 1 });
+/*@161*/ pgQ.run(c23, { id: 1 });
+/*@162*/ myQ.run(c23, { id: 1 });
+/*@163*/ sqQ.run(c23, { id: 1 });
+/*@164*/ { const k: "promise" = kind(pgQ.run(c23, { id: 1 })); void k; }
+/*@165*/ { const k: "promise" = kind(pgQ.bindClient(c23)({ id: 1 })); void k; }
+/*@166*/ void batch(c23, [pgQ.bindParams({ id: 1 })]);
+/*@167*/ pgQ.runSync(c23, { id: 1 });
 declare const c24: neon010.PoolClient; // @neondatabase/serverless@0.10.4 PoolClient
-/*@144*/ pgQ.run(c24, { id: 1 });
-/*@145*/ myQ.run(c24, { id: 1 });
-/*@146*/ sqQ.run(c24, { id: 1 });
-/*@147*/ { const k: "promise" = kind(pgQ.run(c24, { id: 1 })); void k; }
-/*@148*/ { const k: "promise" = kind(pgQ.bindClient(c24)({ id: 1 })); void k; }
-/*@149*/ pgQ.runSync(c24, { id: 1 });
+/*@168*/ pgQ.run(c24, { id: 1 });
+/*@169*/ myQ.run(c24, { id: 1 });
+/*@170*/ sqQ.run(c24, { id: 1 });
+/*@171*/ { const k: "promise" = kind(pgQ.run(c24, { id: 1 })); void k; }
+/*@172*/ { const k: "promise" = kind(pgQ.bindClient(c24)({ id: 1 })); void k; }
+/*@173*/ void batch(c24, [pgQ.bindParams({ id: 1 })]);
+/*@174*/ pgQ.runSync(c24, { id: 1 });
 declare const c25: neon010.NeonQueryFunction<false, false>; // @neondatabase/serverless@0.10.4 neon()
-/*@150*/ pgQ.run(c25, { id: 1 });
-/*@151*/ myQ.run(c25, { id: 1 });
-/*@152*/ sqQ.run(c25, { id: 1 });
-/*@153*/ { const k: "promise" = kind(pgQ.run(c25, { id: 1 })); void k; }
-/*@154*/ { const k: "promise" = kind(pgQ.bindClient(c25)({ id: 1 })); void k; }
-/*@155*/ pgQ.runSync(c25, { id: 1 });
+/*@175*/ pgQ.run(c25, { id: 1 });
+/*@176*/ myQ.run(c25, { id: 1 });
+/*@177*/ sqQ.run(c25, { id: 1 });
+/*@178*/ { const k: "promise" = kind(pgQ.run(c25, { id: 1 })); void k; }
+/*@179*/ { const k: "promise" = kind(pgQ.bindClient(c25)({ id: 1 })); void k; }
+/*@180*/ void batch(c25, [pgQ.bindParams({ id: 1 })]);
+/*@181*/ pgQ.runSync(c25, { id: 1 });
 declare const c26: neon010.NeonQueryFunction<false, true>; // @neondatabase/serverless@0.10.4 neon(url, { fullResults: true })
-/*@156*/ pgQ.run(c26, { id: 1 });
-/*@157*/ myQ.run(c26, { id: 1 });
-/*@158*/ sqQ.run(c26, { id: 1 });
-/*@159*/ { const k: "promise" = kind(pgQ.run(c26, { id: 1 })); void k; }
-/*@160*/ { const k: "promise" = kind(pgQ.bindClient(c26)({ id: 1 })); void k; }
-/*@161*/ pgQ.runSync(c26, { id: 1 });
+/*@182*/ pgQ.run(c26, { id: 1 });
+/*@183*/ myQ.run(c26, { id: 1 });
+/*@184*/ sqQ.run(c26, { id: 1 });
+/*@185*/ { const k: "promise" = kind(pgQ.run(c26, { id: 1 })); void k; }
+/*@186*/ { const k: "promise" = kind(pgQ.bindClient(c26)({ id: 1 })); void k; }
+/*@187*/ void batch(c26, [pgQ.bindParams({ id: 1 })]);
+/*@188*/ pgQ.runSync(c26, { id: 1 });
 declare const c27: neon09.Pool; // @neondatabase/serverless@0.9.5 Pool
-/*@162*/ pgQ.run(c27, { id: 1 });
-/*@163*/ myQ.run(c27, { id: 1 });
-/*@164*/ sqQ.run(c27, { id: 1 });
-/*@165*/ { const k: "promise" = kind(pgQ.run(c27, { id: 1 })); void k; }
-/*@166*/ { const k: "promise" = kind(pgQ.bindClient(c27)({ id: 1 })); void k; }
-/*@167*/ pgQ.runSync(c27, { id: 1 });
+/*@189*/ pgQ.run(c27, { id: 1 });
+/*@190*/ myQ.run(c27, { id: 1 });
+/*@191*/ sqQ.run(c27, { id: 1 });
+/*@192*/ { const k: "promise" = kind(pgQ.run(c27, { id: 1 })); void k; }
+/*@193*/ { const k: "promise" = kind(pgQ.bindClient(c27)({ id: 1 })); void k; }
+/*@194*/ void batch(c27, [pgQ.bindParams({ id: 1 })]);
+/*@195*/ pgQ.runSync(c27, { id: 1 });
 declare const c28: neon09.Client; // @neondatabase/serverless@0.9.5 Client
-/*@168*/ pgQ.run(c28, { id: 1 });
-/*@169*/ myQ.run(c28, { id: 1 });
-/*@170*/ sqQ.run(c28, { id: 1 });
-/*@171*/ { const k: "promise" = kind(pgQ.run(c28, { id: 1 })); void k; }
-/*@172*/ { const k: "promise" = kind(pgQ.bindClient(c28)({ id: 1 })); void k; }
-/*@173*/ pgQ.runSync(c28, { id: 1 });
+/*@196*/ pgQ.run(c28, { id: 1 });
+/*@197*/ myQ.run(c28, { id: 1 });
+/*@198*/ sqQ.run(c28, { id: 1 });
+/*@199*/ { const k: "promise" = kind(pgQ.run(c28, { id: 1 })); void k; }
+/*@200*/ { const k: "promise" = kind(pgQ.bindClient(c28)({ id: 1 })); void k; }
+/*@201*/ void batch(c28, [pgQ.bindParams({ id: 1 })]);
+/*@202*/ pgQ.runSync(c28, { id: 1 });
 declare const c29: neon09.PoolClient; // @neondatabase/serverless@0.9.5 PoolClient
-/*@174*/ pgQ.run(c29, { id: 1 });
-/*@175*/ myQ.run(c29, { id: 1 });
-/*@176*/ sqQ.run(c29, { id: 1 });
-/*@177*/ { const k: "promise" = kind(pgQ.run(c29, { id: 1 })); void k; }
-/*@178*/ { const k: "promise" = kind(pgQ.bindClient(c29)({ id: 1 })); void k; }
-/*@179*/ pgQ.runSync(c29, { id: 1 });
+/*@203*/ pgQ.run(c29, { id: 1 });
+/*@204*/ myQ.run(c29, { id: 1 });
+/*@205*/ sqQ.run(c29, { id: 1 });
+/*@206*/ { const k: "promise" = kind(pgQ.run(c29, { id: 1 })); void k; }
+/*@207*/ { const k: "promise" = kind(pgQ.bindClient(c29)({ id: 1 })); void k; }
+/*@208*/ void batch(c29, [pgQ.bindParams({ id: 1 })]);
+/*@209*/ pgQ.runSync(c29, { id: 1 });
 declare const c30: neon09.NeonQueryFunction<false, false>; // @neondatabase/serverless@0.9.5 neon()
-/*@180*/ pgQ.run(c30, { id: 1 });
-/*@181*/ myQ.run(c30, { id: 1 });
-/*@182*/ sqQ.run(c30, { id: 1 });
-/*@183*/ { const k: "promise" = kind(pgQ.run(c30, { id: 1 })); void k; }
-/*@184*/ { const k: "promise" = kind(pgQ.bindClient(c30)({ id: 1 })); void k; }
-/*@185*/ pgQ.runSync(c30, { id: 1 });
+/*@210*/ pgQ.run(c30, { id: 1 });
+/*@211*/ myQ.run(c30, { id: 1 });
+/*@212*/ sqQ.run(c30, { id: 1 });
+/*@213*/ { const k: "promise" = kind(pgQ.run(c30, { id: 1 })); void k; }
+/*@214*/ { const k: "promise" = kind(pgQ.bindClient(c30)({ id: 1 })); void k; }
+/*@215*/ void batch(c30, [pgQ.bindParams({ id: 1 })]);
+/*@216*/ pgQ.runSync(c30, { id: 1 });
 declare const c31: neon09.NeonQueryFunction<false, true>; // @neondatabase/serverless@0.9.5 neon(url, { fullResults: true })
-/*@186*/ pgQ.run(c31, { id: 1 });
-/*@187*/ myQ.run(c31, { id: 1 });
-/*@188*/ sqQ.run(c31, { id: 1 });
-/*@189*/ { const k: "promise" = kind(pgQ.run(c31, { id: 1 })); void k; }
-/*@190*/ { const k: "promise" = kind(pgQ.bindClient(c31)({ id: 1 })); void k; }
-/*@191*/ pgQ.runSync(c31, { id: 1 });
+/*@217*/ pgQ.run(c31, { id: 1 });
+/*@218*/ myQ.run(c31, { id: 1 });
+/*@219*/ sqQ.run(c31, { id: 1 });
+/*@220*/ { const k: "promise" = kind(pgQ.run(c31, { id: 1 })); void k; }
+/*@221*/ { const k: "promise" = kind(pgQ.bindClient(c31)({ id: 1 })); void k; }
+/*@222*/ void batch(c31, [pgQ.bindParams({ id: 1 })]);
+/*@223*/ pgQ.runSync(c31, { id: 1 });
 declare const c32: IDatabase<{}>; // pg-promise@12.7.1 IDatabase (db)
-/*@192*/ pgQ.run(c32, { id: 1 });
-/*@193*/ myQ.run(c32, { id: 1 });
-/*@194*/ sqQ.run(c32, { id: 1 });
-/*@195*/ { const k: "promise" = kind(pgQ.run(c32, { id: 1 })); void k; }
-/*@196*/ { const k: "promise" = kind(pgQ.bindClient(c32)({ id: 1 })); void k; }
-/*@197*/ pgQ.runSync(c32, { id: 1 });
+/*@224*/ pgQ.run(c32, { id: 1 });
+/*@225*/ myQ.run(c32, { id: 1 });
+/*@226*/ sqQ.run(c32, { id: 1 });
+/*@227*/ { const k: "promise" = kind(pgQ.run(c32, { id: 1 })); void k; }
+/*@228*/ { const k: "promise" = kind(pgQ.bindClient(c32)({ id: 1 })); void k; }
+/*@229*/ void batch(c32, [pgQ.bindParams({ id: 1 })]);
+/*@230*/ pgQ.runSync(c32, { id: 1 });
 declare const c33: ITask<{}>; // pg-promise@12.7.1 ITask (task, tx)
-/*@198*/ pgQ.run(c33, { id: 1 });
-/*@199*/ myQ.run(c33, { id: 1 });
-/*@200*/ sqQ.run(c33, { id: 1 });
-/*@201*/ { const k: "promise" = kind(pgQ.run(c33, { id: 1 })); void k; }
-/*@202*/ { const k: "promise" = kind(pgQ.bindClient(c33)({ id: 1 })); void k; }
-/*@203*/ pgQ.runSync(c33, { id: 1 });
+/*@231*/ pgQ.run(c33, { id: 1 });
+/*@232*/ myQ.run(c33, { id: 1 });
+/*@233*/ sqQ.run(c33, { id: 1 });
+/*@234*/ { const k: "promise" = kind(pgQ.run(c33, { id: 1 })); void k; }
+/*@235*/ { const k: "promise" = kind(pgQ.bindClient(c33)({ id: 1 })); void k; }
+/*@236*/ void batch(c33, [pgQ.bindParams({ id: 1 })]);
+/*@237*/ pgQ.runSync(c33, { id: 1 });
 declare const c34: DatabasePool; // slonik@49.12.0 DatabasePool
-/*@204*/ pgQ.run(c34, { id: 1 });
-/*@205*/ myQ.run(c34, { id: 1 });
-/*@206*/ sqQ.run(c34, { id: 1 });
-/*@207*/ { const k: "promise" = kind(pgQ.run(c34, { id: 1 })); void k; }
-/*@208*/ { const k: "promise" = kind(pgQ.bindClient(c34)({ id: 1 })); void k; }
-/*@209*/ pgQ.runSync(c34, { id: 1 });
+/*@238*/ pgQ.run(c34, { id: 1 });
+/*@239*/ myQ.run(c34, { id: 1 });
+/*@240*/ sqQ.run(c34, { id: 1 });
+/*@241*/ { const k: "promise" = kind(pgQ.run(c34, { id: 1 })); void k; }
+/*@242*/ { const k: "promise" = kind(pgQ.bindClient(c34)({ id: 1 })); void k; }
+/*@243*/ void batch(c34, [pgQ.bindParams({ id: 1 })]);
+/*@244*/ pgQ.runSync(c34, { id: 1 });
 declare const c35: DatabasePoolConnection; // slonik@49.12.0 DatabasePoolConnection (connect)
-/*@210*/ pgQ.run(c35, { id: 1 });
-/*@211*/ myQ.run(c35, { id: 1 });
-/*@212*/ sqQ.run(c35, { id: 1 });
-/*@213*/ { const k: "promise" = kind(pgQ.run(c35, { id: 1 })); void k; }
-/*@214*/ { const k: "promise" = kind(pgQ.bindClient(c35)({ id: 1 })); void k; }
-/*@215*/ pgQ.runSync(c35, { id: 1 });
+/*@245*/ pgQ.run(c35, { id: 1 });
+/*@246*/ myQ.run(c35, { id: 1 });
+/*@247*/ sqQ.run(c35, { id: 1 });
+/*@248*/ { const k: "promise" = kind(pgQ.run(c35, { id: 1 })); void k; }
+/*@249*/ { const k: "promise" = kind(pgQ.bindClient(c35)({ id: 1 })); void k; }
+/*@250*/ void batch(c35, [pgQ.bindParams({ id: 1 })]);
+/*@251*/ pgQ.runSync(c35, { id: 1 });
 declare const c36: DatabaseTransactionConnection; // slonik@49.12.0 DatabaseTransactionConnection (transaction, savepoint)
-/*@216*/ pgQ.run(c36, { id: 1 });
-/*@217*/ myQ.run(c36, { id: 1 });
-/*@218*/ sqQ.run(c36, { id: 1 });
-/*@219*/ { const k: "promise" = kind(pgQ.run(c36, { id: 1 })); void k; }
-/*@220*/ { const k: "promise" = kind(pgQ.bindClient(c36)({ id: 1 })); void k; }
-/*@221*/ pgQ.runSync(c36, { id: 1 });
+/*@252*/ pgQ.run(c36, { id: 1 });
+/*@253*/ myQ.run(c36, { id: 1 });
+/*@254*/ sqQ.run(c36, { id: 1 });
+/*@255*/ { const k: "promise" = kind(pgQ.run(c36, { id: 1 })); void k; }
+/*@256*/ { const k: "promise" = kind(pgQ.bindClient(c36)({ id: 1 })); void k; }
+/*@257*/ void batch(c36, [pgQ.bindParams({ id: 1 })]);
+/*@258*/ pgQ.runSync(c36, { id: 1 });
 declare const c37: SQL; // Bun.sql@1.3.14 (bun-types) SQL
-/*@222*/ pgQ.run(c37, { id: 1 });
-/*@223*/ myQ.run(c37, { id: 1 });
-/*@224*/ sqQ.run(c37, { id: 1 });
-/*@225*/ { const k: "promise" = kind(pgQ.run(c37, { id: 1 })); void k; }
-/*@226*/ { const k: "promise" = kind(pgQ.bindClient(c37)({ id: 1 })); void k; }
-/*@227*/ pgQ.runSync(c37, { id: 1 });
+/*@259*/ pgQ.run(c37, { id: 1 });
+/*@260*/ myQ.run(c37, { id: 1 });
+/*@261*/ sqQ.run(c37, { id: 1 });
+/*@262*/ { const k: "promise" = kind(pgQ.run(c37, { id: 1 })); void k; }
+/*@263*/ { const k: "promise" = kind(pgQ.bindClient(c37)({ id: 1 })); void k; }
+/*@264*/ void batch(c37, [pgQ.bindParams({ id: 1 })]);
+/*@265*/ pgQ.runSync(c37, { id: 1 });
 declare const c38: TransactionSQL; // Bun.sql@1.3.14 (bun-types) TransactionSQL (begin)
-/*@228*/ pgQ.run(c38, { id: 1 });
-/*@229*/ myQ.run(c38, { id: 1 });
-/*@230*/ sqQ.run(c38, { id: 1 });
-/*@231*/ { const k: "promise" = kind(pgQ.run(c38, { id: 1 })); void k; }
-/*@232*/ { const k: "promise" = kind(pgQ.bindClient(c38)({ id: 1 })); void k; }
-/*@233*/ pgQ.runSync(c38, { id: 1 });
+/*@266*/ pgQ.run(c38, { id: 1 });
+/*@267*/ myQ.run(c38, { id: 1 });
+/*@268*/ sqQ.run(c38, { id: 1 });
+/*@269*/ { const k: "promise" = kind(pgQ.run(c38, { id: 1 })); void k; }
+/*@270*/ { const k: "promise" = kind(pgQ.bindClient(c38)({ id: 1 })); void k; }
+/*@271*/ void batch(c38, [pgQ.bindParams({ id: 1 })]);
+/*@272*/ pgQ.runSync(c38, { id: 1 });
 declare const c39: SavepointSQL; // Bun.sql@1.3.14 (bun-types) SavepointSQL (savepoint)
-/*@234*/ pgQ.run(c39, { id: 1 });
-/*@235*/ myQ.run(c39, { id: 1 });
-/*@236*/ sqQ.run(c39, { id: 1 });
-/*@237*/ { const k: "promise" = kind(pgQ.run(c39, { id: 1 })); void k; }
-/*@238*/ { const k: "promise" = kind(pgQ.bindClient(c39)({ id: 1 })); void k; }
-/*@239*/ pgQ.runSync(c39, { id: 1 });
+/*@273*/ pgQ.run(c39, { id: 1 });
+/*@274*/ myQ.run(c39, { id: 1 });
+/*@275*/ sqQ.run(c39, { id: 1 });
+/*@276*/ { const k: "promise" = kind(pgQ.run(c39, { id: 1 })); void k; }
+/*@277*/ { const k: "promise" = kind(pgQ.bindClient(c39)({ id: 1 })); void k; }
+/*@278*/ void batch(c39, [pgQ.bindParams({ id: 1 })]);
+/*@279*/ pgQ.runSync(c39, { id: 1 });
 declare const c40: ReservedSQL; // Bun.sql@1.3.14 (bun-types) ReservedSQL (reserve)
-/*@240*/ pgQ.run(c40, { id: 1 });
-/*@241*/ myQ.run(c40, { id: 1 });
-/*@242*/ sqQ.run(c40, { id: 1 });
-/*@243*/ { const k: "promise" = kind(pgQ.run(c40, { id: 1 })); void k; }
-/*@244*/ { const k: "promise" = kind(pgQ.bindClient(c40)({ id: 1 })); void k; }
-/*@245*/ pgQ.runSync(c40, { id: 1 });
+/*@280*/ pgQ.run(c40, { id: 1 });
+/*@281*/ myQ.run(c40, { id: 1 });
+/*@282*/ sqQ.run(c40, { id: 1 });
+/*@283*/ { const k: "promise" = kind(pgQ.run(c40, { id: 1 })); void k; }
+/*@284*/ { const k: "promise" = kind(pgQ.bindClient(c40)({ id: 1 })); void k; }
+/*@285*/ void batch(c40, [pgQ.bindParams({ id: 1 })]);
+/*@286*/ pgQ.runSync(c40, { id: 1 });
 declare const c41: my3p.Pool; // mysql2@3.24.5 promise Pool
-/*@246*/ pgQ.run(c41, { id: 1 });
-/*@247*/ myQ.run(c41, { id: 1 });
-/*@248*/ sqQ.run(c41, { id: 1 });
-/*@249*/ { const k: "promise" = kind(myQ.run(c41, { id: 1 })); void k; }
-/*@250*/ { const k: "promise" = kind(myQ.bindClient(c41)({ id: 1 })); void k; }
-/*@251*/ myQ.runSync(c41, { id: 1 });
+/*@287*/ pgQ.run(c41, { id: 1 });
+/*@288*/ myQ.run(c41, { id: 1 });
+/*@289*/ sqQ.run(c41, { id: 1 });
+/*@290*/ { const k: "promise" = kind(myQ.run(c41, { id: 1 })); void k; }
+/*@291*/ { const k: "promise" = kind(myQ.bindClient(c41)({ id: 1 })); void k; }
+/*@292*/ void batch(c41, [myQ.bindParams({ id: 1 })]);
+/*@293*/ myQ.runSync(c41, { id: 1 });
 declare const c42: my3p.Connection; // mysql2@3.24.5 promise Connection
-/*@252*/ pgQ.run(c42, { id: 1 });
-/*@253*/ myQ.run(c42, { id: 1 });
-/*@254*/ sqQ.run(c42, { id: 1 });
-/*@255*/ { const k: "promise" = kind(myQ.run(c42, { id: 1 })); void k; }
-/*@256*/ { const k: "promise" = kind(myQ.bindClient(c42)({ id: 1 })); void k; }
-/*@257*/ myQ.runSync(c42, { id: 1 });
+/*@294*/ pgQ.run(c42, { id: 1 });
+/*@295*/ myQ.run(c42, { id: 1 });
+/*@296*/ sqQ.run(c42, { id: 1 });
+/*@297*/ { const k: "promise" = kind(myQ.run(c42, { id: 1 })); void k; }
+/*@298*/ { const k: "promise" = kind(myQ.bindClient(c42)({ id: 1 })); void k; }
+/*@299*/ void batch(c42, [myQ.bindParams({ id: 1 })]);
+/*@300*/ myQ.runSync(c42, { id: 1 });
 declare const c43: my3p.PoolConnection; // mysql2@3.24.5 promise PoolConnection
-/*@258*/ pgQ.run(c43, { id: 1 });
-/*@259*/ myQ.run(c43, { id: 1 });
-/*@260*/ sqQ.run(c43, { id: 1 });
-/*@261*/ { const k: "promise" = kind(myQ.run(c43, { id: 1 })); void k; }
-/*@262*/ { const k: "promise" = kind(myQ.bindClient(c43)({ id: 1 })); void k; }
-/*@263*/ myQ.runSync(c43, { id: 1 });
+/*@301*/ pgQ.run(c43, { id: 1 });
+/*@302*/ myQ.run(c43, { id: 1 });
+/*@303*/ sqQ.run(c43, { id: 1 });
+/*@304*/ { const k: "promise" = kind(myQ.run(c43, { id: 1 })); void k; }
+/*@305*/ { const k: "promise" = kind(myQ.bindClient(c43)({ id: 1 })); void k; }
+/*@306*/ void batch(c43, [myQ.bindParams({ id: 1 })]);
+/*@307*/ myQ.runSync(c43, { id: 1 });
 declare const c44: my3c.Pool; // mysql2@3.24.5 callback Pool
-/*@264*/ pgQ.run(c44, { id: 1 });
-/*@265*/ myQ.run(c44, { id: 1 });
-/*@266*/ sqQ.run(c44, { id: 1 });
-/*@267*/ { const k: "promise" = kind(myQ.run(c44, { id: 1 })); void k; }
-/*@268*/ { const k: "promise" = kind(myQ.bindClient(c44)({ id: 1 })); void k; }
-/*@269*/ myQ.runSync(c44, { id: 1 });
+/*@308*/ pgQ.run(c44, { id: 1 });
+/*@309*/ myQ.run(c44, { id: 1 });
+/*@310*/ sqQ.run(c44, { id: 1 });
+/*@311*/ { const k: "promise" = kind(myQ.run(c44, { id: 1 })); void k; }
+/*@312*/ { const k: "promise" = kind(myQ.bindClient(c44)({ id: 1 })); void k; }
+/*@313*/ void batch(c44, [myQ.bindParams({ id: 1 })]);
+/*@314*/ myQ.runSync(c44, { id: 1 });
 declare const c45: my3c.Connection; // mysql2@3.24.5 callback Connection
-/*@270*/ pgQ.run(c45, { id: 1 });
-/*@271*/ myQ.run(c45, { id: 1 });
-/*@272*/ sqQ.run(c45, { id: 1 });
-/*@273*/ { const k: "promise" = kind(myQ.run(c45, { id: 1 })); void k; }
-/*@274*/ { const k: "promise" = kind(myQ.bindClient(c45)({ id: 1 })); void k; }
-/*@275*/ myQ.runSync(c45, { id: 1 });
+/*@315*/ pgQ.run(c45, { id: 1 });
+/*@316*/ myQ.run(c45, { id: 1 });
+/*@317*/ sqQ.run(c45, { id: 1 });
+/*@318*/ { const k: "promise" = kind(myQ.run(c45, { id: 1 })); void k; }
+/*@319*/ { const k: "promise" = kind(myQ.bindClient(c45)({ id: 1 })); void k; }
+/*@320*/ void batch(c45, [myQ.bindParams({ id: 1 })]);
+/*@321*/ myQ.runSync(c45, { id: 1 });
 declare const c46: my3c.PoolConnection; // mysql2@3.24.5 callback PoolConnection
-/*@276*/ pgQ.run(c46, { id: 1 });
-/*@277*/ myQ.run(c46, { id: 1 });
-/*@278*/ sqQ.run(c46, { id: 1 });
-/*@279*/ { const k: "promise" = kind(myQ.run(c46, { id: 1 })); void k; }
-/*@280*/ { const k: "promise" = kind(myQ.bindClient(c46)({ id: 1 })); void k; }
-/*@281*/ myQ.runSync(c46, { id: 1 });
+/*@322*/ pgQ.run(c46, { id: 1 });
+/*@323*/ myQ.run(c46, { id: 1 });
+/*@324*/ sqQ.run(c46, { id: 1 });
+/*@325*/ { const k: "promise" = kind(myQ.run(c46, { id: 1 })); void k; }
+/*@326*/ { const k: "promise" = kind(myQ.bindClient(c46)({ id: 1 })); void k; }
+/*@327*/ void batch(c46, [myQ.bindParams({ id: 1 })]);
+/*@328*/ myQ.runSync(c46, { id: 1 });
 declare const c47: my315p.Pool; // mysql2@3.15.3 promise Pool
-/*@282*/ pgQ.run(c47, { id: 1 });
-/*@283*/ myQ.run(c47, { id: 1 });
-/*@284*/ sqQ.run(c47, { id: 1 });
-/*@285*/ { const k: "promise" = kind(myQ.run(c47, { id: 1 })); void k; }
-/*@286*/ { const k: "promise" = kind(myQ.bindClient(c47)({ id: 1 })); void k; }
-/*@287*/ myQ.runSync(c47, { id: 1 });
+/*@329*/ pgQ.run(c47, { id: 1 });
+/*@330*/ myQ.run(c47, { id: 1 });
+/*@331*/ sqQ.run(c47, { id: 1 });
+/*@332*/ { const k: "promise" = kind(myQ.run(c47, { id: 1 })); void k; }
+/*@333*/ { const k: "promise" = kind(myQ.bindClient(c47)({ id: 1 })); void k; }
+/*@334*/ void batch(c47, [myQ.bindParams({ id: 1 })]);
+/*@335*/ myQ.runSync(c47, { id: 1 });
 declare const c48: my315p.Connection; // mysql2@3.15.3 promise Connection
-/*@288*/ pgQ.run(c48, { id: 1 });
-/*@289*/ myQ.run(c48, { id: 1 });
-/*@290*/ sqQ.run(c48, { id: 1 });
-/*@291*/ { const k: "promise" = kind(myQ.run(c48, { id: 1 })); void k; }
-/*@292*/ { const k: "promise" = kind(myQ.bindClient(c48)({ id: 1 })); void k; }
-/*@293*/ myQ.runSync(c48, { id: 1 });
+/*@336*/ pgQ.run(c48, { id: 1 });
+/*@337*/ myQ.run(c48, { id: 1 });
+/*@338*/ sqQ.run(c48, { id: 1 });
+/*@339*/ { const k: "promise" = kind(myQ.run(c48, { id: 1 })); void k; }
+/*@340*/ { const k: "promise" = kind(myQ.bindClient(c48)({ id: 1 })); void k; }
+/*@341*/ void batch(c48, [myQ.bindParams({ id: 1 })]);
+/*@342*/ myQ.runSync(c48, { id: 1 });
 declare const c49: my315p.PoolConnection; // mysql2@3.15.3 promise PoolConnection
-/*@294*/ pgQ.run(c49, { id: 1 });
-/*@295*/ myQ.run(c49, { id: 1 });
-/*@296*/ sqQ.run(c49, { id: 1 });
-/*@297*/ { const k: "promise" = kind(myQ.run(c49, { id: 1 })); void k; }
-/*@298*/ { const k: "promise" = kind(myQ.bindClient(c49)({ id: 1 })); void k; }
-/*@299*/ myQ.runSync(c49, { id: 1 });
+/*@343*/ pgQ.run(c49, { id: 1 });
+/*@344*/ myQ.run(c49, { id: 1 });
+/*@345*/ sqQ.run(c49, { id: 1 });
+/*@346*/ { const k: "promise" = kind(myQ.run(c49, { id: 1 })); void k; }
+/*@347*/ { const k: "promise" = kind(myQ.bindClient(c49)({ id: 1 })); void k; }
+/*@348*/ void batch(c49, [myQ.bindParams({ id: 1 })]);
+/*@349*/ myQ.runSync(c49, { id: 1 });
 declare const c50: my315c.Pool; // mysql2@3.15.3 callback Pool
-/*@300*/ pgQ.run(c50, { id: 1 });
-/*@301*/ myQ.run(c50, { id: 1 });
-/*@302*/ sqQ.run(c50, { id: 1 });
-/*@303*/ { const k: "promise" = kind(myQ.run(c50, { id: 1 })); void k; }
-/*@304*/ { const k: "promise" = kind(myQ.bindClient(c50)({ id: 1 })); void k; }
-/*@305*/ myQ.runSync(c50, { id: 1 });
+/*@350*/ pgQ.run(c50, { id: 1 });
+/*@351*/ myQ.run(c50, { id: 1 });
+/*@352*/ sqQ.run(c50, { id: 1 });
+/*@353*/ { const k: "promise" = kind(myQ.run(c50, { id: 1 })); void k; }
+/*@354*/ { const k: "promise" = kind(myQ.bindClient(c50)({ id: 1 })); void k; }
+/*@355*/ void batch(c50, [myQ.bindParams({ id: 1 })]);
+/*@356*/ myQ.runSync(c50, { id: 1 });
 declare const c51: my315c.Connection; // mysql2@3.15.3 callback Connection
-/*@306*/ pgQ.run(c51, { id: 1 });
-/*@307*/ myQ.run(c51, { id: 1 });
-/*@308*/ sqQ.run(c51, { id: 1 });
-/*@309*/ { const k: "promise" = kind(myQ.run(c51, { id: 1 })); void k; }
-/*@310*/ { const k: "promise" = kind(myQ.bindClient(c51)({ id: 1 })); void k; }
-/*@311*/ myQ.runSync(c51, { id: 1 });
+/*@357*/ pgQ.run(c51, { id: 1 });
+/*@358*/ myQ.run(c51, { id: 1 });
+/*@359*/ sqQ.run(c51, { id: 1 });
+/*@360*/ { const k: "promise" = kind(myQ.run(c51, { id: 1 })); void k; }
+/*@361*/ { const k: "promise" = kind(myQ.bindClient(c51)({ id: 1 })); void k; }
+/*@362*/ void batch(c51, [myQ.bindParams({ id: 1 })]);
+/*@363*/ myQ.runSync(c51, { id: 1 });
 declare const c52: my315c.PoolConnection; // mysql2@3.15.3 callback PoolConnection
-/*@312*/ pgQ.run(c52, { id: 1 });
-/*@313*/ myQ.run(c52, { id: 1 });
-/*@314*/ sqQ.run(c52, { id: 1 });
-/*@315*/ { const k: "promise" = kind(myQ.run(c52, { id: 1 })); void k; }
-/*@316*/ { const k: "promise" = kind(myQ.bindClient(c52)({ id: 1 })); void k; }
-/*@317*/ myQ.runSync(c52, { id: 1 });
+/*@364*/ pgQ.run(c52, { id: 1 });
+/*@365*/ myQ.run(c52, { id: 1 });
+/*@366*/ sqQ.run(c52, { id: 1 });
+/*@367*/ { const k: "promise" = kind(myQ.run(c52, { id: 1 })); void k; }
+/*@368*/ { const k: "promise" = kind(myQ.bindClient(c52)({ id: 1 })); void k; }
+/*@369*/ void batch(c52, [myQ.bindParams({ id: 1 })]);
+/*@370*/ myQ.runSync(c52, { id: 1 });
 declare const c53: my2p.Pool; // mysql2@2.3.3 promise Pool
-/*@318*/ pgQ.run(c53, { id: 1 });
-/*@319*/ myQ.run(c53, { id: 1 });
-/*@320*/ sqQ.run(c53, { id: 1 });
-/*@321*/ { const k: "promise" = kind(myQ.run(c53, { id: 1 })); void k; }
-/*@322*/ { const k: "promise" = kind(myQ.bindClient(c53)({ id: 1 })); void k; }
-/*@323*/ myQ.runSync(c53, { id: 1 });
+/*@371*/ pgQ.run(c53, { id: 1 });
+/*@372*/ myQ.run(c53, { id: 1 });
+/*@373*/ sqQ.run(c53, { id: 1 });
+/*@374*/ { const k: "promise" = kind(myQ.run(c53, { id: 1 })); void k; }
+/*@375*/ { const k: "promise" = kind(myQ.bindClient(c53)({ id: 1 })); void k; }
+/*@376*/ void batch(c53, [myQ.bindParams({ id: 1 })]);
+/*@377*/ myQ.runSync(c53, { id: 1 });
 declare const c54: my2p.Connection; // mysql2@2.3.3 promise Connection
-/*@324*/ pgQ.run(c54, { id: 1 });
-/*@325*/ myQ.run(c54, { id: 1 });
-/*@326*/ sqQ.run(c54, { id: 1 });
-/*@327*/ { const k: "promise" = kind(myQ.run(c54, { id: 1 })); void k; }
-/*@328*/ { const k: "promise" = kind(myQ.bindClient(c54)({ id: 1 })); void k; }
-/*@329*/ myQ.runSync(c54, { id: 1 });
+/*@378*/ pgQ.run(c54, { id: 1 });
+/*@379*/ myQ.run(c54, { id: 1 });
+/*@380*/ sqQ.run(c54, { id: 1 });
+/*@381*/ { const k: "promise" = kind(myQ.run(c54, { id: 1 })); void k; }
+/*@382*/ { const k: "promise" = kind(myQ.bindClient(c54)({ id: 1 })); void k; }
+/*@383*/ void batch(c54, [myQ.bindParams({ id: 1 })]);
+/*@384*/ myQ.runSync(c54, { id: 1 });
 declare const c55: my2p.PoolConnection; // mysql2@2.3.3 promise PoolConnection
-/*@330*/ pgQ.run(c55, { id: 1 });
-/*@331*/ myQ.run(c55, { id: 1 });
-/*@332*/ sqQ.run(c55, { id: 1 });
-/*@333*/ { const k: "promise" = kind(myQ.run(c55, { id: 1 })); void k; }
-/*@334*/ { const k: "promise" = kind(myQ.bindClient(c55)({ id: 1 })); void k; }
-/*@335*/ myQ.runSync(c55, { id: 1 });
+/*@385*/ pgQ.run(c55, { id: 1 });
+/*@386*/ myQ.run(c55, { id: 1 });
+/*@387*/ sqQ.run(c55, { id: 1 });
+/*@388*/ { const k: "promise" = kind(myQ.run(c55, { id: 1 })); void k; }
+/*@389*/ { const k: "promise" = kind(myQ.bindClient(c55)({ id: 1 })); void k; }
+/*@390*/ void batch(c55, [myQ.bindParams({ id: 1 })]);
+/*@391*/ myQ.runSync(c55, { id: 1 });
 declare const c56: my2c.Pool; // mysql2@2.3.3 callback Pool
-/*@336*/ pgQ.run(c56, { id: 1 });
-/*@337*/ myQ.run(c56, { id: 1 });
-/*@338*/ sqQ.run(c56, { id: 1 });
-/*@339*/ { const k: "promise" = kind(myQ.run(c56, { id: 1 })); void k; }
-/*@340*/ { const k: "promise" = kind(myQ.bindClient(c56)({ id: 1 })); void k; }
-/*@341*/ myQ.runSync(c56, { id: 1 });
+/*@392*/ pgQ.run(c56, { id: 1 });
+/*@393*/ myQ.run(c56, { id: 1 });
+/*@394*/ sqQ.run(c56, { id: 1 });
+/*@395*/ { const k: "promise" = kind(myQ.run(c56, { id: 1 })); void k; }
+/*@396*/ { const k: "promise" = kind(myQ.bindClient(c56)({ id: 1 })); void k; }
+/*@397*/ void batch(c56, [myQ.bindParams({ id: 1 })]);
+/*@398*/ myQ.runSync(c56, { id: 1 });
 declare const c57: my2c.Connection; // mysql2@2.3.3 callback Connection
-/*@342*/ pgQ.run(c57, { id: 1 });
-/*@343*/ myQ.run(c57, { id: 1 });
-/*@344*/ sqQ.run(c57, { id: 1 });
-/*@345*/ { const k: "promise" = kind(myQ.run(c57, { id: 1 })); void k; }
-/*@346*/ { const k: "promise" = kind(myQ.bindClient(c57)({ id: 1 })); void k; }
-/*@347*/ myQ.runSync(c57, { id: 1 });
+/*@399*/ pgQ.run(c57, { id: 1 });
+/*@400*/ myQ.run(c57, { id: 1 });
+/*@401*/ sqQ.run(c57, { id: 1 });
+/*@402*/ { const k: "promise" = kind(myQ.run(c57, { id: 1 })); void k; }
+/*@403*/ { const k: "promise" = kind(myQ.bindClient(c57)({ id: 1 })); void k; }
+/*@404*/ void batch(c57, [myQ.bindParams({ id: 1 })]);
+/*@405*/ myQ.runSync(c57, { id: 1 });
 declare const c58: my2c.PoolConnection; // mysql2@2.3.3 callback PoolConnection
-/*@348*/ pgQ.run(c58, { id: 1 });
-/*@349*/ myQ.run(c58, { id: 1 });
-/*@350*/ sqQ.run(c58, { id: 1 });
-/*@351*/ { const k: "promise" = kind(myQ.run(c58, { id: 1 })); void k; }
-/*@352*/ { const k: "promise" = kind(myQ.bindClient(c58)({ id: 1 })); void k; }
-/*@353*/ myQ.runSync(c58, { id: 1 });
+/*@406*/ pgQ.run(c58, { id: 1 });
+/*@407*/ myQ.run(c58, { id: 1 });
+/*@408*/ sqQ.run(c58, { id: 1 });
+/*@409*/ { const k: "promise" = kind(myQ.run(c58, { id: 1 })); void k; }
+/*@410*/ { const k: "promise" = kind(myQ.bindClient(c58)({ id: 1 })); void k; }
+/*@411*/ void batch(c58, [myQ.bindParams({ id: 1 })]);
+/*@412*/ myQ.runSync(c58, { id: 1 });
 declare const c59: ma3.Pool; // mariadb@3.5.4 Pool
-/*@354*/ pgQ.run(c59, { id: 1 });
-/*@355*/ myQ.run(c59, { id: 1 });
-/*@356*/ sqQ.run(c59, { id: 1 });
-/*@357*/ { const k: "promise" = kind(myQ.run(c59, { id: 1 })); void k; }
-/*@358*/ { const k: "promise" = kind(myQ.bindClient(c59)({ id: 1 })); void k; }
-/*@359*/ myQ.runSync(c59, { id: 1 });
+/*@413*/ pgQ.run(c59, { id: 1 });
+/*@414*/ myQ.run(c59, { id: 1 });
+/*@415*/ sqQ.run(c59, { id: 1 });
+/*@416*/ { const k: "promise" = kind(myQ.run(c59, { id: 1 })); void k; }
+/*@417*/ { const k: "promise" = kind(myQ.bindClient(c59)({ id: 1 })); void k; }
+/*@418*/ void batch(c59, [myQ.bindParams({ id: 1 })]);
+/*@419*/ myQ.runSync(c59, { id: 1 });
 declare const c60: ma3.Connection; // mariadb@3.5.4 Connection
-/*@360*/ pgQ.run(c60, { id: 1 });
-/*@361*/ myQ.run(c60, { id: 1 });
-/*@362*/ sqQ.run(c60, { id: 1 });
-/*@363*/ { const k: "promise" = kind(myQ.run(c60, { id: 1 })); void k; }
-/*@364*/ { const k: "promise" = kind(myQ.bindClient(c60)({ id: 1 })); void k; }
-/*@365*/ myQ.runSync(c60, { id: 1 });
+/*@420*/ pgQ.run(c60, { id: 1 });
+/*@421*/ myQ.run(c60, { id: 1 });
+/*@422*/ sqQ.run(c60, { id: 1 });
+/*@423*/ { const k: "promise" = kind(myQ.run(c60, { id: 1 })); void k; }
+/*@424*/ { const k: "promise" = kind(myQ.bindClient(c60)({ id: 1 })); void k; }
+/*@425*/ void batch(c60, [myQ.bindParams({ id: 1 })]);
+/*@426*/ myQ.runSync(c60, { id: 1 });
 declare const c61: ma3.PoolConnection; // mariadb@3.5.4 PoolConnection
-/*@366*/ pgQ.run(c61, { id: 1 });
-/*@367*/ myQ.run(c61, { id: 1 });
-/*@368*/ sqQ.run(c61, { id: 1 });
-/*@369*/ { const k: "promise" = kind(myQ.run(c61, { id: 1 })); void k; }
-/*@370*/ { const k: "promise" = kind(myQ.bindClient(c61)({ id: 1 })); void k; }
-/*@371*/ myQ.runSync(c61, { id: 1 });
+/*@427*/ pgQ.run(c61, { id: 1 });
+/*@428*/ myQ.run(c61, { id: 1 });
+/*@429*/ sqQ.run(c61, { id: 1 });
+/*@430*/ { const k: "promise" = kind(myQ.run(c61, { id: 1 })); void k; }
+/*@431*/ { const k: "promise" = kind(myQ.bindClient(c61)({ id: 1 })); void k; }
+/*@432*/ void batch(c61, [myQ.bindParams({ id: 1 })]);
+/*@433*/ myQ.runSync(c61, { id: 1 });
 declare const c62: ma3cb.Pool; // mariadb@3.5.4 callback Pool (mariadb/callback)
-/*@372*/ pgQ.run(c62, { id: 1 });
-/*@373*/ myQ.run(c62, { id: 1 });
-/*@374*/ sqQ.run(c62, { id: 1 });
-/*@375*/ { const k: "promise" = kind(myQ.run(c62, { id: 1 })); void k; }
-/*@376*/ { const k: "promise" = kind(myQ.bindClient(c62)({ id: 1 })); void k; }
-/*@377*/ myQ.runSync(c62, { id: 1 });
+/*@434*/ pgQ.run(c62, { id: 1 });
+/*@435*/ myQ.run(c62, { id: 1 });
+/*@436*/ sqQ.run(c62, { id: 1 });
+/*@437*/ { const k: "promise" = kind(myQ.run(c62, { id: 1 })); void k; }
+/*@438*/ { const k: "promise" = kind(myQ.bindClient(c62)({ id: 1 })); void k; }
+/*@439*/ void batch(c62, [myQ.bindParams({ id: 1 })]);
+/*@440*/ myQ.runSync(c62, { id: 1 });
 declare const c63: ma3cb.Connection; // mariadb@3.5.4 callback Connection (mariadb/callback)
-/*@378*/ pgQ.run(c63, { id: 1 });
-/*@379*/ myQ.run(c63, { id: 1 });
-/*@380*/ sqQ.run(c63, { id: 1 });
-/*@381*/ { const k: "promise" = kind(myQ.run(c63, { id: 1 })); void k; }
-/*@382*/ { const k: "promise" = kind(myQ.bindClient(c63)({ id: 1 })); void k; }
-/*@383*/ myQ.runSync(c63, { id: 1 });
+/*@441*/ pgQ.run(c63, { id: 1 });
+/*@442*/ myQ.run(c63, { id: 1 });
+/*@443*/ sqQ.run(c63, { id: 1 });
+/*@444*/ { const k: "promise" = kind(myQ.run(c63, { id: 1 })); void k; }
+/*@445*/ { const k: "promise" = kind(myQ.bindClient(c63)({ id: 1 })); void k; }
+/*@446*/ void batch(c63, [myQ.bindParams({ id: 1 })]);
+/*@447*/ myQ.runSync(c63, { id: 1 });
 declare const c64: ma3cb.PoolConnection; // mariadb@3.5.4 callback PoolConnection (mariadb/callback)
-/*@384*/ pgQ.run(c64, { id: 1 });
-/*@385*/ myQ.run(c64, { id: 1 });
-/*@386*/ sqQ.run(c64, { id: 1 });
-/*@387*/ { const k: "promise" = kind(myQ.run(c64, { id: 1 })); void k; }
-/*@388*/ { const k: "promise" = kind(myQ.bindClient(c64)({ id: 1 })); void k; }
-/*@389*/ myQ.runSync(c64, { id: 1 });
+/*@448*/ pgQ.run(c64, { id: 1 });
+/*@449*/ myQ.run(c64, { id: 1 });
+/*@450*/ sqQ.run(c64, { id: 1 });
+/*@451*/ { const k: "promise" = kind(myQ.run(c64, { id: 1 })); void k; }
+/*@452*/ { const k: "promise" = kind(myQ.bindClient(c64)({ id: 1 })); void k; }
+/*@453*/ void batch(c64, [myQ.bindParams({ id: 1 })]);
+/*@454*/ myQ.runSync(c64, { id: 1 });
 declare const c65: ma34.Pool; // mariadb@3.4.5 Pool
-/*@390*/ pgQ.run(c65, { id: 1 });
-/*@391*/ myQ.run(c65, { id: 1 });
-/*@392*/ sqQ.run(c65, { id: 1 });
-/*@393*/ { const k: "promise" = kind(myQ.run(c65, { id: 1 })); void k; }
-/*@394*/ { const k: "promise" = kind(myQ.bindClient(c65)({ id: 1 })); void k; }
-/*@395*/ myQ.runSync(c65, { id: 1 });
+/*@455*/ pgQ.run(c65, { id: 1 });
+/*@456*/ myQ.run(c65, { id: 1 });
+/*@457*/ sqQ.run(c65, { id: 1 });
+/*@458*/ { const k: "promise" = kind(myQ.run(c65, { id: 1 })); void k; }
+/*@459*/ { const k: "promise" = kind(myQ.bindClient(c65)({ id: 1 })); void k; }
+/*@460*/ void batch(c65, [myQ.bindParams({ id: 1 })]);
+/*@461*/ myQ.runSync(c65, { id: 1 });
 declare const c66: ma34.Connection; // mariadb@3.4.5 Connection
-/*@396*/ pgQ.run(c66, { id: 1 });
-/*@397*/ myQ.run(c66, { id: 1 });
-/*@398*/ sqQ.run(c66, { id: 1 });
-/*@399*/ { const k: "promise" = kind(myQ.run(c66, { id: 1 })); void k; }
-/*@400*/ { const k: "promise" = kind(myQ.bindClient(c66)({ id: 1 })); void k; }
-/*@401*/ myQ.runSync(c66, { id: 1 });
+/*@462*/ pgQ.run(c66, { id: 1 });
+/*@463*/ myQ.run(c66, { id: 1 });
+/*@464*/ sqQ.run(c66, { id: 1 });
+/*@465*/ { const k: "promise" = kind(myQ.run(c66, { id: 1 })); void k; }
+/*@466*/ { const k: "promise" = kind(myQ.bindClient(c66)({ id: 1 })); void k; }
+/*@467*/ void batch(c66, [myQ.bindParams({ id: 1 })]);
+/*@468*/ myQ.runSync(c66, { id: 1 });
 declare const c67: ma34.PoolConnection; // mariadb@3.4.5 PoolConnection
-/*@402*/ pgQ.run(c67, { id: 1 });
-/*@403*/ myQ.run(c67, { id: 1 });
-/*@404*/ sqQ.run(c67, { id: 1 });
-/*@405*/ { const k: "promise" = kind(myQ.run(c67, { id: 1 })); void k; }
-/*@406*/ { const k: "promise" = kind(myQ.bindClient(c67)({ id: 1 })); void k; }
-/*@407*/ myQ.runSync(c67, { id: 1 });
+/*@469*/ pgQ.run(c67, { id: 1 });
+/*@470*/ myQ.run(c67, { id: 1 });
+/*@471*/ sqQ.run(c67, { id: 1 });
+/*@472*/ { const k: "promise" = kind(myQ.run(c67, { id: 1 })); void k; }
+/*@473*/ { const k: "promise" = kind(myQ.bindClient(c67)({ id: 1 })); void k; }
+/*@474*/ void batch(c67, [myQ.bindParams({ id: 1 })]);
+/*@475*/ myQ.runSync(c67, { id: 1 });
 declare const c68: ma34cb.Pool; // mariadb@3.4.5 callback Pool (mariadb/callback)
-/*@408*/ pgQ.run(c68, { id: 1 });
-/*@409*/ myQ.run(c68, { id: 1 });
-/*@410*/ sqQ.run(c68, { id: 1 });
-/*@411*/ { const k: "promise" = kind(myQ.run(c68, { id: 1 })); void k; }
-/*@412*/ { const k: "promise" = kind(myQ.bindClient(c68)({ id: 1 })); void k; }
-/*@413*/ myQ.runSync(c68, { id: 1 });
+/*@476*/ pgQ.run(c68, { id: 1 });
+/*@477*/ myQ.run(c68, { id: 1 });
+/*@478*/ sqQ.run(c68, { id: 1 });
+/*@479*/ { const k: "promise" = kind(myQ.run(c68, { id: 1 })); void k; }
+/*@480*/ { const k: "promise" = kind(myQ.bindClient(c68)({ id: 1 })); void k; }
+/*@481*/ void batch(c68, [myQ.bindParams({ id: 1 })]);
+/*@482*/ myQ.runSync(c68, { id: 1 });
 declare const c69: ma34cb.Connection; // mariadb@3.4.5 callback Connection (mariadb/callback)
-/*@414*/ pgQ.run(c69, { id: 1 });
-/*@415*/ myQ.run(c69, { id: 1 });
-/*@416*/ sqQ.run(c69, { id: 1 });
-/*@417*/ { const k: "promise" = kind(myQ.run(c69, { id: 1 })); void k; }
-/*@418*/ { const k: "promise" = kind(myQ.bindClient(c69)({ id: 1 })); void k; }
-/*@419*/ myQ.runSync(c69, { id: 1 });
+/*@483*/ pgQ.run(c69, { id: 1 });
+/*@484*/ myQ.run(c69, { id: 1 });
+/*@485*/ sqQ.run(c69, { id: 1 });
+/*@486*/ { const k: "promise" = kind(myQ.run(c69, { id: 1 })); void k; }
+/*@487*/ { const k: "promise" = kind(myQ.bindClient(c69)({ id: 1 })); void k; }
+/*@488*/ void batch(c69, [myQ.bindParams({ id: 1 })]);
+/*@489*/ myQ.runSync(c69, { id: 1 });
 declare const c70: ma34cb.PoolConnection; // mariadb@3.4.5 callback PoolConnection (mariadb/callback)
-/*@420*/ pgQ.run(c70, { id: 1 });
-/*@421*/ myQ.run(c70, { id: 1 });
-/*@422*/ sqQ.run(c70, { id: 1 });
-/*@423*/ { const k: "promise" = kind(myQ.run(c70, { id: 1 })); void k; }
-/*@424*/ { const k: "promise" = kind(myQ.bindClient(c70)({ id: 1 })); void k; }
-/*@425*/ myQ.runSync(c70, { id: 1 });
+/*@490*/ pgQ.run(c70, { id: 1 });
+/*@491*/ myQ.run(c70, { id: 1 });
+/*@492*/ sqQ.run(c70, { id: 1 });
+/*@493*/ { const k: "promise" = kind(myQ.run(c70, { id: 1 })); void k; }
+/*@494*/ { const k: "promise" = kind(myQ.bindClient(c70)({ id: 1 })); void k; }
+/*@495*/ void batch(c70, [myQ.bindParams({ id: 1 })]);
+/*@496*/ myQ.runSync(c70, { id: 1 });
 declare const c71: ma2.Pool; // mariadb@2.5.6 Pool
-/*@426*/ pgQ.run(c71, { id: 1 });
-/*@427*/ myQ.run(c71, { id: 1 });
-/*@428*/ sqQ.run(c71, { id: 1 });
-/*@429*/ { const k: "promise" = kind(myQ.run(c71, { id: 1 })); void k; }
-/*@430*/ { const k: "promise" = kind(myQ.bindClient(c71)({ id: 1 })); void k; }
-/*@431*/ myQ.runSync(c71, { id: 1 });
+/*@497*/ pgQ.run(c71, { id: 1 });
+/*@498*/ myQ.run(c71, { id: 1 });
+/*@499*/ sqQ.run(c71, { id: 1 });
+/*@500*/ { const k: "promise" = kind(myQ.run(c71, { id: 1 })); void k; }
+/*@501*/ { const k: "promise" = kind(myQ.bindClient(c71)({ id: 1 })); void k; }
+/*@502*/ void batch(c71, [myQ.bindParams({ id: 1 })]);
+/*@503*/ myQ.runSync(c71, { id: 1 });
 declare const c72: ma2.Connection; // mariadb@2.5.6 Connection
-/*@432*/ pgQ.run(c72, { id: 1 });
-/*@433*/ myQ.run(c72, { id: 1 });
-/*@434*/ sqQ.run(c72, { id: 1 });
-/*@435*/ { const k: "promise" = kind(myQ.run(c72, { id: 1 })); void k; }
-/*@436*/ { const k: "promise" = kind(myQ.bindClient(c72)({ id: 1 })); void k; }
-/*@437*/ myQ.runSync(c72, { id: 1 });
+/*@504*/ pgQ.run(c72, { id: 1 });
+/*@505*/ myQ.run(c72, { id: 1 });
+/*@506*/ sqQ.run(c72, { id: 1 });
+/*@507*/ { const k: "promise" = kind(myQ.run(c72, { id: 1 })); void k; }
+/*@508*/ { const k: "promise" = kind(myQ.bindClient(c72)({ id: 1 })); void k; }
+/*@509*/ void batch(c72, [myQ.bindParams({ id: 1 })]);
+/*@510*/ myQ.runSync(c72, { id: 1 });
 declare const c73: ma2.PoolConnection; // mariadb@2.5.6 PoolConnection
-/*@438*/ pgQ.run(c73, { id: 1 });
-/*@439*/ myQ.run(c73, { id: 1 });
-/*@440*/ sqQ.run(c73, { id: 1 });
-/*@441*/ { const k: "promise" = kind(myQ.run(c73, { id: 1 })); void k; }
-/*@442*/ { const k: "promise" = kind(myQ.bindClient(c73)({ id: 1 })); void k; }
-/*@443*/ myQ.runSync(c73, { id: 1 });
+/*@511*/ pgQ.run(c73, { id: 1 });
+/*@512*/ myQ.run(c73, { id: 1 });
+/*@513*/ sqQ.run(c73, { id: 1 });
+/*@514*/ { const k: "promise" = kind(myQ.run(c73, { id: 1 })); void k; }
+/*@515*/ { const k: "promise" = kind(myQ.bindClient(c73)({ id: 1 })); void k; }
+/*@516*/ void batch(c73, [myQ.bindParams({ id: 1 })]);
+/*@517*/ myQ.runSync(c73, { id: 1 });
 declare const c74: ps2.Connection; // @planetscale/database@2.0.0 Connection (connect())
-/*@444*/ pgQ.run(c74, { id: 1 });
-/*@445*/ myQ.run(c74, { id: 1 });
-/*@446*/ sqQ.run(c74, { id: 1 });
+/*@518*/ pgQ.run(c74, { id: 1 });
+/*@519*/ myQ.run(c74, { id: 1 });
+/*@520*/ sqQ.run(c74, { id: 1 });
 declare const c75: ps2.Client; // @planetscale/database@2.0.0 Client
-/*@447*/ pgQ.run(c75, { id: 1 });
-/*@448*/ myQ.run(c75, { id: 1 });
-/*@449*/ sqQ.run(c75, { id: 1 });
+/*@521*/ pgQ.run(c75, { id: 1 });
+/*@522*/ myQ.run(c75, { id: 1 });
+/*@523*/ sqQ.run(c75, { id: 1 });
 declare const c76: ps2.Transaction; // @planetscale/database@2.0.0 Transaction
-/*@450*/ pgQ.run(c76, { id: 1 });
-/*@451*/ myQ.run(c76, { id: 1 });
-/*@452*/ sqQ.run(c76, { id: 1 });
+/*@524*/ pgQ.run(c76, { id: 1 });
+/*@525*/ myQ.run(c76, { id: 1 });
+/*@526*/ sqQ.run(c76, { id: 1 });
 declare const c77: ps1.Connection; // @planetscale/database@1.20.2 Connection (connect())
-/*@453*/ pgQ.run(c77, { id: 1 });
-/*@454*/ myQ.run(c77, { id: 1 });
-/*@455*/ sqQ.run(c77, { id: 1 });
-/*@456*/ { const k: "promise" = kind(myQ.run(c77, { id: 1 })); void k; }
-/*@457*/ { const k: "promise" = kind(myQ.bindClient(c77)({ id: 1 })); void k; }
-/*@458*/ myQ.runSync(c77, { id: 1 });
+/*@527*/ pgQ.run(c77, { id: 1 });
+/*@528*/ myQ.run(c77, { id: 1 });
+/*@529*/ sqQ.run(c77, { id: 1 });
+/*@530*/ { const k: "promise" = kind(myQ.run(c77, { id: 1 })); void k; }
+/*@531*/ { const k: "promise" = kind(myQ.bindClient(c77)({ id: 1 })); void k; }
+/*@532*/ void batch(c77, [myQ.bindParams({ id: 1 })]);
+/*@533*/ myQ.runSync(c77, { id: 1 });
 declare const c78: ps1.Client; // @planetscale/database@1.20.2 Client
-/*@459*/ pgQ.run(c78, { id: 1 });
-/*@460*/ myQ.run(c78, { id: 1 });
-/*@461*/ sqQ.run(c78, { id: 1 });
-/*@462*/ { const k: "promise" = kind(myQ.run(c78, { id: 1 })); void k; }
-/*@463*/ { const k: "promise" = kind(myQ.bindClient(c78)({ id: 1 })); void k; }
-/*@464*/ myQ.runSync(c78, { id: 1 });
+/*@534*/ pgQ.run(c78, { id: 1 });
+/*@535*/ myQ.run(c78, { id: 1 });
+/*@536*/ sqQ.run(c78, { id: 1 });
+/*@537*/ { const k: "promise" = kind(myQ.run(c78, { id: 1 })); void k; }
+/*@538*/ { const k: "promise" = kind(myQ.bindClient(c78)({ id: 1 })); void k; }
+/*@539*/ void batch(c78, [myQ.bindParams({ id: 1 })]);
+/*@540*/ myQ.runSync(c78, { id: 1 });
 declare const c79: ps1.Transaction; // @planetscale/database@1.20.2 Transaction
-/*@465*/ pgQ.run(c79, { id: 1 });
-/*@466*/ myQ.run(c79, { id: 1 });
-/*@467*/ sqQ.run(c79, { id: 1 });
-/*@468*/ { const k: "promise" = kind(myQ.run(c79, { id: 1 })); void k; }
-/*@469*/ { const k: "promise" = kind(myQ.bindClient(c79)({ id: 1 })); void k; }
-/*@470*/ myQ.runSync(c79, { id: 1 });
+/*@541*/ pgQ.run(c79, { id: 1 });
+/*@542*/ myQ.run(c79, { id: 1 });
+/*@543*/ sqQ.run(c79, { id: 1 });
+/*@544*/ { const k: "promise" = kind(myQ.run(c79, { id: 1 })); void k; }
+/*@545*/ { const k: "promise" = kind(myQ.bindClient(c79)({ id: 1 })); void k; }
+/*@546*/ void batch(c79, [myQ.bindParams({ id: 1 })]);
+/*@547*/ myQ.runSync(c79, { id: 1 });
 declare const c80: BetterSqlite3.Database; // better-sqlite3 (@types/better-sqlite3 9.6.0) Database
-/*@471*/ pgQ.run(c80, { id: 1 });
-/*@472*/ myQ.run(c80, { id: 1 });
-/*@473*/ sqQ.run(c80, { id: 1 });
-/*@474*/ { const k: "promise" = kind(sqQ.run(c80, { id: 1 })); void k; }
-/*@475*/ { const k: "promise" = kind(sqQ.bindClient(c80)({ id: 1 })); void k; }
-/*@476*/ { const k: "value" = kind(sqQ.runSync(c80, { id: 1 })); void k; }
+/*@548*/ pgQ.run(c80, { id: 1 });
+/*@549*/ myQ.run(c80, { id: 1 });
+/*@550*/ sqQ.run(c80, { id: 1 });
+/*@551*/ { const k: "promise" = kind(sqQ.run(c80, { id: 1 })); void k; }
+/*@552*/ { const k: "promise" = kind(sqQ.bindClient(c80)({ id: 1 })); void k; }
+/*@553*/ void batch(c80, [sqQ.bindParams({ id: 1 })]);
+/*@554*/ { const k: "value" = kind(sqQ.runSync(c80, { id: 1 })); void k; }
 declare const c81: DatabaseSync; // node:sqlite (@types/node 26.6.1) DatabaseSync
-/*@477*/ pgQ.run(c81, { id: 1 });
-/*@478*/ myQ.run(c81, { id: 1 });
-/*@479*/ sqQ.run(c81, { id: 1 });
-/*@480*/ { const k: "promise" = kind(sqQ.run(c81, { id: 1 })); void k; }
-/*@481*/ { const k: "promise" = kind(sqQ.bindClient(c81)({ id: 1 })); void k; }
-/*@482*/ { const k: "value" = kind(sqQ.runSync(c81, { id: 1 })); void k; }
+/*@555*/ pgQ.run(c81, { id: 1 });
+/*@556*/ myQ.run(c81, { id: 1 });
+/*@557*/ sqQ.run(c81, { id: 1 });
+/*@558*/ { const k: "promise" = kind(sqQ.run(c81, { id: 1 })); void k; }
+/*@559*/ { const k: "promise" = kind(sqQ.bindClient(c81)({ id: 1 })); void k; }
+/*@560*/ void batch(c81, [sqQ.bindParams({ id: 1 })]);
+/*@561*/ { const k: "value" = kind(sqQ.runSync(c81, { id: 1 })); void k; }
 declare const c82: SQLTagStore; // node:sqlite (@types/node 26.6.1) SQLTagStore (createTagStore())
-/*@483*/ pgQ.run(c82, { id: 1 });
-/*@484*/ myQ.run(c82, { id: 1 });
-/*@485*/ sqQ.run(c82, { id: 1 });
+/*@562*/ pgQ.run(c82, { id: 1 });
+/*@563*/ myQ.run(c82, { id: 1 });
+/*@564*/ sqQ.run(c82, { id: 1 });
 declare const c83: BunDatabase; // bun:sqlite (bun-types 1.3.14) Database
-/*@486*/ pgQ.run(c83, { id: 1 });
-/*@487*/ myQ.run(c83, { id: 1 });
-/*@488*/ sqQ.run(c83, { id: 1 });
-/*@489*/ { const k: "promise" = kind(sqQ.run(c83, { id: 1 })); void k; }
-/*@490*/ { const k: "promise" = kind(sqQ.bindClient(c83)({ id: 1 })); void k; }
-/*@491*/ { const k: "value" = kind(sqQ.runSync(c83, { id: 1 })); void k; }
+/*@565*/ pgQ.run(c83, { id: 1 });
+/*@566*/ myQ.run(c83, { id: 1 });
+/*@567*/ sqQ.run(c83, { id: 1 });
+/*@568*/ { const k: "promise" = kind(sqQ.run(c83, { id: 1 })); void k; }
+/*@569*/ { const k: "promise" = kind(sqQ.bindClient(c83)({ id: 1 })); void k; }
+/*@570*/ void batch(c83, [sqQ.bindParams({ id: 1 })]);
+/*@571*/ { const k: "value" = kind(sqQ.runSync(c83, { id: 1 })); void k; }
 declare const c84: NodePgDatabase & { $client: pg8.Pool }; // drizzle-orm@0.45.4 (node-postgres) drizzle(pool)
-/*@492*/ pgQ.run(c84, { id: 1 });
-/*@493*/ myQ.run(c84, { id: 1 });
-/*@494*/ sqQ.run(c84, { id: 1 });
-/*@495*/ { const k: "promise" = kind(pgQ.run(c84, { id: 1 })); void k; }
-/*@496*/ { const k: "promise" = kind(pgQ.bindClient(c84)({ id: 1 })); void k; }
-/*@497*/ pgQ.runSync(c84, { id: 1 });
+/*@572*/ pgQ.run(c84, { id: 1 });
+/*@573*/ myQ.run(c84, { id: 1 });
+/*@574*/ sqQ.run(c84, { id: 1 });
+/*@575*/ { const k: "promise" = kind(pgQ.run(c84, { id: 1 })); void k; }
+/*@576*/ { const k: "promise" = kind(pgQ.bindClient(c84)({ id: 1 })); void k; }
+/*@577*/ void batch(c84, [pgQ.bindParams({ id: 1 })]);
+/*@578*/ pgQ.runSync(c84, { id: 1 });
 declare const c85: PostgresJsDatabase & { $client: postgres.Sql }; // drizzle-orm@0.45.4 (postgres-js) drizzle(sql)
-/*@498*/ pgQ.run(c85, { id: 1 });
-/*@499*/ myQ.run(c85, { id: 1 });
-/*@500*/ sqQ.run(c85, { id: 1 });
-/*@501*/ { const k: "promise" = kind(pgQ.run(c85, { id: 1 })); void k; }
-/*@502*/ { const k: "promise" = kind(pgQ.bindClient(c85)({ id: 1 })); void k; }
-/*@503*/ pgQ.runSync(c85, { id: 1 });
+/*@579*/ pgQ.run(c85, { id: 1 });
+/*@580*/ myQ.run(c85, { id: 1 });
+/*@581*/ sqQ.run(c85, { id: 1 });
+/*@582*/ { const k: "promise" = kind(pgQ.run(c85, { id: 1 })); void k; }
+/*@583*/ { const k: "promise" = kind(pgQ.bindClient(c85)({ id: 1 })); void k; }
+/*@584*/ void batch(c85, [pgQ.bindParams({ id: 1 })]);
+/*@585*/ pgQ.runSync(c85, { id: 1 });
 declare const c86: PgTransaction<NodePgQueryResultHKT, Record<string, never>, Record<string, never>>; // drizzle-orm@0.45.4 PgTransaction (db.transaction, tx.transaction)
-/*@504*/ pgQ.run(c86, { id: 1 });
-/*@505*/ myQ.run(c86, { id: 1 });
-/*@506*/ sqQ.run(c86, { id: 1 });
-/*@507*/ { const k: "promise" = kind(pgQ.run(c86, { id: 1 })); void k; }
-/*@508*/ { const k: "promise" = kind(pgQ.bindClient(c86)({ id: 1 })); void k; }
-/*@509*/ pgQ.runSync(c86, { id: 1 });
+/*@586*/ pgQ.run(c86, { id: 1 });
+/*@587*/ myQ.run(c86, { id: 1 });
+/*@588*/ sqQ.run(c86, { id: 1 });
+/*@589*/ { const k: "promise" = kind(pgQ.run(c86, { id: 1 })); void k; }
+/*@590*/ { const k: "promise" = kind(pgQ.bindClient(c86)({ id: 1 })); void k; }
+/*@591*/ void batch(c86, [pgQ.bindParams({ id: 1 })]);
+/*@592*/ pgQ.runSync(c86, { id: 1 });
 declare const c87: MySql2Database & { $client: my3p.Pool }; // drizzle-orm@0.45.4 (mysql2) drizzle(pool)
-/*@510*/ pgQ.run(c87, { id: 1 });
-/*@511*/ myQ.run(c87, { id: 1 });
-/*@512*/ sqQ.run(c87, { id: 1 });
-/*@513*/ { const k: "promise" = kind(myQ.run(c87, { id: 1 })); void k; }
-/*@514*/ { const k: "promise" = kind(myQ.bindClient(c87)({ id: 1 })); void k; }
-/*@515*/ myQ.runSync(c87, { id: 1 });
+/*@593*/ pgQ.run(c87, { id: 1 });
+/*@594*/ myQ.run(c87, { id: 1 });
+/*@595*/ sqQ.run(c87, { id: 1 });
+/*@596*/ { const k: "promise" = kind(myQ.run(c87, { id: 1 })); void k; }
+/*@597*/ { const k: "promise" = kind(myQ.bindClient(c87)({ id: 1 })); void k; }
+/*@598*/ void batch(c87, [myQ.bindParams({ id: 1 })]);
+/*@599*/ myQ.runSync(c87, { id: 1 });
 declare const c88: MySqlTransaction<any, any, any, any>; // drizzle-orm@0.45.4 MySqlTransaction (db.transaction, tx.transaction)
-/*@516*/ pgQ.run(c88, { id: 1 });
-/*@517*/ myQ.run(c88, { id: 1 });
-/*@518*/ sqQ.run(c88, { id: 1 });
-/*@519*/ { const k: "promise" = kind(myQ.run(c88, { id: 1 })); void k; }
-/*@520*/ { const k: "promise" = kind(myQ.bindClient(c88)({ id: 1 })); void k; }
-/*@521*/ myQ.runSync(c88, { id: 1 });
+/*@600*/ pgQ.run(c88, { id: 1 });
+/*@601*/ myQ.run(c88, { id: 1 });
+/*@602*/ sqQ.run(c88, { id: 1 });
+/*@603*/ { const k: "promise" = kind(myQ.run(c88, { id: 1 })); void k; }
+/*@604*/ { const k: "promise" = kind(myQ.bindClient(c88)({ id: 1 })); void k; }
+/*@605*/ void batch(c88, [myQ.bindParams({ id: 1 })]);
+/*@606*/ myQ.runSync(c88, { id: 1 });
 declare const c89: BetterSQLite3Database & { $client: BetterSqlite3.Database }; // drizzle-orm@0.45.4 (better-sqlite3) drizzle(database)
-/*@522*/ pgQ.run(c89, { id: 1 });
-/*@523*/ myQ.run(c89, { id: 1 });
-/*@524*/ sqQ.run(c89, { id: 1 });
-/*@525*/ { const k: "promise" = kind(sqQ.run(c89, { id: 1 })); void k; }
-/*@526*/ { const k: "promise" = kind(sqQ.bindClient(c89)({ id: 1 })); void k; }
-/*@527*/ { const k: "value" = kind(sqQ.runSync(c89, { id: 1 })); void k; }
+/*@607*/ pgQ.run(c89, { id: 1 });
+/*@608*/ myQ.run(c89, { id: 1 });
+/*@609*/ sqQ.run(c89, { id: 1 });
+/*@610*/ { const k: "promise" = kind(sqQ.run(c89, { id: 1 })); void k; }
+/*@611*/ { const k: "promise" = kind(sqQ.bindClient(c89)({ id: 1 })); void k; }
+/*@612*/ void batch(c89, [sqQ.bindParams({ id: 1 })]);
+/*@613*/ { const k: "value" = kind(sqQ.runSync(c89, { id: 1 })); void k; }
 declare const c90: SQLiteTransaction<'sync', any, any, any>; // drizzle-orm@0.45.4 SQLiteTransaction (db.transaction, over better-sqlite3)
-/*@528*/ pgQ.run(c90, { id: 1 });
-/*@529*/ myQ.run(c90, { id: 1 });
-/*@530*/ sqQ.run(c90, { id: 1 });
-/*@531*/ { const k: "promise" = kind(sqQ.run(c90, { id: 1 })); void k; }
-/*@532*/ { const k: "promise" = kind(sqQ.bindClient(c90)({ id: 1 })); void k; }
-/*@533*/ { const k: "value" = kind(sqQ.runSync(c90, { id: 1 })); void k; }
+/*@614*/ pgQ.run(c90, { id: 1 });
+/*@615*/ myQ.run(c90, { id: 1 });
+/*@616*/ sqQ.run(c90, { id: 1 });
+/*@617*/ { const k: "promise" = kind(sqQ.run(c90, { id: 1 })); void k; }
+/*@618*/ { const k: "promise" = kind(sqQ.bindClient(c90)({ id: 1 })); void k; }
+/*@619*/ void batch(c90, [sqQ.bindParams({ id: 1 })]);
+/*@620*/ { const k: "value" = kind(sqQ.runSync(c90, { id: 1 })); void k; }
 declare const c91: LibSQLDatabase & { $client: ls018.Client }; // drizzle-orm@0.45.4 (libsql) drizzle(client)
-/*@534*/ pgQ.run(c91, { id: 1 });
-/*@535*/ myQ.run(c91, { id: 1 });
-/*@536*/ sqQ.run(c91, { id: 1 });
-/*@537*/ { const k: "promise" = kind(sqQ.run(c91, { id: 1 })); void k; }
-/*@538*/ { const k: "promise" = kind(sqQ.bindClient(c91)({ id: 1 })); void k; }
-/*@539*/ sqQ.runSync(c91, { id: 1 });
+/*@621*/ pgQ.run(c91, { id: 1 });
+/*@622*/ myQ.run(c91, { id: 1 });
+/*@623*/ sqQ.run(c91, { id: 1 });
+/*@624*/ { const k: "promise" = kind(sqQ.run(c91, { id: 1 })); void k; }
+/*@625*/ { const k: "promise" = kind(sqQ.bindClient(c91)({ id: 1 })); void k; }
+/*@626*/ void batch(c91, [sqQ.bindParams({ id: 1 })]);
+/*@627*/ sqQ.runSync(c91, { id: 1 });
 declare const c92: SQLiteTransaction<'async', any, any, any>; // drizzle-orm@0.45.4 SQLiteTransaction (db.transaction, over libSQL)
-/*@540*/ pgQ.run(c92, { id: 1 });
-/*@541*/ myQ.run(c92, { id: 1 });
-/*@542*/ sqQ.run(c92, { id: 1 });
-/*@543*/ { const k: "promise" = kind(sqQ.run(c92, { id: 1 })); void k; }
-/*@544*/ { const k: "promise" = kind(sqQ.bindClient(c92)({ id: 1 })); void k; }
-/*@545*/ sqQ.runSync(c92, { id: 1 });
+/*@628*/ pgQ.run(c92, { id: 1 });
+/*@629*/ myQ.run(c92, { id: 1 });
+/*@630*/ sqQ.run(c92, { id: 1 });
+/*@631*/ { const k: "promise" = kind(sqQ.run(c92, { id: 1 })); void k; }
+/*@632*/ { const k: "promise" = kind(sqQ.bindClient(c92)({ id: 1 })); void k; }
+/*@633*/ void batch(c92, [sqQ.bindParams({ id: 1 })]);
+/*@634*/ sqQ.runSync(c92, { id: 1 });
 declare const c93: NeonDatabase & { $client: neon1.Pool }; // drizzle-orm@0.45.4 (neon-serverless) drizzle(pool)
-/*@546*/ pgQ.run(c93, { id: 1 });
-/*@547*/ myQ.run(c93, { id: 1 });
-/*@548*/ sqQ.run(c93, { id: 1 });
-/*@549*/ { const k: "promise" = kind(pgQ.run(c93, { id: 1 })); void k; }
-/*@550*/ { const k: "promise" = kind(pgQ.bindClient(c93)({ id: 1 })); void k; }
-/*@551*/ pgQ.runSync(c93, { id: 1 });
+/*@635*/ pgQ.run(c93, { id: 1 });
+/*@636*/ myQ.run(c93, { id: 1 });
+/*@637*/ sqQ.run(c93, { id: 1 });
+/*@638*/ { const k: "promise" = kind(pgQ.run(c93, { id: 1 })); void k; }
+/*@639*/ { const k: "promise" = kind(pgQ.bindClient(c93)({ id: 1 })); void k; }
+/*@640*/ void batch(c93, [pgQ.bindParams({ id: 1 })]);
+/*@641*/ pgQ.runSync(c93, { id: 1 });
 declare const c94: NeonHttpDatabase & { $client: neon1.NeonQueryFunction<false, false> }; // drizzle-orm@0.45.4 (neon-http) drizzle(neon())
-/*@552*/ pgQ.run(c94, { id: 1 });
-/*@553*/ myQ.run(c94, { id: 1 });
-/*@554*/ sqQ.run(c94, { id: 1 });
-/*@555*/ { const k: "promise" = kind(pgQ.run(c94, { id: 1 })); void k; }
-/*@556*/ { const k: "promise" = kind(pgQ.bindClient(c94)({ id: 1 })); void k; }
-/*@557*/ pgQ.runSync(c94, { id: 1 });
+/*@642*/ pgQ.run(c94, { id: 1 });
+/*@643*/ myQ.run(c94, { id: 1 });
+/*@644*/ sqQ.run(c94, { id: 1 });
+/*@645*/ { const k: "promise" = kind(pgQ.run(c94, { id: 1 })); void k; }
+/*@646*/ { const k: "promise" = kind(pgQ.bindClient(c94)({ id: 1 })); void k; }
+/*@647*/ void batch(c94, [pgQ.bindParams({ id: 1 })]);
+/*@648*/ pgQ.runSync(c94, { id: 1 });
 declare const c95: PgliteDatabase & { $client: PGlite05 }; // drizzle-orm@0.45.4 (pglite) drizzle(pglite)
-/*@558*/ pgQ.run(c95, { id: 1 });
-/*@559*/ myQ.run(c95, { id: 1 });
-/*@560*/ sqQ.run(c95, { id: 1 });
-/*@561*/ { const k: "promise" = kind(pgQ.run(c95, { id: 1 })); void k; }
-/*@562*/ { const k: "promise" = kind(pgQ.bindClient(c95)({ id: 1 })); void k; }
-/*@563*/ pgQ.runSync(c95, { id: 1 });
+/*@649*/ pgQ.run(c95, { id: 1 });
+/*@650*/ myQ.run(c95, { id: 1 });
+/*@651*/ sqQ.run(c95, { id: 1 });
+/*@652*/ { const k: "promise" = kind(pgQ.run(c95, { id: 1 })); void k; }
+/*@653*/ { const k: "promise" = kind(pgQ.bindClient(c95)({ id: 1 })); void k; }
+/*@654*/ void batch(c95, [pgQ.bindParams({ id: 1 })]);
+/*@655*/ pgQ.runSync(c95, { id: 1 });
 declare const c96: BunSQLDatabase & { $client: SQL }; // drizzle-orm@0.45.4 (bun-sql) drizzle(sql)
-/*@564*/ pgQ.run(c96, { id: 1 });
-/*@565*/ myQ.run(c96, { id: 1 });
-/*@566*/ sqQ.run(c96, { id: 1 });
-/*@567*/ { const k: "promise" = kind(pgQ.run(c96, { id: 1 })); void k; }
-/*@568*/ { const k: "promise" = kind(pgQ.bindClient(c96)({ id: 1 })); void k; }
-/*@569*/ pgQ.runSync(c96, { id: 1 });
+/*@656*/ pgQ.run(c96, { id: 1 });
+/*@657*/ myQ.run(c96, { id: 1 });
+/*@658*/ sqQ.run(c96, { id: 1 });
+/*@659*/ { const k: "promise" = kind(pgQ.run(c96, { id: 1 })); void k; }
+/*@660*/ { const k: "promise" = kind(pgQ.bindClient(c96)({ id: 1 })); void k; }
+/*@661*/ void batch(c96, [pgQ.bindParams({ id: 1 })]);
+/*@662*/ pgQ.runSync(c96, { id: 1 });
 declare const c97: PlanetScaleDatabase & { $client: ps1.Client }; // drizzle-orm@0.45.4 (planetscale-serverless) drizzle(client)
-/*@570*/ pgQ.run(c97, { id: 1 });
-/*@571*/ myQ.run(c97, { id: 1 });
-/*@572*/ sqQ.run(c97, { id: 1 });
-/*@573*/ { const k: "promise" = kind(myQ.run(c97, { id: 1 })); void k; }
-/*@574*/ { const k: "promise" = kind(myQ.bindClient(c97)({ id: 1 })); void k; }
-/*@575*/ myQ.runSync(c97, { id: 1 });
+/*@663*/ pgQ.run(c97, { id: 1 });
+/*@664*/ myQ.run(c97, { id: 1 });
+/*@665*/ sqQ.run(c97, { id: 1 });
+/*@666*/ { const k: "promise" = kind(myQ.run(c97, { id: 1 })); void k; }
+/*@667*/ { const k: "promise" = kind(myQ.bindClient(c97)({ id: 1 })); void k; }
+/*@668*/ void batch(c97, [myQ.bindParams({ id: 1 })]);
+/*@669*/ myQ.runSync(c97, { id: 1 });
 declare const c98: DrizzleD1Database & { $client: D1Database }; // drizzle-orm@0.45.4 (d1) drizzle(d1)
-/*@576*/ pgQ.run(c98, { id: 1 });
-/*@577*/ myQ.run(c98, { id: 1 });
-/*@578*/ sqQ.run(c98, { id: 1 });
-/*@579*/ { const k: "promise" = kind(sqQ.run(c98, { id: 1 })); void k; }
-/*@580*/ { const k: "promise" = kind(sqQ.bindClient(c98)({ id: 1 })); void k; }
-/*@581*/ sqQ.runSync(c98, { id: 1 });
+/*@670*/ pgQ.run(c98, { id: 1 });
+/*@671*/ myQ.run(c98, { id: 1 });
+/*@672*/ sqQ.run(c98, { id: 1 });
+/*@673*/ { const k: "promise" = kind(sqQ.run(c98, { id: 1 })); void k; }
+/*@674*/ { const k: "promise" = kind(sqQ.bindClient(c98)({ id: 1 })); void k; }
+/*@675*/ void batch(c98, [sqQ.bindParams({ id: 1 })]);
+/*@676*/ sqQ.runSync(c98, { id: 1 });
 declare const c99: BunSQLiteDatabase & { $client: BunDatabase }; // drizzle-orm@0.45.4 (bun-sqlite) drizzle(database)
-/*@582*/ pgQ.run(c99, { id: 1 });
-/*@583*/ myQ.run(c99, { id: 1 });
-/*@584*/ sqQ.run(c99, { id: 1 });
-/*@585*/ { const k: "promise" = kind(sqQ.run(c99, { id: 1 })); void k; }
-/*@586*/ { const k: "promise" = kind(sqQ.bindClient(c99)({ id: 1 })); void k; }
-/*@587*/ { const k: "value" = kind(sqQ.runSync(c99, { id: 1 })); void k; }
+/*@677*/ pgQ.run(c99, { id: 1 });
+/*@678*/ myQ.run(c99, { id: 1 });
+/*@679*/ sqQ.run(c99, { id: 1 });
+/*@680*/ { const k: "promise" = kind(sqQ.run(c99, { id: 1 })); void k; }
+/*@681*/ { const k: "promise" = kind(sqQ.bindClient(c99)({ id: 1 })); void k; }
+/*@682*/ void batch(c99, [sqQ.bindParams({ id: 1 })]);
+/*@683*/ { const k: "value" = kind(sqQ.runSync(c99, { id: 1 })); void k; }
 declare const c100: DrizzleSqliteDODatabase & { $client: DurableObjectStorage }; // drizzle-orm@0.45.4 (durable-sqlite) drizzle(ctx.storage)
-/*@588*/ pgQ.run(c100, { id: 1 });
-/*@589*/ myQ.run(c100, { id: 1 });
-/*@590*/ sqQ.run(c100, { id: 1 });
-/*@591*/ { const k: "promise" = kind(sqQ.run(c100, { id: 1 })); void k; }
-/*@592*/ { const k: "promise" = kind(sqQ.bindClient(c100)({ id: 1 })); void k; }
-/*@593*/ { const k: "value" = kind(sqQ.runSync(c100, { id: 1 })); void k; }
+/*@684*/ pgQ.run(c100, { id: 1 });
+/*@685*/ myQ.run(c100, { id: 1 });
+/*@686*/ sqQ.run(c100, { id: 1 });
+/*@687*/ { const k: "promise" = kind(sqQ.run(c100, { id: 1 })); void k; }
+/*@688*/ { const k: "promise" = kind(sqQ.bindClient(c100)({ id: 1 })); void k; }
+/*@689*/ void batch(c100, [sqQ.bindParams({ id: 1 })]);
+/*@690*/ { const k: "value" = kind(sqQ.runSync(c100, { id: 1 })); void k; }
 declare const c101: DrizzlePool; // drizzle-orm@1.0.0-rc.6 (postgres/client) Pool
-/*@594*/ pgQ.run(c101, { id: 1 });
-/*@595*/ myQ.run(c101, { id: 1 });
-/*@596*/ sqQ.run(c101, { id: 1 });
-/*@597*/ { const k: "promise" = kind(pgQ.run(c101, { id: 1 })); void k; }
-/*@598*/ { const k: "promise" = kind(pgQ.bindClient(c101)({ id: 1 })); void k; }
-/*@599*/ pgQ.runSync(c101, { id: 1 });
+/*@691*/ pgQ.run(c101, { id: 1 });
+/*@692*/ myQ.run(c101, { id: 1 });
+/*@693*/ sqQ.run(c101, { id: 1 });
+/*@694*/ { const k: "promise" = kind(pgQ.run(c101, { id: 1 })); void k; }
+/*@695*/ { const k: "promise" = kind(pgQ.bindClient(c101)({ id: 1 })); void k; }
+/*@696*/ void batch(c101, [pgQ.bindParams({ id: 1 })]);
+/*@697*/ pgQ.runSync(c101, { id: 1 });
 declare const c102: DrizzleConnection; // drizzle-orm@1.0.0-rc.6 (postgres/client) Connection (connect(), pool.acquire(), a transaction)
-/*@600*/ pgQ.run(c102, { id: 1 });
-/*@601*/ myQ.run(c102, { id: 1 });
-/*@602*/ sqQ.run(c102, { id: 1 });
-/*@603*/ { const k: "promise" = kind(pgQ.run(c102, { id: 1 })); void k; }
-/*@604*/ { const k: "promise" = kind(pgQ.bindClient(c102)({ id: 1 })); void k; }
-/*@605*/ pgQ.runSync(c102, { id: 1 });
+/*@698*/ pgQ.run(c102, { id: 1 });
+/*@699*/ myQ.run(c102, { id: 1 });
+/*@700*/ sqQ.run(c102, { id: 1 });
+/*@701*/ { const k: "promise" = kind(pgQ.run(c102, { id: 1 })); void k; }
+/*@702*/ { const k: "promise" = kind(pgQ.bindClient(c102)({ id: 1 })); void k; }
+/*@703*/ void batch(c102, [pgQ.bindParams({ id: 1 })]);
+/*@704*/ pgQ.runSync(c102, { id: 1 });
 declare const c103: DrizzlePostgresDatabase<any> & { $client: DrizzlePool }; // drizzle-orm@1.0.0-rc.6 (postgres) drizzle({ client: pool })
-/*@606*/ pgQ.run(c103, { id: 1 });
-/*@607*/ myQ.run(c103, { id: 1 });
-/*@608*/ sqQ.run(c103, { id: 1 });
-/*@609*/ { const k: "promise" = kind(pgQ.run(c103, { id: 1 })); void k; }
-/*@610*/ { const k: "promise" = kind(pgQ.bindClient(c103)({ id: 1 })); void k; }
-/*@611*/ pgQ.runSync(c103, { id: 1 });
+/*@705*/ pgQ.run(c103, { id: 1 });
+/*@706*/ myQ.run(c103, { id: 1 });
+/*@707*/ sqQ.run(c103, { id: 1 });
+/*@708*/ { const k: "promise" = kind(pgQ.run(c103, { id: 1 })); void k; }
+/*@709*/ { const k: "promise" = kind(pgQ.bindClient(c103)({ id: 1 })); void k; }
+/*@710*/ void batch(c103, [pgQ.bindParams({ id: 1 })]);
+/*@711*/ pgQ.runSync(c103, { id: 1 });
 declare const c104: DrizzlePostgresTransaction<any>; // drizzle-orm@1.0.0-rc.6 (postgres) PostgresTransaction (db.transaction, tx.transaction)
-/*@612*/ pgQ.run(c104, { id: 1 });
-/*@613*/ myQ.run(c104, { id: 1 });
-/*@614*/ sqQ.run(c104, { id: 1 });
-/*@615*/ { const k: "promise" = kind(pgQ.run(c104, { id: 1 })); void k; }
-/*@616*/ { const k: "promise" = kind(pgQ.bindClient(c104)({ id: 1 })); void k; }
-/*@617*/ pgQ.runSync(c104, { id: 1 });
+/*@712*/ pgQ.run(c104, { id: 1 });
+/*@713*/ myQ.run(c104, { id: 1 });
+/*@714*/ sqQ.run(c104, { id: 1 });
+/*@715*/ { const k: "promise" = kind(pgQ.run(c104, { id: 1 })); void k; }
+/*@716*/ { const k: "promise" = kind(pgQ.bindClient(c104)({ id: 1 })); void k; }
+/*@717*/ void batch(c104, [pgQ.bindParams({ id: 1 })]);
+/*@718*/ pgQ.runSync(c104, { id: 1 });
 declare const c105: PostgresAuroraTransaction<any>; // drizzle-orm@1.0.0-rc.6 (postgres/aurora) PostgresAuroraTransaction (db.transaction)
-/*@618*/ pgQ.run(c105, { id: 1 });
-/*@619*/ myQ.run(c105, { id: 1 });
-/*@620*/ sqQ.run(c105, { id: 1 });
-/*@621*/ { const k: "promise" = kind(pgQ.run(c105, { id: 1 })); void k; }
-/*@622*/ { const k: "promise" = kind(pgQ.bindClient(c105)({ id: 1 })); void k; }
-/*@623*/ pgQ.runSync(c105, { id: 1 });
+/*@719*/ pgQ.run(c105, { id: 1 });
+/*@720*/ myQ.run(c105, { id: 1 });
+/*@721*/ sqQ.run(c105, { id: 1 });
+/*@722*/ { const k: "promise" = kind(pgQ.run(c105, { id: 1 })); void k; }
+/*@723*/ { const k: "promise" = kind(pgQ.bindClient(c105)({ id: 1 })); void k; }
+/*@724*/ void batch(c105, [pgQ.bindParams({ id: 1 })]);
+/*@725*/ pgQ.runSync(c105, { id: 1 });
 declare const c106: ls017.Client; // @libsql/client@0.17.4 Client
-/*@624*/ pgQ.run(c106, { id: 1 });
-/*@625*/ myQ.run(c106, { id: 1 });
-/*@626*/ sqQ.run(c106, { id: 1 });
-/*@627*/ { const k: "promise" = kind(sqQ.run(c106, { id: 1 })); void k; }
-/*@628*/ { const k: "promise" = kind(sqQ.bindClient(c106)({ id: 1 })); void k; }
-/*@629*/ sqQ.runSync(c106, { id: 1 });
+/*@726*/ pgQ.run(c106, { id: 1 });
+/*@727*/ myQ.run(c106, { id: 1 });
+/*@728*/ sqQ.run(c106, { id: 1 });
+/*@729*/ { const k: "promise" = kind(sqQ.run(c106, { id: 1 })); void k; }
+/*@730*/ { const k: "promise" = kind(sqQ.bindClient(c106)({ id: 1 })); void k; }
+/*@731*/ void batch(c106, [sqQ.bindParams({ id: 1 })]);
+/*@732*/ sqQ.runSync(c106, { id: 1 });
 declare const c107: ls017.Transaction; // @libsql/client@0.17.4 Transaction
-/*@630*/ pgQ.run(c107, { id: 1 });
-/*@631*/ myQ.run(c107, { id: 1 });
-/*@632*/ sqQ.run(c107, { id: 1 });
-/*@633*/ { const k: "promise" = kind(sqQ.run(c107, { id: 1 })); void k; }
-/*@634*/ { const k: "promise" = kind(sqQ.bindClient(c107)({ id: 1 })); void k; }
-/*@635*/ sqQ.runSync(c107, { id: 1 });
+/*@733*/ pgQ.run(c107, { id: 1 });
+/*@734*/ myQ.run(c107, { id: 1 });
+/*@735*/ sqQ.run(c107, { id: 1 });
+/*@736*/ { const k: "promise" = kind(sqQ.run(c107, { id: 1 })); void k; }
+/*@737*/ { const k: "promise" = kind(sqQ.bindClient(c107)({ id: 1 })); void k; }
+/*@738*/ void batch(c107, [sqQ.bindParams({ id: 1 })]);
+/*@739*/ sqQ.runSync(c107, { id: 1 });
 declare const c108: ls018.Client; // @libsql/client@0.18.0 Client
-/*@636*/ pgQ.run(c108, { id: 1 });
-/*@637*/ myQ.run(c108, { id: 1 });
-/*@638*/ sqQ.run(c108, { id: 1 });
-/*@639*/ { const k: "promise" = kind(sqQ.run(c108, { id: 1 })); void k; }
-/*@640*/ { const k: "promise" = kind(sqQ.bindClient(c108)({ id: 1 })); void k; }
-/*@641*/ sqQ.runSync(c108, { id: 1 });
+/*@740*/ pgQ.run(c108, { id: 1 });
+/*@741*/ myQ.run(c108, { id: 1 });
+/*@742*/ sqQ.run(c108, { id: 1 });
+/*@743*/ { const k: "promise" = kind(sqQ.run(c108, { id: 1 })); void k; }
+/*@744*/ { const k: "promise" = kind(sqQ.bindClient(c108)({ id: 1 })); void k; }
+/*@745*/ void batch(c108, [sqQ.bindParams({ id: 1 })]);
+/*@746*/ sqQ.runSync(c108, { id: 1 });
 declare const c109: ls018.Transaction; // @libsql/client@0.18.0 Transaction
-/*@642*/ pgQ.run(c109, { id: 1 });
-/*@643*/ myQ.run(c109, { id: 1 });
-/*@644*/ sqQ.run(c109, { id: 1 });
-/*@645*/ { const k: "promise" = kind(sqQ.run(c109, { id: 1 })); void k; }
-/*@646*/ { const k: "promise" = kind(sqQ.bindClient(c109)({ id: 1 })); void k; }
-/*@647*/ sqQ.runSync(c109, { id: 1 });
+/*@747*/ pgQ.run(c109, { id: 1 });
+/*@748*/ myQ.run(c109, { id: 1 });
+/*@749*/ sqQ.run(c109, { id: 1 });
+/*@750*/ { const k: "promise" = kind(sqQ.run(c109, { id: 1 })); void k; }
+/*@751*/ { const k: "promise" = kind(sqQ.bindClient(c109)({ id: 1 })); void k; }
+/*@752*/ void batch(c109, [sqQ.bindParams({ id: 1 })]);
+/*@753*/ sqQ.runSync(c109, { id: 1 });
 declare const c110: ls015.Client; // @libsql/client@0.15.15 Client
-/*@648*/ pgQ.run(c110, { id: 1 });
-/*@649*/ myQ.run(c110, { id: 1 });
-/*@650*/ sqQ.run(c110, { id: 1 });
-/*@651*/ { const k: "promise" = kind(sqQ.run(c110, { id: 1 })); void k; }
-/*@652*/ { const k: "promise" = kind(sqQ.bindClient(c110)({ id: 1 })); void k; }
-/*@653*/ sqQ.runSync(c110, { id: 1 });
+/*@754*/ pgQ.run(c110, { id: 1 });
+/*@755*/ myQ.run(c110, { id: 1 });
+/*@756*/ sqQ.run(c110, { id: 1 });
+/*@757*/ { const k: "promise" = kind(sqQ.run(c110, { id: 1 })); void k; }
+/*@758*/ { const k: "promise" = kind(sqQ.bindClient(c110)({ id: 1 })); void k; }
+/*@759*/ void batch(c110, [sqQ.bindParams({ id: 1 })]);
+/*@760*/ sqQ.runSync(c110, { id: 1 });
 declare const c111: ls015.Transaction; // @libsql/client@0.15.15 Transaction
-/*@654*/ pgQ.run(c111, { id: 1 });
-/*@655*/ myQ.run(c111, { id: 1 });
-/*@656*/ sqQ.run(c111, { id: 1 });
-/*@657*/ { const k: "promise" = kind(sqQ.run(c111, { id: 1 })); void k; }
-/*@658*/ { const k: "promise" = kind(sqQ.bindClient(c111)({ id: 1 })); void k; }
-/*@659*/ sqQ.runSync(c111, { id: 1 });
+/*@761*/ pgQ.run(c111, { id: 1 });
+/*@762*/ myQ.run(c111, { id: 1 });
+/*@763*/ sqQ.run(c111, { id: 1 });
+/*@764*/ { const k: "promise" = kind(sqQ.run(c111, { id: 1 })); void k; }
+/*@765*/ { const k: "promise" = kind(sqQ.bindClient(c111)({ id: 1 })); void k; }
+/*@766*/ void batch(c111, [sqQ.bindParams({ id: 1 })]);
+/*@767*/ sqQ.runSync(c111, { id: 1 });
 declare const c112: ls014.Client; // @libsql/client@0.14.0 Client
-/*@660*/ pgQ.run(c112, { id: 1 });
-/*@661*/ myQ.run(c112, { id: 1 });
-/*@662*/ sqQ.run(c112, { id: 1 });
-/*@663*/ { const k: "promise" = kind(sqQ.run(c112, { id: 1 })); void k; }
-/*@664*/ { const k: "promise" = kind(sqQ.bindClient(c112)({ id: 1 })); void k; }
-/*@665*/ sqQ.runSync(c112, { id: 1 });
+/*@768*/ pgQ.run(c112, { id: 1 });
+/*@769*/ myQ.run(c112, { id: 1 });
+/*@770*/ sqQ.run(c112, { id: 1 });
+/*@771*/ { const k: "promise" = kind(sqQ.run(c112, { id: 1 })); void k; }
+/*@772*/ { const k: "promise" = kind(sqQ.bindClient(c112)({ id: 1 })); void k; }
+/*@773*/ void batch(c112, [sqQ.bindParams({ id: 1 })]);
+/*@774*/ sqQ.runSync(c112, { id: 1 });
 declare const c113: ls014.Transaction; // @libsql/client@0.14.0 Transaction
-/*@666*/ pgQ.run(c113, { id: 1 });
-/*@667*/ myQ.run(c113, { id: 1 });
-/*@668*/ sqQ.run(c113, { id: 1 });
-/*@669*/ { const k: "promise" = kind(sqQ.run(c113, { id: 1 })); void k; }
-/*@670*/ { const k: "promise" = kind(sqQ.bindClient(c113)({ id: 1 })); void k; }
-/*@671*/ sqQ.runSync(c113, { id: 1 });
+/*@775*/ pgQ.run(c113, { id: 1 });
+/*@776*/ myQ.run(c113, { id: 1 });
+/*@777*/ sqQ.run(c113, { id: 1 });
+/*@778*/ { const k: "promise" = kind(sqQ.run(c113, { id: 1 })); void k; }
+/*@779*/ { const k: "promise" = kind(sqQ.bindClient(c113)({ id: 1 })); void k; }
+/*@780*/ void batch(c113, [sqQ.bindParams({ id: 1 })]);
+/*@781*/ sqQ.runSync(c113, { id: 1 });
 declare const c114: tu08.Database; // @tursodatabase/database@0.8.3 Database (connect())
-/*@672*/ pgQ.run(c114, { id: 1 });
-/*@673*/ myQ.run(c114, { id: 1 });
-/*@674*/ sqQ.run(c114, { id: 1 });
-/*@675*/ { const k: "promise" = kind(sqQ.run(c114, { id: 1 })); void k; }
-/*@676*/ { const k: "promise" = kind(sqQ.bindClient(c114)({ id: 1 })); void k; }
-/*@677*/ sqQ.runSync(c114, { id: 1 });
+/*@782*/ pgQ.run(c114, { id: 1 });
+/*@783*/ myQ.run(c114, { id: 1 });
+/*@784*/ sqQ.run(c114, { id: 1 });
+/*@785*/ { const k: "promise" = kind(sqQ.run(c114, { id: 1 })); void k; }
+/*@786*/ { const k: "promise" = kind(sqQ.bindClient(c114)({ id: 1 })); void k; }
+/*@787*/ void batch(c114, [sqQ.bindParams({ id: 1 })]);
+/*@788*/ sqQ.runSync(c114, { id: 1 });
 declare const c115: tu08.Transaction; // @tursodatabase/database@0.8.3 Transaction (transactionAsync())
-/*@678*/ pgQ.run(c115, { id: 1 });
-/*@679*/ myQ.run(c115, { id: 1 });
-/*@680*/ sqQ.run(c115, { id: 1 });
-/*@681*/ { const k: "promise" = kind(sqQ.run(c115, { id: 1 })); void k; }
-/*@682*/ { const k: "promise" = kind(sqQ.bindClient(c115)({ id: 1 })); void k; }
-/*@683*/ sqQ.runSync(c115, { id: 1 });
+/*@789*/ pgQ.run(c115, { id: 1 });
+/*@790*/ myQ.run(c115, { id: 1 });
+/*@791*/ sqQ.run(c115, { id: 1 });
+/*@792*/ { const k: "promise" = kind(sqQ.run(c115, { id: 1 })); void k; }
+/*@793*/ { const k: "promise" = kind(sqQ.bindClient(c115)({ id: 1 })); void k; }
+/*@794*/ void batch(c115, [sqQ.bindParams({ id: 1 })]);
+/*@795*/ sqQ.runSync(c115, { id: 1 });
 declare const c116: tu08c.Database; // @tursodatabase/database@0.8.3 compat Database
-/*@684*/ pgQ.run(c116, { id: 1 });
-/*@685*/ myQ.run(c116, { id: 1 });
-/*@686*/ sqQ.run(c116, { id: 1 });
-/*@687*/ { const k: "promise" = kind(sqQ.run(c116, { id: 1 })); void k; }
-/*@688*/ { const k: "promise" = kind(sqQ.bindClient(c116)({ id: 1 })); void k; }
-/*@689*/ { const k: "value" = kind(sqQ.runSync(c116, { id: 1 })); void k; }
+/*@796*/ pgQ.run(c116, { id: 1 });
+/*@797*/ myQ.run(c116, { id: 1 });
+/*@798*/ sqQ.run(c116, { id: 1 });
+/*@799*/ { const k: "promise" = kind(sqQ.run(c116, { id: 1 })); void k; }
+/*@800*/ { const k: "promise" = kind(sqQ.bindClient(c116)({ id: 1 })); void k; }
+/*@801*/ void batch(c116, [sqQ.bindParams({ id: 1 })]);
+/*@802*/ { const k: "value" = kind(sqQ.runSync(c116, { id: 1 })); void k; }
 declare const c117: tu07.Database; // @tursodatabase/database@0.7.2 Database (connect())
-/*@690*/ pgQ.run(c117, { id: 1 });
-/*@691*/ myQ.run(c117, { id: 1 });
-/*@692*/ sqQ.run(c117, { id: 1 });
-/*@693*/ { const k: "promise" = kind(sqQ.run(c117, { id: 1 })); void k; }
-/*@694*/ { const k: "promise" = kind(sqQ.bindClient(c117)({ id: 1 })); void k; }
-/*@695*/ sqQ.runSync(c117, { id: 1 });
+/*@803*/ pgQ.run(c117, { id: 1 });
+/*@804*/ myQ.run(c117, { id: 1 });
+/*@805*/ sqQ.run(c117, { id: 1 });
+/*@806*/ { const k: "promise" = kind(sqQ.run(c117, { id: 1 })); void k; }
+/*@807*/ { const k: "promise" = kind(sqQ.bindClient(c117)({ id: 1 })); void k; }
+/*@808*/ void batch(c117, [sqQ.bindParams({ id: 1 })]);
+/*@809*/ sqQ.runSync(c117, { id: 1 });
 declare const c118: tu07.Transaction; // @tursodatabase/database@0.7.2 Transaction (transactionAsync())
-/*@696*/ pgQ.run(c118, { id: 1 });
-/*@697*/ myQ.run(c118, { id: 1 });
-/*@698*/ sqQ.run(c118, { id: 1 });
-/*@699*/ { const k: "promise" = kind(sqQ.run(c118, { id: 1 })); void k; }
-/*@700*/ { const k: "promise" = kind(sqQ.bindClient(c118)({ id: 1 })); void k; }
-/*@701*/ sqQ.runSync(c118, { id: 1 });
+/*@810*/ pgQ.run(c118, { id: 1 });
+/*@811*/ myQ.run(c118, { id: 1 });
+/*@812*/ sqQ.run(c118, { id: 1 });
+/*@813*/ { const k: "promise" = kind(sqQ.run(c118, { id: 1 })); void k; }
+/*@814*/ { const k: "promise" = kind(sqQ.bindClient(c118)({ id: 1 })); void k; }
+/*@815*/ void batch(c118, [sqQ.bindParams({ id: 1 })]);
+/*@816*/ sqQ.runSync(c118, { id: 1 });
 declare const c119: tu07c.Database; // @tursodatabase/database@0.7.2 compat Database
-/*@702*/ pgQ.run(c119, { id: 1 });
-/*@703*/ myQ.run(c119, { id: 1 });
-/*@704*/ sqQ.run(c119, { id: 1 });
-/*@705*/ { const k: "promise" = kind(sqQ.run(c119, { id: 1 })); void k; }
-/*@706*/ { const k: "promise" = kind(sqQ.bindClient(c119)({ id: 1 })); void k; }
-/*@707*/ { const k: "value" = kind(sqQ.runSync(c119, { id: 1 })); void k; }
+/*@817*/ pgQ.run(c119, { id: 1 });
+/*@818*/ myQ.run(c119, { id: 1 });
+/*@819*/ sqQ.run(c119, { id: 1 });
+/*@820*/ { const k: "promise" = kind(sqQ.run(c119, { id: 1 })); void k; }
+/*@821*/ { const k: "promise" = kind(sqQ.bindClient(c119)({ id: 1 })); void k; }
+/*@822*/ void batch(c119, [sqQ.bindParams({ id: 1 })]);
+/*@823*/ { const k: "value" = kind(sqQ.runSync(c119, { id: 1 })); void k; }
 declare const c120: tu06.Database; // @tursodatabase/database@0.6.1 Database (connect())
-/*@708*/ pgQ.run(c120, { id: 1 });
-/*@709*/ myQ.run(c120, { id: 1 });
-/*@710*/ sqQ.run(c120, { id: 1 });
-/*@711*/ { const k: "promise" = kind(sqQ.run(c120, { id: 1 })); void k; }
-/*@712*/ { const k: "promise" = kind(sqQ.bindClient(c120)({ id: 1 })); void k; }
-/*@713*/ sqQ.runSync(c120, { id: 1 });
+/*@824*/ pgQ.run(c120, { id: 1 });
+/*@825*/ myQ.run(c120, { id: 1 });
+/*@826*/ sqQ.run(c120, { id: 1 });
+/*@827*/ { const k: "promise" = kind(sqQ.run(c120, { id: 1 })); void k; }
+/*@828*/ { const k: "promise" = kind(sqQ.bindClient(c120)({ id: 1 })); void k; }
+/*@829*/ void batch(c120, [sqQ.bindParams({ id: 1 })]);
+/*@830*/ sqQ.runSync(c120, { id: 1 });
 declare const c121: tu06c.Database; // @tursodatabase/database@0.6.1 compat Database
-/*@714*/ pgQ.run(c121, { id: 1 });
-/*@715*/ myQ.run(c121, { id: 1 });
-/*@716*/ sqQ.run(c121, { id: 1 });
-/*@717*/ { const k: "promise" = kind(sqQ.run(c121, { id: 1 })); void k; }
-/*@718*/ { const k: "promise" = kind(sqQ.bindClient(c121)({ id: 1 })); void k; }
-/*@719*/ { const k: "value" = kind(sqQ.runSync(c121, { id: 1 })); void k; }
+/*@831*/ pgQ.run(c121, { id: 1 });
+/*@832*/ myQ.run(c121, { id: 1 });
+/*@833*/ sqQ.run(c121, { id: 1 });
+/*@834*/ { const k: "promise" = kind(sqQ.run(c121, { id: 1 })); void k; }
+/*@835*/ { const k: "promise" = kind(sqQ.bindClient(c121)({ id: 1 })); void k; }
+/*@836*/ void batch(c121, [sqQ.bindParams({ id: 1 })]);
+/*@837*/ { const k: "value" = kind(sqQ.runSync(c121, { id: 1 })); void k; }
 declare const c122: s3v5.Database; // sqlite3@5.1.7 Database
-/*@720*/ pgQ.run(c122, { id: 1 });
-/*@721*/ myQ.run(c122, { id: 1 });
-/*@722*/ sqQ.run(c122, { id: 1 });
-/*@723*/ { const k: "promise" = kind(sqQ.run(c122, { id: 1 })); void k; }
-/*@724*/ { const k: "promise" = kind(sqQ.bindClient(c122)({ id: 1 })); void k; }
-/*@725*/ sqQ.runSync(c122, { id: 1 });
+/*@838*/ pgQ.run(c122, { id: 1 });
+/*@839*/ myQ.run(c122, { id: 1 });
+/*@840*/ sqQ.run(c122, { id: 1 });
+/*@841*/ { const k: "promise" = kind(sqQ.run(c122, { id: 1 })); void k; }
+/*@842*/ { const k: "promise" = kind(sqQ.bindClient(c122)({ id: 1 })); void k; }
+/*@843*/ void batch(c122, [sqQ.bindParams({ id: 1 })]);
+/*@844*/ sqQ.runSync(c122, { id: 1 });
 declare const c123: s3v6.Database; // sqlite3@6.0.1 Database
-/*@726*/ pgQ.run(c123, { id: 1 });
-/*@727*/ myQ.run(c123, { id: 1 });
-/*@728*/ sqQ.run(c123, { id: 1 });
-/*@729*/ { const k: "promise" = kind(sqQ.run(c123, { id: 1 })); void k; }
-/*@730*/ { const k: "promise" = kind(sqQ.bindClient(c123)({ id: 1 })); void k; }
-/*@731*/ sqQ.runSync(c123, { id: 1 });
+/*@845*/ pgQ.run(c123, { id: 1 });
+/*@846*/ myQ.run(c123, { id: 1 });
+/*@847*/ sqQ.run(c123, { id: 1 });
+/*@848*/ { const k: "promise" = kind(sqQ.run(c123, { id: 1 })); void k; }
+/*@849*/ { const k: "promise" = kind(sqQ.bindClient(c123)({ id: 1 })); void k; }
+/*@850*/ void batch(c123, [sqQ.bindParams({ id: 1 })]);
+/*@851*/ sqQ.runSync(c123, { id: 1 });
 declare const c124: SqliteDatabase; // sqlite@5.1.1 Database (open())
-/*@732*/ pgQ.run(c124, { id: 1 });
-/*@733*/ myQ.run(c124, { id: 1 });
-/*@734*/ sqQ.run(c124, { id: 1 });
-/*@735*/ { const k: "promise" = kind(sqQ.run(c124, { id: 1 })); void k; }
-/*@736*/ { const k: "promise" = kind(sqQ.bindClient(c124)({ id: 1 })); void k; }
-/*@737*/ sqQ.runSync(c124, { id: 1 });
+/*@852*/ pgQ.run(c124, { id: 1 });
+/*@853*/ myQ.run(c124, { id: 1 });
+/*@854*/ sqQ.run(c124, { id: 1 });
+/*@855*/ { const k: "promise" = kind(sqQ.run(c124, { id: 1 })); void k; }
+/*@856*/ { const k: "promise" = kind(sqQ.bindClient(c124)({ id: 1 })); void k; }
+/*@857*/ void batch(c124, [sqQ.bindParams({ id: 1 })]);
+/*@858*/ sqQ.runSync(c124, { id: 1 });
 declare const c125: D1Database; // D1 (@cloudflare/workers-types 5.20260929.1) D1Database
-/*@738*/ pgQ.run(c125, { id: 1 });
-/*@739*/ myQ.run(c125, { id: 1 });
-/*@740*/ sqQ.run(c125, { id: 1 });
-/*@741*/ { const k: "promise" = kind(sqQ.run(c125, { id: 1 })); void k; }
-/*@742*/ { const k: "promise" = kind(sqQ.bindClient(c125)({ id: 1 })); void k; }
-/*@743*/ sqQ.runSync(c125, { id: 1 });
+/*@859*/ pgQ.run(c125, { id: 1 });
+/*@860*/ myQ.run(c125, { id: 1 });
+/*@861*/ sqQ.run(c125, { id: 1 });
+/*@862*/ { const k: "promise" = kind(sqQ.run(c125, { id: 1 })); void k; }
+/*@863*/ { const k: "promise" = kind(sqQ.bindClient(c125)({ id: 1 })); void k; }
+/*@864*/ void batch(c125, [sqQ.bindParams({ id: 1 })]);
+/*@865*/ sqQ.runSync(c125, { id: 1 });
 declare const c126: D1DatabaseSession; // D1 (@cloudflare/workers-types 5.20260929.1) D1DatabaseSession (withSession())
-/*@744*/ pgQ.run(c126, { id: 1 });
-/*@745*/ myQ.run(c126, { id: 1 });
-/*@746*/ sqQ.run(c126, { id: 1 });
-/*@747*/ { const k: "promise" = kind(sqQ.run(c126, { id: 1 })); void k; }
-/*@748*/ { const k: "promise" = kind(sqQ.bindClient(c126)({ id: 1 })); void k; }
-/*@749*/ sqQ.runSync(c126, { id: 1 });
+/*@866*/ pgQ.run(c126, { id: 1 });
+/*@867*/ myQ.run(c126, { id: 1 });
+/*@868*/ sqQ.run(c126, { id: 1 });
+/*@869*/ { const k: "promise" = kind(sqQ.run(c126, { id: 1 })); void k; }
+/*@870*/ { const k: "promise" = kind(sqQ.bindClient(c126)({ id: 1 })); void k; }
+/*@871*/ void batch(c126, [sqQ.bindParams({ id: 1 })]);
+/*@872*/ sqQ.runSync(c126, { id: 1 });
 declare const c127: SqliteWasmDb; // @sqlite.org/sqlite-wasm@3.54.1-build1 oo1.DB
-/*@750*/ pgQ.run(c127, { id: 1 });
-/*@751*/ myQ.run(c127, { id: 1 });
-/*@752*/ sqQ.run(c127, { id: 1 });
-/*@753*/ { const k: "promise" = kind(sqQ.run(c127, { id: 1 })); void k; }
-/*@754*/ { const k: "promise" = kind(sqQ.bindClient(c127)({ id: 1 })); void k; }
-/*@755*/ { const k: "value" = kind(sqQ.runSync(c127, { id: 1 })); void k; }
+/*@873*/ pgQ.run(c127, { id: 1 });
+/*@874*/ myQ.run(c127, { id: 1 });
+/*@875*/ sqQ.run(c127, { id: 1 });
+/*@876*/ { const k: "promise" = kind(sqQ.run(c127, { id: 1 })); void k; }
+/*@877*/ { const k: "promise" = kind(sqQ.bindClient(c127)({ id: 1 })); void k; }
+/*@878*/ void batch(c127, [sqQ.bindParams({ id: 1 })]);
+/*@879*/ { const k: "value" = kind(sqQ.runSync(c127, { id: 1 })); void k; }
 declare const c128: OpfsDatabase; // @sqlite.org/sqlite-wasm@3.54.1-build1 oo1.OpfsDb
-/*@756*/ pgQ.run(c128, { id: 1 });
-/*@757*/ myQ.run(c128, { id: 1 });
-/*@758*/ sqQ.run(c128, { id: 1 });
-/*@759*/ { const k: "promise" = kind(sqQ.run(c128, { id: 1 })); void k; }
-/*@760*/ { const k: "promise" = kind(sqQ.bindClient(c128)({ id: 1 })); void k; }
-/*@761*/ { const k: "value" = kind(sqQ.runSync(c128, { id: 1 })); void k; }
+/*@880*/ pgQ.run(c128, { id: 1 });
+/*@881*/ myQ.run(c128, { id: 1 });
+/*@882*/ sqQ.run(c128, { id: 1 });
+/*@883*/ { const k: "promise" = kind(sqQ.run(c128, { id: 1 })); void k; }
+/*@884*/ { const k: "promise" = kind(sqQ.bindClient(c128)({ id: 1 })); void k; }
+/*@885*/ void batch(c128, [sqQ.bindParams({ id: 1 })]);
+/*@886*/ { const k: "value" = kind(sqQ.runSync(c128, { id: 1 })); void k; }
 declare const c129: OpfsSAHPoolDatabase; // @sqlite.org/sqlite-wasm@3.54.1-build1 OpfsSAHPoolDb (installOpfsSAHPoolVfs())
-/*@762*/ pgQ.run(c129, { id: 1 });
-/*@763*/ myQ.run(c129, { id: 1 });
-/*@764*/ sqQ.run(c129, { id: 1 });
-/*@765*/ { const k: "promise" = kind(sqQ.run(c129, { id: 1 })); void k; }
-/*@766*/ { const k: "promise" = kind(sqQ.bindClient(c129)({ id: 1 })); void k; }
-/*@767*/ { const k: "value" = kind(sqQ.runSync(c129, { id: 1 })); void k; }
+/*@887*/ pgQ.run(c129, { id: 1 });
+/*@888*/ myQ.run(c129, { id: 1 });
+/*@889*/ sqQ.run(c129, { id: 1 });
+/*@890*/ { const k: "promise" = kind(sqQ.run(c129, { id: 1 })); void k; }
+/*@891*/ { const k: "promise" = kind(sqQ.bindClient(c129)({ id: 1 })); void k; }
+/*@892*/ void batch(c129, [sqQ.bindParams({ id: 1 })]);
+/*@893*/ { const k: "value" = kind(sqQ.runSync(c129, { id: 1 })); void k; }
 declare const c130: SqlJs.Database; // sql.js (@types/sql.js 1.4.11) Database
-/*@768*/ pgQ.run(c130, { id: 1 });
-/*@769*/ myQ.run(c130, { id: 1 });
-/*@770*/ sqQ.run(c130, { id: 1 });
-/*@771*/ { const k: "promise" = kind(sqQ.run(c130, { id: 1 })); void k; }
-/*@772*/ { const k: "promise" = kind(sqQ.bindClient(c130)({ id: 1 })); void k; }
-/*@773*/ { const k: "value" = kind(sqQ.runSync(c130, { id: 1 })); void k; }
+/*@894*/ pgQ.run(c130, { id: 1 });
+/*@895*/ myQ.run(c130, { id: 1 });
+/*@896*/ sqQ.run(c130, { id: 1 });
+/*@897*/ { const k: "promise" = kind(sqQ.run(c130, { id: 1 })); void k; }
+/*@898*/ { const k: "promise" = kind(sqQ.bindClient(c130)({ id: 1 })); void k; }
+/*@899*/ void batch(c130, [sqQ.bindParams({ id: 1 })]);
+/*@900*/ { const k: "value" = kind(sqQ.runSync(c130, { id: 1 })); void k; }

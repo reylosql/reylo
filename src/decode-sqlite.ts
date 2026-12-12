@@ -473,15 +473,68 @@ export const bunSqliteDriver: SqliteDriver = {
 /** @libsql/client's Client and Transaction: execute({ sql, args }). */
 export const libsqlDriver: SqliteDriver = {
   label: "execute({ sql, args }) as on @libsql/client",
+  batchLabel: "@libsql/client's Client and Transaction",
   run(c, { query, bound }) {
-    if (typeof c.unsafe === "function" || typeof c.execute !== "function" || isTurso(c)) return undefined;
-    return c.execute({ sql: bound.text, args: bound.values }).then((result: { rows: unknown[]; columns?: unknown }) => normalize(libsqlRows(result.rows, query.columns, Array.isArray(result.columns) ? result.columns : undefined), query.columns));
+    if (!isLibsql(c)) return undefined;
+    return c.execute({ sql: bound.text, args: bound.values }).then((result: LibsqlResult) => libsqlResultRows(query, result));
   },
+  // batch() runs the statements in one transaction, on the Client's own connection, or in the
+  // Transaction's: all of them or none. Its results, a ResultSet each, are in the statements' order.
+  batch: (c) =>
+    isLibsql(c) && typeof c.batch === "function"
+      ? {
+          statement: (p) => ({ statement: { sql: p.bound.text, args: p.bound.values }, readOnly: p.query.readOnly === true }),
+          run: (statements) => c.batch((statements as BatchStatement[]).map((s) => s.statement), batchMode(statements as BatchStatement[])),
+          rows: (p, result) => libsqlResultRows(p.query, result as LibsqlResult),
+        }
+      : undefined,
 };
+
+const isLibsql = (c: Client) => typeof c.unsafe !== "function" && typeof c.execute === "function" && !isTurso(c);
+
+type LibsqlResult = { rows: unknown[]; columns?: unknown };
+
+/** The rows of libSQL's ResultSet, by position where they are still the module's columns. */
+const libsqlResultRows = (query: QueryModule<"sqlite">, result: LibsqlResult) => normalize(libsqlRows(result.rows, query.columns, Array.isArray(result.columns) ? result.columns : undefined), query.columns);
+
+/** A statement of libSQL's or Turso's batch, with whether its query only reads (`batchMode`). */
+type BatchStatement = { readonly statement: { readonly sql: string; readonly args: unknown[] }; readonly readOnly: boolean };
+
+/**
+ * The transaction a libSQL or Turso batch runs in: a read transaction where every statement is a
+ * SELECT, which a read-only database or token takes, else a write one, which takes the write lock
+ * as it begins rather than at its first write, where another connection's write could refuse it.
+ */
+const batchMode = (statements: readonly BatchStatement[]) => (statements.every((s) => s.readOnly) ? "read" : "write");
+
+/** Turso's batch statement, `{ sql, args }`, with its values checked as `.run()` checks them, and, where `finite`, a number that is not finite refused, which the promise API's batch refuses after naming no query. */
+const tursoStatement = ({ query, bound: { text, values, names } }: Prepared, finite: boolean): BatchStatement => {
+  tursoValues(names, values);
+  if (finite)
+    values.forEach((v, i) => {
+      if (typeof v === "number" && !Number.isFinite(v)) throw new ParameterError(`Parameter "${names[i]}" is ${v}, which the batch() of Turso's @tursodatabase/database refuses: run this query with .run() inside db.transactionAsync().`);
+    });
+  return { statement: { sql: text, args: values }, readOnly: query.readOnly === true };
+};
+
+/**
+ * Turso's batch, given a mode, which wraps its statements in one transaction (without one, each
+ * statement commits on its own), and `raw`, so that each ResultSet's rows are arrays, read by
+ * position as `.run()` reads Turso's rows. Inside a transaction it runs in that one.
+ */
+const tursoBatcher = (c: Client, finite: boolean): Batcher<Prepared> => ({
+  statement: (p) => tursoStatement(p, finite),
+  run: async (statements) => c.batch((statements as BatchStatement[]).map((s) => s.statement), { mode: batchMode(statements as BatchStatement[]), raw: true }),
+  rows(p, result) {
+    const { rows, columns } = result as { rows: unknown[]; columns: string[] };
+    return normalize(rows.length && Array.isArray(rows[0]) ? byPosition(rows as unknown[][], p.query.columns, () => columns) : rows, p.query.columns);
+  },
+});
 
 /** Turso's promise API, `@tursodatabase/database`: a Database `connect()` resolves to, and a Transaction `transactionAsync()` hands its callback. */
 export const tursoDriver: SqliteDriver = {
   label: "prepare(sql) as on Turso's @tursodatabase/database",
+  batchLabel: "Turso's @tursodatabase/database",
   run(c, { query, bound: { text, values, names } }) {
     if (!isTurso(c)) return undefined;
     // Turso Cloud's HTTP client, @tursodatabase/serverless, has the same methods, but its statement's
@@ -490,6 +543,8 @@ export const tursoDriver: SqliteDriver = {
     tursoValues(names, values);
     return runTurso(c, text, values, query.columns);
   },
+  // From 0.7, the Database and the Transaction transactionAsync() hands its callback have batch().
+  batch: (c) => (isTurso(c) && typeof c.batch === "function" && typeof c.reconnect !== "function" && !(typeof c.execute === "function" && typeof c.finish === "function") ? tursoBatcher(c, true) : undefined),
 };
 
 /** The sqlite package's promise Database, which wraps sqlite3, and sqlite3 binds a BigInt as NULL. */
@@ -530,6 +585,7 @@ const d1Rows = (query: QueryModule<"sqlite">, result: { results: unknown[] }) =>
 /** Cloudflare D1's database and sessions: prepare(sql).bind(...values).all(), and refuses a BigInt, which `.run()` returns for a BIGINT column. A database with prepare() that answers through a promise is read the same way. */
 export const d1Driver: SqliteDriver = {
   label: "prepare(sql) as on Cloudflare D1",
+  batchLabel: "Cloudflare D1's database and sessions",
   run(c, prepared) {
     if (!isD1Like(c)) return undefined;
     const { query, bound } = prepared;
@@ -600,6 +656,9 @@ export const syncSqliteDriver: SqliteDriver = {
     }
     return runSyncSqlite(c, text, values, query.columns);
   },
+  // Turso's compat Database, from 0.7, has batch() as its promise API does, which answers at once.
+  batch: (c) => (isSyncSqlite(c) && typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function" && typeof c.batch === "function" ? tursoBatcher(c, false) : undefined),
+  batchLabel: "Turso's compat Database",
 };
 
 // Turso's engine binds the whole number 2^63 as 2^63 - 1, the largest 64-bit integer, where every

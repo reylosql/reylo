@@ -10,7 +10,8 @@ import { releaseConnections, tooling } from "./tooling-loader.ts";
 type Build = {
   /** esbuild's; the project whose migrations the bundle carries is its working directory. */
   initialOptions?: { absWorkingDir?: string };
-  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[] } | undefined>): void;
+  onStart?(callback: () => void): void;
+  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents?: string; loader?: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[]; errors?: { text: string }[] } | undefined>): void;
   /** esbuild's and Bun.build's; Bun's runtime plugin has none. */
   onEnd?(callback: () => Promise<void>): void;
 };
@@ -19,11 +20,18 @@ export default function reylo() {
   return {
     name: "reylo",
     setup(build: Build) {
+      let compilation: object | undefined;
+      build.onStart?.(() => { compilation = {}; });
       build.onLoad({ filter: /\.sql$/ }, async (args) => {
-        const { code, entry, watched } = await (await tooling(dirname(args.path))).sqlModule(args.path, readSqlFile(args.path), build.initialOptions?.absWorkingDir ?? process.cwd());
+        const result = await (await tooling(dirname(args.path))).bundledModule(args.path, readSqlFile(args.path), build.initialOptions?.absWorkingDir ?? process.cwd(), compilation);
         // In watch mode a new analysis of the statement (the type check's, after a migration)
         // rebuilds the module, and so does a change to the project file or a `.env` file.
-        return { contents: code, loader: "js", watchFiles: [entry, ...watched] };
+        const watchFiles = [...result.watched, ...result.missing];
+        if ("error" in result) {
+          if (!build.initialOptions) throw result.error;
+          return { errors: [{ text: result.error.message }], watchFiles };
+        }
+        return { contents: result.code, loader: "js", watchFiles: [result.entry, ...watchFiles], watchDirs: result.directories };
       });
       // reylo's placeholder takes the project's migrations, for `migrate`.
       build.onLoad({ filter: /embedded-migrations\.[jt]s$/ }, async (args) => {

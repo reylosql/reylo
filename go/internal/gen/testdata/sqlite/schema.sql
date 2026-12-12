@@ -1,3 +1,7 @@
+create table profiles (
+  "姓名" text not null,
+  "-" text not null
+) strict;
 create table users (
   id integer primary key,
   email text not null unique,

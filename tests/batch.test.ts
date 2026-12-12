@@ -6,8 +6,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { batch, defineSqliteQuery, type BoundQuery, type QueryTrace } from "../src/index.ts";
-import { d1Driver, syncSqliteDriver } from "../src/decode-sqlite.ts";
+import { batch, defineQuery, defineSqliteQuery, type BatchClient, type BoundQuery, type MysqlClient, type QueryTrace } from "../src/index.ts";
+import { d1Driver, sqlite3Driver, syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { checkNonFinite } from "../src/value-checks.ts";
 import { lite } from "./descriptors.ts";
 import { DRIVERS } from "./helpers.ts";
@@ -127,11 +127,11 @@ test("batch() takes only bound queries, and refuses a client whose driver runs n
   await assert.rejects(batch(db, [{ query: {}, params: {} } as unknown as BoundQuery<{}, never, "none", "sqlite">]), /^TypeError: batch\(\) takes queries with their parameters bound, as query\.bindParams\(params\) returns them\.$/);
   const sync = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", drivers: [syncSqliteDriver, d1Driver] });
   const local = new DatabaseSync(":memory:");
-  await assert.rejects(batch(local as never, [sync.bindParams()]), /^TypeError: batch\(\) takes prepare\(sql\) as on Cloudflare D1; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
+  await assert.rejects(batch(local as never, [sync.bindParams()]), /^TypeError: batch\(\) takes Turso's compat Database; Cloudflare D1's database and sessions; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
   local.close();
   // A query whose own drivers run no batch is refused, wherever it stands in the batch, before anything is sent.
   const { db: d1, batches } = fakeD1(() => []);
-  const local2 = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", source: "local.sql", drivers: [syncSqliteDriver] });
+  const local2 = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", source: "local.sql", drivers: [sqlite3Driver] });
   await assert.rejects(batch(d1, [changeEmail.bindParams({ email: "a@x", id: 1 }), local2.bindParams()]), /^TypeError: local\.sql: batch\(\) runs no sqlite statement on the drivers this query's app depends on/);
   assert.deepEqual(batches, []);
   // A wrapper around D1 whose statements have no first(), which .run() reads otherwise.
@@ -139,8 +139,11 @@ test("batch() takes only bound queries, and refuses a client whose driver runs n
   await assert.rejects(batch(wrapper as never, [changeEmail.bindParams({ email: "a@x", id: 1 })]), /^TypeError: batch\(\) takes Cloudflare D1's database and sessions, whose statements have first\(\): this client's statements have none\.$/);
 });
 
+const postgresQuery = defineQuery<{}, { n: number }, "one", "postgres">({ dialect: "postgres", sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });
+const mysqlQuery = defineQuery<{}, { n: number }, "one", "mysql">({ dialect: "mysql", sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });
+
 // The types: each parameter is checked where it is bound, and each result has its query's shape.
-async function types(db: Parameters<typeof batch>[0]) {
+async function types(db: BatchClient<"sqlite">, neon: BatchClient<"postgres">, pool: MysqlClient) {
   const [changed, ended, account] = await batch(db, [changeEmail.bindParams({ email: "a@x", id: 1 }), endOtherSessions.bindParams({ account_id: 1, kept_id: 10 }), getAccount.bindParams({ id: 1 })]);
   const c: void = changed;
   const e: { id: number }[] = ended;
@@ -155,7 +158,28 @@ async function types(db: Parameters<typeof batch>[0]) {
   endOtherSessions.bindParams({ account_id: "1", kept_id: 10 });
   // @ts-expect-error a parameter left out
   changeEmail.bindParams({ email: "a@x" });
-  return [c, e, a, many, u, notOne];
+  // Each client takes its own database's statements, and a batch holds one database's.
+  // @ts-expect-error Neon's neon() runs Postgres statements
+  await batch(neon, [getAccount.bindParams({ id: 1 })]);
+  // @ts-expect-error no MySQL driver has a batch of its own
+  await batch(pool, [mysqlQuery.bindParams()]);
+  // @ts-expect-error a batch of two databases' statements
+  await batch(db, [getAccount.bindParams({ id: 1 }), postgresQuery.bindParams()]);
+  // A client of every database is a BatchClient, and batch()'s own parameter, left unresolved, is one.
+  const anyClient: BatchClient = Math.random() > 0.5 ? db : neon;
+  const unresolved: Parameters<typeof batch>[0] = anyClient;
+  void unresolved;
+  // A wrapper over the SQLite clients passes its client on.
+  const save = (client: BatchClient<"sqlite">) => batch(client, [changeEmail.bindParams({ email: "a@x", id: 1 })]);
+  await save(db);
+  // @ts-expect-error a client of every database runs no SQLite statement for certain
+  await batch(anyClient, [changeEmail.bindParams({ email: "a@x", id: 1 })]);
+  // @ts-expect-error no MySQL driver has a batch of its own
+  const none: BatchClient<"mysql"> = pool;
+  void none;
+  const [n] = await batch(neon, [postgresQuery.bindParams()]);
+  const pn: { n: number } = n;
+  return [c, e, a, many, u, notOne, pn];
 }
 void types;
 

@@ -52,6 +52,19 @@ const get = (url: string) =>
   });
 
 const server = await createServer({ root: site, logLevel: 'warn', server: { host: '127.0.0.1', port: 0 } });
+// The slowest module the server side compiled: Vite's runner gives each one 60 s, and a page past
+// that draws as a 500, so the log shows how close the slowest is, on a failing run too.
+const ssr = server.environments.ssr!;
+const transformRequest = ssr.transformRequest.bind(ssr);
+let slowest = { id: '', ms: 0 };
+ssr.transformRequest = async (id, ...rest) => {
+  const start = Date.now();
+  try {
+    return await transformRequest(id, ...rest);
+  } finally {
+    if (Date.now() - start > slowest.ms) slowest = { id, ms: Date.now() - start };
+  }
+};
 try {
   await server.listen();
   const address = server.httpServer!.address();
@@ -76,5 +89,7 @@ try {
     process.exitCode = 1;
   }
 } finally {
+  // After the close, which waits for a compile still running: on a run that timed out, that one is the slowest.
   await server.close();
+  console.log(`slowest module ${slowest.id}: compiled in ${(slowest.ms / 1000).toFixed(1)} s, of the 60 s Vite allows`);
 }
