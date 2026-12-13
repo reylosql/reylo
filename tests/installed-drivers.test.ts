@@ -1,5 +1,6 @@
 // The drivers a module passes, by what the app being built declares (src/installed-drivers.ts).
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import { Session } from "../src/analyze.ts";
 import { CARRIERS, DRIVERS, driverNames, installedDrivers } from "../src/installed-drivers.ts";
 import { bundledModule } from "../src/loader.ts";
+import vite from "../src/vite.ts";
 import * as reyloModule from "../src/module.ts";
 import { postgresDrivers } from "../src/decode.ts";
 import { mysqlDrivers } from "../src/decode-mysql.ts";
@@ -166,34 +168,129 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
-test("without a build, concurrent SQL loads share validation but the very next load checks again", async (t) => {
-  const { web, worker, queries } = recursiveWorkspace();
+function mockAnalysis(t: TestContext) {
   t.mock.method(Session, "for", async () => ({
     project: { watched: [], dialect: "postgres" },
     analyze: () => ({ ok: true, analysis: { diagnostics: [], params: [], columns: [] } }),
     lex: () => ({ params: [] }),
     emit: ({ drivers }: { drivers: string[] }) => ({ libraries: [], code: drivers.join(",") }),
   }));
+}
+
+test("without a build, concurrent SQL loads share validation but the very next load checks again", async (t) => {
+  const { web, worker, queries } = recursiveWorkspace();
+  mockAnalysis(t);
   const load = async (dir: string, i: number) => {
     const result = await bundledModule(join(dir, "query.sql"), "select 1", i % 2 ? worker : web);
     if ("error" in result) throw result.error;
-    return result.code;
+    return result;
   };
   const run = () => Promise.all(queries.map(load));
-  const cold = await run();
+  const [first] = await run();
+  assert.ok(first);
   const stats = t.mock.method(fs, "statSync").mock;
   syncBuiltinESMExports();
   try {
-    assert.deepEqual(await run(), cold);
+    for (const result of await run()) {
+      assert.equal(result.code, "pgDriver");
+      assert.equal(result.directories, first.directories);
+    }
     assert.ok(stats.callCount() < 1000, String(stats.callCount()));
   } finally {
     stats.restore();
     syncBuiltinESMExports();
   }
   const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(worker, "0"));
-  assert.equal(await load(queries[0]!, 0), "pgDriver,postgresJsDriver");
+  const added = await load(queries[0]!, 0);
+  assert.equal(added.code, "pgDriver,postgresJsDriver");
+  assert.notEqual(added.directories, first.directories);
   rmSync(join(db, "package.json"));
-  assert.equal(await load(queries[0]!, 0), "pgDriver");
+  assert.equal((await load(queries[0]!, 0)).code, "pgDriver");
+});
+
+test("Vite dev resolves shared workspace directories once and watches new members and each query's own inputs", async (t) => {
+  const { web, queries } = recursiveWorkspace();
+  mockAnalysis(t);
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  const ids = queries.map((dir) => join(dir, "query.sql"));
+  for (const id of ids) writeFileSync(id, "select 1");
+  try {
+    await Promise.all(ids.map(load));
+    const paths = t.mock.method(fs.realpathSync, "native").mock;
+    await Promise.all(ids.map(load));
+    assert.ok(paths.callCount() < 1000, String(paths.callCount()));
+    const dir = join(queries[0]!, "db");
+    mkdirSync(dir);
+    watcher.emit("addDir", dir);
+    assert.deepEqual(changed, new Set(ids));
+    changed.clear();
+    const id = ids[1]!;
+    await load(id);
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, dir);
+    watcher.emit("add", join(dir, "package.json"));
+    assert.deepEqual(changed, new Set([id]));
+    assert.equal((await load(id))?.code, "pgDriver,postgresJsDriver");
+    changed.clear();
+    rmSync(dir, { recursive: true });
+    watcher.emit("unlinkDir", dir);
+    assert.deepEqual(changed, new Set(ids));
+    assert.equal((await load(id))?.code, "pgDriver");
+    // A query under a directory outside the workspace glob still watches its own package.
+    changed.clear();
+    const local = join(web, "dist");
+    mkdirSync(local);
+    const query = join(local, "own.sql");
+    writeFileSync(query, "select 1");
+    await load(query);
+    pkg({ dependencies: { postgres: "*" } }, {}, local);
+    watcher.emit("add", join(local, "package.json"));
+    assert.deepEqual(changed, new Set([query]));
+    assert.equal((await load(query))?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
+test("Vite dev refreshes real paths when the workspace moves behind a symlink", async (t) => {
+  mockAnalysis(t);
+  const root = mkdtempSync(join(tmpdir(), "reylo-move-"));
+  const old = join(root, "old"), moved = join(root, "moved"), link = join(root, "link");
+  const workspace = pkg({ workspaces: ["packages/**"] }, {}, join(old, "workspace"));
+  // The app's real path stays fixed even when its enclosing workspace moves.
+  const web = pkg({ dependencies: { pg: "*" } }, {}, join(root, "web"));
+  mkdirSync(join(workspace, "packages"));
+  fs.symlinkSync(web, join(workspace, "packages", "web"), "junction");
+  writeFileSync(join(web, "query.sql"), "select 1");
+  fs.symlinkSync(old, link, "junction");
+  const app = join(link, "workspace", "packages", "web");
+  const id = join(app, "query.sql");
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const changed: string[] = [];
+  watcher.on("change", (path) => changed.push(path));
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  try {
+    await load();
+    fs.unlinkSync(link);
+    renameSync(old, moved);
+    fs.symlinkSync(moved, link, "junction");
+    await load();
+    const dir = join(moved, "workspace", "packages", "db");
+    mkdirSync(dir);
+    watcher.emit("addDir", dir);
+    assert.deepEqual(changed, [id]);
+  } finally {
+    plugin.closeBundle();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a filesystem can resolve package.json under a different spelling in the listing", (t) => {

@@ -187,7 +187,7 @@ function stamp(path: string): string | undefined {
   }
 }
 
-const cache = new Map<string, { read: Read; inputs: Inputs[] }>();
+const cache = new Map<string, { read: Read; inputs: Inputs[]; directories: string[] }>();
 const workspaces = new Map<string, { packages: ReturnType<typeof workspacePackages>; inputs: Inputs }>();
 /**
  * The names an app declares, those it declares for its run time apart (a runtime dependency, or
@@ -232,16 +232,15 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
     const evidence = read !== undefined && all.some(([, from, wrapper]) => !wrapper && from.some((n) => runtime.has(n)));
     return evidence ? all.filter(([, from]) => from.some(has)) : all;
   })();
-  const watched = new Set<string>(), missing = new Set<string>(), directories = new Set<string>();
+  const watched = new Set<string>(), missing = new Set<string>();
   for (const input of inputs) {
     for (const [path, present] of input.prefixes) if (!present) missing.add(path);
     for (const [path, value] of input.stamps) {
       if (value === undefined) missing.add(path);
-      else if (input.directories.has(path)) directories.add(path);
-      else watched.add(path);
+      else if (!input.directories.has(path)) watched.add(path);
     }
   }
-  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], directories: [...directories] };
+  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], directories: result?.directories ?? [] };
 }
 
 /** Resolve owners afresh: a nearer manifest can appear under a cached package. */
@@ -275,7 +274,7 @@ function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean,
   const root = found === appDir || members?.member(appDir) ? found : undefined;
   // A build rooted at a workspace's root builds whichever of its apps it is given, which the root does not say.
   const read = root === appDir && !workspace ? undefined : dependencies(appDir, sqlDir, workspace, files, root, members);
-  const result = { read, inputs };
+  const result = { read, inputs, directories: members?.directories ?? [] };
   cache.set(key, result);
   return result;
 }
@@ -398,7 +397,8 @@ function workspacePackages(root: string, files: Inputs) {
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
-  return { byName, dirs, member };
+  // The same array identifies one validated workspace snapshot across apps and SQL files.
+  return { byName, dirs, member, directories: [...files.directories] };
 }
 
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
@@ -432,8 +432,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       return present;
     });
   } else {
-    files.directories.add(dir);
-    files.record(dir);
+    if (files.record(dir)) files.directories.add(dir);
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       // The directory stamp already covers creation. Keep the missing path for watchers, but

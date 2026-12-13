@@ -40,8 +40,9 @@ function canonical(path: string): string {
 }
 
 // A selector may itself be a symlink. Its name must be the same before and after it exists.
-function selector(path: string): string {
-  return join(canonical(dirname(path)), basename(path));
+function selector(path: string, resolved?: Map<string, string>): string {
+  const dir = dirname(path);
+  return join(resolved?.get(dir) ?? canonical(dir), basename(path));
 }
 
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
@@ -65,6 +66,9 @@ export default function reylo() {
   // entry added to or removed from it changes them.
   const listers = new Map<string, Set<string>>();
   const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
+  // Each workspace snapshot has its own directory list. Resolve just those directories
+  // once, not the other paths each query watches.
+  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; dirs: Set<string>; file: (path: string) => string }>();
   let dev: { emit(event: "change", path: string): boolean } | undefined;
   // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
@@ -188,13 +192,22 @@ export default function reylo() {
         if (dev && !disabled) {
           // Use one source of events per path, even if another plugin watches the parent too.
           const prefix = canonical(root) + sep;
-          const files = new Set(watched.map(selector));
+          let paths = workspacePaths.get(directories);
+          // The walk never follows symlinks below the workspace. Check one listed directory
+          // in case the workspace itself moved behind a symlink without its stamps changing.
+          const anchor = directories[0] && canonical(directories[0]);
+          if (!paths || paths.anchor !== anchor) {
+            const resolved = new Map(directories.map((dir) => [dir, canonical(dir)]));
+            paths = { anchor, dirs: new Set(resolved.values()), file: (path) => selector(path, resolved) };
+            workspacePaths.set(directories, paths);
+          }
+          const files = new Set(watched.map(paths.file));
           const outside: string[] = [];
-          for (const path of missing.map(selector)) {
+          for (const path of missing.map(paths.file)) {
             if (path.startsWith(prefix)) files.add(path);
             else outside.push(path);
           }
-          selectors.set(id, { files, dirs: new Set(directories.map(canonical)) });
+          selectors.set(id, { files, dirs: paths.dirs });
           watchChanges(id, outside, []);
           for (const dir of directories) this.addWatchFile(dir);
         } else if (!dev && this.meta?.watchMode) {
