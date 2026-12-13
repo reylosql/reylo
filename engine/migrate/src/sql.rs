@@ -454,6 +454,13 @@ pub(crate) struct PgAlterTable {
     pub asynchronous: bool,
 }
 
+/// DSQL accepts one validation per asynchronous job, not Postgres's list of actions.
+#[cfg(feature = "cli")]
+pub(crate) fn single_validation(a: &syntax::postgres::protobuf::AlterTableStmt) -> bool {
+    use syntax::postgres::protobuf::{node::Node as N, AlterTableType as At};
+    matches!(a.cmds.as_slice(), [cmd] if matches!(&cmd.node, Some(N::AlterTableCmd(c)) if c.subtype == At::AtValidateConstraint as i32))
+}
+
 /// Let Postgres read identifiers, including U&"…" and UESCAPE. Try the ordinary grammar first:
 /// ASYNC can itself be the table or schema. Only a validation may use it as a modifier.
 #[cfg(feature = "cli")]
@@ -470,7 +477,7 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
             let N::AlterTableCmd(c) = cmd.node.as_ref()? else { return None };
             (c.subtype == At::AtValidateConstraint as i32).then(|| c.name.clone())
         });
-        if asynchronous && (a.cmds.len() != 1 || validation.is_none()) {
+        if asynchronous && !single_validation(a) {
             return None;
         }
         let table = [&r.catalogname, &r.schemaname, &r.relname].into_iter().filter(|n| !n.is_empty()).map(|n| quote_ident(n)).collect::<Vec<_>>().join(".");

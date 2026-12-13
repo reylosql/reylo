@@ -2,7 +2,7 @@
 //! one DDL statement per transaction and none beside a row's change, asynchronous index builds
 //! and constraint validation, optimistic concurrency that fails a commit (40001) where Postgres
 //! waits on a lock, no advisory locks, and no `set lock_timeout`. What it refuses outright is
-//! [`refusals`]: checked before any change, as each kind was found refused on a live cluster.
+//! [`refusals`]: checked before any change against DSQL's syntax and the live cluster's refusals.
 
 use crate::db::{Db, Ran};
 use crate::sql::{pg_alter_table, split_statements, Statement};
@@ -248,8 +248,8 @@ const TYPES: &[&str] = &[
     "interval", "json", "jsonb", "macaddr", "macaddr8", "name", "numeric", "decimal", "oid", "oidvector", "text", "time", "timetz", "timestamp", "timestamptz", "uuid", "varchar",
 ];
 
-/// The statements of `sql` that DSQL refuses, each found refused on a live cluster
-/// (`tests/dsql/capabilities.json`). A statement this can't read is left to the server.
+/// Check DSQL's documented ASYNC syntax and the refusals measured in `tests/dsql/capabilities.json`.
+/// A statement this can't read is left to the server.
 pub fn refusals(sql: &str) -> Vec<Refusal> {
     let mut domains: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -304,6 +304,13 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
     let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
     let mut no = |why: &str, instead: Option<&'static str>| out.push((why.to_string(), instead));
     match node {
+        // RENAME and SET SCHEMA have their own nodes. No ALTER TABLE action other than a
+        // single validation takes ASYNC, whatever node Postgres uses for it.
+        _ if is_async && !matches!(node, N::IndexStmt(_)) => {
+            if !matches!(node, N::AlterTableStmt(a) if crate::sql::single_validation(a)) {
+                no("ALTER TABLE ASYNC takes one VALIDATE CONSTRAINT action", Some("put each validation in its own migration"));
+            }
+        }
         N::CreateStmt(c) => {
             let persistence = c.relation.as_ref().map(|r| r.relpersistence.as_str()).unwrap_or("p");
             if persistence == "t" {
@@ -449,7 +456,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         N::AlterTableStmt(a) => {
             for cmd in &a.cmds {
                 let Some(N::AlterTableCmd(c)) = &cmd.node else { continue };
-                out.extend(alter_refused(c, domains, is_async));
+                out.extend(alter_refused(c, domains));
             }
         }
         _ => {}
@@ -458,7 +465,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
 }
 
 /// What DSQL refuses of one action of an ALTER TABLE.
-fn alter_refused(c: &syntax::postgres::protobuf::AlterTableCmd, domains: &[String], is_async: bool) -> Vec<(String, Option<&'static str>)> {
+fn alter_refused(c: &syntax::postgres::protobuf::AlterTableCmd, domains: &[String]) -> Vec<(String, Option<&'static str>)> {
     let kind = At::try_from(c.subtype).unwrap_or(At::Undefined);
     let one = |why: &str, instead: Option<&'static str>| vec![(why.to_string(), instead)];
     match kind {
@@ -478,7 +485,7 @@ fn alter_refused(c: &syntax::postgres::protobuf::AlterTableCmd, domains: &[Strin
             },
             _ => vec![],
         },
-        At::AtValidateConstraint if !is_async => one("DSQL validates a constraint only with ALTER TABLE ASYNC", Some("alter table async <table> validate constraint <name>")),
+        At::AtValidateConstraint => one("DSQL validates a constraint only with ALTER TABLE ASYNC", Some("alter table async <table> validate constraint <name>")),
         At::AtAlterColumnType => one("DSQL changes no column's type (ALTER COLUMN … TYPE): add a column of the new type, copy the values over in batches of at most 3,000 rows, and drop the old one", None),
         At::AtSetNotNull => one("DSQL refuses ALTER COLUMN … SET NOT NULL", Some("alter table <table> add constraint <name> check (<column> is not null) not valid")),
         At::AtSetStatistics => one("DSQL refuses ALTER COLUMN … SET STATISTICS", None),
@@ -865,6 +872,17 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn async_validation_is_the_only_action_in_its_statement() {
+        for actions in ["validate constraint c, validate constraint d", "add column n int, validate constraint c", "validate constraint c, drop column n", "add column n int", "rename to t2"] {
+            let rejected = refusals(&format!("alter table async t {actions};"));
+            assert_eq!(rejected.len(), 1, "{actions}");
+            assert_eq!(rejected[0].instead, Some("put each validation in its own migration"));
+        }
+        assert!(refusals("alter table async t validate constraint c; alter table async t validate constraint d;").is_empty());
+        assert!(refusals("alter table async add column n int;").is_empty());
     }
 
     #[test]
