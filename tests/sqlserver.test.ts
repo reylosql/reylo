@@ -136,6 +136,15 @@ test("SQL Server: an int, smallint or tinyint parameter takes a whole number or 
   assert.equal(sqlserver.encode(int("bigint"), "int8", 3.5, "id"), 3.5);
 });
 
+test("SQL Server: a fixed-width parameter that affects the result cannot switch to a variable-width declaration", async () => {
+  const request = { input: assert.fail, query: assert.fail, batch: assert.fail };
+  for (const [label, value, target] of [["char", "abcd", "varchar"], ["nchar", "😀😀", "nvarchar"], ["binary", new Uint8Array(4), "varbinary"]] as const) {
+    const type = { kind: label === "binary" ? "bytes" : "string", label, size: { exact: 3 } };
+    const query = { inputs: { x: { type, bindLength: 3 } }, libraries: { mssql: {} } };
+    await assert.rejects(sqlserver.run(request as never, query as never, { names: ["x"], values: [value], text: "", marks: undefined }), new RegExp(`${label}\\(3\\).*${target}\\(max\\)`));
+  }
+});
+
 test("SQL Server: each parameter is bound as the server typed it, and comes back as written", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_params", SCHEMA, { decimalAsString: true });
   try {
@@ -194,6 +203,42 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     await assert.rejects(bySmall.run(db.pool, { small: -1.5 }), /Parameter "small" is a SQL Server smallint, which takes a whole number; got -1\.5\./);
     // A time's text that is none is refused before anything is sent.
     await assert.rejects(q.run(db.pool, { ...values, id: 4, day: "tomorrow" }), /Parameter "day" is a SQL Server date, and "tomorrow" is not its text/);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a longer parameter cannot change the result's type, even in a batch that writes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_lengths", SCHEMA);
+  try {
+    const root = project(db.url);
+    const sql = "select datalength(:x + N'x') as bytes";
+    const cast = "select datalength(cast(:x as nvarchar(max)) + N'x') as bytes";
+    const out = await declarations(root, { "bounded.sql": sql, "wide.sql": cast });
+    assert.equal(types(out["bounded.sql"]!).row, "{ bytes: number | null }");
+    assert.equal(types(out["wide.sql"]!).row, "{ bytes: bigint | null }");
+    const bounded = await built(root, "bounded", sql);
+    const wide = await built(root, "wide", cast);
+    const x = "😀".repeat(2000);
+    assert.deepEqual(await bounded.run(db.pool, { x }), { bytes: 8000 });
+    await assert.rejects(bounded.run(db.pool, { x: x + "y" }), /Parameter "x".*nvarchar\(4000\).*nvarchar\(max\)/);
+    assert.deepEqual(await wide.run(db.pool, { x: x + "y" }), { bytes: 8004n });
+    const repeated = await built(root, "repeated", "select cast(:id as int) as id, cast(:x as nvarchar(4000)) as shown, datalength(:x + N'x') as bytes");
+    const request = db.pool.request();
+    await assert.rejects(repeated.run(request, { id: 1, x: x + "y" }), /nvarchar\(4000\)/);
+    assert.deepEqual(Object.keys(request.parameters), []);
+    const write = await built(root, "write", "delete from t where id = 1; " + sql);
+    await assert.rejects(write.run(db.pool, { x: x + "y" }), /nvarchar\(4000\)/);
+    assert.equal((await db.pool.request().query("select count(*) as n from t where id = 1")).recordset[0].n, 1);
+    const text = await built(root, "text", "select datalength(:x + 'x') as bytes");
+    assert.deepEqual(await text.run(db.pool, { x: "a".repeat(8000) }), { bytes: 8000 });
+    assert.deepEqual(await text.run(db.pool, { x: "é".repeat(8000) }), { bytes: 8000 });
+    await assert.rejects(text.run(db.pool, { x: "a".repeat(8001) }), /varchar\(8000\).*varchar\(max\)/);
+    const binary = await built(root, "binary", "select datalength(:x + 0x01) as bytes");
+    assert.deepEqual(await binary.run(db.pool, { x: new Uint8Array(8000) }), { bytes: 8000 });
+    await assert.rejects(binary.run(db.pool, { x: new Uint8Array(8001) }), /varbinary\(8000\).*varbinary\(max\)/);
+    const lookup = await built(root, "lookup", "select id from t where title = :x");
+    assert.deepEqual(await lookup.run(db.pool, { x: x + "y" }), []);
   } finally {
     await db.drop();
   }

@@ -20,6 +20,17 @@ pub struct Described {
     pub collation: Option<String>,
 }
 
+/// The length in a bounded text or binary parameter's declaration. Even when the collation's
+/// encoding is unknown and the descriptor leaves the size out, the declaration has a length.
+pub fn bind_length(d: &Described) -> Option<u32> {
+    let bytes = u32::try_from(d.max_length).ok().filter(|n| *n > 0)?;
+    match base_name(&d.name).as_str() {
+        "nchar" | "nvarchar" | "sysname" => Some(bytes / 2),
+        "char" | "varchar" | "binary" | "varbinary" => Some(bytes),
+        _ => None,
+    }
+}
+
 /// The type a describe reports, labelled with its name without arguments (`decimal`).
 pub fn of(d: &Described) -> Type {
     let base = base_name(&d.name);

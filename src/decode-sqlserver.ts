@@ -21,7 +21,7 @@
 //
 // - a text or binary value longer than the deduced length is declared at its own, so that the
 //   server meets it as SQL Server would (a comparison matches nothing, a write fails with error
-//   2628) rather than the protocol;
+//   2628) rather than the protocol, unless that could change a result's type;
 // - a decimal is written exactly or refused: a tedious before `options.decimalAsString` writes one
 //   through a JavaScript number, so a value that doesn't survive that needs the version that has
 //   it, which the pool proves once by reading a decimal back as its text;
@@ -68,23 +68,16 @@ function asBuffer(v: unknown): unknown {
 function utf8Length(s: string): number {
   let n = 0;
   for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 ? (i++, 4) : 3;
+    const c = s.codePointAt(i)!;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : (i++, 4);
   }
   return n;
 }
 
 /** The SQL type of a parameter's engine type, by its label and size, as `mssql`'s factory makes it, for the value `v` it binds. */
-function mssqlType(types: MssqlTypes, t: EngineType, v: unknown): unknown {
+function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: string, bindLength?: number): unknown {
   const name = bareName(t);
-  const size = (t as { size?: { max?: number; exact?: number } }).size;
-  const length = size?.exact ?? size?.max;
   const max = (types.MAX as unknown as number) ?? 65535;
-  // A value's length, in UTF-16 code units for nchar and nvarchar, in bytes for the rest.
-  const units = typeof v === "string" ? v.length : 0;
-  const bytes = typeof v === "string" ? utf8Length(v) : v instanceof Uint8Array ? v.byteLength : 0;
-  // The declared length: the deduced one, or the value's where that is longer, up to `limit`.
-  const fit = (measured: number, limit: number) => (length === undefined ? max : measured <= length ? length : measured <= limit ? measured : max);
   // A time's scale, from its tick: `1/1000` is 3 digits past the second.
   const tick = (t as { tick?: string }).tick;
   const scale = tick === "1" ? 0 : tick?.match(/^1\/1(0+)$/)?.[1]?.length;
@@ -113,22 +106,34 @@ function mssqlType(types: MssqlTypes, t: EngineType, v: unknown): unknown {
     case "real":
       return types.Real?.();
     case "char":
-      return bytes > (length ?? 1) ? types.VarChar?.(fit(bytes, 8000)) : types.Char?.(length ?? 1);
     case "varchar":
-      return types.VarChar?.(fit(bytes, 8000));
     case "nchar":
-      return units > (length ?? 1) ? types.NVarChar?.(fit(units, 4000)) : types.NChar?.(length ?? 1);
     case "nvarchar":
     case "sysname":
-      return types.NVarChar?.(fit(units, 4000));
+    case "binary":
+    case "varbinary": {
+      const size = t.kind === "string" || t.kind === "bytes" ? t.size : undefined;
+      const length = bindLength ?? size?.exact ?? size?.max;
+      const unicode = name === "nvarchar" || name === "nchar" || name === "sysname";
+      const binary = name === "binary" || name === "varbinary";
+      const units = unicode || (t.kind === "string" && t.encoding === "windows-1252");
+      const measured = typeof v === "string" ? (units ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0;
+      if (bindLength !== undefined && measured > bindLength) {
+        const wide = unicode ? "nvarchar" : binary ? "varbinary" : "varchar";
+        throw new ParameterError(`Parameter "${parameter}" exceeds ${name}(${bindLength}). A longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
+      }
+      if (measured <= (length ?? 1)) {
+        if (name === "char") return types.Char?.(length ?? 1);
+        if (name === "nchar") return types.NChar?.(length ?? 1);
+        if (name === "binary") return types.Binary?.(length ?? 1);
+      }
+      const fit = length === undefined || measured > (unicode ? 4000 : 8000) ? max : Math.max(length, measured);
+      return unicode ? types.NVarChar?.(fit) : binary ? types.VarBinary?.(fit) : types.VarChar?.(fit);
+    }
     case "text":
       return types.Text?.();
     case "ntext":
       return types.NText?.();
-    case "binary":
-      return bytes > (length ?? 1) ? types.VarBinary?.(fit(bytes, 8000)) : types.Binary?.(length ?? 1);
-    case "varbinary":
-      return types.VarBinary?.(fit(bytes, 8000));
     case "image":
       return types.Image?.();
     case "uniqueidentifier":
@@ -358,9 +363,14 @@ async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, 
       throw new TypeError(`Parameter "${name}" is a SQL Server ${bareName(t!)}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     }
   }
+  // Check every declaration before adding any inputs to a caller's Request.
+  const declarations = names.map((name, i) => {
+    const input = query.inputs?.[name];
+    return types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength) : undefined;
+  });
   names.forEach((name, i) => {
     const t = query.inputs?.[name]?.type;
-    const sqlType = types !== undefined && t !== undefined ? mssqlType(types, t, values[i]) : undefined;
+    const sqlType = declarations[i];
     const value = t !== undefined ? bindValue(t, values[i], name) : asBuffer(values[i]);
     if (sqlType === undefined) request.input(`p_${i + 1}`, value);
     else request.input(`p_${i + 1}`, sqlType, value);

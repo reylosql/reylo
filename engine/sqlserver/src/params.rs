@@ -1,5 +1,5 @@
-//! Which parameters the caller may pass null for, which SQL Server's deduction does not say: by
-//! the rules of the other databases, one cast to `nullable(…)`, which the analysis reads, and one
+//! Which parameters may be bound wider than SQL Server deduced, and which the caller may pass
+//! null for. As on the other databases, NULL is allowed for one cast to `nullable(…)` and one
 //! written whole to a column that takes NULL, in an INSERT's VALUES or an UPDATE's SET. A test for
 //! NULL (`:p is null`) or a fallback (`coalesce(:p, …)`) takes none on its own.
 
@@ -84,17 +84,65 @@ pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Column
     let mut out: HashSet<String> = HashSet::new();
     let Some(columns) = columns else { return out };
     let takes_null = |column: &str| columns.nullable.iter().any(|(c, n)| *n && c == column);
+    writes(statement, |column, value| {
+        if let Some(p) = param(value, order) {
+            if takes_null(column) {
+                out.insert(p.clone());
+            }
+        }
+    });
+    out
+}
+
+/// A wider declaration can change a result's type, as DATALENGTH of a MAX value returns bigint,
+/// not int. Only widen when every occurrence goes straight into a comparison, a cast or a column:
+/// the predicate, target type or column then fixes the result type. An unparsed use counts too.
+pub fn widenable(statements: &[&Statement], order: &[String], lexed: &crate::lex::Lexed) -> HashSet<String> {
+    use sqlparser::ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+    let mut remaining = HashMap::new();
+    for p in &lexed.placeholders {
+        *remaining.entry(p.name.clone()).or_insert(0i32) += 1;
+    }
+    let mut consume = |e: &Expr| {
+        if let Some(n) = param(e, order).and_then(|p| remaining.get_mut(p)) {
+            *n -= 1;
+        }
+    };
+    for &s in statements {
+        writes(s, |_, value| consume(value));
+        let _ = sqlparser::ast::visit_expressions(s, |e| {
+            match e {
+                Expr::Cast { expr, .. } | Expr::Convert { expr, data_type: Some(_), .. } => consume(expr),
+                Expr::BinaryOp { left, op: Eq | NotEq | Gt | GtEq | Lt | LtEq, right } | Expr::Like { expr: left, pattern: right, .. } => {
+                    consume(left);
+                    consume(right);
+                }
+                Expr::InList { expr, list, .. } => {
+                    consume(expr);
+                    list.iter().for_each(&mut consume);
+                }
+                Expr::Between { expr, low, high, .. } => {
+                    consume(expr);
+                    consume(low);
+                    consume(high);
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    remaining.into_iter().filter_map(|(name, n)| (n == 0).then_some(name)).collect()
+}
+
+/// Each assigned expression and its column name, empty for an INSERT without a column list.
+fn writes(statement: &Statement, mut visit: impl FnMut(&str, &Expr)) {
     match statement {
         Statement::Insert(i) => {
             if let Some(SetExpr::Values(v)) = i.source.as_deref().map(|s| s.body.as_ref()) {
                 for row in &v.rows {
-                    for (column, value) in i.columns.iter().zip(&row.content) {
-                        let column = column.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()).unwrap_or_default();
-                        if let Some(p) = param(value, order) {
-                            if takes_null(&column) {
-                                out.insert(p.clone());
-                            }
-                        }
+                    for (index, value) in row.content.iter().enumerate() {
+                        let column = i.columns.get(index).and_then(|column| column.0.last()).map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()).unwrap_or_default();
+                        visit(&column, value);
                     }
                 }
             }
@@ -103,16 +151,11 @@ pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Column
             for a in &u.assignments {
                 let AssignmentTarget::ColumnName(column) = &a.target else { continue };
                 let column = column.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()).unwrap_or_default();
-                if let Some(p) = param(&a.value, order) {
-                    if takes_null(&column) {
-                        out.insert(p.clone());
-                    }
-                }
+                visit(&column, &a.value);
             }
         }
         _ => {}
     }
-    out
 }
 
 #[cfg(test)]
@@ -123,6 +166,17 @@ mod tests {
 
     fn parse(sql: &str) -> Statement {
         Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn every_use_must_admit_a_wider_binding() {
+        use crate::lex::{lex, rewrite, Target};
+        let sql = "select datalength(:a + 'x'), cast(:b as varchar(10)) from t where x = :a and y = :b and [@p_1] = :c";
+        let lexed = lex(sql, crate::dialect::Dialect::Sqlserver).unwrap();
+        let rewritten = rewrite(sql, &lexed, Target::AtNumbered);
+        let s = parse(&rewritten.sql);
+        assert_eq!(widenable(&[&s], &rewritten.order, &lexed), ["b".to_string(), "c".to_string()].into_iter().collect());
+        assert!(widenable(&[], &rewritten.order, &lexed).is_empty());
     }
 
     #[test]

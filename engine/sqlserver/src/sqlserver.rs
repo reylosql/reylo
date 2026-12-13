@@ -207,12 +207,15 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(&all, &rewritten.order, &lexed));
     let params: Vec<Param> = lexed
         .params
         .iter()
         .map(|name| {
-            let ty = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i).cloned().flatten()).map_or_else(Type::unknown, |d| crate::types::of(&d));
-            Param { nullable: nullable.contains(name), ..Param::new(name.clone(), ty) }
+            let declared = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i)?.as_ref());
+            let ty = declared.map_or_else(Type::unknown, crate::types::of);
+            let bind_length = declared.and_then(crate::types::bind_length).filter(|_| !columns.is_empty() && !widenable.contains(name));
+            Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
         })
         .collect();
     // A batch of one statement is that statement's kind; a batch of several is of none of them.
