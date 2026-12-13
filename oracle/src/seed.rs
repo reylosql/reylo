@@ -1713,6 +1713,8 @@ struct SqliteTable {
     /// INSERT without a key would find the table full.
     autoincrement: Option<usize>,
     rows: Rows,
+    /// Declared STRICT: each column holds its declared type alone.
+    strict: bool,
 }
 
 /// How a table takes its rows.
@@ -1847,18 +1849,18 @@ fn value_text(v: &rusqlite::types::Value) -> String {
 /// table, whose rows are the virtual table's to write, and none of the tables libSQL keeps a vector
 /// index in, which are its own.
 fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, String> {
-    let listed: Vec<(String, String, String)> = sqlite_rows(
+    let listed: Vec<(String, String, String, bool)> = sqlite_rows(
         db,
-        "select l.name, l.type, coalesce(s.sql, '') from pragma_table_list l left join sqlite_schema s on s.type = 'table' and s.name = l.name \
+        "select l.name, l.type, coalesce(s.sql, ''), l.strict from pragma_table_list l left join sqlite_schema s on s.type = 'table' and s.name = l.name \
          where l.schema = 'main' and l.type in ('table', 'virtual') and l.name not like 'sqlite\\_%' escape '\\' order by s.rowid",
     )?
     .iter()
-    .map(|r| (value_text(&r[0]), value_text(&r[1]), value_text(&r[2])))
+    .map(|r| (value_text(&r[0]), value_text(&r[1]), value_text(&r[2]), r[3] == rusqlite::types::Value::Integer(1)))
     .collect();
     // libSQL's list of its vector indexes, each kept in a table named after it; none on SQLite.
     let vector_tables: HashSet<String> = sqlite_rows(db, "select name || '_shadow' from libsql_vector_meta_shadow").unwrap_or_default().iter().map(|r| value_text(&r[0]).to_ascii_lowercase()).chain(["libsql_vector_meta_shadow".to_string()]).collect();
     let mut out = Vec::new();
-    for (name, kind, sql) in listed.into_iter().filter(|(name, _, _)| !vector_tables.contains(&name.to_ascii_lowercase())) {
+    for (name, kind, sql, strict) in listed.into_iter().filter(|(name, _, _, _)| !vector_tables.contains(&name.to_ascii_lowercase())) {
         let columns: Vec<(String, String, bool, i64)> = sqlite_rows(db, &format!("select name, type, hidden, pk from pragma_table_xinfo('{}')", name.replace('\'', "''")))?
             .iter()
             .map(|r| (value_text(&r[0]), value_text(&r[1]), r[2] != rusqlite::types::Value::Integer(0), if let rusqlite::types::Value::Integer(pk) = r[3] { pk } else { 0 }))
@@ -1873,9 +1875,30 @@ fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, Strin
             Some(content) => Rows::Rebuilt(content),
             None => Rows::Inserted,
         };
-        out.push(SqliteTable { name, columns: columns.into_iter().map(|(n, t, _)| (n, t)).collect(), autoincrement, rows });
+        out.push(SqliteTable { name, columns: columns.into_iter().map(|(n, t, _)| (n, t)).collect(), autoincrement, rows, strict });
     }
     Ok(out)
+}
+
+/// A query of how many values of another kind than its declared type each column holds that SQLite
+/// keeps one storage class in: an INTEGER, REAL or TEXT one, outside a STRICT table, where SQLite
+/// keeps a value it cannot convert as it is. Each row is the column, as `table.column`, and its
+/// count; `None` where no table has such a column. The seeded rows hold none ([`sqlite_pool`]).
+fn other_kinds_query(tables: &[SqliteTable]) -> Option<String> {
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let counts: Vec<String> = tables
+        .iter()
+        .filter(|t| !t.strict && t.rows == Rows::Inserted)
+        .flat_map(|t| t.columns.iter().map(move |(column, declared)| (t, column, affinity(declared))))
+        .filter(|(_, _, aff)| matches!(*aff, "integer" | "real" | "text"))
+        .map(|(t, column, aff)| format!("select '{}.{}', count(*) from {} where typeof({}) not in ('{aff}', 'null')", t.name.replace('\'', "''"), column.replace('\'', "''"), quoted(&t.name), quoted(column)))
+        .collect();
+    (!counts.is_empty()).then(|| counts.join(" union all "))
+}
+
+/// The columns [`other_kinds_query`] counts, each with how many values of another kind it holds.
+fn other_kinds<D: SqliteDb + ?Sized>(db: &D, query: &str) -> HashMap<String, i64> {
+    sqlite_rows(db, query).unwrap_or_default().iter().map(|r| (value_text(&r[0]), if let rusqlite::types::Value::Integer(n) = r[1] { n } else { 0 })).collect()
 }
 
 /// Run `run` with the connection interrupted once `ms` have passed.
@@ -1925,6 +1948,12 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             }
         }
     }
+    // Outside a STRICT table SQLite keeps a value it cannot convert to a column's declared type, and
+    // Reylo trusts the declared type there all the same, a limit the docs name: a run that wrote a
+    // value of another kind into such a column notes what it found rather than failing. Each
+    // statement and column, with how many runs did and the first thing one found.
+    let other_kinds_query = other_kinds_query(&tables);
+    let mut other_kind_runs: std::collections::BTreeMap<(String, String), (usize, String)> = std::collections::BTreeMap::new();
     for scenario in SCENARIOS {
         let mut refused = HashSet::new();
         let seeded = begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2042,6 +2071,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                         }
                     });
+                    // What a run found, read before the rollback and after it: a column holding
+                    // more values of another kind after the run than before was written them.
+                    let after = other_kinds_query.as_deref().filter(|_| !found.is_empty() && !db.in_autocommit()).map(|query| other_kinds(db, query));
                     if db.in_autocommit() {
                         // The error ended the transaction, and the seeded rows went with it.
                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2051,7 +2083,19 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     }
                     found.sort();
                     found.dedup();
-                    problems.extend(found);
+                    let written = after.and_then(|after| {
+                        let before = other_kinds(db, other_kinds_query.as_deref().unwrap_or_default());
+                        let mut grew: Vec<String> = after.into_iter().filter(|(column, n)| *n > before.get(column).copied().unwrap_or(0)).map(|(column, _)| column).collect();
+                        grew.sort();
+                        grew.into_iter().next()
+                    });
+                    match written {
+                        Some(column) if !found.is_empty() => {
+                            let noted = other_kind_runs.entry((file.clone(), column)).or_insert((0, found[0].clone()));
+                            noted.0 += 1;
+                        }
+                        _ => problems.extend(found),
+                    }
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
@@ -2174,6 +2218,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             notes.push(format!("seeded again {again} time(s) with {}: a statement's error ended the transaction", scenario.name()));
         }
     }
+    for ((file, column), (runs, first)) in other_kind_runs {
+        notes.push(format!("{file}: {runs} run(s) wrote a value of another kind than its declared type into {column}, outside a STRICT table, where Reylo's types are optimistic: what they found is noted, not failed, the first being {first}"));
+    }
     Ok(report(statements, &tallies, timeout_ms, problems, notes))
 }
 
@@ -2284,34 +2331,53 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<r
         }
         return out;
     }
-    if t.contains("int") {
-        out.extend([Integer(1), Integer(2), Integer(0), Integer(-1)]);
-        if edges {
-            out.push(Integer(if autoincrement { AUTOINCREMENT_TOP } else { i64::MAX }));
+    match affinity(&t) {
+        "integer" => {
+            out.extend([Integer(1), Integer(2), Integer(0), Integer(-1)]);
+            if edges {
+                out.push(Integer(if autoincrement { AUTOINCREMENT_TOP } else { i64::MAX }));
+            }
         }
-    } else if t.contains("char") || t.contains("clob") || t.contains("text") {
-        out.extend(text());
-    } else if t.contains("blob") {
-        out.extend([Blob(vec![0]), Blob(Vec::new())]);
-        // Blobs whose first byte is a JSONB header, which SQLite's JSON functions read as JSONB:
-        // `true`, `{}`, and an INT whose text is a raw NUL, which is no JSON.
-        if edges {
-            out.extend([Blob(vec![0x01]), Blob(vec![0x0c]), Blob(vec![0x13, 0x00])]);
+        "text" => out.extend(text()),
+        "blob" if t.trim().is_empty() => out.extend([Integer(1), Text("a".into())]),
+        "blob" => {
+            out.extend([Blob(vec![0]), Blob(Vec::new())]);
+            // Blobs whose first byte is a JSONB header, which SQLite's JSON functions read as JSONB:
+            // `true`, `{}`, and an INT whose text is a raw NUL, which is no JSON.
+            if edges {
+                out.extend([Blob(vec![0x01]), Blob(vec![0x0c]), Blob(vec![0x13, 0x00])]);
+            }
         }
-    } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
-        out.extend([Real(1.5), Real(0.0), Real(-0.0), Real(0.1 + 0.2)]);
-        // Past every integer, where a conversion to one saturates, and no further: SQLite answers
-        // NULL for a NaN (a documented limit), which arithmetic makes of an infinity (`inf - inf`,
-        // `inf * 0`), and a product of as many of these as a statement may multiply stays finite.
-        if edges {
-            out.push(Real(SQLITE_REAL_EDGE));
+        "real" => {
+            out.extend([Real(1.5), Real(0.0), Real(-0.0), Real(0.1 + 0.2)]);
+            // Past every integer, where a conversion to one saturates, and no further: SQLite answers
+            // NULL for a NaN (a documented limit), which arithmetic makes of an infinity (`inf - inf`,
+            // `inf * 0`), and a product of as many of these as a statement may multiply stays finite.
+            if edges {
+                out.push(Real(SQLITE_REAL_EDGE));
+            }
         }
-    } else if t.is_empty() {
-        out.extend([Integer(1), Text("a".into())]);
-    } else {
-        out.extend([Integer(1), Real(1.5), Text("1".into()), Text("x".into())]);
+        _ => out.extend([Integer(1), Real(1.5), Text("1".into()), Text("x".into())]),
     }
     out
+}
+
+/// The affinity SQLite gives a declared type, by the first of its rules that matches
+/// (https://sqlite.org/datatype3.html#determination_of_column_affinity): `integer`, `text`,
+/// `blob` (no type is one too), `real` or `numeric`.
+fn affinity(declared: &str) -> &'static str {
+    let t = declared.to_ascii_lowercase();
+    if t.contains("int") {
+        "integer"
+    } else if t.contains("char") || t.contains("clob") || t.contains("text") {
+        "text"
+    } else if t.contains("blob") || t.trim().is_empty() {
+        "blob"
+    } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
+        "real"
+    } else {
+        "numeric"
+    }
 }
 
 /// A libSQL vector type, as a column declares it (`F32_BLOB(3)`, `FLOAT64(3)`): its float's width,
@@ -2332,17 +2398,12 @@ fn vector_type(declared: &str) -> Option<(u32, usize)> {
 /// the name.
 fn sqlite_fresh(declared: &str, n: usize) -> rusqlite::types::Value {
     use rusqlite::types::Value::{Blob, Integer, Real, Text};
-    let t = declared.to_ascii_lowercase();
-    if t.contains("int") {
-        Integer(n as i64)
-    } else if t.contains("char") || t.contains("clob") || t.contains("text") || t.is_empty() {
-        Text(format!("k{n}"))
-    } else if t.contains("blob") {
-        Blob(n.to_be_bytes().to_vec())
-    } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
-        Real(n as f64 + 0.5)
-    } else {
-        Integer(n as i64)
+    match affinity(declared) {
+        "text" => Text(format!("k{n}")),
+        "blob" if declared.trim().is_empty() => Text(format!("k{n}")),
+        "blob" => Blob(n.to_be_bytes().to_vec()),
+        "real" => Real(n as f64 + 0.5),
+        _ => Integer(n as i64),
     }
 }
 
@@ -2836,6 +2897,29 @@ mod tests {
         let report = super::report(&statements[..1], &[slow], 250, Vec::new(), Vec::new());
         assert_eq!(report.cut_off, ["ran.sql"]);
         assert!(report.notes.contains(&"ran.sql: runs over a seeded state were skipped after 4 of them timed out there".to_string()));
+    }
+
+    #[test]
+    fn what_a_run_finds_after_writing_a_value_of_another_kind_outside_a_strict_table_is_noted() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        // The text 'abc' in the INTEGER column is a value of another kind no statement wrote.
+        db.execute_batch("create table t (c int); insert into t values ('abc')").unwrap();
+        let integer = json!({"kind": "integer", "bits": 64});
+        let real = json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true});
+        let statement = |file: &str, sql: &str, params: Value| {
+            let order: Vec<Value> = params.as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
+            (file.to_string(), sql.to_string(), json!({"rewritten": {"sql": sql, "order": order}, "params": params, "columns": [{"name": "x", "type": integer, "nullable": false}], "cardinality": "many"}))
+        };
+        let statements = vec![
+            // SQLite keeps 1.5 as a REAL in the INTEGER column, whose declared type Reylo trusts.
+            statement("wrote.sql", "insert into t (c) values (abs(?)) returning coalesce(c, c) as x", json!([{"name": "p", "type": real, "nullable": false}])),
+            // A NULL the type leaves out is the statement's own, beside a value of another kind it
+            // did not write.
+            statement("read.sql", "select null as x from t", json!([])),
+        ];
+        let report = check_sqlite(&db, &statements, 1000).unwrap();
+        assert!(!report.problems.is_empty() && report.problems.iter().all(|p| p.starts_with("read.sql: column x typed non-null is NULL")), "{:?}", report.problems);
+        assert!(report.notes.iter().any(|n| n.starts_with("wrote.sql: ") && n.contains("into t.c, outside a STRICT table") && n.contains("column x typed integer holds the REAL")), "{:?}", report.notes);
     }
 
     #[test]

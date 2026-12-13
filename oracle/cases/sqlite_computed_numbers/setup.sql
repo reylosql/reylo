@@ -4,6 +4,8 @@
 -- and max hand back each value's own storage class, a parameter's being the type its other
 -- arguments give it, those past the one coalesce reaches included. abs converts nothing: text gives a REAL, and an
 -- INTEGER stays one. The table is not STRICT, so the NUMERIC column d, the column v with no type
--- and the BLOB column b hold either.
+-- and the BLOB column b hold either. written_real.sql writes abs of a REAL into n, which keeps the
+-- REAL; what is computed from n is typed by its declared type all the same, a limit the docs name,
+-- so the oracle notes what such a run finds rather than failing it.
 create table t (id integer primary key, n integer not null, x real not null, s text, d decimal(10, 2), v, b blob);
 insert into t values (1, 9007199254740993, 1.5, '9007199254740993', 9007199254740993, 9007199254740993, 9007199254740993), (2, -3, -2.5, '2.5', 1.25, 2.5, x'01'), (3, 4, 4.0, 'abc', 'abc', 'abc', 'abc');
