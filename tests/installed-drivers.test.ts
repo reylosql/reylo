@@ -312,6 +312,36 @@ test("Vite dev watches recursive workspace listings and absent manifests without
   }
 });
 
+test("refreshing a workspace manifest keeps the native directory subscriptions", async (t) => {
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "web"));
+  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  for (let i = 0; i < 50; i++) pkg({ name: String(i) }, {}, join(root, "packages", String(i)));
+  const close = t.mock.fn();
+  const opens = t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close })).mock;
+  syncBuiltinESMExports();
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(web, "q.sql"));
+  try {
+    assert.equal((await load())?.code, "pgDriver");
+    assert.ok(opens.callCount() >= 51);
+    opens.resetCalls();
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    watcher.emit("change", join(db, "package.json"));
+    assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
+    assert.equal(close.mock.callCount(), 0);
+    assert.equal(opens.callCount(), 0);
+  } finally {
+    plugin.closeBundle();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("Vite's polling mode also applies to external workspace listings", async (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1" }, join(root, "packages", "web"));
@@ -622,7 +652,8 @@ test("only manifest writes extend Vite's stability window across a directory swa
     writeFileSync(manifest, "{");
     listeners.get(db)!();
     t.mock.timers.tick(500);
-    writeFileSync(manifest, '{"name":');
+    // The timer only needs membership, even if driver metadata is malformed.
+    writeFileSync(manifest, '{"name":"db","packageManager":42}');
     t.mock.timers.tick(200);
     assert.deepEqual(changed, []);
     pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);

@@ -14,11 +14,11 @@ import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { installedDrivers, type WatchInputs } from "./installed-drivers.ts";
+import { installedDrivers, workspaceListings, type WatchInputs } from "./installed-drivers.ts";
 
 type ModuleWatches = WatchInputs & {
   /** Recheck membership while Vite waits for writes, before another SQL load. */
-  currentListings?: () => WatchInputs["listings"] | undefined;
+  currentListings?: () => WatchInputs["listings"];
 };
 
 export type SqlModule = ModuleWatches & {
@@ -59,9 +59,9 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     const module = await moduleInputOf(path, sql, app, session, build);
     installed = module.installed;
     const code = await emit(path, session, module.input);
-    return { code, entry: module.entry, ...watchInputs(session, app, installed) };
+    return { code, entry: module.entry, ...watchInputs(session, installed) };
   } catch (error) {
-    return { error: error as Error, ...watchInputs(session, app, installed) };
+    return { error: error as Error, ...watchInputs(session, installed) };
   }
 }
 
@@ -76,7 +76,7 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, app: string | null, installed?: WatchInputs): ModuleWatches {
+function watchInputs(session: Session, installed?: WatchInputs): ModuleWatches {
   const watched = new Set<string>();
   const missing = new Set<string>();
   for (const file of session.project.watched) {
@@ -85,11 +85,11 @@ function watchInputs(session: Session, app: string | null, installed?: WatchInpu
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
   for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
-  const { dialect } = session.project;
+  const root = installed?.root;
   return {
     watched: [...watched], missing: [...missing], directories: installed?.directories ?? [],
     listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
-    ...(app && installed ? { currentListings: () => installedDrivers(dialect, app)?.listings } : {}),
+    ...(root ? { currentListings: () => workspaceListings(root) } : {}),
   };
 }
 

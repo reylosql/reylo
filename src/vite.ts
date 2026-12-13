@@ -73,13 +73,16 @@ function usesPolling(options: unknown): boolean {
 function watchInput(file: string, native: boolean, notify: () => void) {
   let watcher: ReturnType<typeof watch> | undefined;
   let initial: NodeJS.Timeout;
+  const sample = () => {
+    clearTimeout(initial);
+    initial = setTimeout(notify, 250).unref();
+  };
   const poll = () => {
     watcher?.close();
     watcher = undefined;
     watchFile(file, { persistent: false, interval: 250 }, notify);
     // The first asynchronous stat can already include a change, even on fallback.
-    clearTimeout(initial);
-    initial = setTimeout(notify, 250).unref();
+    sample();
   };
   if (native) {
     try {
@@ -88,16 +91,24 @@ function watchInput(file: string, native: boolean, notify: () => void) {
         if (event === "rename" && (!name || name === basename(file))) poll();
         notify();
       }).on("error", poll);
-      initial = setTimeout(notify, 250).unref();
+      sample();
     } catch {
       poll();
     }
   } else poll();
-  return () => {
+  const stop = () => {
     clearTimeout(initial);
     if (watcher) watcher.close();
     else unwatchFile(file, notify);
   };
+  return { sample, stop };
+}
+
+function sameBaseline(a: WorkspaceListing, b: WorkspaceListing) {
+  if (a.children !== b.children || (a.manifest === null) !== (b.manifest === null) ||
+      a.manifest?.version !== b.manifest?.version || a.members?.size !== b.members?.size) return false;
+  for (const [path, stamp] of a.members ?? []) if (stamp.version !== b.members?.get(path)?.version) return false;
+  return true;
 }
 
 export default function reylo() {
@@ -127,7 +138,7 @@ export default function reylo() {
     options?: { cwd?: string; awaitWriteFinish?: { stabilityThreshold: number } };
   } | undefined;
   let activeMembers: ReadonlyMap<string, FileStamp> = new Map();
-  let currentListings: (() => ReadonlyMap<string, WorkspaceListing> | undefined) | undefined;
+  let currentListings: (() => ReadonlyMap<string, WorkspaceListing>) | undefined;
   // Vite and the registration sample can report the same edit in either order.
   const reported = new Map<string, string | undefined>();
   function firstReport(path: string) {
@@ -148,6 +159,7 @@ export default function reylo() {
   let serial = 0;
   const pending = new Map<string, {
     signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; rebind: () => void;
+    refresh: () => void;
     directory: WorkspaceListing | undefined; listing: string | undefined; bound: string | undefined; native: boolean;
   }>();
   // A native subscription follows its inode, not the path. Repair subscriptions
@@ -193,7 +205,7 @@ export default function reylo() {
       // A directory can acquire a new package mid-window. Sample discovery's
       // current members, not just the files Vite already knows about.
       const versions: [string, string][] = [];
-      for (const listing of currentListings?.()?.values() ?? []) {
+      for (const listing of currentListings?.().values() ?? []) {
         for (const [dir, value] of listing.members ?? []) {
           if (!activeMembers.has(join(dir, "package.json")) || subscribed(dir, watched)) versions.push([dir, value.version]);
         }
@@ -244,10 +256,8 @@ export default function reylo() {
       // A native watch follows its inode when an ancestor moves. Check the path at
       // each literal prefix; a new identity rebinds the whole subtree on reload.
       const native = !polling && !!directory?.identity && !!listings?.get(dirname(file))?.identity;
-      // A manifest event can trigger a load before the directory watch sees the removal.
-      // Start that load's watch from the new listing so a quick re-add isn't missed.
-      if (!watch || watch.native !== native || watch.listing !== listing || watch.directory?.identity !== directory?.identity
-        || watch.directory?.manifest !== directory?.manifest || watch.directory?.members !== directory?.members) {
+      // A subscription belongs to a path and inode, not a discovery snapshot.
+      if (!watch || watch.native !== native || watch.bound !== directory?.identity || !!watch.directory !== !!directory) {
         if (watch?.directory && directory) watch.notify();
         watch?.stop();
         let signal = watch?.signal;
@@ -257,18 +267,19 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
-        const child = directory?.manifest === null ? join(file, "package.json") : undefined;
-        let stopLink: (() => void) | undefined;
+        let link: ReturnType<typeof watchInput> | undefined;
         let present = false;
         const versions = new Map<string, string | undefined>();
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
+          const directory = current.directory;
+          const child = directory?.manifest === null ? join(file, "package.json") : undefined;
           const after = directory ? children(file, directory, pending.get(dirname(file))?.directory) : existsSync(file) ? "present" : undefined;
           const found = child !== undefined && existsSync(child);
-          if (child && !found && !stopLink) {
+          if (child && !found && !link) {
             try {
-              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) stopLink = watchInput(child, false, notify);
+              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) link = watchInput(child, false, notify);
             } catch {}
           }
           // The first sample also covers edits between emission and Vite
@@ -290,13 +301,29 @@ export default function reylo() {
           current.listing = after;
           afterWrites(file);
         };
-        let unsubscribe = watchInput(file, native, notify);
+        let subscription = watchInput(file, native, notify);
         const rebind = () => {
-          unsubscribe();
-          unsubscribe = watchInput(file, native, notify);
+          subscription.stop();
+          subscription = watchInput(file, native, notify);
         };
-        const stop = () => { unsubscribe(); stopLink?.(); };
-        pending.set(file, (watch = { signal, ids, notify, stop, rebind, directory, listing, bound: directory?.identity, native }));
+        const refresh = () => {
+          link?.stop();
+          link = undefined;
+          present = false;
+          versions.clear();
+          subscription.sample();
+        };
+        const stop = () => { subscription.stop(); link?.stop(); };
+        pending.set(file, (watch = { signal, ids, notify, stop, rebind, refresh, directory, listing, bound: directory?.identity, native }));
+      } else if (watch.directory !== directory || watch.listing !== listing) {
+        // Reconcile the previous baseline before replacing it: another SQL load
+        // can finish before the event that would refresh the earlier queries.
+        if (watch.listing !== listing || (directory && watch.directory && !sameBaseline(watch.directory, directory))) {
+          if (directory) watch.notify();
+          watch.listing = listing;
+          watch.refresh();
+        }
+        watch.directory = directory;
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -439,7 +466,7 @@ export default function reylo() {
               for (const pending of loading) pending.add(paths.file(file));
             }
           }
-          if (result.currentListings) {
+          if (result.currentListings || !("error" in result)) {
             activeMembers = paths.members;
             currentListings = result.currentListings;
           }

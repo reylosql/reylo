@@ -143,6 +143,7 @@ export type WorkspaceListing = {
 };
 
 type WorkspacePaths = {
+  root?: string;
   /** Listings that can gain or lose a package directory. */
   directories: string[];
   /** Immediate subdirectories at discovery, before the loader awaits emission. */
@@ -263,6 +264,21 @@ function nearest(from: string, inputs: Inputs): string | undefined {
   }
 }
 
+function workspaceAt(root: string, build?: object) {
+  let entry = workspaces.get(root);
+  if (!entry?.inputs.current(build)) {
+    const inputs = new Inputs(build);
+    entry = { packages: workspacePackages(root, inputs), inputs };
+    workspaces.set(root, entry);
+  }
+  return entry;
+}
+
+/** A watch timer needs membership, never the app's driver selection. */
+export function workspaceListings(root: string) {
+  return workspaceAt(root).packages.paths.listings;
+}
+
 /** One decision per pair of packages. Decisions in the same workspace share its membership and inputs. */
 function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean, build?: object) {
   const key = `${appDir}\0${sqlDir ?? appDir}\0${workspace}`;
@@ -273,12 +289,7 @@ function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean,
   const found = workspaceRoot(appDir, files);
   let members = undefined;
   if (found !== undefined && (found !== appDir || workspace)) {
-    let entry = workspaces.get(found);
-    if (!entry?.inputs.current(build)) {
-      const inputs = new Inputs(build);
-      entry = { packages: workspacePackages(found, inputs), inputs };
-      workspaces.set(found, entry);
-    }
+    const entry = workspaceAt(found, build);
     inputs.push(entry.inputs);
     members = entry.packages;
   }
@@ -307,7 +318,7 @@ function dependencies(appDir: string, sqlDir: string | undefined, workspace: boo
     seen.add(d);
     const m = files.manifest(d);
     if (!m) return;
-    if (m.packageManager?.startsWith("bun@") || m.engines?.bun !== undefined) bun = true;
+    if ((typeof m.packageManager === "string" && m.packageManager.startsWith("bun@")) || m.engines?.bun !== undefined) bun = true;
     for (const [deps, isRuntime] of [[m.dependencies, true], [m.optionalDependencies, true], [m.peerDependencies, true], [m.devDependencies, false]] as const) {
       for (const [key, spec] of Object.entries(deps ?? {})) {
         // An alias, `"pg8": "npm:pg@^8"`, imports as its key and installs the package it names.
@@ -423,7 +434,7 @@ function workspacePackages(root: string, files: Inputs) {
     if (name) byName.set(name, d);
   }
   // The directories array identifies one validated workspace snapshot across apps and SQL files.
-  return { byName, dirs, member, paths: { directories: [...files.listings.keys()], listings: new Map([...files.listings, ...literal]), manifestDirs } };
+  return { byName, dirs, member, paths: { root, directories: [...files.listings.keys()], listings: new Map([...files.listings, ...literal]), manifestDirs } };
 }
 
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
