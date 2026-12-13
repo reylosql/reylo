@@ -146,7 +146,7 @@ export function packageLocator(env: Record<string, string | undefined> = process
 export const OWN_CONFIG = [...PROJECT_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /** Missing manifests and misplaced project files that can change a directory's project. */
-export function ownershipCandidates(from: string, env: Record<string, string | undefined> = process.env): string[] {
+export function ownershipCandidates(from: string, env: Record<string, string | undefined> = process.env, includeMarkers = false): string[] {
   const own = manifestDir(from, env);
   const owner = own ? projectPackage(own, env) : undefined;
   const candidates: string[] = [];
@@ -154,6 +154,7 @@ export function ownershipCandidates(from: string, env: Record<string, string | u
     if (basename(dir) === "node_modules") break;
     candidates.push(...MANIFESTS.map((name) => join(dir, name)));
     if (!env.REYLO_CONFIG && (!own || dir !== own)) candidates.push(...PROJECT_FILES.map((name) => join(dir, name)));
+    if (includeMarkers && !env.REYLO_CONFIG && isPackage(dir)) candidates.push(...OWN_CONFIG.map((name) => join(dir, name)));
     if (dir === own && env.REYLO_CONFIG) break;
     if (dir === owner && configured(dir)) break;
   }

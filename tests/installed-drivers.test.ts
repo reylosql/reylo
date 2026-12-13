@@ -2,7 +2,7 @@
 import { test, type TestContext } from "node:test";
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
-import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
@@ -169,10 +169,15 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
-function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown) {
-  t.mock.method(Session, "for", async () => ({
+function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown, duringAnalysis?: () => unknown) {
+  return t.mock.method(Session, "for", async () => ({
     project: { watched: [], dialect: "postgres" },
-    analyze: () => ({ ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } }),
+    analyze: async () => {
+      const run = duringAnalysis;
+      duringAnalysis = undefined;
+      await run?.();
+      return { ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } };
+    },
     lex: () => ({ params: [] }),
     emit: async ({ drivers }: { drivers: string[] }) => {
       const run = duringEmit;
@@ -182,6 +187,116 @@ function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown
     },
   }));
 }
+
+test("a manifest created or removed during emission refreshes drivers and watches", async (t) => {
+  for (const present of [false, true]) for (const fails of [false, true]) await t.test(`${present ? "removed" : "created"}, emission ${fails ? "fails" : "succeeds"}`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-driver-race-"));
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "app"));
+    const shared = join(root, "shared");
+    mkdirSync(shared);
+    const manifest = join(shared, "package.json");
+    if (present) pkg({ dependencies: { postgres: "*" } }, {}, shared);
+    mockAnalysis(t, undefined, () => {
+      if (present) rmSync(manifest);
+      else pkg({ dependencies: { postgres: "*" } }, {}, shared);
+      if (fails) throw new Error("emission failed");
+    });
+    try {
+      const result = await bundledModule(join(shared, "query.sql"), "select 1", app);
+      if ("error" in result) throw result.error;
+      assert.equal(result.code, present ? "pgDriver" : "pgDriver,postgresJsDriver");
+      assert.equal(result.missing.includes(manifest), present);
+      assert.equal(result.watched.includes(manifest), !present);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("a project manifest created during analysis or emission refreshes the session", async (t) => {
+  for (const name of ["package.json", "go.mod", "Cargo.toml"]) for (const during of ["analysis", "emission"]) await t.test(`${name} during ${during}`, async (t) => {
+    const root = pkg({}, { ".reylo.yaml": "{}\n" });
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "app"));
+    const shared = join(root, "shared");
+    mkdirSync(join(shared, "reylo/migrations"), { recursive: true });
+    writeFileSync(join(shared, ".env"), "DATABASE_URL=postgres://h/other\n");
+    const add = () => writeFileSync(join(shared, name), name === "package.json" ? "{}" : "");
+    const mocked = mockAnalysis(t, undefined, during === "emission" ? add : undefined, during === "analysis" ? add : undefined);
+    try {
+      const result = await bundledModule(join(shared, "query.sql"), "select 1", app);
+      if ("error" in result) throw result.error;
+      assert.equal(mocked.mock.callCount(), 2);
+      assert.ok(result.watched.includes(join(shared, name)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("an ownership marker created during analysis or emission refreshes the session", async (t) => {
+  for (const name of [".reylo.yaml", "reylo/migrations"]) for (const during of ["analysis", "emission"]) await t.test(`${name} during ${during}`, async (t) => {
+    const root = pkg({}, { ".reylo.yaml": "{}\n" });
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "app"));
+    const shared = join(root, "shared");
+    mkdirSync(shared);
+    writeFileSync(join(shared, "go.mod"), "module example.com/shared\n");
+    const add = () => name.endsWith("migrations") ? mkdirSync(join(shared, name), { recursive: true }) : writeFileSync(join(shared, name), "{}\n");
+    const mocked = mockAnalysis(t, undefined, during === "emission" ? add : undefined, during === "analysis" ? add : undefined);
+    try {
+      const result = await bundledModule(join(shared, "query.sql"), "select 1", app);
+      if ("error" in result) throw result.error;
+      assert.equal(mocked.mock.callCount(), 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("a manifest replaced during emission refreshes drivers", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-driver-replace-"));
+  const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "app"));
+  const shared = pkg({ dependencies: { postgres: "*" } }, {}, join(root, "shared"));
+  mockAnalysis(t, undefined, () => {
+    writeFileSync(join(shared, "new.json"), JSON.stringify({ dependencies: {} }));
+    renameSync(join(shared, "new.json"), join(shared, "package.json"));
+  });
+  try {
+    const result = await bundledModule(join(shared, "query.sql"), "select 1", app);
+    if ("error" in result) throw result.error;
+    assert.equal(result.code, "pgDriver");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a selector changing on both attempts is refused instead of emitting stale code", async (t) => {
+  const root = pkg({}, { ".reylo.yaml": "{}\n" });
+  const shared = join(root, "shared");
+  mkdirSync(shared);
+  const manifest = join(shared, "go.mod");
+  const rootEnv = join(root, ".env");
+  writeFileSync(rootEnv, "DATABASE_URL=postgres://h/root\n");
+  let attempt = 0;
+  t.mock.method(Session, "for", async () => ({
+    project: { watched: [existsSync(manifest) ? join(shared, ".env") : rootEnv], dialect: "postgres" },
+    analyze: () => {
+      if (attempt++ === 0) writeFileSync(manifest, "module example.com/shared\n");
+      else rmSync(manifest);
+      return { ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } };
+    },
+    lex: () => ({ params: [] }),
+    emit: async () => ({ libraries: [], code: "stale" }),
+  }));
+  try {
+    const result = await bundledModule(join(shared, "query.sql"), "select 1", root);
+    assert.ok("error" in result);
+    assert.match(result.error.message, /changed repeatedly during the build/);
+    assert.ok(result.watched.includes(rootEnv));
+    assert.equal(attempt, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("without a build, concurrent SQL loads share validation but the very next load checks again", async (t) => {
   const { web, worker, queries } = recursiveWorkspace();

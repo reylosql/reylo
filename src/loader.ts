@@ -5,7 +5,7 @@
 // text is emitted by the native `reylo` binary (`engine/cli/src/ts_module.rs`, through `reylo
 // engine <database>`'s `emit` op), so every bundler and `reylo generate -g typescript` share one
 // emitter.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Session } from "./analyze.ts";
@@ -53,15 +53,43 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
 export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (ModuleWatches & { error: Error })> {
-  const session = await Session.for(dirname(path));
-  let installed: WatchInputs | undefined;
+  for (let attempt = 0; ; attempt++) {
+    const candidates = [...new Set(ownershipCandidates(dirname(path), process.env, true))];
+    const ownership = candidates.map((file) => [file, selectorStamp(file)] as const);
+    const session = await Session.for(dirname(path));
+    let installed: WatchInputs | undefined;
+    let result: { code: string; entry: string } | { error: Error };
+    try {
+      const module = await moduleInputOf(path, sql, app, session, build);
+      installed = module.installed;
+      result = { code: await emit(path, session, module.input), entry: module.entry };
+    } catch (error) {
+      result = { error: error as Error };
+    }
+    const { changed, ...inputs } = watchInputs(session, dirname(path), installed);
+    if (!changed && ownership.every(([file, before]) => selectorStamp(file) === before)) return { ...result, ...inputs };
+    if (attempt) {
+      // The last attempt may have left a different project in charge. Watch that project's inputs
+      // too, so fixing its configuration can recover the failed build.
+      const current = watchInputs(await Session.for(dirname(path)), dirname(path));
+      const missing = new Set([...inputs.missing, ...current.missing]);
+      const watched = new Set([...inputs.watched, ...current.watched]);
+      for (const file of missing) watched.delete(file);
+      return { error: new Error(`${path}: project config or package files changed repeatedly during the build; try again.`), ...inputs, watched: [...watched], missing: [...missing] };
+    }
+    // Do not reuse this build's driver-discovery snapshot after a selector changes.
+    build = {};
+  }
+}
+
+/** A selector's identity and version, without reading its contents. */
+function selectorStamp(file: string): string | undefined {
+  if (!existsSync(file)) return undefined;
   try {
-    const module = await moduleInputOf(path, sql, app, session, build);
-    installed = module.installed;
-    const code = await emit(path, session, module.input);
-    return { code, entry: module.entry, ...watchInputs(session, dirname(path), installed) };
-  } catch (error) {
-    return { error: error as Error, ...watchInputs(session, dirname(path), installed) };
+    const stat = statSync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -76,18 +104,26 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, from: string, installed?: WatchInputs): ModuleWatches {
+function watchInputs(session: Session, from: string, installed?: WatchInputs): ModuleWatches & { changed: boolean } {
   const watched = new Set<string>();
   const missing = new Set<string>();
+  const priorWatched = new Set(installed?.watched ?? []);
+  const priorMissing = new Set(installed?.missing ?? []);
+  let changed = false;
   for (const file of [...session.project.watched, ...ownershipCandidates(from)]) {
-    (existsSync(file) ? watched : missing).add(file);
+    const exists = existsSync(file);
+    if ((exists && priorMissing.has(file)) || (!exists && priorWatched.has(file))) changed = true;
+    (exists ? watched : missing).add(file);
   }
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
-  for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
+  for (const file of installed?.missing ?? []) {
+    watched.delete(file);
+    missing.add(file);
+  }
   const root = installed?.root;
   return {
-    watched: [...watched], missing: [...missing], directories: installed?.directories ?? [],
+    watched: [...watched], missing: [...missing], directories: installed?.directories ?? [], changed,
     listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
     ...(root ? { currentListings: () => workspaceListings(root) } : {}),
   };
