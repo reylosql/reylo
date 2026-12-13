@@ -1,10 +1,10 @@
 // One analysis path for every consumer of a `.sql` file — the type check, the bundler plugins and
 // the runtime hook — and one cache they share: `reylo/.cache/` in the project
-// file, one entry per statement. The cache is only for speed. An entry records the schema it was
-// analyzed against; while the database answers, an entry for another schema is analyzed again,
+// file, one entry per statement and server. The cache is only for speed. An entry records the
+// current and previous schemas; while the database answers, an unseen schema is analyzed live,
 // and while it does not, or no URL names it, the entries are used as they are, so a build that
 // cannot reach the database runs on what an earlier type check or build wrote.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
@@ -21,7 +21,12 @@ export type Entry = {
   analysis: Analysis;
   /** When it was written, in milliseconds since 1970: a copy of `reylo/.cache/` keeps it where it may not keep the file's time. */
   at: number;
+  /** A promotion is a new write, not a new analysis. */
+  analyzedAt?: number;
 };
+
+// Only the top level answers offline. The previous analysis is never itself a history.
+type RecordOnDisk = Entry & { previous?: Entry };
 
 export type Outcome =
   | {
@@ -113,7 +118,7 @@ export class Session {
   #busy = 0;
   #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
-  /** What `reylo/.cache/queries` held when this session first looked. */
+  /** What `reylo/.cache/queries` held when first checked under this fingerprint. */
   #listing: string[] | undefined;
   /** The schema's fingerprint read last, with its stamp where the database keeps one (`Schema`), and when. */
   #schema: { value: string | null; stamp?: number | null; at: number; error?: string; fatal?: boolean } | undefined;
@@ -246,8 +251,7 @@ export class Session {
   #entries(sql: string): string[] {
     const dir = join(this.project.cache, "queries");
     const prefix = `${this.#statementKey(sql)}-`;
-    // One listing a session, however many statements it misses: what this session wrote it reads by
-    // its own name, and an entry another process writes meanwhile is only a statement analyzed again.
+    // Share the listing across lookups. A change of schema invalidates it, as does adding a URL.
     try {
       this.#listing ??= readdirSync(dir);
     } catch {
@@ -256,23 +260,63 @@ export class Session {
     return this.#listing.filter((n) => n.startsWith(prefix) && n.endsWith(".json")).map((n) => join(dir, n));
   }
 
-  /** Another database's entry for the statement, written against this schema. */
-  #sameSchema(sql: string, schema: string): { file: string; entry: Entry } | undefined {
+  /** Only a live fingerprint can select a previous analysis, here or at another URL. */
+  #sameSchema(sql: string, schema: string, own: string, current?: RecordOnDisk): Entry | undefined {
+    if (schema.startsWith("unverified ")) return undefined;
+    let best = current?.previous?.schema === schema ? current.previous : undefined;
     for (const file of this.#entries(sql)) {
+      if (file === own) continue;
       const entry = readEntry(file);
-      if (entry?.schema === schema) return { file, entry };
+      if (entry?.dialect !== this.project.dialect) continue;
+      const hit = entry.schema === schema ? entry : entry.previous?.schema === schema ? entry.previous : undefined;
+      if (hit && (!best || (hit.analyzedAt ?? hit.at) > (best.analyzedAt ?? best.at))) best = hit;
     }
-    return undefined;
+    return best;
   }
 
-  /** The statement's oldest entries gone, past a few: a per-build database has a new URL each time. */
+  /** A per-build database has a new URL each time. Count under the writer's lock, not from the session's listing. */
   #prune(sql: string, written: string): void {
+    this.#listing = undefined;
     const others = this.#entries(sql).filter((f) => f !== written);
     if (others.length < ENTRIES_KEPT) return;
     const at = (file: string) => readEntry(file)?.at ?? -Infinity;
     const oldest = others.map((file) => [at(file), file] as const).sort((a, b) => a[0] - b[0]);
-    for (const [, file] of oldest.slice(0, others.length - ENTRIES_KEPT + 1)) rmSync(file, { force: true });
+    for (const [, file] of oldest.slice(0, others.length - ENTRIES_KEPT + 1)) {
+      try {
+        rmSync(file, { force: true });
+      } catch {}
+    }
     this.#listing = undefined;
+  }
+
+  async #publish(sql: string, file: string, observed: RecordOnDisk | undefined, next?: Omit<Entry, "at">): Promise<void> {
+    const lock = join(dirname(file), this.#statementKey(sql) + ".lock");
+    if (!(await acquire(lock))) return;
+    try {
+      // Another process may have checked a newer schema during the lookup or analysis.
+      const old = readEntry(file);
+      if (JSON.stringify(old) !== JSON.stringify(observed)) return;
+      if (!next) {
+        rmSync(file, { force: true });
+        this.#listing = undefined;
+        return;
+      }
+      // Neither a same-schema refresh nor a session-local label displaces verified history.
+      const previous = old?.schema === next.schema || old?.schema.startsWith("unverified ") ? old.previous : old;
+      const record: RecordOnDisk = { ...next, at: Date.now() };
+      if (previous && previous.dialect === next.dialect && previous.schema !== next.schema) {
+        delete (previous as RecordOnDisk).previous;
+        record.previous = previous;
+      }
+      // Replacing an existing file can't grow the set, but older writers left some sets unbounded.
+      if (writeCache(this.project.cache, file, JSON.stringify(record) + "\n") && (!old || this.#entries(sql).length > ENTRIES_KEPT)) this.#prune(sql, file);
+    } catch {
+      // A read-only cache is a miss, not a build error.
+    } finally {
+      try {
+        rmdirSync(lock);
+      } catch {}
+    }
   }
 
   /**
@@ -360,7 +404,8 @@ export class Session {
       const next = elsewhere ? `${cache} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL` : `${cache} has no analysis of this statement, so run the type check or a build where the database can be reached first`;
       return { ok: false, message: `${this.cannotConnect(schema.error)}; ${next}.`, code: DIAGNOSTIC.unreachable };
     }
-    const entry = canRead ? readEntry(file) : undefined;
+    const observed = options.store === false ? undefined : readEntry(file);
+    const entry = canRead && observed?.dialect === this.project.dialect ? observed : undefined;
     // An entry for another fingerprint, written since this session read its own, is another
     // process's analysis of a schema that changed since (the type check's after a migration, while
     // a build step still trusts the fingerprint it read): the fingerprint is read again before
@@ -372,9 +417,12 @@ export class Session {
       if (schema.value === null) return { ok: true, analysis: entry.analysis, source: "cache", entry: file, unverified: this.#unverified(entry, schema.error) };
     }
     if (entry && entry.schema === schema.value) return { ok: true, analysis: entry.analysis, source: "cache", entry: file };
-    // A database with this schema, at another URL: a fresh one built by the same migrations.
-    const shared = canRead ? this.#sameSchema(sql, schema.value) : undefined;
-    if (shared) return { ok: true, analysis: shared.entry.analysis, source: "cache", entry: shared.file };
+    const shared = canRead ? this.#sameSchema(sql, schema.value, file, entry) : undefined;
+    if (shared) {
+      // Publish under this URL, never the donor's: the next offline build must see this schema.
+      await this.#publish(sql, file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: schema.value, analysis: shared.analysis, analyzedAt: shared.analyzedAt ?? shared.at });
+      return { ok: true, analysis: shared.analysis, source: "cache", entry: file };
+    }
     let analysis: Analysis;
     let replicas = true;
     let after: string | undefined;
@@ -437,15 +485,11 @@ export class Session {
     // throughout, though nothing shows it wrong: the next analysis asks again.
     const kept = keptAnalysis(this.project.dialect, analysis);
     if (options.store !== false && kept && replicas) {
-      writeEntry(this.project.cache, file, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: label, analysis, at: Date.now() });
-      this.#prune(sql, file);
+      await this.#publish(sql, file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: label, analysis });
     } else if (options.store !== false && !kept) {
       // An entry of an older schema is no answer where the database now refuses the statement, so
       // a build with the database out of reach does not build from it.
-      try {
-        rmSync(file, { force: true });
-      } catch {}
-      this.#listing = undefined;
+      await this.#publish(sql, file, observed);
     }
     return { ok: true, analysis, source: "database", entry: file };
   }
@@ -491,7 +535,10 @@ export class Session {
     // The engine's answers describe the old schema too, and outlast a spell offline: a schema
     // whose stamp moved may have been another in between, whatever its fingerprint is now.
     const known = JSON.stringify([value, stamp]);
-    if (this.#known !== undefined && this.#known !== known) await io.forget().catch(() => {});
+    if (this.#known !== undefined && this.#known !== known) {
+      this.#listing = undefined;
+      await io.forget().catch(() => {});
+    }
     this.#known = known;
     this.#schema = { value, stamp, at };
   }
@@ -522,7 +569,9 @@ export class Session {
    */
   #unverified(entry: Entry, why?: string): string {
     const found = this.project.url ? this.cannotConnect(why) : "no database URL is set";
-    const day = Number.isFinite(entry.at) ? `, analyzed ${new Date(entry.at).toISOString().slice(0, 10)}` : "";
+    const at = entry.analyzedAt ?? entry.at;
+    const date = new Date(at);
+    const day = Number.isFinite(date.getTime()) ? `, analyzed ${date.toISOString().slice(0, 10)}` : "";
     return `${found[0]!.toLowerCase()}${found.slice(1)}; building from ${this.#cacheName()}/${day}`;
   }
 
@@ -766,28 +815,51 @@ function keptAnalysis(dialect: Dialect, analysis: Analysis): boolean {
   return analysis.diagnostics.every((d) => d.server_code === undefined || keptError(dialect, d.server_code, d.message));
 }
 
-function readEntry(file: string): Entry | undefined {
+function valid(entry: Entry): boolean {
+  return entry.version === ENTRY_VERSION && typeof entry.schema === "string" && Number.isSafeInteger(entry.at)
+    && (entry.analyzedAt === undefined || Number.isSafeInteger(entry.analyzedAt)) && keptAnalysis(entry.dialect, entry.analysis);
+}
+
+function readEntry(file: string): RecordOnDisk | undefined {
   if (!existsSync(file)) return undefined;
   try {
-    const entry = JSON.parse(readFileSync(file, "utf8")) as Entry;
+    const entry = JSON.parse(readFileSync(file, "utf8")) as RecordOnDisk;
     // An entry that carries an error no analysis is kept with, as one an older build wrote, is none.
-    return entry.version === ENTRY_VERSION && keptAnalysis(entry.dialect, entry.analysis) ? entry : undefined;
+    if (!valid(entry)) return undefined;
+    try {
+      const previous = entry.previous;
+      if (previous && previous.dialect === entry.dialect && valid(previous) && !previous.schema.startsWith("unverified ") && previous.schema !== entry.schema) return entry;
+    } catch {}
+    delete entry.previous;
+    return entry;
   } catch {
     return undefined;
   }
 }
 
-// Several processes write the cache at once (an editor's type check, a dev server, a build), so an
-// entry is written to a file of its own and renamed into place: a reader sees a whole entry or
-// none. Its own `.gitignore` keeps the cache out of git, as pytest's and ruff's caches do, in the
-// `reylo/` directory whose other files are committed. The cache is only for speed, so a directory
-// that cannot be written (a read-only checkout) is not an error.
-function writeEntry(cache: string, file: string, entry: Entry): void {
-  writeCache(cache, file, JSON.stringify(entry) + "\n");
+// Coordinate with reylo-build/src/cache.rs. Only the short read/replace/prune takes the lock.
+// Give up on a busy cache, and recover a directory left by a killed writer.
+async function acquire(lock: string): Promise<boolean> {
+  try {
+    mkdirSync(dirname(lock), { recursive: true });
+    for (const delay of [1, 2, 4, 8, 16]) {
+      try {
+        mkdirSync(lock);
+        return true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      }
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  } catch {}
+  return false;
 }
 
-/** Writes `text` to `file` in the cache at `cache`, whole or not at all, as `writeEntry` writes an entry. */
-export function writeCache(cache: string, file: string, text: string): void {
+/** Writes a complete file or leaves the old one in place. */
+export function writeCache(cache: string, file: string, text: string): boolean {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -795,7 +867,11 @@ export function writeCache(cache: string, file: string, text: string): void {
     if (!existsSync(ignore)) writeFileSync(ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
     writeFileSync(tmp, text);
     renameSync(tmp, file);
+    return true;
   } catch {
-    rmSync(tmp, { force: true });
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    return false;
   }
 }
