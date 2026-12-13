@@ -1089,6 +1089,8 @@ function containsNever(t: EngineType): boolean {
       return t.elements.some((s) => containsNever(s.type)) || (t.optional_elements?.some((s) => containsNever(s.type)) ?? false) || (t.rest !== undefined && containsNever(t.rest.type));
     case "map":
       return containsNever(t.key.type) || containsNever(t.value.type);
+    case "tagged_union":
+      return t.alternatives.some((a) => containsNever(a.type));
     default:
       return false;
   }
@@ -1134,14 +1136,14 @@ function rejectNever(t: EngineType, v: unknown, name: string, path = ""): void {
           const patterns = patternFields.map((pf) => [new RegExp(pf.pattern, "u"), pf] as const);
           for (const key of Object.keys(o)) {
             const field = o[key];
-            if (field === undefined || named.has(key)) continue;
+            if (field === undefined) continue;
             let matched = false;
             for (const [re, pf] of patterns) {
               if (!re.test(key)) continue;
               matched = true;
               if (!(field === null && pf.nullable)) rejectNever(pf.type, field, name, `${path}.${key}`);
             }
-            if (!matched && t.extra !== undefined && !(field === null && t.extra.nullable)) rejectNever(t.extra.type, field, name, `${path}.${key}`);
+            if (!named.has(key) && !matched && t.extra !== undefined && !(field === null && t.extra.nullable)) rejectNever(t.extra.type, field, name, `${path}.${key}`);
           }
         }
       }
@@ -1182,6 +1184,17 @@ function rejectNever(t: EngineType, v: unknown, name: string, path = ""): void {
           rejectNever(t.key.type, k, name, `${path}.${k}`);
           if (val !== undefined && !(val === null && t.value.nullable)) rejectNever(t.value.type, val, name, `${path}.${k}`);
         }
+      }
+      return;
+    case "tagged_union":
+      if (typeof v !== "object" || Array.isArray(v)) return;
+      {
+        const o = v as Record<string, unknown>;
+        const alt = t.alternatives.find((a) => a.tag === given(o, "tag"));
+        if (alt === undefined) return;
+        const val = given(o, "value");
+        if (val == null && alt.nullable) return;
+        rejectNever(alt.type, val, name, `${path}.value`);
       }
       return;
   }

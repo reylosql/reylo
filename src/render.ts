@@ -539,7 +539,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // takes it, null where the field may be; a geometric type the object it returns.
   if (dialect === "postgres" && t.kind === "struct" && members === undefined && kind !== "text") {
     if (!isRowKind(kind)) return renderType(t, dialect, codecs);
-    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
+    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}${f.optional ? "?" : ""}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
   }
   if (dialect !== "sqlite") {
     if (kind === "int8") return "number | bigint | string";

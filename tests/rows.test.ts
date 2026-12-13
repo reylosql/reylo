@@ -307,4 +307,28 @@ test("ordinary query binding refuses values in never slots before the driver see
   await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: null as never } }), ParameterError);
   await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: "x" as never } }), ParameterError);
   assert.equal(seen.length, 2, "rejected composite bindings never reach the driver");
+  // Pattern fields apply to named keys too, and tagged unions reject values in `never` alternatives.
+  const patternStruct: EngineType = { kind: "struct", fields: [{ name: "x", type: { kind: "string" }, optional: true }, { pattern: "^x$", type: { kind: "never" } }] };
+  const pgPattern = defineQuery<{ s: { x?: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["s"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["s"],
+    inputs: { s: { type: patternStruct, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => pgPattern["~standard"].query.encode({ s: { x: "value" } }), ParameterError);
+  const tagged = defineQuery<{ u: { tag: "none"; value: never } | { tag: "ok"; value: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["u"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["u"],
+    inputs: { u: { type: { kind: "tagged_union", alternatives: [{ tag: "none", type: { kind: "never" } }, { tag: "ok", type: { kind: "string" } }] }, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => tagged["~standard"].query.encode({ u: { tag: "none", value: "value" as never } }), ParameterError);
 });

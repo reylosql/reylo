@@ -1145,7 +1145,7 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
             .into_iter()
             .map(|f| {
                 let ty = render_param_type(&f["type"], dialect, true, None, codecs);
-                format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
+                format!("{}{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["optional"]) { "?" } else { "" }, if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
             })
             .collect();
         return format!("{{ {} }}", each.join("; "));
@@ -2557,5 +2557,8 @@ mod tests {
         assert_eq!(render_type(&json_empty, Dialect::Postgres, NO_CODECS), "[]");
         let json_false = mark_nesting(&json!({ "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": false } }), false);
         assert_eq!(render_type(&json_false, Dialect::Postgres, NO_CODECS), "[]");
+        // Optional `never` fields on ordinary Postgres composites render as optional (`b?: never`).
+        let opt_composite = json!({ "kind": "struct", "label": "public.box", "fields": [{ "name": "a", "type": { "kind": "integer", "bits": 32, "label": "int4" } }, { "name": "b", "type": { "kind": "never" }, "optional": true }] });
+        assert_eq!(render_param_type(&opt_composite, Dialect::Postgres, false, None, NO_CODECS), "{ a: number; b?: never }");
     }
 }

@@ -488,4 +488,7 @@ test("never renders as never, alone and in arrays", () => {
   assert.equal(renderParamType(nested.params[0]!.type, "postgres"), "never[]");
   assert.equal(renderType(nested.columns[1]!.type, "postgres"), "[]");
   assert.equal(renderType(nested.columns[2]!.type, "postgres"), "[]");
+  // Optional `never` fields on ordinary Postgres composites render as optional (`b?: never`).
+  const optComposite = record([field("a", pg("int4")), field("b", never, false, true)], "public.box");
+  assert.equal(renderParamType(optComposite, "postgres"), "{ a: number; b?: never }");
 });
