@@ -95,6 +95,8 @@ reylo analyze queries
 reylo analyze 'queries/**/*.sql'
 reylo analyze - < queries/get_user.sql
 reylo analyze --sql 'select count(*) as n from users'
+reylo analyze queries --migration 20261212000000_unique_code
+reylo analyze queries --migration 20261212000000_unique_code..20261213000000_remove_key
 ```
 
 Piped, each statement prints as one line of JSON:

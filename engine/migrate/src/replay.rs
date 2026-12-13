@@ -71,6 +71,7 @@ pub(crate) struct Shadows<'s> {
     url: String,
     cache: Option<Cache>,
     lanes: Vec<Lane>,
+    copies: Vec<PathBuf>,
 }
 
 impl<'s> Shadows<'s> {
@@ -78,7 +79,7 @@ impl<'s> Shadows<'s> {
     /// step the run may replay.
     pub(crate) async fn new(server: &'s mut Server, url: &str, root: &Path, cache: &Path, texts: &[&str]) -> Shadows<'s> {
         let cache = Cache::open(server, url, root, cache, texts).await;
-        Shadows { server, url: url.to_string(), cache, lanes: vec![] }
+        Shadows { server, url: url.to_string(), cache, lanes: vec![], copies: vec![] }
     }
 
     pub(crate) fn lane(&mut self) -> usize {
@@ -161,10 +162,16 @@ impl<'s> Shadows<'s> {
         &mut self.lanes[l].shadow.as_mut().expect("an open lane").db
     }
 
-    /// A URL another process opens the lane's database at, once `open`; on SQLite a copy at `file`.
-    pub(crate) async fn url(&mut self, l: usize, file: &Path) -> Result<String, Error> {
+    /// A URL another session opens the lane's database at, once `open`. Each SQLite
+    /// reader gets its own copy of the in-memory shadow at this step.
+    pub(crate) async fn url(&mut self, l: usize) -> Result<String, Error> {
+        let file = std::env::temp_dir().join(format!("{}.db", crate::db::random_name()));
+        if self.server.dialect() == Dialect::Sqlite {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("can't create {}: {e}", file.display())))?;
+            self.copies.push(file.clone());
+        }
         let shadow = self.lanes[l].shadow.as_mut().expect("an open lane");
-        self.server.url_of(shadow, file).await
+        self.server.url_of(shadow, &file).await
     }
 
     /// The command writes to the lane's database itself: it is no longer the replay of its steps.
@@ -311,6 +318,11 @@ impl<'s> Shadows<'s> {
 
     /// Drops every shadow, but keeps as caches those that reached a prefix no cache holds.
     pub(crate) async fn finish(mut self) {
+        for file in self.copies.drain(..) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+            }
+        }
         for k in 0..self.lanes.len() {
             if self.lanes[k].shadow.is_none() {
                 continue;

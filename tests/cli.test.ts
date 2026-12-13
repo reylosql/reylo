@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { TableType } from "../spec/index.ts";
+import { pgLive, postgresDatabase } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
@@ -44,6 +45,123 @@ test("the reylo command runs the binary with its arguments, standard input and e
   const unknown = reylo(root, ["frobnicate"]);
   assert.equal(unknown.status, 2);
   assert.match(unknown.err, /^reylo: unknown command frobnicate\n\nUsage: reylo <command>/);
+});
+
+test("analyze compares only the endpoints of a full migration name or inclusive range", (t) => {
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table items (id integer primary key, code text not null)");
+  const first = "20261212000000_unique_code";
+  const last = "20261213000000_remove_key";
+  writeFileSync(join(dir, first + ".sql"), "create unique index code_key on items(code)");
+  writeFileSync(join(dir, last + ".sql"), "drop index code_key");
+  writeFileSync(join(dir, "20261214000000_broken.sql"), "drop table absent");
+  mkdirSync(join(root, "q"));
+  writeFileSync(join(root, "q", "lookup.sql"), "select id from items where code = :code");
+  writeFileSync(join(root, "q", "same.sql"), "select 1 as n");
+  const run = (name: string) => reylo(root, ["analyze", "q", "--migration", name]);
+  const one = run(first);
+  assert.equal(one.status, 0, one.err);
+  const report = JSON.parse(one.out);
+  assert.equal(report.checked, 2);
+  assert.deepEqual(report.unchecked, []);
+  assert.equal(report.changes.length, 1);
+  assert.equal(report.changes[0].file, "q/lookup.sql");
+  assert.deepEqual(report.changes[0].cardinality, { before: "many", after: "at_most_one" });
+  assert.deepEqual(run(first + ".sql"), one);
+  const range = run(first + ".sql.." + last);
+  assert.equal(range.status, 0, range.err);
+  assert.deepEqual(JSON.parse(range.out), { checked: 2, changes: [], unchecked: [] });
+  const init = run("init");
+  assert.equal(init.status, 1, init.err);
+  const { checked, unchecked } = JSON.parse(init.out);
+  assert.equal(checked, 1);
+  assert.equal(unchecked[0].file, "q/lookup.sql");
+  assert.ok(unchecked[0].before.length);
+  assert.deepEqual(unchecked[0].after, []);
+  for (const name of ["20261212000000", "unique_code", first + "..", ".." + last, last + ".." + first, first + "..20261213", first + ".." + last + "..init", "20261214000000_broken"]) {
+    const bad = run(name);
+    assert.equal(bad.status, 2, name);
+    assert.equal(bad.out, "");
+    assert.ok(bad.err.includes("reylo analyze:"));
+  }
+  assert.equal(reylo(root, ["analyze", "q", "--migration", first, "--format", "yaml"]).status, 2);
+  const fresh = reylo(root, ["analyze", "q", "--migration", first, "--url", "file:./missing.db"]);
+  assert.equal(fresh.status, 0, fresh.err);
+  assert.deepEqual(JSON.parse(fresh.out), report);
+  assert.equal(existsSync(join(root, "missing.db")), false);
+  assert.equal(existsSync(join(root, "reylo", "reylo.lock")), false);
+  const db = new DatabaseSync(join(root, "app.db"));
+  assert.deepEqual(db.prepare("select name from sqlite_master").all().map(row => row.name), ["users"]);
+  db.close();
+});
+
+test("analyze follows the lock before drafts, even when a draft sorts first", (t) => {
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "reylo");
+  const dir = join(home, "migrations");
+  const migrate = (...args: string[]) => {
+    const run = reylo(root, ["migrate", ...args]);
+    assert.equal(run.status, 0, run.err + run.out);
+  };
+  migrate("init");
+  writeFileSync(join(home, "schema.sql"), "create table users (id integer primary key, name text not null, email text);");
+  migrate("new", "add_email");
+  migrate("dev");
+  const locked = readdirSync(dir).find((f) => f.endsWith("_add_email.sql"))!;
+  const draft = "20000101000000_add_phone.sql";
+  writeFileSync(join(dir, draft), "alter table users add column phone text");
+  const compare = () => reylo(root, ["analyze", "-", "--migration", locked + ".." + draft], { input: "select * from users" });
+  const run = compare();
+  assert.equal(run.status, 0, run.err);
+  const [change] = JSON.parse(run.out).changes;
+  assert.equal(change.columns.length, 2);
+  for (const [i, name] of ["email", "phone"].entries()) {
+    assert.equal(change.columns[i].index, i + 2);
+    assert.equal(change.columns[i].before, null);
+    assert.equal(change.columns[i].after.name, name);
+  }
+  rmSync(join(dir, "init.sql"));
+  const missing = compare();
+  assert.equal(missing.status, 2);
+  assert.match(missing.err, /Missing locked migration init\.sql/);
+});
+
+test("analyze reports nullability changes and a lost column without changing the Postgres target", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table items (id int primary key, code text not null, name text)");
+  writeFileSync(join(dir, "20261212000000_edit.sql"), "alter table items alter column code drop not null, drop column name; comment on column items.id is 'Identifier';");
+  mkdirSync(join(root, "q"));
+  writeFileSync(join(root, "q", "read.sql"), "select id, code from items");
+  writeFileSync(join(root, "q", "write.sql"), "insert into items(id, code) values (:id, :code)");
+  writeFileSync(join(root, "q", "broken.sql"), "select name from items");
+  writeFileSync(join(root, "q", "invalid.sql"), "select missing from items");
+  writeFileSync(join(root, "q", "unchanged.sql"), "select id from items");
+  const run = reylo(root, ["analyze", "q", "--url", url, "--migration=20261212000000_edit.sql"]);
+  assert.equal(run.status, 1, run.err);
+  const { checked, changes, unchecked } = JSON.parse(run.out);
+  assert.equal(checked, 3);
+  assert.equal(changes.length, 2);
+  for (const [change, slots] of [[changes[0], "columns"], [changes[1], "params"]]) {
+    assert.equal(change[slots].length, 1);
+    assert.equal(change[slots][0].index, 1);
+    assert.equal(change[slots][0].before.nullable, undefined);
+    assert.equal(change[slots][0].after.nullable, true);
+  }
+  assert.equal(unchecked[0].file, "q/broken.sql");
+  assert.deepEqual(unchecked[0].before, []);
+  assert.ok(unchecked[0].after.length);
+  assert.equal(unchecked[1].file, "q/invalid.sql");
+  assert.ok(unchecked[1].before.length && unchecked[1].after.length);
+  assert.equal((await sql`select to_regclass('items') as relation`)[0]!.relation, null);
 });
 
 test("the migration commands and reylo run are the binary's, with their output and exit codes", () => {

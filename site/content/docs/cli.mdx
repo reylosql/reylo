@@ -46,6 +46,7 @@ Usage: reylo <command> [flags]
 
 Commands:
   analyze <paths>          Print the types Reylo infers for each statement
+    --migration <range>    Show what changes across a migration or first..last
     --sql <statement>      Analyze this statement instead of files
     --url <url>            Use this database instead of the project's
     --format <format>      json (the default), yaml or typescript
@@ -165,6 +166,8 @@ reylo analyze queries
 reylo analyze 'queries/**/*.sql'
 reylo analyze - < queries/get_user.sql
 reylo analyze --sql 'select count(*) as n from users'
+reylo analyze queries --migration 20261212000000_unique_code
+reylo analyze queries --migration 20261212000000_unique_code..20261213000000_remove_key
 ```
 
 Directory searches skip `node_modules`, build folders, and hidden folders except `.server`. Git-ignored files are skipped unless you name the ignored directory itself.

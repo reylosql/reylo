@@ -3943,6 +3943,10 @@ fn name_order(name: &str) -> (bool, &str) {
 /// The order the migrations run in: the lock's, then its drafts by name.
 fn run_order(opts: &Options, files: &[Migration]) -> Vec<Migration> {
     let Ok(l) = read_lock(opts) else { return files.to_vec() };
+    ordered(&l, files)
+}
+
+fn ordered(l: &lock::Lock, files: &[Migration]) -> Vec<Migration> {
     let mut out: Vec<Migration> = l.entries.iter().filter_map(|e| files.iter().find(|f| f.name == e.name).cloned()).collect();
     out.extend(files.iter().filter(|f| !l.entries.iter().any(|e| e.name == f.name)).cloned());
     out
@@ -6681,6 +6685,78 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     code
 }
 
+/// Analyze the same inputs at the two ends of a range of migration files. The
+/// live database supplies the server settings, never the starting schema.
+/// `read` must leave the shadow unchanged and release it before returning:
+/// replay continues on the same database for the second reading.
+#[cfg(feature = "cli")]
+pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl AsyncFn(String) -> Result<T, Error>) -> Result<(T, T), Error> {
+    let problems = |issues: &[Problem]| {
+        let mut lines = Vec::new();
+        print_problems(issues, &mut |line| lines.push(line.to_string()));
+        Error::new(lines.join("\n"))
+    };
+    if let Some(problem) = old_lock(&opts) {
+        return Err(problems(&[problem]));
+    }
+    let lock = read_lock(&opts).map_err(|p| problems(&[p]))?;
+    let (files, strays) = opts.migrations()?;
+    let files = ordered(&lock, &files);
+    let index = |name: &str| {
+        let stem = name.strip_suffix(".sql").unwrap_or(name);
+        files.iter().position(|m| m.name.strip_suffix(".sql") == Some(stem))
+            .ok_or_else(|| Error::new(format!("No migration named {name:?} in {}. Use the full migration name, with or without .sql.", shown(&opts.dir))))
+    };
+    let (first, last) = range.split_once("..").unwrap_or((range, range));
+    let (start, end) = (index(first)?, index(last)?);
+    if start > end {
+        return Err(Error::new(format!("{first} runs after {last}. Name the earlier migration first.")));
+    }
+    if let Some(entry) = lock.entries.iter().take(end + 1).find(|e| !files.iter().any(|f| f.name == e.name)) {
+        return Err(Error::new(format!("Missing locked migration {}", entry.name)));
+    }
+    let prefix = &files[..=end];
+    let issues = file_problems(&opts, prefix, &strays, None, Dialect::of_url(&opts.url)?);
+    if !issues.is_empty() {
+        return Err(problems(&issues));
+    }
+    // A new SQLite project has no file yet. Opening it would create it.
+    if missing_file(&opts)?.is_some() {
+        opts.url = "sqlite::memory:".into();
+    }
+    let mut messages = Vec::new();
+    let Ok((mut db, mut server, _)) = open(&opts, &mut |line| messages.push(line.to_string())).await? else {
+        return Err(Error::new(messages.join("\n")));
+    };
+    let result = async {
+        let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
+        let texts: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
+        let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
+        let lane = shadows.lane();
+        let mut endpoint = async |steps: &[Migration]| {
+            shadows.push(lane, steps.iter().map(Step::of));
+            shadows.mark(lane);
+            if let Err((name, why)) = shadows.open(lane).await? {
+                return Err(Error::new(format!("{name} failed on the shadow database: {why}")));
+            }
+            if let Some(target) = &version {
+                let shadow = server_version(shadows.db(lane)).await?;
+                if &shadow != target {
+                    return Err(Error::new(format!("The shadow server is {shadow}, and this database's is {target}.")));
+                }
+            }
+            read(shadows.url(lane).await?).await
+        };
+        let (before, after) = prefix.split_at(start);
+        let pair = async { Ok((endpoint(before).await?, endpoint(after).await?)) }.await;
+        shadows.finish().await;
+        pair
+    }.await;
+    db.close().await;
+    server.close().await;
+    result
+}
+
 /// `command` run with a shadow of what the deploy leaves as the database its analysis reads, and the
 /// shadow dropped after, whatever the command's exit. The shadow starts from the replay cache where
 /// it holds a prefix, and its end is kept there for the next build, before the command can touch it.
@@ -6705,9 +6781,6 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
     let lane = shadows.lane();
     shadows.push(lane, steps.into_iter().map(Step::of));
     shadows.mark(lane);
-    // A SQLite shadow is in memory, and the command reads a copy: a file this run makes, by a name no other run takes.
-    let file = std::env::temp_dir().join(format!("{}.db", crate::db::random_name()));
-    let mut made_file = false;
     let opened: Result<Result<String, Unbuilt>, Error> = async {
         if let Err((name, e)) = shadows.open(lane).await? {
             return Ok(Err(Unbuilt::Said(format!("{name} failed on the shadow database: {e}"))));
@@ -6730,11 +6803,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
                 return Ok(Err(Unbuilt::Refused(ahead_note(problem, &plan.ahead))));
             }
         }
-        if shadows.server.dialect() == Dialect::Sqlite {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("can't create {}: {e}", file.display())))?;
-            made_file = true;
-        }
-        shadows.url(lane, &file).await.map(Ok)
+        shadows.url(lane).await.map(Ok)
     }
     .await;
     shadows.taint(lane);
@@ -6776,11 +6845,6 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
         Err(e) => Err(e),
     };
     shadows.finish().await;
-    if made_file {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
-        }
-    }
     code
 }
 

@@ -14,9 +14,12 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+mod migration;
+
 pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -> ... [--url <url>]
                      [--format <format>]
        reylo analyze --sql <statement> [--url <url>] [--format <format>]
+       reylo analyze <paths> --migration <name | first..last> [--url <url>]
 
 Prints what Reylo infers for each statement, as JSON by default, with the file
 it was read from when there are several. In a terminal each object takes one
@@ -28,6 +31,14 @@ A directory is searched for .sql files, skipping node_modules, dist, build, out,
 target, coverage, hidden directories and what git ignores (unless git ignores
 the directory itself). A glob in quotes, as 'src/**/*.sql', is expanded by
 Reylo, and - reads one statement from standard input.
+
+With --migration, replay the project's migrations on a shadow database and
+compare the statements just before the first migration and just after the last.
+Use full migration names, with or without .sql. Both ends are included.
+Only run trusted migrations. The JSON report counts statements analyzed on
+both sides (checked), lists their differences (changes) and reports diagnostics
+by side (unchecked). Changes alone exit with 0, diagnostics with 1, and a
+failed replay with 2.
 
 Formats:
   json                      The type descriptor, the default
@@ -179,6 +190,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut url: Option<String> = None;
     let mut sql: Option<String> = None;
     let mut format = Format::Json;
+    let mut migration = None;
     let mut paths: Vec<String> = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -186,6 +198,15 @@ pub fn run(args: &[String]) -> i32 {
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return 0;
+            }
+            _ if arg == "--migration" || arg.starts_with("--migration=") => {
+                if migration.is_some() {
+                    return usage("pass --migration only once");
+                }
+                let Some(range) = arg.strip_prefix("--migration=").or_else(|| rest.next().map(String::as_str)) else {
+                    return usage("--migration takes a migration name or first..last");
+                };
+                migration = Some(range);
             }
             "--url" | "--sql" | "--format" => match rest.next() {
                 Some(value) if arg == "--url" => url = Some(value.clone()),
@@ -209,6 +230,9 @@ pub fn run(args: &[String]) -> i32 {
     if sql.is_none() && paths.is_empty() {
         return usage("name a .sql file, a directory, - for standard input, or --sql");
     }
+    if migration.is_some() && format != Format::Json {
+        return usage("--migration prints JSON only");
+    }
     let target = match Target::read("analyze", sql, &paths, url) {
         Ok(target) => target,
         Err(message) => return fail(&message),
@@ -223,7 +247,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     let settings = Settings { cwd: target.cwd.clone(), terminal: std::io::stdout().is_terminal() };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    runtime.block_on(analyze_all(&target, format, &settings))
+    match migration {
+        Some(range) => runtime.block_on(migration::compare(&target, range)),
+        None => runtime.block_on(analyze_all(&target, format, &settings)),
+    }
 }
 
 /// What a command that reads statements reads: each statement, and the project it is read with and

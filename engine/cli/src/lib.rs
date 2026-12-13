@@ -49,6 +49,7 @@ const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:
   analyze <paths>          Print the types Reylo infers for each statement
+    --migration <range>    Show what changes across a migration or first..last
     --sql <statement>      Analyze this statement instead of files
     --url <url>            Use this database instead of the project's
     --format <format>      json (the default), yaml or typescript
@@ -286,6 +287,10 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
     if url.is_empty() {
         return Err("no database: set direct_url in .reylo.yaml, or DATABASE_URL".into());
     }
+    migration_settings(&project, &cwd, url, schema)
+}
+
+fn migration_settings(project: &Project, cwd: &Path, url: String, schema: SchemaRead) -> Result<Options, String> {
     let dialect = reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
     reylo_migrate::exclude::check(&project.config.migrate.exclude, dialect)?;
     let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
@@ -296,7 +301,7 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
         url,
         shadow_url,
         dir: home.join("migrations"),
-        declared: declared(&project, &cwd, &schema_sql, schema)?,
+        declared: declared(project, cwd, &schema_sql, schema)?,
         schema: schema_sql,
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),

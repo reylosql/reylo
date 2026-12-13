@@ -314,6 +314,32 @@ When analyzing more than one statement, Reylo inserts `file` as the first key of
 | `1` | One or more statements reported diagnostics; diagnostics also print to stderr as `file:line:column` |
 | `2` | Database unreachable, input unreadable, or invalid CLI usage |
 
+### `--migration`
+
+Reylo compares queries before and after a migration on a shadow database. Only run trusted migrations:
+
+```terminal
+$ reylo analyze queries --migration 20261212000000_unique_code
+{"checked":2,"changes":[{"file":"queries/lookup.sql","cardinality":{"before":"many","after":"at_most_one"}}],"unchecked":[]}
+```
+
+For a range, Reylo compares the schema before the first migration with the schema after the last. Use full migration names, with or without `.sql`:
+
+```terminal
+$ reylo analyze queries --migration 20261212000000_unique_code..20261213000000_remove_key
+{"checked":2,"changes":[],"unchecked":[]}
+```
+
+The report counts statements analyzed on both sides (`checked`) and lists their differences (`changes`). Each entry in `unchecked` gives the diagnostics before and after.
+
+Parameter and column changes use zero-based indexes. An absent parameter or column is `null`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every statement analyzed cleanly, with or without changes |
+| `1` | Diagnostics on either side |
+| `2` | Invalid range, failed replay, database unreachable or input unreadable |
+
 ### `StatementDescriptor`
 
 The full `StatementDescriptor`, [`Type`](/docs/typedefs#types), and [`Slot`](/docs/typedefs#slots) schemas live in [Reylo Type Defs](/docs/typedefs#specification). Summary of the statement envelope:
