@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,7 +46,7 @@ test("Rolldown's missing input watches stay local to the package that reads them
 });
 
 test("Vite reports selector events by real path only to the queries that still read them", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-vite-project-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-vite-project-")));
   const app = join(root, "app");
   mkdirSync(app);
   for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
@@ -62,11 +62,16 @@ test("Vite reports selector events by real path only to the queries that still r
   const changed: string[] = [];
   plugin.configureServer({ watcher: { on: (event, listener) => (listeners[event] = listener), emit: (_, file) => changed.push(file) > 0 } });
   const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  // Node shares a path's first watchFile interval across callers. As when the first stat
+  // sees an already-created file, there will be no change callback during this test.
+  const local = join(root, ".env.local");
+  const slow = () => {};
+  watchFile(local, { persistent: false, interval: 60_000 }, slow);
   try {
     await load();
     listeners.add!(join(alias, "unrelated"));
-    writeFileSync(join(root, ".env.local"), "DATABASE_URL=file:./db.sqlite\n");
-    listeners.add!(join(root, ".env.local"));
+    writeFileSync(local, "DATABASE_URL=file:./db.sqlite\n");
+    listeners.add!(local);
     assert.deepEqual(changed, []);
     for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild for parent .env.local");
@@ -85,6 +90,7 @@ test("Vite reports selector events by real path only to the queries that still r
     listeners.add!(join(alias, ".reylo.yaml"));
     assert.deepEqual(changed, [id, id, id, id]);
   } finally {
+    unwatchFile(local, slow);
     plugin.closeBundle();
     await closeSessions();
     rmSync(root, { recursive: true, force: true });

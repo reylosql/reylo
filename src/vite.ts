@@ -8,7 +8,7 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, stat, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
@@ -54,6 +54,37 @@ function children(dir: string): string | undefined {
   }
 }
 
+// watchFile takes its first stat asynchronously. A file created before then becomes its
+// baseline and never triggers a change. Compare even the first sample with the known absence.
+function watchInput(file: string, directory: boolean, changed: () => void) {
+  if (directory) {
+    let before = children(file);
+    const notify = () => {
+      const after = children(file);
+      if (before === after) return;
+      before = after;
+      changed();
+    };
+    watchFile(file, { persistent: false, interval: 250 }, notify);
+    return () => unwatchFile(file, notify);
+  }
+  let present = false;
+  let stopped = false;
+  const poll = () => stat(file, { throwIfNoEntry: false }, (error, info) => {
+    if (stopped) return;
+    timer = setTimeout(poll, 250).unref();
+    const found = !error && !!info;
+    if (found === present) return;
+    present = found;
+    changed();
+  });
+  let timer = setTimeout(poll, 250).unref();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
+
 export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
@@ -71,7 +102,7 @@ export default function reylo() {
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean }>();
+  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; stop: () => void; directory: boolean }>();
   const inputs = new Map<string, Set<string>>();
   function watchChanges(id: string, missing: string[], directories: string[]) {
     const next = new Set([...missing, ...directories]);
@@ -80,7 +111,7 @@ export default function reylo() {
       const watch = pending.get(path)!;
       watch.ids.delete(id);
       if (!watch.ids.size) {
-        unwatchFile(path, watch.notify);
+        watch.stop();
         pending.delete(path);
         if (watch.signal) rmSync(watch.signal, { force: true });
       }
@@ -93,7 +124,7 @@ export default function reylo() {
       let watch = pending.get(file);
       const directory = listed.has(file);
       if (!watch || watch.directory !== directory) {
-        if (watch) unwatchFile(file, watch.notify);
+        watch?.stop();
         let signal = watch?.signal;
         if (!dev && !signal) {
           signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -101,19 +132,11 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
-        let before = directory ? children(file) : undefined;
-        const notify = () => {
-          if (pending.get(file)?.notify !== notify) return;
-          const after = directory ? children(file) : existsSync(file) ? "present" : undefined;
-          if (before === after) return;
-          before = after;
+        const stop = watchInput(file, directory, () => {
           if (signal) writeFileSync(signal, String(++serial));
           else for (const query of ids) dev?.emit("change", query);
-        };
-        pending.set(file, (watch = { signal, ids, notify, directory }));
-        watchFile(file, { persistent: false, interval: 250 }, notify);
-        // A missing driver input can have appeared during analysis, before watchFile's first stat.
-        if (!directory && existsSync(file)) setTimeout(notify, 250).unref();
+        });
+        pending.set(file, (watch = { signal, ids, stop, directory }));
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -121,7 +144,7 @@ export default function reylo() {
     return files;
   }
   function closeWatches() {
-    for (const [file, { notify }] of pending) unwatchFile(file, notify);
+    for (const watch of pending.values()) watch.stop();
     pending.clear();
     inputs.clear();
     selectors.clear();
