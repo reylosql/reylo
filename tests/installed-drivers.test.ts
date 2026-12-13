@@ -159,6 +159,25 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
+test("a filesystem can resolve package.json under a different spelling in the listing", (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "web"));
+  const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+  const read = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (dir: string, options: { withFileTypes: true }) => {
+    const entries = read(dir, options);
+    if (dir === db) entries.find((e) => e.name === "package.json")!.name = "package.jſon";
+    return entries;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(installedDrivers("postgres", app)!.drivers, ["pgDriver", "postgresJsDriver"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("a listed manifest symlink can gain a target without changing its directory", () => {
   if (process.platform === "win32") return; // File symlinks require a privilege on Windows.
   const root = pkg({ workspaces: ["packages/**"] });

@@ -438,7 +438,8 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       const entries = readdirSync(dir, { withFileTypes: true });
       // The directory stamp already covers creation. Keep the missing path for watchers, but
       // stat a listed entry even if it's a dangling symlink: its target can appear elsewhere.
-      if (!entries.some((e) => e.name.toLowerCase() === "package.json")) files.absentFromListing.add(join(dir, "package.json"));
+      // A filesystem can fold non-ASCII names differently from JavaScript (e.g. package.jſon).
+      if (!entries.some((e) => /[^\x00-\x7f]|^package\.json$/i.test(e.name))) files.absentFromListing.add(join(dir, "package.json"));
       names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
     } catch {
       return [];
