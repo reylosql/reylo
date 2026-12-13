@@ -70,7 +70,7 @@ function usesPolling(options: unknown): boolean {
 
 // Watch only immediate children. Fall back to polling if the host can't watch this
 // directory, or if a link's target can appear without an event in its parent.
-function watchInput(file: string, native: boolean, notify: () => void) {
+function watchInput(file: string, identity: string | undefined, notify: () => void) {
   let watcher: ReturnType<typeof watch> | undefined;
   let initial: NodeJS.Timeout;
   const sample = () => {
@@ -84,11 +84,11 @@ function watchInput(file: string, native: boolean, notify: () => void) {
     // The first asynchronous stat can already include a change, even on fallback.
     sample();
   };
-  if (native) {
+  if (identity) {
     try {
       watcher = watch(file, { persistent: false }, (event, name) => {
-        // A native watch can stay on the old inode after the directory is replaced.
-        if (event === "rename" && (!name || name === basename(file))) poll();
+        // A rename can be the directory itself or a child with the same name.
+        if (event === "rename" && (!name || name === basename(file)) && stamp(file)?.identity !== identity) poll();
         notify();
       }).on("error", poll);
       sample();
@@ -158,7 +158,7 @@ export default function reylo() {
   let signals: string | undefined;
   let serial = 0;
   const pending = new Map<string, {
-    signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; rebind: () => void;
+    signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; rebind: (identity: string | undefined) => void;
     refresh: () => void;
     directory: WorkspaceListing | undefined; listing: string | undefined; bound: string | undefined; native: boolean;
   }>();
@@ -171,7 +171,7 @@ export default function reylo() {
     for (const [path, watch] of pending) {
       if (watch.directory && (path === dir || path.startsWith(prefix))) {
         watch.bound = stamp(path)?.identity;
-        if (watch.native) watch.rebind();
+        if (watch.native) watch.rebind(watch.bound);
       }
     }
   }
@@ -279,7 +279,7 @@ export default function reylo() {
           const found = child !== undefined && existsSync(child);
           if (child && !found && !link) {
             try {
-              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) link = watchInput(child, false, notify);
+              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) link = watchInput(child, undefined, notify);
             } catch {}
           }
           // The first sample also covers edits between emission and Vite
@@ -301,10 +301,10 @@ export default function reylo() {
           current.listing = after;
           afterWrites(file);
         };
-        let subscription = watchInput(file, native, notify);
-        const rebind = () => {
+        let subscription = watchInput(file, native ? directory?.identity : undefined, notify);
+        const rebind = (identity: string | undefined) => {
           subscription.stop();
-          subscription = watchInput(file, native, notify);
+          subscription = watchInput(file, identity, notify);
         };
         const refresh = () => {
           link?.stop();

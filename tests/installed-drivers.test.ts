@@ -312,13 +312,17 @@ test("Vite dev watches recursive workspace listings and absent manifests without
   }
 });
 
-test("refreshing a workspace manifest keeps the native directory subscriptions", async (t) => {
+test("a manifest save and a same-name child keep the native directory subscriptions", async (t) => {
   const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "web"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   for (let i = 0; i < 50; i++) pkg({ name: String(i) }, {}, join(root, "packages", String(i)));
   const close = t.mock.fn();
-  const opens = t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close })).mock;
+  let rename!: fs.WatchListener<string>;
+  const opens = t.mock.method(fs, "watch", (path: string, _options: unknown, listener: fs.WatchListener<string>) => {
+    if (path === db) rename = listener;
+    return Object.assign(new EventEmitter(), { close });
+  }).mock;
   syncBuiltinESMExports();
   const plugin = vite();
   const watcher = new EventEmitter();
@@ -335,6 +339,12 @@ test("refreshing a workspace manifest keeps the native directory subscriptions",
     assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
     assert.equal(close.mock.callCount(), 0);
     assert.equal(opens.callCount(), 0);
+    mkdirSync(join(db, "db"));
+    rename("rename", "db");
+    assert.equal(close.mock.callCount(), 0);
+    renameSync(db, join(root, "old"));
+    rename("rename", "db");
+    assert.equal(close.mock.callCount(), 1);
   } finally {
     plugin.closeBundle();
     t.mock.restoreAll();
