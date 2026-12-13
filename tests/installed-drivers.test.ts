@@ -312,10 +312,11 @@ test("Vite dev watches recursive workspace listings and absent manifests without
   }
 });
 
-test("Vite's polling mode also applies to external workspace members", async (t) => {
+test("Vite's polling mode also applies to external workspace listings", async (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1" }, join(root, "packages", "web"));
-  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  const db = join(root, "packages", "db");
+  mkdirSync(db);
   const plugin = vite();
   const watcher = new EventEmitter();
   const id = join(web, "a.sql");
@@ -494,7 +495,11 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
   }
   const plugin = vite();
   plugin.configResolved({ root: app });
-  const watcher = new EventEmitter();
+  const rebound: string[] = [];
+  const watcher = Object.assign(new EventEmitter(), {
+    unwatch(path: string) { rebound.push(path); },
+    add(path: string) { assert.equal(path, rebound.at(-1)); },
+  });
   const changed = new Set<string>();
   watcher.on("change", (path) => changed.add(path));
   plugin.configureServer({ watcher });
@@ -516,15 +521,51 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
     for (const deadline = Date.now() + 5000; changed.size !== ids.length; await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild for same-name replacement");
     }
-    assert.equal((await load(ids[0]!))?.code, "pgDriver,postgresJsDriver");
-    changed.clear();
-    writeFileSync(join(siblings[1]!, "package.json"), JSON.stringify({ name: "other" }));
-    for (const deadline = Date.now() + 5000; !changed.has(ids[0]!); await sleep(50)) {
-      if (Date.now() > deadline) assert.fail("no rebuild for an edit to the replacement");
-    }
+    const manifest = join(siblings[1]!, "package.json");
+    // The replacement can itself change while Vite still watches the old inode.
+    mockAnalysis(t, undefined, () => writeFileSync(manifest, JSON.stringify({ name: "other" })));
     assert.equal((await load(ids[0]!))?.code, "pgDriver");
+    assert.deepEqual(rebound, [manifest]);
+    changed.clear();
+    writeFileSync(manifest, JSON.stringify({ name: "db", dependencies: { postgres: "*" } }));
+    watcher.emit("change", manifest);
+    assert.ok(changed.has(ids[0]!));
+    assert.equal((await load(ids[0]!))?.code, "pgDriver,postgresJsDriver");
+    assert.deepEqual(rebound, [manifest]);
   } finally {
     plugin.closeBundle();
+  }
+});
+
+test("Vite applies ignore and write stability settings to existing external manifests", {
+  skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
+}, async (t) => {
+  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
+  const app = pkg({ dependencies: { pg: "*", db: "*", extra: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
+  const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
+  const extra = pkg({ name: "extra" }, {}, join(root, "packages", "extra"));
+  const ignored = join(extra, "package.json");
+  const watch = { ignored: [ignored.replaceAll("\\", "/")], usePolling: true, awaitWriteFinish: { stabilityThreshold: 800, pollInterval: 20 } };
+  mockAnalysis(t, join(app, "package.json"));
+  const server = await createServer({ root: app, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false, watch }, plugins: [vite()] });
+  try {
+    const load = async () => (await server.transformRequest("/q.sql")).code;
+    const initial = await load();
+    assert.match(initial, /postgresJsDriver/);
+    writeFileSync(ignored, JSON.stringify({ name: "extra", dependencies: { "@neondatabase/serverless": "*" } }));
+    await sleep(1000);
+    assert.equal(await load(), initial);
+    writeFileSync(join(db, "package.json"), "{");
+    await sleep(350);
+    assert.equal(await load(), initial);
+    writeFileSync(join(db, "package.json"), JSON.stringify({ name: "db" }));
+    for (const deadline = Date.now() + 5000; (await load()).includes("postgresJsDriver"); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild after the write settled");
+    }
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
