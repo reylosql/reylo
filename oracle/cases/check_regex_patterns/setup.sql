@@ -1,4 +1,4 @@
--- A case-sensitive regular expression a CHECK holds a string to is a pattern, the I-Regexp of exactly the values it finds a match in: `~` matches anywhere unless anchored, and its `.` matches a line break. A case-insensitive one, and one with no exact I-Regexp, says nothing.
+-- A case-sensitive regular expression a CHECK holds a string to is a pattern, the ECMAScript regex of exactly the values it finds a match in: `~` matches anywhere unless anchored, and its `.` matches a line break. A case-insensitive one, and one with no exact portable equivalent read here, says nothing.
 create domain hex as text check (value ~ '^[0-9a-f]+$');
 create table codes (
   id int primary key,

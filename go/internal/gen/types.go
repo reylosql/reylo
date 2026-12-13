@@ -109,6 +109,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)
 	}
+	if t.Kind == "never" {
+		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
