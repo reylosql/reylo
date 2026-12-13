@@ -308,7 +308,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         // single validation takes ASYNC, whatever node Postgres uses for it.
         _ if is_async && !matches!(node, N::IndexStmt(_)) => {
             if !matches!(node, N::AlterTableStmt(a) if crate::sql::single_validation(a)) {
-                no("ALTER TABLE ASYNC takes one VALIDATE CONSTRAINT action", Some("put each validation in its own migration"));
+                no("ALTER TABLE ASYNC takes one VALIDATE CONSTRAINT action. Put each validation in its own migration. Omit ASYNC for other actions", None);
             }
         }
         N::CreateStmt(c) => {
@@ -879,7 +879,8 @@ mod tests {
         for actions in ["validate constraint c, validate constraint d", "add column n int, validate constraint c", "validate constraint c, drop column n", "add column n int", "rename to t2"] {
             let rejected = refusals(&format!("alter table async t {actions};"));
             assert_eq!(rejected.len(), 1, "{actions}");
-            assert_eq!(rejected[0].instead, Some("put each validation in its own migration"));
+            assert!(rejected[0].why.contains("each validation in its own migration"));
+            assert!(rejected[0].why.contains("Omit ASYNC for other actions"));
         }
         assert!(refusals("alter table async t validate constraint c; alter table async t validate constraint d;").is_empty());
         assert!(refusals("alter table async add column n int;").is_empty());
