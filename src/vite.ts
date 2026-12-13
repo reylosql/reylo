@@ -10,7 +10,7 @@
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
 import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
@@ -49,11 +49,15 @@ function selector(path: string, resolved?: Map<string, string>): string {
 
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
  * timestamp too, and rebuilding on that would start the same build over again. */
-function children(dir: string, listing: WorkspaceListing): string | undefined {
+function children(dir: string, listing: WorkspaceListing, parent?: WorkspaceListing): string | undefined {
   try {
-    if (stamp(dir)?.identity !== listing.identity) return undefined;
-    for (const [name, before] of listing.members ?? []) {
-      if (stamp(join(dir, name, "package.json"))?.identity !== before.identity) return undefined;
+    if (!listing.identity) return undefined;
+    if (stamp(dir)?.identity !== listing.identity) {
+      // Report a swap once, at the top of the replaced tree. A member's parent
+      // handles its manifest under Vite's watch policy. Below it, compare names.
+      const movedWithParent = parent?.identity && stamp(dirname(dir))?.identity !== parent.identity;
+      const replacedMember = listing.manifest && stamp(join(dir, "package.json"))?.identity !== listing.manifest.identity;
+      if (!movedWithParent && !replacedMember) return undefined;
     }
     return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
   } catch {
@@ -116,7 +120,13 @@ export default function reylo() {
     anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, WorkspaceListing>;
     members: Map<string, FileStamp>; file: (path: string) => string;
   }>();
-  let dev: { emit(event: "change", path: string): boolean; unwatch?(path: string): unknown; add?(path: string): unknown } | undefined;
+  let dev: {
+    emit(event: "change", path: string): boolean;
+    unwatch?(path: string): unknown;
+    add?(path: string): unknown;
+    getWatched?(): Record<string, string[]>;
+    options?: { cwd?: string; awaitWriteFinish?: { stabilityThreshold: number } };
+  } | undefined;
   const memberIdentities = new Map<string, string>();
   // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
@@ -133,7 +143,7 @@ export default function reylo() {
     for (const file of missing) {
       // In a recursive workspace nearly every directory lacks a package.json.
       // Use the listing's subscription for its creation, not a second watcher.
-      if (basename(file) !== "package.json" || !listings?.get(dirname(file))?.missingManifest) next.add(file);
+      if (basename(file) !== "package.json" || listings?.get(dirname(file))?.manifest !== null) next.add(file);
     }
     for (const path of inputs.get(id) ?? []) {
       if (next.has(path)) continue;
@@ -154,11 +164,11 @@ export default function reylo() {
       const listing = directory?.children;
       // A native watch follows its inode when an ancestor moves. Check the path at
       // each literal prefix; a new identity rebinds the whole subtree on reload.
-      const native = !polling && !!directory && !!listings?.has(dirname(file));
+      const native = !polling && !!directory?.identity && !!listings?.get(dirname(file))?.identity;
       // A manifest event can trigger a load before the directory watch sees the removal.
       // Start that load's watch from the new listing so a quick re-add isn't missed.
       if (!watch || watch.native !== native || watch.listing !== listing || watch.directory?.identity !== directory?.identity
-        || watch.directory?.missingManifest !== directory?.missingManifest || watch.directory?.members !== directory?.members) {
+        || watch.directory?.manifest !== directory?.manifest || watch.directory?.members !== directory?.members) {
         if (watch?.directory && directory) watch.notify();
         watch?.stop();
         let signal = watch?.signal;
@@ -168,30 +178,59 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
-        const child = directory?.missingManifest ? join(file, "package.json") : undefined;
+        const child = directory?.manifest === null ? join(file, "package.json") : undefined;
         let stopLink: (() => void) | undefined;
         let present = false;
-        const notify = () => {
-          const current = pending.get(file);
-          if (current?.notify !== notify) return;
-          const after = directory ? children(file, directory) : existsSync(file) ? "present" : undefined;
-          const found = child !== undefined && existsSync(child);
-          if (child && !found && !stopLink) {
-            try {
-              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) stopLink = watchInput(child, false, notify);
-            } catch {}
-          }
-          if (current.listing === after && present === found) return;
-          present = found;
-          current.listing = after;
+        let settling: NodeJS.Timeout | undefined;
+        let replacement: string | undefined;
+        const changed = () => {
           if (signal) writeFileSync(signal, String(++serial));
           else {
             for (const changes of loading) changes.add(file);
             for (const query of ids) dev?.emit("change", query);
           }
         };
+        const notify = () => {
+          const current = pending.get(file);
+          if (current?.notify !== notify) return;
+          const after = directory ? children(file, directory, pending.get(dirname(file))?.directory) : existsSync(file) ? "present" : undefined;
+          const found = child !== undefined && existsSync(child);
+          if (child && !found && !stopLink) {
+            try {
+              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) stopLink = watchInput(child, false, notify);
+            } catch {}
+          }
+          // A swap can leave the parent listing unchanged and Vite watching the
+          // old manifest. Use the host's actual subscriptions, not a second
+          // interpretation of its ignore patterns, and wait for a stable write.
+          let watched: Record<string, string[]> | undefined;
+          const swaps: [string, string | undefined][] = [];
+          for (const [dir, before] of directory?.members ?? []) {
+            const next = stamp(join(dir, "package.json"));
+            if (next?.identity === before.identity) continue;
+            if (dev?.getWatched) {
+              watched ??= dev.getWatched();
+              const key = dev.options?.cwd ? relative(dev.options.cwd, dir) || "." : dir;
+              if (!watched[key]?.includes("package.json")) continue;
+            }
+            swaps.push([dir, next?.version]);
+          }
+          const swapped = swaps.length ? JSON.stringify(swaps) : undefined;
+          if (current.listing === after && present === found && replacement === swapped) return;
+          present = found;
+          current.listing = after;
+          replacement = swapped;
+          clearTimeout(settling);
+          const delay = dev?.options?.awaitWriteFinish?.stabilityThreshold;
+          if (swapped && delay) {
+            const timer = settling = setTimeout(() => {
+              notify();
+              if (settling === timer && replacement === swapped) changed();
+            }, delay).unref();
+          } else changed();
+        };
         const unsubscribe = watchInput(file, native, notify);
-        const stop = () => { unsubscribe(); stopLink?.(); };
+        const stop = () => { unsubscribe(); stopLink?.(); clearTimeout(settling); };
         pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, native }));
       }
       watch.ids.add(id);
@@ -289,14 +328,15 @@ export default function reylo() {
             const dirs = new Set<string>();
             const outside = new Map<string, WorkspaceListing>();
             const members = new Map<string, FileStamp>();
-            for (const [path, dir] of resolved) {
-              if (dir === base || dir.startsWith(prefix)) dirs.add(dir);
-              else {
-                const listing = result.listings.get(path)!;
+            for (const [path, listing] of result.listings ?? []) {
+              const dir = resolved.get(path) ?? canonical(path);
+              if (dir === base || dir.startsWith(prefix)) {
+                if (listing.identity) dirs.add(dir);
+              } else {
                 outside.set(dir, listing);
-                for (const [name, before] of listing.members ?? []) {
+                for (const [member, before] of listing.members ?? []) {
                   // Rebind the spelling passed to addWatchFile, even behind a symlink.
-                  if (!join(dir, name, "package.json").startsWith(prefix)) members.set(join(path, name, "package.json"), before);
+                  if (!join(dir, basename(member), "package.json").startsWith(prefix)) members.set(join(member, "package.json"), before);
                 }
               }
             }

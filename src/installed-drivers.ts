@@ -15,7 +15,7 @@
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { basename, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
 import { stamp, type FileStamp } from "./file-stamp.ts";
 
@@ -133,9 +133,11 @@ type Manifest = { name?: string; packageManager?: string; engines?: Record<strin
 /** Only a workspace member's absent manifest is shared. A nearer manifest of an
  * individual SQL file still belongs to that query, even in a listed directory. */
 export type WorkspaceListing = {
-  identity: string;
+  /** A literal selector checks only its named members, not their parent's listing. */
+  identity?: string;
   children: string | undefined;
-  missingManifest: boolean;
+  /** Undefined outside the workspace patterns, null for a candidate without a manifest. */
+  manifest?: FileStamp | null;
   /** Immediate members. Their manifests identify them across same-name swaps. */
   members?: Map<string, FileStamp>;
 };
@@ -396,6 +398,7 @@ function workspacePackages(root: string, files: Inputs) {
   const byName = new Map<string, string>();
   const dirs: string[] = [];
   const manifestDirs: string[] = [];
+  const literal = new Map<string, WorkspaceListing>();
   // Prune only simple patterns. Expansion and normalization can erase a literal prefix,
   // as in apps/{../packages,web}/*, so decide before descending into any part of a pattern.
   const walk = included.map((pattern) => {
@@ -407,18 +410,20 @@ function workspacePackages(root: string, files: Inputs) {
     const listing = files.listings.get(d);
     if (!listing) manifestDirs.push(d);
     const manifest = join(d, "package.json");
-    if (!files.record(manifest)) {
-      if (listing) listing.missingManifest = true;
-      continue;
-    }
-    const parent = files.listings.get(dirname(d));
-    if (parent) (parent.members ??= new Map()).set(basename(d), files.stamps.get(manifest)!);
+    files.record(manifest);
+    const before = files.stamps.get(manifest);
+    if (listing) listing.manifest = before ?? null;
+    if (!before) continue;
+    const path = dirname(d);
+    let parent = files.listings.get(path) ?? literal.get(path);
+    if (!parent) literal.set(path, (parent = { children: undefined }));
+    (parent.members ??= new Map()).set(d, before);
     dirs.push(d);
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
   // The directories array identifies one validated workspace snapshot across apps and SQL files.
-  return { byName, dirs, member, paths: { directories: [...files.listings.keys()], listings: files.listings, manifestDirs } };
+  return { byName, dirs, member, paths: { directories: [...files.listings.keys()], listings: new Map([...files.listings, ...literal]), manifestDirs } };
 }
 
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
@@ -452,7 +457,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       return present;
     });
   } else {
-    if (files.record(dir)) files.listings.set(dir, { identity: files.stamps.get(dir)!.identity, children: undefined, missingManifest: false });
+    if (files.record(dir)) files.listings.set(dir, { identity: files.stamps.get(dir)!.identity, children: undefined });
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       // The directory stamp already covers creation. Keep the missing path for watchers, but
