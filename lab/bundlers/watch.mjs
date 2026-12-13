@@ -57,6 +57,7 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rolldown", 
     const app = join(repo, "app");
     mkdirSync(app);
     writeFileSync(join(repo, "package.json"), JSON.stringify({ workspaces: ["app"] }));
+    writeFileSync(join(repo, ".reylo.yaml"), "{}\n");
     writeFileSync(join(app, "package.json"), "{}");
     for (const column of ["email", "phone"]) {
       const db = new DatabaseSync(join(repo, column + ".db"));

@@ -13,6 +13,7 @@ test("esbuild follows a workspace query between databases as project files appea
   const app = join(root, "app");
   mkdirSync(app);
   for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
   for (const name of ["email", "phone"]) {
     const db = new DatabaseSync(join(root, name + ".db"));
     db.exec(`create table users (${name} text not null) strict`);
@@ -62,6 +63,18 @@ test("esbuild follows a workspace query between databases as project files appea
     writeFileSync(config, "unknown_key: true\n");
     await expect(/unknown_key/);
     rmSync(config);
+    await expect(/email/);
+    const beforeManifest = builds.length;
+    rmSync(join(app, "package.json"));
+    for (const deadline = Date.now() + 15_000; builds.length === beforeManifest; await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("removing the manifest did not rebuild");
+    }
+    await expect(/email/);
+    writeFileSync(join(app, "go.mod"), "module example.com/app\n");
+    writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n");
+    await expect(/phone/);
+    rmSync(join(app, ".reylo.yaml"));
+    rmSync(join(app, "go.mod"));
     await expect(/email/);
   } finally {
     await ctx.dispose();

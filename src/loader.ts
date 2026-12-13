@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
-import { libraryProblem, sourceName } from "./project.ts";
+import { libraryProblem, ownershipCandidates, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
@@ -59,9 +59,9 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     const module = await moduleInputOf(path, sql, app, session, build);
     installed = module.installed;
     const code = await emit(path, session, module.input);
-    return { code, entry: module.entry, ...watchInputs(session, installed) };
+    return { code, entry: module.entry, ...watchInputs(session, dirname(path), installed) };
   } catch (error) {
-    return { error: error as Error, ...watchInputs(session, installed) };
+    return { error: error as Error, ...watchInputs(session, dirname(path), installed) };
   }
 }
 
@@ -76,10 +76,10 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchInputs {
+function watchInputs(session: Session, from: string, installed?: Partial<WatchInputs>): WatchInputs {
   const watched = new Set<string>();
   const missing = new Set<string>();
-  for (const file of session.project.watched) {
+  for (const file of [...session.project.watched, ...ownershipCandidates(from)]) {
     (existsSync(file) ? watched : missing).add(file);
   }
   // Driver discovery already checked each path, shared across queries in this build.

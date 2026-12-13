@@ -50,6 +50,7 @@ test("Vite reports selector events by real path only to the queries that still r
   const app = join(root, "app");
   mkdirSync(app);
   for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./db.sqlite\n");
   new DatabaseSync(join(root, "db.sqlite")).close();
   const id = join(app, "q.sql");

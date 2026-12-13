@@ -465,6 +465,7 @@ fn the_same_relative_url_in_a_new_project_names_another_database() {
 
     std::fs::write(package.join("app.db"), "").unwrap();
     std::fs::write(package.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+    std::fs::write(package.join(".reylo.yaml"), "{}\n").unwrap();
     run_in(&package, "create table orders (id integer)");
     client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
     client.wait_for(&uri, "no such table: users");

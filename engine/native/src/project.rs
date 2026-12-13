@@ -1,8 +1,8 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
 //! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
-//! working directory, or, where that package has no project file or env file of its own, beside the
-//! nearest manifest above it that has; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
+//! working directory with a project file or migration markers, else the nearest manifest; with no
+//! manifest there, the nearest project file at or above it. A `${VAR}` in a URL
 //! comes from the process environment, then the `.env` files the project file names under `env`
 //! (`.env.local`, then `.env`, beside it, by default); a `$(command)` in `direct_url` is replaced by
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
@@ -82,13 +82,13 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// The files that give a package configuration of its own: a project file, an env file a project
-/// reads by default, or what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project
+/// The files that give a package configuration of its own: a project file or what Reylo Migrate
+/// keeps in its Reylo directory (`reylo/`, as no project
 /// file names another): its schema, its migrations and its lock. Its cache alone is not one, since a
 /// type check writes it wherever it ran. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
 /// (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to
 /// project-cases.json.
-pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", ".env.local", ".env", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
 /// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
 fn configured(dir: &Path) -> bool {
