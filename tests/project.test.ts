@@ -112,6 +112,11 @@ test("unrelated environment files do not change project ownership", async () => 
     rmSync(path);
     assert.deepEqual(selected(), expected, `${name}: removed`);
   }
+  const nested = join(root, "packages/db");
+  writeFileSync(join(nested, ".env"), "DATABASE_URL=postgres://h/nested\n");
+  writeFileSync(join(nested, ".reylo.yaml"), "{}\n");
+  const own = resolveProject(e, from, env);
+  assert.deepEqual([own.root, own.file, own.cache, join(own.root, "reylo/migrations"), own.url], [nested, join(nested, ".reylo.yaml"), join(nested, "reylo/.cache"), join(nested, "reylo/migrations"), "postgres://h/nested"]);
 });
 
 test("a shared manifest lookup agrees with independent lookups", () => {

@@ -21,7 +21,10 @@ dir: reylo
 
 When `REYLO_CONFIG` is set, Reylo uses that project file. Otherwise it checks each `package.json`, `Cargo.toml`, or `go.mod` at or above the `.sql` file. It picks the nearest package holding `.reylo.yaml`, `.reylo.yml`, or existing migration files (`reylo/schema.sql`, `reylo/migrations/`, or `reylo/reylo.lock`). If none does, it uses the nearest package. Environment files don't establish project ownership. After choosing the root, Reylo reads its `env` files, defaulting to `.env.local` and `.env`; process environment variables win. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
 
-In a monorepo whose root held only `.env` or `.env.local`, queries in nested packages use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
+Upgrading a monorepo from env-based ownership:
+
+- **Root env files only:** Nested packages without their own project or migration files now use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
+- **Nested env files under a configured ancestor:** A nested package with only `.env` or `.env.local` now inherits the ancestor's Reylo config or migration files. CLI commands can then target the ancestor's database and migrations instead, along with its schema and cache. Add an empty `.reylo.yaml` beside each affected nested manifest before upgrading to keep it separate.
 
 ## `direct_url`
 
