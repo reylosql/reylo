@@ -279,6 +279,7 @@ impl P {
             embedded: None,
             exclude: self.exclude.clone(),
             strict_checks: true,
+            drift_check: true,
         }
     }
 
@@ -302,6 +303,16 @@ impl P {
 
     async fn migrate(&mut self) -> i32 {
         self.run(async |o, log| reylo_migrate::deploy(o, log).await).await
+    }
+
+    /// `deploy --no-drift-check`.
+    async fn migrate_unchecked(&mut self) -> i32 {
+        self.run(async |o, log| reylo_migrate::deploy(&Options { drift_check: false, ..o.clone() }, log).await).await
+    }
+
+    /// `deploy --dry-run --no-drift-check`.
+    async fn dry_run_unchecked(&mut self) -> i32 {
+        self.run(async |o, log| reylo_migrate::dry_run(&Options { drift_check: false, ..o.clone() }, log).await).await
     }
 
     async fn history_push(&mut self) -> i32 {
@@ -694,6 +705,7 @@ for_each_dialect!(
     deploy_compares_with_what_dev_replayed,
     dev_says_schema_sql_is_ahead_once_a_changed_object_is_pushed,
     deploy_refuses_any_schema_with_no_history,
+    a_deploy_with_no_drift_check_runs_beside_another_apps_tables,
     init_on_an_empty_database_writes_an_empty_schema_and_lock,
     new_starts_the_lock_with_a_projects_first_migration,
     files_saved_with_a_byte_order_mark_run_as_their_sql,
@@ -3862,6 +3874,41 @@ async fn deploy_refuses_any_schema_with_no_history(mut p: P) {
     p.file("20261027100000_t.sql", &format!("create table t (id {});", p.t.int));
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), "This database has a schema but no migration history");
+}
+
+/// A deploy that doesn't check for drift (`--no-drift-check`) runs a project's migrations on a
+/// database another app's tables share: they stop neither its first run nor a later one, after the
+/// other app changed its own. It reads none of the schema, so it stores no fingerprint, and a deploy
+/// that checks says it has none to compare. A migration edited since the database ran it is still
+/// refused.
+async fn a_deploy_with_no_drift_check_runs_beside_another_apps_tables(mut p: P) {
+    let int = p.t.int;
+    p.exec(&format!("create table host (id {int})")).await;
+    p.file("20261027100000_t.sql", &format!("create table t (id {int});"));
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), "This database has a schema but no migration history");
+    assert_eq!(p.migrate_unchecked().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql"]);
+    let out = p.output();
+    assert!(!out.contains("Couldn't check"), "{out}");
+    // The other app changes its own tables between deploys.
+    p.exec(&format!("create table host2 (id {int})")).await;
+    p.file("20261027110000_u.sql", &format!("create table u (id {int});"));
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    p.output();
+    assert_eq!(p.dry_run_unchecked().await, 0, "{}", p.peek());
+    let out = p.output();
+    assert!(!out.contains("This database matches its migrations"), "{out}");
+    assert_eq!(p.migrate_unchecked().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql", "20261027110000_u.sql"]);
+    assert_eq!(p.rows("select count(*) as n from __reylo_migrations where fingerprint is not null").await[0].text("n"), "0");
+    p.exec(&format!("create table host3 (id {int})")).await;
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), "Couldn't check whether this database still matches its migrations");
+    p.file("20261027110000_u.sql", &format!("create table u (id {int}, x {int});"));
+    assert_eq!(p.migrate_unchecked().await, 1);
+    assert_has!(p.output(), r"Migration 20261027110000_u\.sql changed after this database applied it");
 }
 
 async fn create_renames_a_table_keeping_its_rows(mut p: P) {

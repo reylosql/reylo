@@ -25,6 +25,12 @@ export interface AnalyzeInput {
 export interface MigrateOptions {
   /** The database to migrate, where it is not the project's: `direct_url` in the project file, else `DATABASE_URL`. */
   url?: string | undefined;
+  /**
+   * `false` to run what is pending without checking the database for changes outside its migrations,
+   * as `reylo migrate deploy --no-drift-check` does: for a database another app's objects share. A
+   * migration edited, removed or reordered since the database ran it is still refused.
+   */
+  driftCheck?: boolean | undefined;
 }
 
 export type { StatementDescriptor };

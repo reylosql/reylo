@@ -348,6 +348,8 @@ Commands:
     --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed
                            against that shadow
+    --no-drift-check       Don't check the database for changes outside its
+                           migrations, for one shared with another app
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
   release                  Free this database from an interrupted run (Aurora

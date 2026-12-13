@@ -129,6 +129,7 @@ impl Project {
             embedded: None,
             exclude: Default::default(),
             strict_checks: true,
+            drift_check: true,
         }
     }
 
@@ -320,6 +321,8 @@ async fn sqlite() {
     let changed = refused.problems().iter().find(|problem| problem.code == "database-changed").unwrap_or_else(|| panic!("{refused}"));
     assert!(changed.detail.iter().any(|line| line == "+ column users.hotfix integer"), "{changed:?}");
     assert!(refused.to_string().contains("\n  + column users.hotfix integer\n"), "{refused}");
+    // Told not to check for drift, as on a database another app shares, the same deploy goes ahead.
+    assert_eq!(p2.migrator().drift_check(false).run(&app).await.unwrap(), Vec::<String>::new());
 }
 
 /// The two calls' futures are `Send`, so a run can be spawned onto the runtime or awaited in a
