@@ -29,7 +29,7 @@ function ProductIcon({ id }: { id: DocsProduct }) {
     );
   }
   return (
-    <span className="reylo-switcher-tile is-migrate" aria-hidden="true">
+    <span className="reylo-switcher-tile" aria-hidden="true">
       <svg viewBox="0 0 100 100" width="17" height="17" fill="currentColor">
         <path className="reylo-migrate-mark-light" d={MIGRATE_MARK_LIGHT} />
         <path className="reylo-migrate-mark-dark" d={MIGRATE_MARK_DARK} />
