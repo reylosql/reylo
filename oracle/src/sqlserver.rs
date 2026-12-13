@@ -305,7 +305,11 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Boolean(_), Bit(_)) => true,
         (Kind::Float(_), F32(_)) => label == "real" || label == "float",
         (Kind::Float(_), F64(_)) => label == "float",
-        (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric" | "money" | "smallmoney"),
+        // Money decodes at its fixed scale of 4, which tells it from a decimal of another scale.
+        (Kind::Decimal(_), Numeric(n)) => match label {
+            "money" | "smallmoney" => n.as_ref().is_none_or(|n| n.scale() == 4),
+            _ => matches!(label, "decimal" | "numeric"),
+        },
         (Kind::String(_), String(_)) => true,
         (Kind::Bytes(_), Binary(_)) => true,
         (Kind::Uuid(_), Guid(_)) => true,
