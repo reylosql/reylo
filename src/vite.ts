@@ -8,7 +8,7 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, stat, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, stat, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
@@ -55,27 +55,22 @@ function children(dir: string): string | undefined {
 }
 
 // watchFile takes its first stat asynchronously. A file created before then becomes its
-// baseline and never triggers a change. Compare even the first sample with the known absence.
+// baseline. Compare even the first sample with the known absence or original directory listing.
 function watchInput(file: string, directory: boolean, changed: () => void) {
-  if (directory) {
-    let before = children(file);
-    const notify = () => {
-      const after = children(file);
-      if (before === after) return;
-      before = after;
-      changed();
-    };
-    watchFile(file, { persistent: false, interval: 250 }, notify);
-    return () => unwatchFile(file, notify);
-  }
-  let present = false;
+  let before = directory ? children(file) : undefined;
+  let stamp: string | null | undefined;
   let stopped = false;
-  const poll = () => stat(file, { throwIfNoEntry: false }, (error, info) => {
+  const poll = () => stat(file, { bigint: true, throwIfNoEntry: false }, (error, info) => {
     if (stopped) return;
     timer = setTimeout(poll, 250).unref();
-    const found = !error && !!info;
-    if (found === present) return;
-    present = found;
+    if (directory) {
+      const next = !error && info ? `${info.ino}:${info.mtimeNs}:${info.ctimeNs}` : null;
+      if (next === stamp) return;
+      stamp = next;
+    }
+    const after = directory ? children(file) : !error && info ? "present" : undefined;
+    if (before === after) return;
+    before = after;
     changed();
   });
   let timer = setTimeout(poll, 250).unref();
@@ -102,9 +97,11 @@ export default function reylo() {
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  // A write during the build can precede the host's subscription. Keep the invalidation
-  // until watchChange acknowledges it, spacing writes out past the host's build delay.
-  const unobserved = new Map<string, NodeJS.Timeout>();
+  // A new subscription starts after the build. Keep sending changes to existing
+  // subscriptions meanwhile, even if another plugin fails before writeBundle.
+  let building = false;
+  let skipWrite = false;
+  const unobserved = new Map<string, NodeJS.Timeout | undefined>();
   function observed(signal: string) {
     clearTimeout(unobserved.get(signal));
     unobserved.delete(signal);
@@ -112,10 +109,17 @@ export default function reylo() {
   function invalidate(signal: string, delay = 500) {
     observed(signal);
     writeFileSync(signal, String(++serial));
-    // Only the host knows whether its filters include the signal. Allow a minute for
-    // startup with filters, then stop if the host never reports it. Node timers are signed 32-bit.
-    if (delay > (filtered ? 32_000 : 2 ** 31 - 1)) return;
-    unobserved.set(signal, setTimeout(() => invalidate(signal, delay * 2), delay).unref());
+    // Back off past the host's build delay. Stop after a minute if a filter ignores
+    // the signal, but a slow build must not spend the new subscription's retry budget.
+    if (delay <= 32_000) unobserved.set(signal, setTimeout(() => invalidate(signal, delay * 2), delay).unref());
+    else if (building) unobserved.set(signal, undefined);
+  }
+  function finish() {
+    building = false;
+    for (const [signal, timer] of unobserved) {
+      clearTimeout(timer);
+      unobserved.set(signal, setTimeout(() => invalidate(signal), 250).unref());
+    }
   }
   // The host can still watch the previous graph through writeBundle. Removing its
   // signals then starts another build. Stop polling now, but unlink at the next start.
@@ -178,15 +182,17 @@ export default function reylo() {
   return {
     name: "reylo",
     enforce: "pre" as const,
-    options(options: { watch?: false | { include?: unknown; exclude?: unknown } | undefined }) {
+    options(options: { watch?: false | { include?: unknown; exclude?: unknown; skipWrite?: boolean | undefined } | undefined }) {
       const watch = options.watch;
       filtered = !!watch && (watch.include != null || watch.exclude != null);
+      skipWrite = !!watch && !!watch.skipWrite;
     },
     configResolved(config: { root: string; server?: { watch?: unknown } }) {
       root = config.root;
       disabled = config.server?.watch === null;
     },
     buildStart() {
+      building = !dev;
       for (const file of retired) rmSync(file, { force: true });
       retired.clear();
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
@@ -341,16 +347,23 @@ export default function reylo() {
     closeBundle() {
       if (dev) closeWatches();
     },
-    async buildEnd(this: { getModuleIds(): Iterable<string> }, error?: Error) {
-      build = undefined;
-      transforms.clear();
-      // A query no longer imported will never reach load again. A failed graph is incomplete:
-      // its inputs must survive so the next fix can rebuild it.
-      if (!dev && !error && inputs.size) {
-        const live = new Set(this.getModuleIds());
-        for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, [], []);
-      }
-      await releaseConnections();
+    writeBundle: { order: "post" as const, sequential: true, handler: finish },
+    renderError: { order: "post" as const, sequential: true, handler: finish },
+    buildEnd: {
+      order: "post" as const,
+      sequential: true,
+      async handler(this: { getModuleIds(): Iterable<string> }, error?: Error) {
+        build = undefined;
+        transforms.clear();
+        // A query no longer imported will never reach load again. A failed graph is incomplete:
+        // its inputs must survive so the next fix can rebuild it.
+        if (!dev && !error && inputs.size) {
+          const live = new Set(this.getModuleIds());
+          for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, [], []);
+        }
+        await releaseConnections();
+        if (error || skipWrite) finish();
+      },
     },
   };
 }
