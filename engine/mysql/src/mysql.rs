@@ -2213,9 +2213,11 @@ const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 /// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`, on
 /// every release from 8.0 to 26.7) or the query is merged into the one around it (a derived
 /// table's or a WITH query's, as 8.4 does), sends no definition for it, so a client that reads the
-/// reply by the count, as the engine's does, waits for one more definition without end. A nested
-/// query's is refused whether the server would merge it or not. Read off the parser's tree, which
-/// every form of the statement is in.
+/// reply by the count, as the engine's does, waits for one more definition without end. A key that
+/// is a position or an item's alias (`order by 2`, `order by k`) is the item it names, as MySQL
+/// resolves it, and the merged query's sort drops that item's parameter all the same where nothing
+/// outside reads it. A nested query's is refused whether the server would merge it or not. Read
+/// off the parser's tree, which every form of the statement is in.
 fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
     let kind = |id: syntax::NodeId| syntax::mysql::kind_name(tree.node(id).kind);
     let mut parents = vec![None; tree.nodes.len()];
@@ -2237,12 +2239,45 @@ fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
         }
         out
     };
+    // The items of the SELECT an ORDER BY sorts, in order: none for an aggregate's or a set
+    // operation's, whose positions name no item of a select list.
+    let fields = |order: syntax::NodeId| -> Vec<syntax::NodeId> {
+        let Some(mut at) = ancestors(order).find(|&n| kind(n) != "OrderByOptional").filter(|&n| kind(n) == "SelectStmt") else { return Vec::new() };
+        while kind(at) != "SelectStmtBasic" {
+            match tree.children(at).first() {
+                Some(&c) if !tree.node(c).leaf => at = c,
+                _ => return Vec::new(),
+            }
+        }
+        let Some(&list) = tree.children(at).iter().find(|&&c| kind(c) == "SelectStmtFieldList") else { return Vec::new() };
+        let (mut stack, mut out) = (vec![list], Vec::new());
+        while let Some(n) = stack.pop() {
+            match kind(n) {
+                "Field" => out.push(n),
+                _ if !tree.node(n).leaf => stack.extend(tree.children(n).iter().rev()),
+                _ => {}
+            }
+        }
+        out
+    };
+    let unquoted = |leaf: syntax::NodeId| tree.slice(leaf).trim_matches(|c| matches!(c, '`' | '"' | '\''));
+    // The item a key of `order` names by its position or its alias, MySQL's reading of a key that
+    // is a number or a name alone; the key itself otherwise.
+    let named = |key: syntax::NodeId, order: syntax::NodeId| -> syntax::NodeId {
+        let &[only] = leaves(key).as_slice() else { return key };
+        let fields = fields(order);
+        let field = match tree.slice(only).parse::<usize>() {
+            Ok(n) => n.checked_sub(1).and_then(|i| fields.get(i).copied()),
+            Err(_) => fields.into_iter().find(|&f| tree.children(f).get(1).and_then(|&alias| leaves(alias).last().copied()).is_some_and(|name| unquoted(name).eq_ignore_ascii_case(unquoted(only)))),
+        };
+        field.and_then(|f| tree.children(f).first().copied()).unwrap_or(key)
+    };
     let items: Vec<syntax::NodeId> = (0..tree.nodes.len() as syntax::NodeId).filter(|&id| kind(id) == "ByItem").collect();
     let mut out = Vec::new();
     for &item in &items {
         let Some(order) = clause(item).filter(|&c| kind(c) == "OrderBy" && ancestors(c).any(|n| matches!(kind(n), "SumExpr" | "SubSelect"))) else { continue };
         let Some(&key) = tree.children(item).first() else { continue };
-        let leaves = leaves(key);
+        let leaves = leaves(named(key, order));
         let mut marks = leaves.iter().filter(|&&l| kind(l) == "\"?\"");
         let (Some(&mark), None) = (marks.next(), marks.next()) else { continue };
         if leaves.iter().all(|&l| l == mark || matches!(kind(l), "'('" | "')'" | "'+'")) {
@@ -2250,6 +2285,8 @@ fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
             out.push((tree.node(mark).start as usize, alone));
         }
     }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -5345,6 +5382,12 @@ mod tests {
             "select group_concat (title order by :p) as t from posts",
             "select title from (select title from posts order by :p) d",
             "with c as (select title from posts order by :p) select title from c",
+            // A position or an alias names the item, which is the parameter.
+            "select title from (select :p as k, title from posts order by 1) d",
+            "select 1 as t from (select :p as k from posts order by k) d",
+            "select 1 as t from (select title, (:p) as k from posts order by 2 desc) d",
+            "with c as (select :p as k from posts order by `K`) select 1 as t from c",
+            "select (select 1 from (select date(:q) as c2, :p as c3 from posts order by 2, 1) d limit 1) as t",
         ] {
             let a = analyzed_by(sql, &|_| panic!("{sql} was prepared"));
             assert_eq!(a.diagnostics.iter().map(|d| (d.code, &sql[d.start..d.start + d.length])).collect::<Vec<_>>(), [(6, ":p")], "{sql}");
@@ -5365,6 +5408,12 @@ mod tests {
             "select (select row_number() over (order by :p) from posts limit 1) as t",
             "select group_concat(title order by '?') as t from posts where id = :p",
             "select group_concat(title order by /* ? */ id) as t from posts where id = :p",
+            // The item a position or an alias names holds more than the parameter, or is another.
+            "select title as t from (select :p + 0 as k, title from posts order by 1) d",
+            "select title as t from (select cast(:p as char) as k, title from posts order by k) d",
+            "select title as t from (select :p as k, title from posts order by 2) d",
+            "select title as t from (select :p as k, title from posts order by title) d",
+            "select :p as t, title from posts order by 1",
         ] {
             let prepared = std::cell::Cell::new(false);
             analyzed_by(sql, &|_| {
