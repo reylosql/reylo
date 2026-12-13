@@ -8,7 +8,7 @@ import type { Tooling } from "./tooling-loader.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
 import type { Engine } from "./engine.ts";
 import { releaseConnections } from "./analyze.ts";
-import { sqlModule } from "./loader.ts";
+import { bundledModule, sqlModule } from "./loader.ts";
 import { mapperHandlers } from "./mapper-server.ts";
 import { embeddedModule, projectFiles, projectMigrations } from "./embedded-module.ts";
 import { migrate } from "./migrate-deploy.ts";
@@ -43,4 +43,4 @@ async function migrateModule(): Promise<Uint8Array> {
   return new Uint8Array(readFileSync(path));
 }
 
-export default { analyze, migrate, migrations, migrationFiles, migrateModule, sqlModule, embeddedModule, releaseConnections, mapperHandlers } satisfies Tooling;
+export default { analyze, migrate, migrations, migrationFiles, migrateModule, sqlModule, bundledModule, embeddedModule, releaseConnections, mapperHandlers } satisfies Tooling;

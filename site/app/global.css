@@ -1044,6 +1044,18 @@
   color: hsl(0, 0%, 88%);
 }
 
+.reylo-migrate-mark-dark {
+  display: none;
+}
+
+.dark .reylo-migrate-mark-light {
+  display: none;
+}
+
+.dark .reylo-migrate-mark-dark {
+  display: inline;
+}
+
 .reylo-switcher-meta {
   flex: 1;
   min-width: 0;

@@ -1,9 +1,95 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import reylo from "../src/vite.ts";
+import { DatabaseSync } from "node:sqlite";
+import { closeSessions } from "./helpers.ts";
+
+test("Rolldown's missing input watches stay local to the package that reads them", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rolldown-"));
+  const plugin = reylo();
+  plugin.configResolved({ root });
+  const load = async (name: string) => {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "package.json"), "{}");
+    writeFileSync(join(dir, ".env"), "DATABASE_URL=file:./db.sqlite\n");
+    new DatabaseSync(join(dir, "db.sqlite")).close();
+    const id = join(dir, "q.sql");
+    writeFileSync(id, "select 1 as one");
+    const files = new Set<string>();
+    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
+    return files;
+  };
+  try {
+    const a = await load("a");
+    const b = await load("b");
+    const size = (file: string) => statSync(file, { throwIfNoEntry: false })?.size;
+    const before = new Map([...a, ...b].map((file) => [file, size(file)]));
+    writeFileSync(join(root, "a", ".env.local"), "DATABASE_URL=file:./other.db\n");
+    const changed = (file: string) => size(file) !== before.get(file);
+    for (const deadline = Date.now() + 5000; ![...a].some(changed); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild in a");
+    }
+    assert.deepEqual([...b].filter(changed), []);
+    await plugin.buildEnd.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
+    assert.ok([...a].some((file) => size(file) === undefined));
+    assert.deepEqual([...b].filter(changed), []);
+  } finally {
+    plugin.closeWatcher();
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Vite reports selector events by real path only to the queries that still read them", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-vite-project-"));
+  const app = join(root, "app");
+  mkdirSync(app);
+  for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./db.sqlite\n");
+  new DatabaseSync(join(root, "db.sqlite")).close();
+  const id = join(app, "q.sql");
+  writeFileSync(id, "select 1 as one");
+  const alias = join(root, "alias");
+  symlinkSync(app, alias, "junction");
+  const plugin = reylo();
+  plugin.configResolved({ root: app });
+  const listeners: Record<string, (file: string) => void> = {};
+  const changed: string[] = [];
+  plugin.configureServer({ watcher: { on: (event, listener) => (listeners[event] = listener), emit: (_, file) => changed.push(file) > 0 } });
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  try {
+    await load();
+    listeners.add!(join(alias, "unrelated"));
+    writeFileSync(join(root, ".env.local"), "DATABASE_URL=file:./db.sqlite\n");
+    listeners.add!(join(root, ".env.local"));
+    assert.deepEqual(changed, []);
+    for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for parent .env.local");
+    }
+    const target = join(app, "config");
+    writeFileSync(target, "direct_url: file:../db.sqlite\n");
+    if (process.platform === "win32") writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:../db.sqlite\n");
+    else symlinkSync(target, join(app, ".reylo.yaml"));
+    listeners.add!(join(alias, ".reylo.yaml"));
+    assert.deepEqual(changed, [id, id]);
+    await load();
+    listeners.unlink!(join(root, ".env"));
+    listeners.addDir!(join(alias, "reylo", "migrations"));
+    listeners.unlink!(join(alias, ".reylo.yaml"));
+    listeners.unlink!(join(alias, "q.sql"));
+    listeners.add!(join(alias, ".reylo.yaml"));
+    assert.deepEqual(changed, [id, id, id, id]);
+  } finally {
+    plugin.closeBundle();
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // The Cloudflare Vite plugin makes every `.sql` import in a Worker an external text module in its
 // own resolveId (`@cloudflare/vite-plugin` 1.64), so the import never reached Reylo's load hook and

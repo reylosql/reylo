@@ -9,6 +9,7 @@
 // client that compares results by position may refuse an unordered list at the type check, while a
 // client that runs a query again on a timer takes any query. Like Standard Query, it is meant to be
 // copied, so that a client implements it with no dependency.
+import type { QueryModule } from "./execute.ts";
 import type { StandardQueryV1 } from "./standard-query.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 
@@ -120,12 +121,20 @@ export declare namespace StandardWatchV1 {
   type CardinalityOf<Q> = QueryOf<Q> extends { readonly cardinality: infer C extends StandardQueryV1.Cardinality } ? C : StandardQueryV1.Cardinality;
 }
 
-/** The client's `~standard.watch`, refused for a client that has none or watches another database. */
-export function watcherOf(client: unknown, dialect: StandardQueryV1.Dialect, where: string): StandardWatchV1.Watch {
-  const watch = (client as { "~standard"?: { watch?: StandardWatchV1.Watch } } | null | undefined)?.["~standard"]?.watch;
+/** The client's `~standard.watch`, where it can watch this statement. */
+export function watcherOf(client: unknown, module: QueryModule, where: string): StandardWatchV1.Watch {
+  const live = client as (StandardWatchV1 & { watch?: unknown }) | null | undefined;
+  const standard = live?.["~standard"];
+  const watch = standard?.watch;
   if (watch === null || typeof watch !== "object" || typeof watch.subscribe !== "function") {
     throw new TypeError(`${where}.watch() takes a client that watches queries, one with ~standard.watch (Standard Watch); this one has none: run the query with .run().`);
   }
-  if (watch.dialect !== dialect) throw new TypeError(`${where}This query is written for ${dialect}, and the client watches ${String(watch.dialect)} queries.`);
+  if (watch.dialect !== module.dialect) throw new TypeError(`${where}This query is written for ${module.dialect}, and the client watches ${String(watch.dialect)} queries.`);
+  // A poller could repeat a write. Kyber runs the final SQL read-only and clears session
+  // state between runs. It can take clauses, but never relax the check on the base statement.
+  if (module.readOnly !== true) {
+    const enforced = module.composed?.base.readOnly === true && module.dialect === "postgres" && standard?.vendor === "kybersql" && live?.watch === watch.subscribe;
+    if (!enforced) throw new TypeError(`${where}.watch() takes a query that only reads, and this one may write, lock rows or call a volatile function, which each run would do again: run it with .run().`);
+  }
   return watch;
 }
