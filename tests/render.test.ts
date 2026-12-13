@@ -476,4 +476,16 @@ test("never renders as never, alone and in arrays", () => {
   const decimalOrNever = checked({ type: "array", items: { anyOf: [{ type: "number", format: "decimal" }, { not: {} }] } });
   assert.equal(renderType(decimalOrNever, "postgres"), "string[]");
   assert.deepEqual(jsonNumbers(decimalOrNever, "postgres"), { items: "decimal", flat: true });
+  // `allow_nested_arrays: true` never widens an empty array of `never` to `NestedArray<never>`.
+  const pgNeverArray: EngineType = { kind: "array", label: "_never", element: { type: never } };
+  const jsonEmpty = checked({ type: "array", items: { not: {} } });
+  const jsonFalse = checked({ type: "array", items: false });
+  const nested = analysisWithNestedArrays({
+    columns: [{ type: pgNeverArray }, { type: jsonEmpty }, { type: jsonFalse }],
+    params: [{ type: pgNeverArray }],
+  });
+  assert.equal(renderType(nested.columns[0]!.type, "postgres"), "never[]");
+  assert.equal(renderParamType(nested.params[0]!.type, "postgres"), "never[]");
+  assert.equal(renderType(nested.columns[1]!.type, "postgres"), "[]");
+  assert.equal(renderType(nested.columns[2]!.type, "postgres"), "[]");
 });

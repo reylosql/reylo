@@ -1612,7 +1612,7 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
             ("array", Value::Array(items)) => {
                 let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let rest = m.get("items").unwrap_or(&Value::Bool(true));
-                if deeper_arrays && prefix.is_empty() && !admits_array(rest) && items.iter().any(Value::is_array) {
+                if deeper_arrays && prefix.is_empty() && !is_false_schema(rest) && !admits_array(rest) && items.iter().any(Value::is_array) {
                     return None;
                 }
                 let count = items.len() as u64;
@@ -1652,16 +1652,26 @@ fn below(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     }
 }
 
+/// Whether a JSON Schema admits no value (`false`, `{"not": {}}`, `{"not": true}`, or an `anyOf` of them).
+fn is_false_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(false) => true,
+        Value::Object(m) => {
+            m.get("not").is_some_and(|n| *n == Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty))
+                || m.get("anyOf").and_then(Value::as_array).is_some_and(|xs| xs.iter().all(is_false_schema))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a JSON Schema admits an array at its top, which an array of its items may then hold.
 fn admits_array(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
-            if m.get("not").is_some_and(|n| {
-                *n == Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty)
-            }) {
-                return false;
-            }
             if let Some(Value::Array(members)) = m.get("anyOf") {
                 return members.iter().any(admits_array);
             }
@@ -2871,5 +2881,11 @@ mod tests {
         assert!(fact_contradiction(&float_half, "1e-05").is_some());
         assert!(fact_contradiction(&Type::never(), "anything").is_some());
         assert!(!admits_array(&serde_json::json!({"not": {}})));
+        // Nested-array mode never widens an empty array (`items: {"not": {}}` or `items: false`) to accept `[[]]`.
+        for items in [serde_json::json!({"not": {}}), serde_json::json!(false)] {
+            let schema = serde_json::json!({"type": "array", "items": items});
+            assert_eq!(schema_contradiction(&schema, &serde_json::json!([]), "$", true), None);
+            assert!(schema_contradiction(&schema, &serde_json::json!([[]]), "$", true).is_some());
+        }
     }
 }

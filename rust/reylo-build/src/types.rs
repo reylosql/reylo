@@ -1590,6 +1590,6 @@ mod tests {
             assert_eq!(checked(schema.clone()).0, "::reylo::serde_json::Value", "{schema}");
         }
         // `{"not": {}}` admits nothing, so a union with it collapses to the other member.
-        assert_eq!(checked(json!({ "anyOf": [{ "type": "string" }, { "not": {} }] })).0, "::std::string::String");
+        assert_eq!(checked(json!({ "anyOf": [{ "type": "string" }, { "not": {} }] })).0, "::reylo::sqlx::types::Json<::std::string::String>");
     }
 }

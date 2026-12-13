@@ -1266,10 +1266,12 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
     const names = new Set(fields.map((f) => f.name));
     const extra = Object.keys(v).find((key) => !names.has(key));
     if (extra !== undefined) fail(`${name}, which has no field ${JSON.stringify(extra)}; its fields are ${fields.map((f) => f.name).join(", ")}.`);
-    // A field left out, or undefined, is NULL, as an empty field is in the text.
+    // A field left out, or undefined, is NULL, as an empty field is in the text; a `never` field
+    // admits neither null nor any value, and may be omitted only when optional.
     return `(${fields.map((f) => {
       const field = Object.prototype.hasOwnProperty.call(v, f.name) ? v[f.name] : undefined;
-      return field === null || field === undefined ? "" : quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
+      if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return "";
+      return quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
     }).join(",")})`;
   }
   if (t.kind === "range") return rangeText(t, v, fail);

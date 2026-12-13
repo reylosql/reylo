@@ -86,7 +86,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // (`renderParamType`).
       const item = renderType(t.element.type, dialect, codecs);
       const inner = t.element.nullable ? orNull(item) : item;
-      if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
+      if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
       // An array of arrays reads `(number | null)[][]`: an inner array takes no more parentheses.
       return /[|&]/.test(inner) && !/^(?:\(.*\)\[\]|NestedArray<.*>)(?:\[\])*$/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
@@ -354,8 +354,9 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
     case "array": {
       const prefix = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaType(s, false, input, decimal)) : [];
       const rest = m.items === undefined ? JSON_TYPE : schemaType(m.items, false, input, decimal);
+      if (!prefix.length && rest === "never") return "[]";
       if (schemaNests(m) && !prefix.length) return `NestedArray<${rest}>`;
-      if (!prefix.length) return rest === "never" ? "[]" : `${grouped(rest)}[]`;
+      if (!prefix.length) return `${grouped(rest)}[]`;
       const min = typeof m.minItems === "number" ? m.minItems : 0;
       const items = prefix.map((item, i) => (i < min ? item : `${grouped(item)}?`));
       if (rest !== "never") items.push(`...${grouped(rest)}[]`);
@@ -566,7 +567,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     if (dialect === "postgres" && kind === "text" && bareName(t.element.type) === "record") return "string | string[]";
     if (kind.endsWith("[]")) {
       const inner = inRow && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
-      if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
+      if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
       return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
   }

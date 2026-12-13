@@ -223,12 +223,12 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 // JSON numbers plan (src/render.ts, `jsonNumbers`).
 
 fn admits_number(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
-            if is_false_schema(m) {
-                return false;
-            }
             if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
                 return any_of.iter().any(admits_number);
             }
@@ -402,10 +402,10 @@ fn holds_number(schema: &Value) -> bool {
             _ => false,
         }
     }
-    let Some(m) = schema.as_object() else { return schema != &Value::Bool(false) };
-    if is_false_schema(m) {
+    if is_false_schema(schema) {
         return false;
     }
+    let Some(m) = schema.as_object() else { return schema != &Value::Bool(false) };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         return any_of.iter().any(holds_number);
     }
