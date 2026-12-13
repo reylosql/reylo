@@ -345,6 +345,7 @@ session!(sqlx::Sqlite, Dialect::Sqlite, |row: &sqlx::sqlite::SqliteRow, i| {
     Ok(Some(match kind.as_str() {
         "INTEGER" => sqlx::Row::try_get_unchecked::<i64, _>(row, i)?.to_string(),
         "REAL" => sqlx::Row::try_get_unchecked::<f64, _>(row, i)?.to_string(),
+        "BLOB" => reylo_migrate::db::binary_text(&sqlx::Row::try_get_unchecked::<Vec<u8>, _>(row, i)?),
         _ => String::from_utf8_lossy(&sqlx::Row::try_get_unchecked::<Vec<u8>, _>(row, i)?).into_owned(),
     }))
 });

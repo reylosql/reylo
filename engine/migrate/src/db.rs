@@ -98,11 +98,43 @@ pub(crate) fn sqlserver_error(e: tiberius::error::Error) -> Error {
     }
 }
 
-/// A SQL Server value as text: a `bit` as `1` or `0`, a number in its decimal digits, binary data in
-/// hexadecimal, and a date or a time as tiberius prints it.
+/// A binary value as text: its bytes in hexadecimal after `\x`, as Postgres writes a `bytea`, so
+/// that no byte of it is lost to the text's encoding. A host that reads a SQLite database for
+/// Reylo writes a blob with it too, so that it reads one as the command line does.
+#[doc(hidden)]
+pub fn binary_text(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(2 + bytes.len() * 2);
+    text.push_str("\\x");
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// A SQL Server value as text: a `bit` as `1` or `0`, a number in its decimal digits, binary data as
+/// [`binary_text`] writes it, and a date or a time as ISO 8601 writes it, with a space for its `T`.
 #[cfg(feature = "cli")]
 fn sqlserver_text(value: &tiberius::ColumnData<'_>) -> Option<String> {
     use tiberius::ColumnData::*;
+    // A `date` counts days from 0001-01-01, and a `datetime` from 1900-01-01.
+    const YEAR_ONE: i64 = -719_162;
+    const YEAR_1900: i64 = -25_567;
+    let date = |days: i64| {
+        let (y, m, d) = crate::time::civil_from_days(days);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    // A time of `scale` decimal places, as a count of the smallest of them since midnight.
+    let clock = |increments: u64, scale: u8| {
+        let second = 10u64.pow(u32::from(scale));
+        let (seconds, part) = (increments / second, increments % second);
+        let whole = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if scale == 0 {
+            whole
+        } else {
+            format!("{whole}.{part:0width$}", width = usize::from(scale))
+        }
+    };
     match value {
         U8(v) => v.map(|v| v.to_string()),
         I16(v) => v.map(|v| v.to_string()),
@@ -113,10 +145,29 @@ fn sqlserver_text(value: &tiberius::ColumnData<'_>) -> Option<String> {
         Bit(v) => v.map(|v| if v { "1".into() } else { "0".into() }),
         String(v) => v.as_deref().map(str::to_string),
         Guid(v) => v.map(|v| v.to_string()),
-        Binary(v) => v.as_deref().map(|b| b.iter().map(|byte| format!("{byte:02x}")).collect()),
-        Numeric(v) => v.map(|v| v.to_string()),
+        Binary(v) => v.as_deref().map(binary_text),
+        // tiberius writes a number of no decimal places with `.0` after it.
+        Numeric(v) => v.map(|v| if v.scale() == 0 { v.value().to_string() } else { v.to_string() }),
         Xml(v) => v.as_deref().map(|x| x.to_string()),
-        other => Some(format!("{other:?}")),
+        // `datetime` counts three hundredths of a second, which SQL Server writes to the millisecond.
+        DateTime(v) => v.map(|v| {
+            let millis = (u64::from(v.seconds_fragments()) * 1000 + 150) / 300;
+            format!("{} {}", date(YEAR_1900 + i64::from(v.days())), clock(millis, 3))
+        }),
+        SmallDateTime(v) => v.map(|v| format!("{} {}", date(YEAR_1900 + i64::from(v.days())), clock(u64::from(v.seconds_fragments()) * 60, 0))),
+        Time(v) => v.map(|v| clock(v.increments(), v.scale())),
+        Date(v) => v.map(|v| date(YEAR_ONE + i64::from(v.days()))),
+        DateTime2(v) => v.map(|v| format!("{} {}", date(YEAR_ONE + i64::from(v.date().days())), clock(v.time().increments(), v.time().scale()))),
+        // Its date and time are UTC's: its own are those its offset, in minutes, moves them to.
+        DateTimeOffset(v) => v.map(|v| {
+            let (utc, offset) = (v.datetime2(), i64::from(v.offset()));
+            let second = 10i64.pow(u32::from(utc.time().scale()));
+            let day = 86_400 * second;
+            let local = utc.time().increments() as i64 + offset * 60 * second;
+            let days = YEAR_ONE + i64::from(utc.date().days()) + local.div_euclid(day);
+            let sign = if offset < 0 { '-' } else { '+' };
+            format!("{} {} {sign}{:02}:{:02}", date(days), clock(local.rem_euclid(day) as u64, utc.time().scale()), offset.abs() / 60, offset.abs() % 60)
+        }),
     }
 }
 
@@ -489,7 +540,8 @@ pub(crate) fn sqlite_statements(sql: &str) -> Vec<String> {
     out
 }
 
-/// A SQLite value as text: an integer and a real as Rust writes them, a blob's bytes read as UTF-8.
+/// A SQLite value as text: an integer and a real as Rust writes them, a blob as [`binary_text`]
+/// writes it.
 #[cfg(feature = "cli")]
 fn sqlite_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
     use rusqlite::types::ValueRef::*;
@@ -497,8 +549,19 @@ fn sqlite_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
         Null => None,
         Integer(v) => Some(v.to_string()),
         Real(v) => Some(v.to_string()),
-        Text(t) | Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        Blob(b) => Some(binary_text(b)),
     }
+}
+
+/// Whether a MySQL column holds bytes rather than text: a `binary`, `varbinary`, `blob`, `bit` or
+/// geometry column, which the server says is of the binary character set, as `mysql`'s own
+/// `--binary-as-hex` reads it.
+#[cfg(feature = "cli")]
+fn mysql_binary(column: &mysql_async::Column) -> bool {
+    use mysql_async::consts::ColumnType::*;
+    const BINARY: u16 = 63;
+    column.character_set() == BINARY && matches!(column.column_type(), MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY)
 }
 
 #[cfg(feature = "cli")]
@@ -1031,11 +1094,20 @@ impl Db {
                     let mut result = conn.query_iter(statement.text.as_str()).await.map_err(mysql_error)?;
                     // A statement may return several result sets, as a procedure's `call` does.
                     loop {
-                        let mut table = result.columns().filter(|c| !c.is_empty()).map(|columns| Table::new(columns.iter().map(|c| c.name_str().into_owned()).collect()));
+                        let columns = result.columns().filter(|c| !c.is_empty());
+                        let binary: Vec<bool> = columns.iter().flat_map(|c| c.iter()).map(mysql_binary).collect();
+                        let mut table = columns.map(|columns| Table::new(columns.iter().map(|c| c.name_str().into_owned()).collect()));
                         result
                             .for_each(|row| {
                                 if let Some(table) = table.as_mut() {
-                                    table.add(keep, || (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect());
+                                    table.add(keep, || {
+                                        (0..row.len())
+                                            .map(|i| match row.as_ref(i) {
+                                                Some(mysql_async::Value::Bytes(bytes)) if binary[i] => Some(binary_text(bytes)),
+                                                value => value.and_then(mysql_text),
+                                            })
+                                            .collect()
+                                    });
                                 }
                             })
                             .await
@@ -1080,19 +1152,18 @@ impl Db {
                     tables.push(local.query(&statement, keep)?);
                 }
             }
-            // Batch by batch, as its `GO` lines part them, each batch's result sets in order; a set
-            // with no row says nothing of its columns, and is left out.
+            // Batch by batch, as its `GO` lines part them, each batch's result sets in order, one
+            // with no row under its columns too.
             Db::Sqlserver(client) => {
+                use futures_util::TryStreamExt;
                 for (batch, count) in crate::sql::batch_runs(sql) {
                     for _ in 0..count {
-                        let sets = client.simple_query(batch.as_str()).await.map_err(sqlserver_error)?.into_results().await.map_err(sqlserver_error)?;
-                        for set in sets {
-                            let Some(first) = set.first() else { continue };
-                            let mut table = Table::new(first.columns().iter().map(|c| c.name().to_string()).collect());
-                            for row in set {
-                                table.add(keep, || row.into_iter().map(|v| sqlserver_text(&v)).collect());
+                        let mut items = client.simple_query(batch.as_str()).await.map_err(sqlserver_error)?;
+                        while let Some(item) = items.try_next().await.map_err(sqlserver_error)? {
+                            match item {
+                                tiberius::QueryItem::Metadata(set) => tables.push(Table::new(set.columns().iter().map(|c| c.name().to_string()).collect())),
+                                tiberius::QueryItem::Row(row) => tables.last_mut().expect("a row follows its columns").add(keep, || row.into_iter().map(|v| sqlserver_text(&v)).collect()),
                             }
-                            tables.push(table);
                         }
                     }
                 }

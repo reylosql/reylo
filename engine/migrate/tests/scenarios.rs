@@ -599,6 +599,7 @@ for_each_dialect!(
     without_a_lock_a_late_migration_is_not_moved_past_what_needs_it_or_what_it_needs,
     without_a_lock_init_sql_still_runs_first,
     status_shows_what_ran_what_is_pending_and_what_changed,
+    reylo_run_hands_over_every_value,
     lock_writes_the_lock_from_what_a_database_ran,
     db_reset_rebuilds_a_database_from_its_migrations,
     db_reset_refuses_what_dev_refuses_before_it_drops_anything,
@@ -4696,6 +4697,49 @@ async fn two_applies_at_once_apply_each_migration_once(mut p: P) {
     assert!(runs.iter().any(|(_, out)| out.contains("Up to date")), "{runs:?}");
     assert_eq!(p.history().await.len(), 5);
     p.output();
+}
+
+/// What `reylo run --format` writes from: every row of each result, past the table's 50, with
+/// its columns where there is none, each value the database's text and bytes in hexadecimal.
+async fn reylo_run_hands_over_every_value(mut p: P) {
+    // Made first, which on SQLite makes the file `reylo run` refuses to make.
+    p.exec("create table t (x int)").await;
+    let many = (1..=60).map(|k| format!("({k})")).collect::<Vec<_>>().join(", ");
+    let bytes = match p.d {
+        Dialect::Postgres => "'\\x00ff10'::bytea",
+        Dialect::Mysql => "cast(x'00ff10' as binary)",
+        Dialect::Sqlite => "x'00ff10'",
+        Dialect::Sqlserver => "cast(0x00ff10 as varbinary(3))",
+    };
+    let items = [("values".to_string(), format!("insert into t values {many}; select x from t order by x; select {bytes} as b, null as n, '' as e; select x from t where x < 0;"))];
+    let mut tables = Vec::new();
+    let mut keep = |_: &str, got: &[reylo_migrate::db::Table]| tables.extend_from_slice(got);
+    assert_eq!(p.run(async |o, log| reylo_migrate::run_sql_rows(o, &items, Some(&mut keep), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.output(), "", "the rows alone");
+    let shown: Vec<(Vec<String>, usize)> = tables.iter().map(|t| (t.columns.clone(), t.rows.len())).collect();
+    assert_eq!(shown, [(vec!["x".to_string()], 60), (vec!["b".to_string(), "n".to_string(), "e".to_string()], 1), (vec!["x".to_string()], 0)]);
+    assert_eq!(tables[1].rows[0], [Some("\\x00ff10".to_string()), None, Some(String::new())]);
+    if p.d != Dialect::Sqlserver {
+        return;
+    }
+    // SQL Server's dates and times as ISO 8601 writes them, and its numbers in their digits.
+    let values = [
+        ("cast('2026-12-12' as date)", "2026-12-12"),
+        ("cast('13:05:09.5' as time(1))", "13:05:09.5"),
+        ("cast('2026-12-12 13:05:09.997' as datetime)", "2026-12-12 13:05:09.997"),
+        ("cast('1999-03-04 13:05' as smalldatetime)", "1999-03-04 13:05:00"),
+        ("cast('1899-03-04 13:05:00' as datetime)", "1899-03-04 13:05:00.000"),
+        ("cast('0001-02-03 04:05:06.1234567' as datetime2)", "0001-02-03 04:05:06.1234567"),
+        ("cast('2026-12-12 13:05:09 +05:30' as datetimeoffset(0))", "2026-12-12 13:05:09 +05:30"),
+        ("cast('2026-01-01 23:30:00 -03:00' as datetimeoffset(0))", "2026-01-01 23:30:00 -03:00"),
+        ("cast(-0.5 as decimal(3, 2))", "-0.50"),
+        ("cast(5 as decimal(10, 0))", "5"),
+    ];
+    let items: Vec<(String, String)> = values.iter().map(|(sql, _)| ("v".to_string(), format!("select {sql} as v"))).collect();
+    let mut got = Vec::new();
+    let mut keep = |_: &str, tables: &[reylo_migrate::db::Table]| got.push(tables[0].rows[0][0].clone().unwrap_or_default());
+    assert_eq!(p.run(async |o, log| reylo_migrate::run_sql_rows(o, &items, Some(&mut keep), log).await).await, 0, "{}", p.peek());
+    assert_eq!(got, values.iter().map(|(_, text)| text.to_string()).collect::<Vec<_>>());
 }
 
 async fn concurrent_runs_building_one_cache_both_succeed(mut p: P) {

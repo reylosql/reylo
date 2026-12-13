@@ -145,7 +145,7 @@ impl Remote {
     }
 
     /// The rows of one statement, every value as text: an integer and a real in decimal, a blob's
-    /// bytes read as UTF-8.
+    /// bytes in hexadecimal ([`crate::db::binary_text`]).
     pub fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
         let table = self.query(sql)?;
         Ok(table.rows.into_iter().map(|values| Row::new(table.columns.clone(), values)).collect())
@@ -287,7 +287,7 @@ fn text(value: &Value) -> Result<Option<String>, Error> {
         Some("integer") => value["value"].as_str().map(String::from),
         Some("float") => value["value"].as_f64().map(|f| f.to_string()),
         Some("text") => value["value"].as_str().map(String::from),
-        Some("blob") => Some(String::from_utf8_lossy(&base64(value["base64"].as_str().unwrap_or_default())?).into_owned()),
+        Some("blob") => Some(crate::db::binary_text(&base64(value["base64"].as_str().unwrap_or_default())?)),
         Some(other) => return Err(Error::new(format!("the libSQL server sent a value of unknown type {other}"))),
     })
 }

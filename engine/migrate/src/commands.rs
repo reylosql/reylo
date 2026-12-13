@@ -14869,6 +14869,17 @@ fn and_list(items: &[String]) -> String {
 /// development, and a seed after `reylo migrate dev`.
 #[cfg(feature = "cli")]
 pub async fn run_sql(opts: &Options, items: &[(String, String)], log: Log<'_>) -> Result<i32, Error> {
+    run_sql_rows(opts, items, None, log).await
+}
+
+/// What takes the results of each item of [`run_sql_rows`], under its label.
+pub type RowSink<'a> = &'a mut dyn FnMut(&str, &[crate::db::Table]);
+
+/// [`run_sql`], whose results `rows` takes where it is given, every row of each: `log` then takes
+/// only what went wrong. Without it, `log` takes each item's label and a table of the first rows of
+/// each of its results. Either way the same SQL runs.
+#[cfg(feature = "cli")]
+pub async fn run_sql_rows(opts: &Options, items: &[(String, String)], mut rows: Option<RowSink<'_>>, log: Log<'_>) -> Result<i32, Error> {
     let (url, root) = (opts.url.as_str(), opts.root.as_path());
     // A SQLite file that isn't there is no database to run on, and opening it would make
     // one: refused, as the migrations' commands refuse it.
@@ -14877,19 +14888,23 @@ pub async fn run_sql(opts: &Options, items: &[(String, String)], log: Log<'_>) -
     }
     let mut db = Db::open(opts).await?;
     let mut code = 0;
+    let keep = if rows.is_some() { usize::MAX } else { RUN_ROWS_SHOWN };
     for (label, sql) in items {
-        match db.script_tables(sql, RUN_ROWS_SHOWN).await {
-            Ok(tables) => {
-                log(&format!("{} {label}", paint("green", "✓")));
-                for (k, table) in tables.iter().enumerate() {
-                    if k > 0 {
-                        log("");
-                    }
-                    for line in table_lines(table) {
-                        log(&line);
+        match db.script_tables(sql, keep).await {
+            Ok(tables) => match rows.as_mut() {
+                Some(rows) => rows(label, &tables),
+                None => {
+                    log(&format!("{} {label}", paint("green", "✓")));
+                    for (k, table) in tables.iter().enumerate() {
+                        if k > 0 {
+                            log("");
+                        }
+                        for line in table_lines(table) {
+                            log(&line);
+                        }
                     }
                 }
-            }
+            },
             Err(e) => {
                 log(&paint("bold red", &format!("✗ {label}")));
                 log(&format!("  {e}"));
