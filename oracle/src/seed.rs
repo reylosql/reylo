@@ -129,6 +129,9 @@ pub(crate) struct Tally {
     pub(crate) refused: Option<String>,
     /// Whether some of its runs over seeded rows were skipped ([`Tally::skips_seeded`]).
     pub(crate) cut_off: bool,
+    /// The column a run wrote a value of another kind into, outside a STRICT table, where what the
+    /// run found is noted and the run checked nothing ([`check_sqlite`]).
+    pub(crate) wrote_another_kind: Option<String>,
 }
 
 /// How many of one statement's runs over a seeded state the timeout may stop before its other runs
@@ -171,7 +174,9 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             ran_whole.push(file.clone());
         }
         let runs = tally.ran + tally.timed_out + tally.failed;
-        let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
+        let why = || {
+            tally.first_error.clone().or_else(|| tally.wrote_another_kind.as_ref().map(|column| format!("every run that ran wrote a value of another kind than its declared type into {column}, outside a STRICT table"))).unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))
+        };
         if let Some(why) = &tally.refused {
             unchecked.push((file.clone(), why.clone()));
         } else if tally.ran == 0 {
@@ -1880,25 +1885,38 @@ fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, Strin
     Ok(out)
 }
 
-/// A query of how many values of another kind than its declared type each column holds that SQLite
-/// keeps one storage class in: an INTEGER, REAL or TEXT one, outside a STRICT table, where SQLite
-/// keeps a value it cannot convert as it is. Each row is the column, as `table.column`, and its
-/// count; `None` where no table has such a column. The seeded rows hold none ([`sqlite_pool`]).
+/// A query of how many values of another kind than its declared type each column of a table that
+/// isn't STRICT holds, where SQLite keeps a value it cannot convert as it is: the kinds its affinity
+/// keeps are an INTEGER column's integers, a REAL one's reals, a TEXT one's text, and a NUMERIC
+/// one's numbers and text, so a BLOB is another kind there; a column with no type, a BLOB one and a
+/// libSQL vector column keep any. Each row is the column, as `table.column`, and its count; `None`
+/// where no table has such a column. The seeded rows hold none ([`sqlite_pool`]).
 fn other_kinds_query(tables: &[SqliteTable]) -> Option<String> {
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let counts: Vec<String> = tables
         .iter()
         .filter(|t| !t.strict && t.rows == Rows::Inserted)
-        .flat_map(|t| t.columns.iter().map(move |(column, declared)| (t, column, affinity(declared))))
-        .filter(|(_, _, aff)| matches!(*aff, "integer" | "real" | "text"))
-        .map(|(t, column, aff)| format!("select '{}.{}', count(*) from {} where typeof({}) not in ('{aff}', 'null')", t.name.replace('\'', "''"), column.replace('\'', "''"), quoted(&t.name), quoted(column)))
+        .flat_map(|t| t.columns.iter().map(move |(column, declared)| (t, column, declared)))
+        .filter(|(_, _, declared)| vector_type(&declared.to_ascii_lowercase()).is_none())
+        .filter_map(|(t, column, declared)| {
+            let kept = match affinity(declared) {
+                "integer" => "'integer'",
+                "real" => "'real'",
+                "text" => "'text'",
+                "numeric" => "'integer', 'real', 'text'",
+                _ => return None,
+            };
+            Some(format!("select '{}.{}', count(*) from {} where typeof({}) not in ({kept}, 'null')", t.name.replace('\'', "''"), column.replace('\'', "''"), quoted(&t.name), quoted(column)))
+        })
         .collect();
     (!counts.is_empty()).then(|| counts.join(" union all "))
 }
 
-/// The columns [`other_kinds_query`] counts, each with how many values of another kind it holds.
-fn other_kinds<D: SqliteDb + ?Sized>(db: &D, query: &str) -> HashMap<String, i64> {
-    sqlite_rows(db, query).unwrap_or_default().iter().map(|r| (value_text(&r[0]), if let rusqlite::types::Value::Integer(n) = r[1] { n } else { 0 })).collect()
+/// The columns [`other_kinds_query`] counts, each with how many values of another kind it holds, or
+/// `None` where the count failed or ran past `timeout_ms`.
+fn other_kinds<D: SqliteDb + ?Sized>(db: &D, query: &str, timeout_ms: u64) -> Option<HashMap<String, i64>> {
+    let rows = with_deadline(db, timeout_ms, || sqlite_rows(db, query)).ok()?;
+    Some(rows.iter().map(|r| (value_text(&r[0]), if let rusqlite::types::Value::Integer(n) = r[1] { n } else { 0 })).collect())
 }
 
 /// Run `run` with the connection interrupted once `ms` have passed.
@@ -2073,7 +2091,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     });
                     // What a run found, read before the rollback and after it: a column holding
                     // more values of another kind after the run than before was written them.
-                    let after = other_kinds_query.as_deref().filter(|_| !found.is_empty() && !db.in_autocommit()).map(|query| other_kinds(db, query));
+                    let after = other_kinds_query.as_deref().filter(|_| !found.is_empty() && !db.in_autocommit()).and_then(|query| other_kinds(db, query, timeout_ms));
                     if db.in_autocommit() {
                         // The error ended the transaction, and the seeded rows went with it.
                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2084,22 +2102,29 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     found.sort();
                     found.dedup();
                     let written = after.and_then(|after| {
-                        let before = other_kinds(db, other_kinds_query.as_deref().unwrap_or_default());
+                        let before = other_kinds(db, other_kinds_query.as_deref().unwrap_or_default(), timeout_ms)?;
                         let mut grew: Vec<String> = after.into_iter().filter(|(column, n)| *n > before.get(column).copied().unwrap_or(0)).map(|(column, _)| column).collect();
                         grew.sort();
                         grew.into_iter().next()
                     });
-                    match written {
+                    // A run whose findings are noted checked nothing, as one the timeout stopped.
+                    let noted = match written {
                         Some(column) if !found.is_empty() => {
-                            let noted = other_kind_runs.entry((file.clone(), column)).or_insert((0, found[0].clone()));
-                            noted.0 += 1;
+                            other_kind_runs.entry((file.clone(), column.clone())).or_insert((0, found[0].clone())).0 += 1;
+                            tally.wrote_another_kind.get_or_insert(column);
+                            true
                         }
-                        _ => problems.extend(found),
-                    }
+                        _ => {
+                            problems.extend(found);
+                            false
+                        }
+                    };
                     match outcome {
                         Ok(()) => {
-                            tally.ran += 1;
-                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
+                            if !noted {
+                                tally.ran += 1;
+                                tally.ran_empty += usize::from(scenario == Scenario::Empty);
+                            }
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
                             }
@@ -2916,10 +2941,13 @@ mod tests {
             // A NULL the type leaves out is the statement's own, beside a value of another kind it
             // did not write.
             statement("read.sql", "select null as x from t", json!([])),
+            // Every run over seeded rows writes the REAL 1.5, and checks nothing.
+            statement("every.sql", "update t set c = 1.5 returning coalesce(c, c) as x", json!([])),
         ];
         let report = check_sqlite(&db, &statements, 1000).unwrap();
         assert!(!report.problems.is_empty() && report.problems.iter().all(|p| p.starts_with("read.sql: column x typed non-null is NULL")), "{:?}", report.problems);
         assert!(report.notes.iter().any(|n| n.starts_with("wrote.sql: ") && n.contains("into t.c, outside a STRICT table") && n.contains("column x typed integer holds the REAL")), "{:?}", report.notes);
+        assert_eq!(report.empty_only, [("every.sql".to_string(), "every run that ran wrote a value of another kind than its declared type into t.c, outside a STRICT table".to_string())]);
     }
 
     #[test]

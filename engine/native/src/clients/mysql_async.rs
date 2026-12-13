@@ -16,6 +16,18 @@ const LOCK_WAIT_TIMEOUT: u16 = 1205;
 /// The error a server answers a statement `KILL QUERY` interrupted with.
 const QUERY_INTERRUPTED: u16 = 1317;
 
+/// How long a prepare may go unanswered. MySQL's prepare can count a parameter it sends no
+/// definition for, as it does for a parameter alone as a sort key of a query it merges into another
+/// (`select k from (select ? as k from t order by 1) d`), and a client that reads the reply by the
+/// count, as mysql_async does, waits for one more definition without end. A prepare an analysis
+/// connection makes waits on another session's lock for 10 seconds at most (`lock_wait_timeout`,
+/// [`crate::mysql`]), so one unanswered past twice that is such a reply, which has arrived whole: the
+/// statement's error, over a connection that serves the next request as before.
+const PREPARE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The statement's error where its prepare went unanswered ([`PREPARE_DEADLINE`]).
+const UNANSWERED: &str = "MySQL's prepare of this statement did not answer within 20 seconds, as when the server counts a parameter it sends no definition for, so the statement is not typed. A parameter alone as a sort key of a derived table or a WITH query, by position or by name, is one: sort by a column, or by case :p when 'name' then name end";
+
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
 
@@ -49,7 +61,10 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     fn describe(&mut self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
         let conn = &mut *self.0;
         async move {
-            match conn.prep(sql).await {
+            let Ok(prepared) = tokio::time::timeout(PREPARE_DEADLINE, conn.prep(sql)).await else {
+                return Ok(Err(DbError { message: UNANSWERED.to_string(), code: None, position: None }));
+            };
+            match prepared {
                 Ok(statement) => {
                     let columns: Vec<Value> = statement.columns().iter().map(|c| json!({ "name": c.name_str(), "type": c.column_type() as u8, "flags": c.flags().bits(), "charset": c.character_set(), "length": c.column_length(), "decimals": c.decimals(), "schema": c.schema_str(), "org_table": c.org_table_str(), "org_name": c.org_name_str() })).collect();
                     let params: Vec<Value> = statement.params().iter().map(|p| json!({ "type": p.column_type() as u8, "flags": p.flags().bits(), "charset": p.character_set() })).collect();
