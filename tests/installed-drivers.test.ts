@@ -537,10 +537,16 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
   }
 });
 
+// These client transforms run in process. Vite 8 starts a separate WebSocket
+// listener even in middleware mode with HMR disabled unless ws is off too.
+function viteClient(root: string, watch?: object) {
+  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
+  return createServer({ root, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false, ws: false, watch }, plugins: [vite()] });
+}
+
 for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore and write stability settings to external manifests in ${pattern}`, {
   skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
 }, async (t) => {
-  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
   const root = fs.realpathSync(pkg({ workspaces: [pattern] }));
   const app = pkg({ dependencies: { pg: "*", db: "*", extra: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
   const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
@@ -549,7 +555,7 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
   const ignored = join(extra, "package.json");
   const watch = { ignored: [ignored.replaceAll("\\", "/")], usePolling: pattern === "packages/**", awaitWriteFinish: { stabilityThreshold: 800, pollInterval: 20 } };
   mockAnalysis(t, join(app, "package.json"));
-  const server = await createServer({ root: app, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false, watch }, plugins: [vite()] });
+  const server = await viteClient(app, watch);
   try {
     const load = async () => (await server.transformRequest("/q.sql")).code;
     const initial = await load();
@@ -767,7 +773,6 @@ test("a literal member swap and later edit invalidate Vite SQL", async (t) => {
 test("Vite client transforms watch external workspace listings without importing them", {
   skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
 }, async (t) => {
-  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
   const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
   const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "app"));
   const db = join(root, "packages", "db");
@@ -775,7 +780,7 @@ test("Vite client transforms watch external workspace listings without importing
   // A member can appear after the loader chose drivers but before the watcher subscribes.
   const add = () => pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
   mockAnalysis(t, join(app, "package.json"), add);
-  const server = await createServer({ root: app, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false }, plugins: [vite()] });
+  const server = await viteClient(app);
   try {
     const load = async () => (await server.transformRequest("/q.sql")).code;
     assert.match(await load(), /\["pgDriver"\]/);
