@@ -168,6 +168,7 @@ export type Response =
   | { status: "analysis"; analysis: Analysis }
   | { status: "config"; config: unknown }
   | { status: "configError"; error: { message: string; start: number; end: number } }
+  | { status: "connection"; name: string; shown: string }
   | { status: "error"; message: string };
 
 /** An engine's request function: one JSON request in, its answer out (a WebAssembly build's `call` export, or the native engine's one-shot form). */

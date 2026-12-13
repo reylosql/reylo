@@ -147,7 +147,11 @@ impl Dialect {
     fn of(url: &str) -> Result<Dialect, String> {
         match reylo_engine::project::dialect_of(url) {
             Some(engine) => Dialect::of_engine(engine).map_err(|why| format!("{why}: type {}'s statements with the npm package `reylo`", engine.title())),
-            None => Err(format!("cannot tell the database from the URL's scheme {:?}: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs", url.split(':').next().unwrap_or_default().to_ascii_lowercase())),
+            None => Err(match reylo_engine_core::url::sqlserver::scheme(url) {
+                Some(scheme) => format!("cannot tell the database from the URL's scheme {:?}: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs", scheme.to_ascii_lowercase()),
+                // No scheme to name, and the rest may hold a password.
+                None => "cannot tell the database from the URL, which has no scheme: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs".to_string(),
+            }),
         }
     }
 }

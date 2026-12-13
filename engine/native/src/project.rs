@@ -167,14 +167,10 @@ fn misplaced(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, Pat
     Some((file, MANIFESTS.iter().map(|m| dir.join(m)).find(|m| m.exists())?))
 }
 
-/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
-/// both are held to url-dialect-cases.json).
+/// The database a connection setting names, as the type check reads it: [`Dialect::of_url`]
+/// (`dialectOf` in src/project.ts; both are held to url-dialect-cases.json).
 pub fn dialect_of(url: &str) -> Option<Dialect> {
-    let scheme = url.split_once(':')?.0;
-    if !scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-        return None;
-    }
-    Dialect::of_scheme(scheme)
+    Dialect::of_url(url)
 }
 
 /// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
@@ -447,6 +443,7 @@ impl Project {
         let Some(written) = &self.config.direct_url else { return Ok(self.found("DATABASE_URL")) };
         let parts = url_parts(written).map_err(|open| format!("{}: \"direct_url\" opens $( at column {} and never closes it.", self.shown_file(), written[..open].chars().count() + 1))?;
         let encoded = in_userinfo(&parts);
+        let values = whole_values(&parts);
         // Every `${VAR}` of the text first: a project that cannot be used anyway runs no command,
         // so that it asks for no password.
         let mut missing = Vec::new();
@@ -464,7 +461,13 @@ impl Project {
                 Part::Text(_) => url.push_str(texts[k].as_deref().unwrap_or_default()),
                 Part::Command(c) => {
                     let value = self.command_output(c).map_err(|why| format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file()))?;
-                    url.push_str(&if encoded.contains(&k) { percent_encode(&value) } else { value });
+                    url.push_str(&if encoded.contains(&k) {
+                        percent_encode(&value)
+                    } else if values.contains(&k) {
+                        reylo_engine_core::url::sqlserver::quoted(&value)
+                    } else {
+                        value
+                    });
                 }
             }
         }
@@ -729,6 +732,28 @@ fn in_userinfo(parts: &[Part]) -> Vec<usize> {
     placed.into_iter().filter(|(at, _)| *at >= start && *at < userinfo_end).map(|(_, k)| k).collect()
 }
 
+/// The commands that are the whole of a value of an ADO.NET connection string, between its `=` and
+/// the `;` after it: their output is written as a value there, quoted where it holds a `;` or a
+/// quote ([`reylo_engine_core::url::sqlserver::quoted`]), as a password with a `;` in it would
+/// otherwise end the value early. (`wholeValues` in src/project.ts reads them the same way.)
+fn whole_values(parts: &[Part]) -> Vec<usize> {
+    let mut skeleton = String::new();
+    let mut placed = Vec::new();
+    for (k, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(t) => skeleton.push_str(t),
+            Part::Command(_) => {
+                placed.push((skeleton.len(), k));
+                skeleton.push('\0');
+            }
+        }
+    }
+    if !reylo_engine_core::url::sqlserver::is_connection_string(&skeleton) {
+        return vec![];
+    }
+    placed.into_iter().filter(|(at, _)| skeleton[..*at].trim_end().ends_with('=') && skeleton[at + 1..].trim_start().chars().next().is_none_or(|c| c == ';')).map(|(_, k)| k).collect()
+}
+
 fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') { (b as char).to_string() } else { format!("%{b:02X}") })
@@ -765,6 +790,8 @@ mod tests {
         assert_eq!(url_parts("x$(echo ')')y").unwrap(), vec![Part::Text("x".into()), Part::Command("echo ')'".into()), Part::Text("y".into())]);
         assert_eq!(url_parts("x$(echo").unwrap_err(), 1);
         assert_eq!(in_userinfo(&url_parts("postgres://u:$(p)@h/$(d)").unwrap()), vec![1]);
+        assert_eq!(whole_values(&url_parts("Server=$(h);User ID=sa;Password= $(p) ;Database=x$(d)").unwrap()), vec![1, 3]);
+        assert_eq!(whole_values(&url_parts("sqlserver://sa:$(p)@h/app").unwrap()), Vec::<usize>::new());
         assert_eq!(percent_encode("a/b@c"), "a%2Fb%40c");
     }
 

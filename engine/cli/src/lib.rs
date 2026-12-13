@@ -814,7 +814,10 @@ fn generate_command(args: &[String]) -> i32 {
 /// full, which no project's root then moves.
 fn named_url(url: &str) -> Result<String, String> {
     match project::dialect_of(url) {
-        None => return Err(format!("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {url:?}")),
+        None => return Err(format!(
+            "--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {}",
+            reylo_engine_core::url::sqlserver::scheme(url).map_or_else(|| "this one".to_string(), |scheme| format!("{scheme}:"))
+        )),
         Some(reylo_engine_core::dialect::Dialect::Sqlite) => {}
         Some(_) => return Ok(url.to_string()),
     }

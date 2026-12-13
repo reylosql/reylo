@@ -1,6 +1,9 @@
-//! What a database URL names, where every frontend must read it alike: a SQLite URL's file.
+//! What a database URL names, where every frontend must read it alike: a SQLite URL's file, and
+//! a SQL Server connection in either of its spellings ([`sqlserver`]).
 
 use std::path::Path;
+
+pub mod sqlserver;
 
 /// The file a SQLite URL names, a relative one resolved against `root`, or `:memory:` for the
 /// in-memory database (`sqlitePath` in src/project.ts; both are held to sqlite-url-cases.json).

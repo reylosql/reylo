@@ -11,7 +11,7 @@ The docs are https://reylo.dev/docs/migrate, with the commands at https://reylo.
 
 ## Before changing anything
 
-- Find the project file, `.reylo.yaml` or `.reylo.yml`, beside `package.json`. Its `direct_url`, or `DATABASE_URL` without one, is the development database, and its scheme names the database: `postgres://`, `mysql://`, `sqlite:`, or `sqlserver://` (in preview). Reylo reads `.env.local` and `.env` as `dotenv` does. Its `shadow_url` names a server to make shadow databases on, where the database's own role can't create databases.
+- Find the project file, `.reylo.yaml` or `.reylo.yml`, beside `package.json`. Its `direct_url`, or `DATABASE_URL` without one, is the development database, and its scheme names the database: `postgres://`, `mysql://`, `sqlite:`, or for SQL Server (in preview) `sqlserver://` or an ADO.NET connection string (`Server=…;Database=…`). Reylo reads `.env.local` and `.env` as `dotenv` does. Its `shadow_url` names a server to make shadow databases on, where the database's own role can't create databases.
 - Run `reylo migrate status` first: it says what the database ran, what's pending and whether it was changed by hand, and exits 1 where the database and the files aren't in step.
 
 

@@ -5,7 +5,9 @@
 // too, and `tsc` types it. The engine opens the files a URL names itself, so each case names its
 // database differently: relative, absolute, as a file URL, on another drive, on a `subst` drive,
 // through a share, through a short (8.3) name, beside a writer holding a WAL open; and for Postgres
-// the TLS files a URL or the environment names.
+// the TLS files a URL or the environment names. With REYLO_WINDOWS_SQLSERVER set, it checks SQL Server
+// alone, as Windows reaches one: a named instance whose port SQL Server Browser gives, a named pipe,
+// and a LocalDB instance, each signed in to as the Windows user, in either spelling of the connection.
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,6 +116,9 @@ function check(name: string, url: string, { env = {}, tsc = true, analyze = true
   if (check.status !== 0) failures.push(`${name}: tsc exited ${check.status}`);
 }
 
+const sqlserverOnly = !!process.env.REYLO_WINDOWS_SQLSERVER;
+let subst: { status: number | null; out: string } | undefined;
+if (!sqlserverOnly) {
 // SQLite, from the project's own drive.
 sqliteDb(join(project, "app.db"));
 check("relative file:", "file:./app.db");
@@ -128,7 +133,7 @@ const other = join(tmpdir(), "reylo db é");
 sqliteDb(join(other, "app.db"));
 console.log(`\nproject on ${project.slice(0, 2)}, temporary directory ${tmpdir()}`);
 check("another directory, a space and an accent in its name", `file:${join(other, "app.db")}`);
-const subst = run("subst", ["R:", other], project);
+subst = run("subst", ["R:", other], project);
 if (subst.status === 0) check("a subst drive", "file:R:\\app.db");
 else failures.push(`subst: ${subst.out}`);
 const unc = `\\\\localhost\\${other.slice(0, 1)}$${other.slice(2)}\\app.db`;
@@ -164,7 +169,22 @@ if (pg && certs) {
   check("MySQL, a named pipe", `mysql://root@localhost/reylo_windows?socketPath=${encodeURIComponent(String.raw`\\.\pipe\reylo-mysql`)}`, { tsc: false, analyze: false });
   check("Postgres, a socket directory", "postgres://postgres@/reylo_windows?host=/tmp", { tsc: false, refused: /names the Unix socket \/tmp\/\.s\.PGSQL\.5432, which Node cannot open on Windows/ });
 }
+}
 
-if (subst.status === 0) run("subst", ["R:", "/D"], project);
+// SQL Server Express's named instance, SQLEXPRESS, with TCP on a dynamic port that SQL Server
+// Browser gives and named pipes on, and LocalDB's default instance: windows.yml's `sqlserver` job
+// installs both, and the database reylo_windows on each.
+if (sqlserverOnly) {
+  check("SQL Server, a named instance through SQL Server Browser, as the Windows user", String.raw`Server=localhost\SQLEXPRESS;Database=reylo_windows;Integrated Security=true;TrustServerCertificate=true`, { tsc: false });
+  check("SQL Server, a named instance as a URL", "sqlserver://localhost/SQLEXPRESS/reylo_windows?integratedSecurity=true&trustServerCertificate=true", { tsc: false });
+  check("SQL Server, this machine as . and a named pipe", String.raw`Data Source=np:.\SQLEXPRESS;Initial Catalog=reylo_windows;Trusted_Connection=True;TrustServerCertificate=True`, { tsc: false });
+  check("SQL Server, a pipe's whole path", String.raw`Server=\\.\pipe\MSSQL$SQLEXPRESS\sql\query;Database=reylo_windows;Integrated Security=SSPI;TrustServerCertificate=true`, { tsc: false });
+  // As Visual Studio's templates write it: LocalDB, which encrypts nothing, so Encrypt=true asks no more of it.
+  check("SQL Server, LocalDB", String.raw`Server=(localdb)\MSSQLLocalDB;Database=reylo_windows;Trusted_Connection=True;MultipleActiveResultSets=true`, { tsc: false });
+  // A connection Reylo can't make is refused, saying why.
+  check("SQL Server, a named instance with no Browser to ask", String.raw`Server=127.0.0.2\NOPE;Database=reylo_windows;Integrated Security=true;Connect Timeout=5`, { tsc: false, analyze: false, refused: /SQL Server Browser on 127\.0\.0\.2 \(UDP port 1434\) gave no port for the instance NOPE/ });
+}
+
+if (subst?.status === 0) run("subst", ["R:", "/D"], project);
 console.log(failures.length ? `\n${failures.length} failed:\n${failures.map((f) => `- ${f}`).join("\n")}` : "\nevery case passed");
 process.exit(failures.length ? 1 : 0);

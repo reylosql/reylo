@@ -28,6 +28,9 @@ pub enum Request<D> {
     Lex { sql: String, dialect: Dialect },
     /// The project file's text, `.reylo.yaml`.
     Config { text: String },
+    /// A SQL Server connection, in either spelling ([`crate::url::sqlserver`]): the name the cache
+    /// keeps its analyses under, and how a message shows it.
+    Connection { url: String },
     /// The whole analysis, given what the host has answered so far.
     Analyze {
         sql: String,
@@ -496,6 +499,7 @@ pub enum Response {
     Lexed { lexed: lex::Lexed },
     Config { config: crate::config::Project },
     ConfigError { error: crate::config::ConfigError },
+    Connection { name: String, shown: String },
     Need { needs: Vec<Need> },
     Analysis { analysis: Analysis },
     Error { message: String },
@@ -537,6 +541,10 @@ fn call_here<D: Database>(request: &str) -> String {
             Ok(Request::Config { text }) => match crate::config::parse(&text) {
                 Ok(config) => Response::Config { config },
                 Err(error) => Response::ConfigError { error },
+            },
+            Ok(Request::Connection { url }) => match crate::url::sqlserver::Connection::parse(&url) {
+                Ok(connection) => Response::Connection { name: connection.name(), shown: connection.shown() },
+                Err(message) => Response::Error { message },
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);

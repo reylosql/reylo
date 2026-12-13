@@ -20,7 +20,8 @@
 //! its tokens.
 
 use azure_core::credentials::{Secret, TokenCredential};
-use azure_identity::{AzureCliCredential, AzureDeveloperCliCredential, ClientSecretCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId, WorkloadIdentityCredential};
+use azure_identity::{AzureCliCredential, AzureDeveloperCliCredential, ClientSecretCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions};
+use reylo_engine_core::url::sqlserver::{Entra as Method, Login};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -35,49 +36,47 @@ const MANAGED_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How the program gets an Entra ID token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entra {
-    Default,
+    /// The chain, its managed and workload identities the client id the user names, as
+    /// Microsoft.Data.SqlClient reads `User ID` there.
+    Default(Option<String>),
     AzureCli,
     /// A user-assigned identity's client id, or none for the system-assigned identity.
     ManagedIdentity(Option<String>),
-    WorkloadIdentity,
+    /// The client id the user names, else `AZURE_CLIENT_ID`.
+    WorkloadIdentity(Option<String>),
     ServicePrincipal { tenant: String, client_id: String, secret: String },
 }
 
 impl Entra {
-    /// The sign-in `authentication=` names, from the URL's user, password and `tenantId=`: none for
-    /// a SQL Server login, as `SqlPassword` or no `authentication=` at all.
-    pub fn named(method: Option<&str>, user: &str, password: &str, tenant: Option<String>) -> Result<Option<Entra>, String> {
-        let Some(method) = method else { return Ok(None) };
-        Ok(Some(match method.to_ascii_lowercase().replace([' ', '-'], "").as_str() {
-            "sqlpassword" => return Ok(None),
-            "activedirectorydefault" => Entra::Default,
-            "activedirectoryazurecli" => Entra::AzureCli,
-            "activedirectorymanagedidentity" | "activedirectorymsi" => Entra::ManagedIdentity(Some(user.to_string()).filter(|u| !u.is_empty())),
-            "activedirectoryworkloadidentity" => Entra::WorkloadIdentity,
-            "activedirectoryserviceprincipal" => {
-                let tenant = tenant.or_else(|| std::env::var("AZURE_TENANT_ID").ok()).filter(|t| !t.is_empty());
+    /// The sign-in a connection's login names ([`reylo_engine_core::url::sqlserver::Login`]): none
+    /// for a SQL Server login or the Windows user's. A service principal's tenant is the URL's
+    /// `tenantId=`, else `AZURE_TENANT_ID`, as Microsoft's identity libraries read it.
+    pub fn of(login: &Login) -> Result<Option<Entra>, String> {
+        let Login::Entra { method, user, password, tenant } = login else { return Ok(None) };
+        let client_id = Some(user.clone()).filter(|u| !u.is_empty());
+        Ok(Some(match method {
+            Method::Default => Entra::Default(client_id),
+            Method::AzureCli => Entra::AzureCli,
+            Method::ManagedIdentity => Entra::ManagedIdentity(client_id),
+            Method::WorkloadIdentity => Entra::WorkloadIdentity(client_id),
+            Method::ServicePrincipal => {
+                let tenant = tenant.clone().or_else(|| std::env::var("AZURE_TENANT_ID").ok()).filter(|t| !t.is_empty());
                 match (user.is_empty(), password.is_empty(), tenant) {
-                    (false, false, Some(tenant)) => Entra::ServicePrincipal { tenant, client_id: user.to_string(), secret: password.to_string() },
-                    (_, _, None) => return Err("authentication=ActiveDirectoryServicePrincipal names its tenant with tenantId= in the URL, or AZURE_TENANT_ID".into()),
-                    _ => return Err("authentication=ActiveDirectoryServicePrincipal takes the application's client id as the URL's user and its client secret as the password".into()),
+                    (false, false, Some(tenant)) => Entra::ServicePrincipal { tenant, client_id: user.clone(), secret: password.clone() },
+                    (_, _, None) => return Err("authentication=ActiveDirectoryServicePrincipal names its tenant with tenantId= in a URL, or AZURE_TENANT_ID, which a connection string, with no keyword for it, needs".into()),
+                    _ => return Err("authentication=ActiveDirectoryServicePrincipal takes the application's client id as the user and its client secret as the password".into()),
                 }
             }
-            "activedirectorypassword" | "activedirectoryinteractive" | "activedirectorydevicecodeflow" | "activedirectoryintegrated" => {
-                return Err(format!(
-                    "authentication={method} is not one Reylo signs in with: use ActiveDirectoryDefault, ActiveDirectoryAzureCli (after az login), ActiveDirectoryManagedIdentity, ActiveDirectoryWorkloadIdentity or ActiveDirectoryServicePrincipal"
-                ))
-            }
-            _ => return Err(format!("authentication={method} names no sign-in: write SqlPassword, ActiveDirectoryDefault, ActiveDirectoryAzureCli, ActiveDirectoryManagedIdentity, ActiveDirectoryWorkloadIdentity or ActiveDirectoryServicePrincipal")),
         }))
     }
 
     /// The method's name as the URL writes it, for a message.
     pub fn name(&self) -> &'static str {
         match self {
-            Entra::Default => "ActiveDirectoryDefault",
+            Entra::Default(_) => "ActiveDirectoryDefault",
             Entra::AzureCli => "ActiveDirectoryAzureCli",
             Entra::ManagedIdentity(_) => "ActiveDirectoryManagedIdentity",
-            Entra::WorkloadIdentity => "ActiveDirectoryWorkloadIdentity",
+            Entra::WorkloadIdentity(_) => "ActiveDirectoryWorkloadIdentity",
             Entra::ServicePrincipal { .. } => "ActiveDirectoryServicePrincipal",
         }
     }
@@ -86,6 +85,8 @@ impl Entra {
     fn key(&self) -> String {
         match self {
             Entra::ManagedIdentity(id) => format!("mi:{}", id.as_deref().unwrap_or_default()),
+            Entra::Default(id) => format!("default:{}", id.as_deref().unwrap_or_default()),
+            Entra::WorkloadIdentity(id) => format!("wi:{}", id.as_deref().unwrap_or_default()),
             Entra::ServicePrincipal { tenant, client_id, .. } => format!("sp:{tenant}:{client_id}"),
             other => other.name().to_string(),
         }
@@ -124,13 +125,17 @@ fn made(method: &Entra) -> azure_core::Result<Chain> {
         options.user_assigned_id = id.cloned().map(UserAssignedId::ClientId);
         ManagedIdentityCredential::new(Some(options)).map(|c| c as Arc<dyn TokenCredential>)
     };
+    let workload = |id: Option<&String>| {
+        let options = WorkloadIdentityCredentialOptions { client_id: id.cloned(), ..Default::default() };
+        WorkloadIdentityCredential::new(Some(options)).map(|c| c as Arc<dyn TokenCredential>)
+    };
     let one = |c: Arc<dyn TokenCredential>| Chain { links: vec![link(c)], passed_over: Vec::new() };
     Ok(match method {
         Entra::AzureCli => one(AzureCliCredential::new(None)?),
         Entra::ManagedIdentity(id) => one(managed(id.as_ref())?),
-        Entra::WorkloadIdentity => one(WorkloadIdentityCredential::new(None)?),
+        Entra::WorkloadIdentity(id) => one(workload(id.as_ref())?),
         Entra::ServicePrincipal { tenant, client_id, secret } => one(ClientSecretCredential::new(tenant, client_id.clone(), Secret::new(secret.clone()), None)?),
-        Entra::Default => {
+        Entra::Default(id) => {
             let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
             let mut chain = Chain { links: Vec::new(), passed_over: Vec::new() };
             // A credential that cannot be made here (a service principal or a workload identity the
@@ -144,12 +149,12 @@ fn made(method: &Entra) -> azure_core::Result<Chain> {
                 add("the environment's service principal", ClientSecretCredential::new(&tenant, client_id, Secret::new(secret), None).map(|c| c as Arc<dyn TokenCredential>), None);
             }
             if env("AZURE_FEDERATED_TOKEN_FILE").is_some() {
-                add("the workload identity", WorkloadIdentityCredential::new(None).map(|c| c as Arc<dyn TokenCredential>), None);
+                add("the workload identity", workload(id.as_ref()).map(|c| c as Arc<dyn TokenCredential>), None);
             }
             add("the Azure CLI", AzureCliCredential::new(None).map(|c| c as Arc<dyn TokenCredential>), None);
             add("the Azure Developer CLI", AzureDeveloperCliCredential::new(None).map(|c| c as Arc<dyn TokenCredential>), None);
             // Off Azure, nothing answers the managed identity's endpoint.
-            add("the host's managed identity", managed(None), Some(MANAGED_IDENTITY_TIMEOUT));
+            add("the host's managed identity", managed(id.as_ref()), Some(MANAGED_IDENTITY_TIMEOUT));
             chain
         }
     })
@@ -196,19 +201,21 @@ mod tests {
 
     #[test]
     fn reads_the_method() {
-        assert_eq!(Entra::named(None, "sa", "x", None), Ok(None));
-        assert_eq!(Entra::named(Some("SqlPassword"), "sa", "x", None), Ok(None));
-        assert_eq!(Entra::named(Some("ActiveDirectoryDefault"), "", "", None), Ok(Some(Entra::Default)));
-        assert_eq!(Entra::named(Some("activedirectoryazurecli"), "", "", None), Ok(Some(Entra::AzureCli)));
-        assert_eq!(Entra::named(Some("Active Directory Managed Identity"), "", "", None), Ok(Some(Entra::ManagedIdentity(None))));
-        assert_eq!(Entra::named(Some("ActiveDirectoryMSI"), "8c2e", "", None), Ok(Some(Entra::ManagedIdentity(Some("8c2e".into())))));
+        let of = |text: &str| Entra::of(&reylo_engine_core::url::sqlserver::Connection::parse(text)?.login);
+        assert_eq!(of("sqlserver://sa:x@h/app"), Ok(None));
+        assert_eq!(of("Server=h;User ID=sa;Authentication=SqlPassword"), Ok(None));
+        assert_eq!(of("Server=h;Authentication=ActiveDirectoryDefault"), Ok(Some(Entra::Default(None))));
+        // A client id names a user-assigned identity, as SqlClient reads User ID with these methods.
+        assert_eq!(of("Server=h;User ID=8c2e;Authentication=ActiveDirectoryDefault"), Ok(Some(Entra::Default(Some("8c2e".into())))));
+        assert_eq!(of("Server=h;User ID=8c2e;Authentication=ActiveDirectoryWorkloadIdentity"), Ok(Some(Entra::WorkloadIdentity(Some("8c2e".into())))));
+        assert_eq!(of("sqlserver://h/app?authentication=activedirectoryazurecli"), Ok(Some(Entra::AzureCli)));
+        assert_eq!(of("Server=h;Authentication=Active Directory Managed Identity"), Ok(Some(Entra::ManagedIdentity(None))));
+        assert_eq!(of("Server=h;User ID=8c2e;Authentication=ActiveDirectoryMSI"), Ok(Some(Entra::ManagedIdentity(Some("8c2e".into())))));
         assert_eq!(
-            Entra::named(Some("ActiveDirectoryServicePrincipal"), "app", "secret", Some("tenant".into())),
+            of("sqlserver://app:secret@h/app?authentication=ActiveDirectoryServicePrincipal&tenantId=tenant"),
             Ok(Some(Entra::ServicePrincipal { tenant: "tenant".into(), client_id: "app".into(), secret: "secret".into() }))
         );
-        assert!(Entra::named(Some("ActiveDirectoryServicePrincipal"), "app", "", Some("tenant".into())).unwrap_err().contains("client secret as the password"));
-        assert!(Entra::named(Some("ActiveDirectoryPassword"), "a", "b", None).unwrap_err().starts_with("authentication=ActiveDirectoryPassword is not one Reylo signs in with"));
-        assert!(Entra::named(Some("Kerberos"), "", "", None).unwrap_err().starts_with("authentication=Kerberos names no sign-in"));
+        assert!(of("sqlserver://app@h/app?authentication=ActiveDirectoryServicePrincipal&tenantId=t").unwrap_err().contains("client secret as the password"));
     }
 
     /// The Azure CLI's token, through a stand-in `az` that answers as `az account get-access-token`
@@ -230,7 +237,7 @@ mod tests {
         // default chain to sign in.
         std::env::set_var("MSI_ENDPOINT", "http://localhost:50342/oauth2/token");
         std::env::remove_var("MSI_SECRET");
-        assert_eq!(token(&Entra::Default).await, Ok("a-token".to_string()));
+        assert_eq!(token(&Entra::Default(None)).await, Ok("a-token".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

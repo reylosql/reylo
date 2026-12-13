@@ -116,10 +116,16 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// The database a URL's scheme names.
+    /// The database a URL's scheme names, or SQL Server for an ADO.NET connection string.
     pub fn of_url(url: &str) -> Result<Dialect, Error> {
         use reylo_engine_core::dialect::Dialect as Core;
         let lower = url.to_ascii_lowercase();
+        // A bare SQLite path whose name holds a `=` (`team=local.db`) is a file, as the migrations
+        // have always read it: a connection string of SQL Server's ends in no SQLite file's name.
+        let sqlite_file = !url.contains(';') && [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e));
+        if reylo_engine_core::url::sqlserver::is_connection_string(url) && !sqlite_file {
+            return Ok(Dialect::Sqlserver);
+        }
         let scheme = lower.split_once(':').map(|(s, _)| s).unwrap_or_default();
         // The schemes the type check reads, from the engine's one table of them, then those only
         // the migrations read.
@@ -170,7 +176,19 @@ impl Dialect {
 /// there, the first one after it is taken for the login's, as a password that holds a `?` or a `#`
 /// would leave it: hiding too much shows no secret.
 pub fn redact(url: &str) -> String {
+    // A SQL Server connection, in either spelling, as the engine shows it.
+    if reylo_engine_core::dialect::Dialect::of_url(url) == Some(reylo_engine_core::dialect::Dialect::Sqlserver) {
+        return reylo_engine_core::url::sqlserver::shown(url);
+    }
     let url = &without_query_password(url).0;
+    // Anything but a URL or a file's path, as a connection string or a driver's own DSN
+    // (`root:p@tcp(h)/app`), may hold a password anywhere: nothing of it is shown.
+    let lower = url.to_ascii_lowercase();
+    let is_url = reylo_engine_core::url::sqlserver::scheme(url).is_some_and(|scheme| url[scheme.len()..].starts_with("://"));
+    let is_file = lower.starts_with("file:") || lower.starts_with("sqlite:") || lower == ":memory:" || url.as_bytes().get(1) == Some(&b':') || !url.contains([':', '=', '@']);
+    if !is_url {
+        return if is_file { url.to_string() } else { "the connection settings".to_string() };
+    }
     let Some(s) = url.find("://") else { return url.to_string() };
     let host = s + 3;
     let end = url[host..].find(['?', '#']).map_or(url.len(), |i| host + i);
@@ -264,6 +282,8 @@ mod tests {
         assert_eq!(Dialect::of_url(":memory:").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url("sqlserver://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("mssql://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
+        assert_eq!(Dialect::of_url("Server=localhost;Database=app;Integrated Security=true").unwrap(), Dialect::Sqlserver);
+        assert_eq!(Dialect::of_url("team=local.db").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url("libsql://app-acme.turso.io").unwrap(), Dialect::Sqlite);
         assert!(Dialect::of_url("duckdb:./app.db").is_err());
         assert_eq!(percent_decode("a%20b%2"), "a b%2");
@@ -273,6 +293,13 @@ mod tests {
         assert_eq!(redact("mysql://u:pa/ss@h:3306/db?charset=utf8mb4"), "mysql://…@h:3306/db?charset=utf8mb4");
         assert_eq!(redact("mysql://u:pa?ss@h:3306/db"), "mysql://…@h:3306/db");
         assert_eq!(redact("sqlite://app.db"), "sqlite://app.db");
+        // Neither a URL nor a file: nothing of it is shown.
+        assert_eq!(redact("root:S3cret@tcp(127.0.0.1:3306)/app"), "the connection settings");
+        assert_eq!(redact("dbname=app user=me password=pa://ss host=db"), "the connection settings");
+        assert_eq!(redact("Server=db;User ID=sa;Password=S3cret"), "Server=db;User ID=sa");
+        for file in ["./dev.db", "C:\\app.db", ":memory:", "file:./dev.db"] {
+            assert_eq!(redact(file), file);
+        }
         // A password the query names is left out too.
         assert_eq!(redact("postgres://u@h/db?sslmode=require&password=s3cret"), "postgres://…@h/db?sslmode=require");
         // In a Postgres URL a `#` is part of a value, as libpq reads it, so a password after one still goes.

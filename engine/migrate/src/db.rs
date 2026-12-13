@@ -1381,8 +1381,12 @@ pub fn transaction_pooler_at(host: &str, port: Option<u16>, shown: &str, key: &s
     None
 }
 
-/// The URL with its database replaced by `name`.
+/// The URL with its database replaced by `name`; a SQL Server connection, in either spelling, as
+/// [`reylo_engine_core::url::sqlserver::with_database`] writes it.
 pub fn with_database(url: &str, name: &str) -> String {
+    if matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver)) {
+        return reylo_engine_core::url::sqlserver::with_database(url, name);
+    }
     let Some(scheme_end) = url.find("://") else { return url.to_string() };
     let rest = &url[scheme_end + 3..];
     let start = host_start(rest);
@@ -1393,11 +1397,10 @@ pub fn with_database(url: &str, name: &str) -> String {
         None => "",
     };
     // A setting that names the database over the path would send a shadow's session to the target's
-    // own database: libpq's and tokio-postgres's `dbname`, and SQL Server's `database`, in any case.
+    // own database: libpq's and tokio-postgres's `dbname`.
     // libpq reads a Postgres URL's query to its end, a `#` included, so a `dbname` after one counts too.
     let (query, fragment) = if crate::postgres_scheme(url) { (query, "") } else { query.split_at(query.find('#').unwrap_or(query.len())) };
-    let sqlserver = matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver));
-    let names_the_database = |key: &str| key == "dbname" || (sqlserver && key.eq_ignore_ascii_case("database"));
+    let names_the_database = |key: &str| key == "dbname";
     let kept: Vec<&str> = query.strip_prefix('?').unwrap_or(query).split('&').filter(|pair| !pair.is_empty() && !names_the_database(&crate::percent_decode(pair.split('=').next().unwrap_or_default()))).collect();
     let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
     format!("{}://{authority}/{name}{query}{fragment}", &url[..scheme_end])
@@ -1413,18 +1416,20 @@ pub fn with_database(url: &str, name: &str) -> String {
 /// no user. A SQLite file's URL holds none, and is shown whole: an `@` in it is part of the file's name.
 pub fn shown_url(url: &str) -> String {
     const ROUTING: [&str; 7] = ["host", "hostaddr", "port", "dbname", "database", "user", "options"];
+    // A SQL Server connection, in either spelling, as the engine shows it.
+    if matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver)) {
+        return reylo_engine_core::url::sqlserver::shown(url);
+    }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("sqlite:") || lower.starts_with("file:") {
         return url.to_string();
     }
     let Some((scheme, rest)) = url.split_once("://") else { return url[..url.find('?').unwrap_or(url.len())].to_string() };
     let before_query = &rest[..rest.find('?').unwrap_or(rest.len())];
-    // An `@` past a `?` but before the query's first setting ends a login whose password holds the `?`;
-    // and SQL Server's `;key=value` settings, which Reylo refuses, may hold one anywhere. Neither shows
-    // anything past its scheme.
+    // An `@` past a `?` but before the query's first setting ends a login whose password holds the
+    // `?`, and shows nothing past its scheme.
     let first_setting = rest.get(before_query.len() + 1..).map(|q| &q[..q.find(['=', '&']).unwrap_or(q.len())]);
-    let sqlserver = matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver));
-    if first_setting.is_some_and(|s| s.contains('@')) || (sqlserver && rest.contains(';')) {
+    if first_setting.is_some_and(|s| s.contains('@')) {
         return format!("{scheme}://…");
     }
     let (user, rest) = match before_query.rfind('@') {
@@ -3352,6 +3357,9 @@ mod url_tests {
         assert_eq!(shown_url("postgres://admin:20261209?Zq@host/app"), "postgres://…");
         assert_eq!(shown_url("postgres://u:x@LongSecretTail?z@host/app"), "postgres://…");
         assert_eq!(shown_url("sqlserver://h:1433;database=app;user=a@b;password=S3cret"), "sqlserver://…");
+        // An ADO.NET connection string shows its server, database and user, and no password.
+        assert_eq!(shown_url("Server=tcp:h,1433;Initial Catalog=app;User ID=sa;Password=S3cret;Encrypt=true"), "Server=h,1433;Database=app;User ID=sa");
+        assert_eq!(shown_url("Server=h;Password=S3cret;Bogus=1"), "Server=h");
         // An @ in the query is a value's, which neither hides the host nor shows what follows it.
         assert_eq!(shown_url("postgres://host/db?user=me@tenant&password=S3cret"), "postgres://host/db?user=me@tenant");
         assert_eq!(shown_url("postgres://host/db?password=p@ssw0rd"), "postgres://host/db");
@@ -3435,6 +3443,7 @@ mod tests {
         assert_eq!(with_database("mysql://root@h:3306", "reylo_shadow_1"), "mysql://root@h:3306/reylo_shadow_1");
         // SQL Server's `database` setting, in any case, names the database over the path.
         assert_eq!(with_database("sqlserver://sa:p@h:1433?Database=app&encrypt=true", "reylo_shadow_1"), "sqlserver://sa:p@h:1433/reylo_shadow_1?encrypt=true");
+        assert_eq!(with_database("Server=h,1433;Database=app;User ID=sa;Password=p", "reylo_shadow_1"), "Server=h,1433;User ID=sa;Password=p;Database=reylo_shadow_1");
         // A `#` in a Postgres query is part of a value, so a `dbname` after one is still dropped.
         assert_eq!(with_database("postgres://u@h/app?application_name=a#b&dbname=app", "reylo_shadow_1"), "postgres://u@h/reylo_shadow_1?application_name=a#b");
     }
