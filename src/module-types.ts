@@ -156,6 +156,10 @@ export function placeholdersOf(analysis: Pick<Analysis, "rewritten">, dialect: D
   return lexed?.placeholders ?? [];
 }
 
+function withIdentity(slot: { identity?: string }, type: string): string {
+  return slot.identity === undefined ? type : `Id<${type}, ${JSON.stringify(slot.identity)}>`;
+}
+
 /**
  * The module's types for a statement the engine analyzed. `lexed` is the engine's lexer's reading of
  * the statement, which names the parameters (absent where the lexer refused it); `strictParams` is
@@ -179,13 +183,13 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   // A family the project file's `js.codecs` gives another type is that type (src/codecs.ts).
   const kept = lastOfEachName(analysis.columns);
   const columns = kept.map((c) => {
-    const type = renderType(c.type, dialect, codecs);
+    const type = withIdentity(c, renderType(c.type, dialect, codecs));
     return [`${ident(c.name)}: ${c.nullable ? orNull(type) : type}`, c.comment] as const;
   });
   const row = analysis.value || !columns.length ? undefined : objectTypeAt(columns);
   // A parameter is typed from its context (a column it is compared with or written to, a CAST);
   // one no context types is `unknown`.
-  const typed = analysis.params.map((q) => [q.name, paramType(q, renderParamType(q.type, dialect, false, q.members, codecs)), q.comment] as const);
+  const typed = analysis.params.map((q) => [q.name, paramType(q, withIdentity(q, renderParamType(q.type, dialect, false, q.members, codecs))), q.comment] as const);
   // A parameter that takes null may be left out, which binds NULL; so may one the engine says the
   // caller may leave out, a typed JSON parameter whose schema has a `default`.
   const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));
@@ -213,5 +217,5 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
 export function standardColumnsType(columns: Analysis["columns"], dialect: Dialect, codecs: Codecs = {}): string | undefined {
   if (dialect === "clickhouse") return undefined;
   const raw = dialect === "postgres" ? "string" : "string | number | bigint | Uint8Array";
-  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, dialect, codecs)} }`).join(", ")}]`;
+  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${withIdentity(c, renderType(c.type, dialect, codecs))} }`).join(", ")}]`;
 }

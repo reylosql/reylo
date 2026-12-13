@@ -110,6 +110,9 @@ pub struct Diagnostic {
 /// beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Param {
+    /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Type,
@@ -158,7 +161,7 @@ pub struct Member {
 impl Param {
     /// A parameter of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type) -> Param {
-        Param { name: name.into(), ty, nullable: false, optional: false, comment: None, schema: None, cast: None, delimiter: None, members: Vec::new() }
+        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, delimiter: None, members: Vec::new() }
     }
 
     /// The parameter as the format writes it.
@@ -170,6 +173,9 @@ impl Param {
 /// A result column: the format's field of a row ([`types::Field`]) and what Reylo's run time reads beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
+    /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Type,
@@ -195,7 +201,7 @@ pub struct Column {
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None }
     }
 
     /// The column as the format writes it: a field of the result's record.

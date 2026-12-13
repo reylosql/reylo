@@ -174,8 +174,8 @@ test("Postgres: the values on each driver, and the names only identifiers pass",
       two: "select 1 + 1, 2 + 2",
       one: "select 1 + 1",
     });
-    assert.deepEqual(types.aggregate, { row: "{ id: number; count: bigint }", codes: [] });
-    assert.deepEqual(types.call, { row: "{ id: number; lower: string }", codes: [] });
+    assert.deepEqual(types.aggregate, { row: "{ id: Id<number, \"public.users.id\">; count: bigint }", codes: [] });
+    assert.deepEqual(types.call, { row: "{ id: Id<number, \"public.users.id\">; lower: string }", codes: [] });
     assert.deepEqual(types.expression!.codes, [23]);
     assert.deepEqual(types.two!.codes, [23, 23]);
     assert.deepEqual(types.one, { row: "number", codes: [] });

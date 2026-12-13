@@ -273,13 +273,32 @@ pub const REQUIRED_COLUMNS_QUERY: &str = concat!(
 /// `not_null_rows`); the eighth, whether the column holds what is written to it, which a
 /// generated column does not; the ninth, the relation's name as `$1` gives it; the tenth and the
 /// eleventh, the column's type and its type modifier (`numeric(10,2)`'s), which a parameter
-/// written whole to it takes.
+/// written whole to it takes. Last is a single-column primary key's qualified name, on that
+/// column and on each unambiguous foreign key to it. A key serving both roles is neither.
+/// A NOT ENFORCED constraint cannot be validated (pg_constraint.c, CreateConstraintEntry).
 pub const RELATION_COLUMNS_QUERY: &str = concat!(
     "SELECT c.oid::pg_catalog.int8, c.relname::pg_catalog.text, a.attnum::pg_catalog.int4, a.attnotnull, \
     CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND a.attnum OPERATOR(pg_catalog.=) 1 THEN pg_catalog.pg_get_viewdef(c.oid) END, \
     a.attname::pg_catalog.text, a.attnotnull AND ",
     not_null_rows!("c.oid", "a.attname"),
-    ", a.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog.\"char\", x.name, a.atttypid::pg_catalog.int8, a.atttypmod FROM (SELECT DISTINCT n.name FROM ",
+    ", a.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog.\"char\", x.name, a.atttypid::pg_catalog.int8, a.atttypmod, \
+    (SELECT ARRAY[ns.nspname::pg_catalog.text, t.relname::pg_catalog.text, b.attname::pg_catalog.text] \
+     FROM pg_catalog.pg_constraint k \
+     JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) (CASE WHEN k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" THEN k.confrelid ELSE k.conrelid END) \
+     JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) t.relnamespace \
+     JOIN pg_catalog.pg_constraint p ON p.conrelid OPERATOR(pg_catalog.=) t.oid AND p.contype OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" \
+     JOIN pg_catalog.pg_attribute b ON b.attrelid OPERATOR(pg_catalog.=) t.oid AND b.attnum OPERATOR(pg_catalog.=) p.conkey[1] \
+     WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL AND k.convalidated \
+       AND (k.oid OPERATOR(pg_catalog.=) p.oid OR (k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.confkey[1] OPERATOR(pg_catalog.=) b.attnum)) \
+       AND p.conkey[2] IS NULL AND p.convalidated AND a.atttypid OPERATOR(pg_catalog.=) b.atttypid \
+       AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" AND t.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" \
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid \
+         OR i.inhparent OPERATOR(pg_catalog.=) t.oid OR i.inhrelid OPERATOR(pg_catalog.=) t.oid) \
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint f WHERE f.conrelid OPERATOR(pg_catalog.=) c.oid AND f.oid OPERATOR(pg_catalog.<>) k.oid \
+         AND (f.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" OR (f.contype OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" AND f.conkey[2] IS NULL)) \
+         AND a.attnum OPERATOR(pg_catalog.=) ANY (f.conkey)) \
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint f WHERE f.conrelid OPERATOR(pg_catalog.=) t.oid AND f.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+         AND b.attnum OPERATOR(pg_catalog.=) ANY (f.conkey))) FROM (SELECT DISTINCT n.name FROM ",
     cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
     ") AS x JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     cardinality::relation_named!("x.name"),
@@ -1018,6 +1037,7 @@ struct Engine<'a> {
     stored: RefCell<HashSet<(u32, i32)>>,
     /// The parse-named relations' columns' types and type modifiers, by (relation oid, attnum).
     column_types: RefCell<HashMap<(u32, i32), (u32, i32)>>,
+    identities: RefCell<HashMap<(u32, i32), String>>,
     /// Each prefetched relation's oid, by its name as the statement writes it.
     oids_by_name: RefCell<HashMap<String, u32>>,
     /// The defining SELECT of each of those that is a view. The catalog holds no NOT NULL for a
@@ -1093,7 +1113,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>) -> Engine<'a> {
-        Engine { host, registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1265,7 +1285,7 @@ impl<'a> Engine<'a> {
             };
             let comment = comments.columns.get(position).cloned().flatten();
             let delimiter = registry.delimiter(col.type_oid);
-            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None });
+            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None });
         }
         let params = lexed
             .params
@@ -1357,6 +1377,9 @@ impl<'a> Engine<'a> {
             does: None,
             places: Default::default(),
         };
+        if !self.identities.borrow().is_empty() {
+            self.identify(&mut analysis, &raw, lexed, &trust, &bare_written);
+        }
         // The domains its types name, with the base type each is made from.
         let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
         analysis.domains = registry.domain_bases(&names);
@@ -1575,6 +1598,178 @@ impl<'a> Engine<'a> {
         answered.then(|| (definitions, sorted(extra), sorted(functions)))
     }
 
+    /// Describe can report an origin even for a cast to the same type. Require a bare
+    /// reference as well. For a parameter the server reports only a type: every occurrence
+    /// must point directly to the same key in the statement's own scope.
+    fn identify(&self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust, bare_written: &[(i32, u32, i32)]) -> Option<()> {
+        use syntax::postgres::protobuf::{AExprKind, Node, RangeVar, ReturningClause};
+        use crate::resolution::{Kind, Operand};
+
+        fn tables<'a>(from: &'a [Node], out: &mut Vec<&'a RangeVar>) -> Option<()> {
+            for node in from {
+                match node.node.as_ref()? {
+                    NodeEnum::RangeVar(v) => out.push(v),
+                    NodeEnum::JoinExpr(j) if j.alias.is_none() && !j.is_natural && j.using_clause.is_empty() => {
+                        tables(std::slice::from_ref(j.larg.as_deref()?), out)?;
+                        tables(std::slice::from_ref(j.rarg.as_deref()?), out)?;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+        fn expands(n: &Node) -> bool {
+            match &n.node {
+                Some(NodeEnum::ResTarget(t)) => t.val.as_deref().is_some_and(expands),
+                Some(NodeEnum::List(row)) => row.items.iter().any(expands),
+                Some(NodeEnum::AIndirection(i)) => i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))),
+                Some(NodeEnum::MultiAssignRef(_)) => true,
+                _ => jsonshape::is_star(n),
+            }
+        }
+        fn returning(clause: Option<&ReturningClause>) -> Option<&[Node]> {
+            match clause {
+                Some(c) if !c.options.is_empty() => None,
+                Some(c) => Some(&c.exprs),
+                None => Some(&[]),
+            }
+        }
+        fn name(n: &Node) -> Option<&str> {
+            if let NodeEnum::String(s) = n.node.as_ref()? { Some(&s.sval) } else { None }
+        }
+        let tree = crate::stack::parse(&analysis.rewritten.sql).ok()?;
+        let [stmt] = tree.protobuf.stmts.as_slice() else { return None };
+        let top = stmt.stmt.as_ref()?.node.as_ref()?;
+        let mut scope = vec![];
+        let (targets, predicate) = match top {
+            NodeEnum::SelectStmt(s) if s.with_clause.is_none() && s.larg.is_none() && s.rarg.is_none() => {
+                tables(&s.from_clause, &mut scope)?;
+                (s.target_list.as_slice(), s.where_clause.as_deref())
+            }
+            NodeEnum::InsertStmt(s) if s.with_clause.is_none() => {
+                scope.push(s.relation.as_ref()?);
+                (returning(s.returning_clause.as_ref())?, None)
+            }
+            NodeEnum::DeleteStmt(s) if s.with_clause.is_none() && s.using_clause.is_empty() => {
+                scope.push(s.relation.as_ref()?);
+                (returning(s.returning_clause.as_ref())?, s.where_clause.as_deref())
+            }
+            NodeEnum::UpdateStmt(s) if s.with_clause.is_none() && s.from_clause.is_empty() => {
+                scope.push(s.relation.as_ref()?);
+                (returning(s.returning_clause.as_ref())?, s.where_clause.as_deref())
+            }
+            _ => return None,
+        };
+        let names = self.columns_by_name.borrow();
+        let oids = self.oids_by_name.borrow();
+        let types = self.column_types.borrow();
+        let ids = self.identities.borrow();
+        let mut fields = vec![];
+        for v in scope {
+            if !v.catalogname.is_empty() || v.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) {
+                return None;
+            }
+            let rel = analyze::relation_name(&v.schemaname, &v.relname);
+            let alias = v.alias.as_ref().map_or(&v.relname, |a| &a.aliasname);
+            let oid = *oids.get(&rel)?;
+            for (att, (column, _)) in names.get(&rel)? {
+                fields.push((alias, column, (oid, *att)));
+            }
+        }
+        let resolve = |parts: &[Node]| {
+            let (qualifier, column) = match parts {
+                [c] => (None, name(c)?),
+                [q, c] => (Some(name(q)?), name(c)?),
+                _ => return None,
+            };
+            let mut found = fields.iter().filter(|(q, c, _)| qualifier.is_none_or(|s| s == q.as_str()) && column == c.as_str());
+            let key = found.next()?.2;
+            found.next().is_none().then_some(key)
+        };
+        let mut projected = Vec::new();
+        for target in targets {
+            let NodeEnum::ResTarget(t) = target.node.as_ref()? else { return None };
+            let Some(NodeEnum::ColumnRef(c)) = t.val.as_ref()?.node.as_ref() else {
+                if expands(target) { return None }
+                projected.push(None);
+                continue;
+            };
+            match c.fields.as_slice() {
+                [star] if matches!(star.node, Some(NodeEnum::AStar(_))) => projected.extend(fields.iter().map(|f| Some(f.2))),
+                [q, star] if matches!(star.node, Some(NodeEnum::AStar(_))) => {
+                    let alias = name(q)?;
+                    projected.extend(fields.iter().filter(|f| f.0 == alias).map(|f| Some(f.2)));
+                }
+                parts => projected.push(resolve(parts)),
+            }
+        }
+        if projected.len() == raw.columns.len() {
+            for ((slot, col), key) in analysis.columns.iter_mut().zip(&raw.columns).zip(projected) {
+                let origin = (col.table, col.attnum);
+                if key == Some(origin) && types.get(&origin).is_some_and(|t| t.0 == col.oid) {
+                    slot.identity = ids.get(&origin).cloned();
+                }
+            }
+        }
+
+        let mut uses = vec![Vec::new(); raw.params.len()];
+        let mut record = |number: i32, key, equality| {
+            let i = usize::try_from(number).ok()?.checked_sub(1)?;
+            let ty = *raw.params.get(i)?;
+            if types.get(&key)?.0 != ty { return None }
+            if equality {
+                trust.resolves(Kind::Infix, "=", &[Operand::Is(ty), Operand::Is(ty)])?;
+            }
+            uses[i].push(ids.get(&key)?);
+            Some(())
+        };
+        let mut pending: Vec<_> = predicate.into_iter().collect();
+        while let Some(node) = pending.pop() {
+            match node.node.as_ref()? {
+                NodeEnum::BoolExpr(b) => pending.extend(&b.args),
+                NodeEnum::AExpr(e) if e.kind == AExprKind::AexprOp as i32 && e.name.len() == 1 && name(&e.name[0]) == Some("=") => {
+                    let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
+                    for (col, param) in [(l, r), (r, l)] {
+                        if let (Some(NodeEnum::ColumnRef(c)), Some(NodeEnum::ParamRef(p))) = (&col.node, &param.node) {
+                            if let Some(key) = resolve(&c.fields) {
+                                record(p.number, key, true);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A star can move the following parameter past its syntactic position in
+        // INSERT ... SELECT or VALUES. Do not use positional assignments in that case.
+        let expanded = match top {
+            NodeEnum::InsertStmt(s) => {
+                let source = s.select_stmt.as_deref().and_then(|n| n.node.as_ref());
+                matches!(source, Some(NodeEnum::SelectStmt(q)) if q.target_list.iter().chain(&q.values_lists).any(expands))
+                    || s.on_conflict_clause.as_ref().is_some_and(|c| c.target_list.iter().any(expands))
+            }
+            NodeEnum::UpdateStmt(s) => s.target_list.iter().any(expands),
+            _ => false,
+        };
+        if !expanded {
+            for &(number, rel, att) in bare_written {
+                record(number, (rel, att), false);
+            }
+        }
+        let mut counts = HashMap::new();
+        for p in &lexed.placeholders {
+            *counts.entry(&p.name).or_insert(0usize) += 1;
+        }
+        for (param, keys) in analysis.params.iter_mut().zip(uses) {
+            if let Some(first) = keys.first() {
+                if keys.iter().all(|key| key == first) && counts.get(&param.name) == Some(&keys.len()) {
+                    param.identity = Some(first.to_string());
+                }
+            }
+        }
+        Some(())
+    }
+
     /// Every column and every column type of the named relations, in one round, so `settle`
     /// and `types` have their answers before the describe is back.
     fn prefetch(&self, relations: &[String]) -> Lazy<()> {
@@ -1596,6 +1791,12 @@ impl<'a> Engine<'a> {
             }
             if let (Some(type_oid), Some(typmod)) = (row.get(9).and_then(as_u32), row.get(10).and_then(Value::as_i64)) {
                 self.column_types.borrow_mut().insert((oid, attnum as i32), (type_oid, typmod as i32));
+                if matches!(type_oid, 20 | 21 | 23 | 25 | 2950) {
+                    if let Some(parts) = row.get(11).and_then(as_strings).filter(|p| p.len() == 3) {
+                        let key = parts.iter().map(|s| crate::pgtypes::quote_ident(s)).collect::<Vec<_>>().join(".");
+                        self.identities.borrow_mut().insert((oid, attnum as i32), key);
+                    }
+                }
             }
             // The columns by the relation's name as the statement writes it (`public.kv` or
             // `kv`), which is how the parse names what a parameter is written to.

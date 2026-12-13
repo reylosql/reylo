@@ -293,17 +293,23 @@ test("reylo generate typescript writes nothing where a name is taken twice or re
 });
 
 test("Postgres: the module carries JSON shapes and enum types, and runs on a driver", { skip: pgLive }, async () => {
-  const setup = "create type mood as enum ('happy', 'sad'); create table people (id int primary key, name text not null, mood mood not null, tags jsonb); insert into people values (1, 'ada', 'happy', '[\"x\"]')";
+  const setup = "create type mood as enum ('happy', 'sad'); create table teams (id int primary key); create table people (id int primary key, name text not null, mood mood not null, tags jsonb); insert into people values (1, 'ada', 'happy', '[\"x\"]')";
   const { url, drop } = await postgresDatabase("generate", setup);
   try {
     const root = project(
       {
+        "sql/get_team.sql": "select id from teams where id = :id\n",
         "sql/get_person.sql": "select id, name, mood, tags, json_build_object('id', id, 'name', name) as card from people where id = :id\n",
         "main.ts": [
           `import postgres from "postgres";`,
-          `import { getPerson } from "./queries.ts";`,
+          `import { getPerson, getTeam } from "./queries.ts";`,
           `const sql = postgres(process.env.DATABASE_URL!);`,
           `const person = await getPerson.run(sql, { id: 1 });`,
+          `if (person) {`,
+          `  getPerson.bindParams({ id: person.id });`,
+          `  // @ts-expect-error a person is not a team`,
+          `  getTeam.bindParams({ id: person.id });`,
+          `}`,
           `const mood: "happy" | "sad" | undefined = person?.mood;`,
           `const card: { id: number; name: string } | undefined = person?.card;`,
           `console.log(JSON.stringify({ mood, card, tags: person?.tags }));`,

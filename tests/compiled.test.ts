@@ -151,6 +151,73 @@ test("SQLite: a statement that fires no trigger declares its QueryError narrowed
   }
 });
 
+test("Postgres: direct inputs and outputs share a primary key identity, never a column's spelling", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_ids", `
+    create table authors(id integer primary key);
+    create table posts(id integer primary key, writer integer references authors);
+    create table links(x integer references authors references posts);
+    create table pending(x integer);
+    alter table pending add foreign key(x) references authors not valid;
+    create table members(author integer references authors, post integer references posts, primary key(author, post));
+    create table shared(id integer primary key references authors);
+    create table activity(n int, author integer references authors, post integer references posts);
+    create view names as select id from authors;
+  `);
+  try {
+    const root = project(own.url, "postgres");
+    const files = await declarations(root, {
+      "read.sql": "select p.writer as id, p.id as writer from posts p where :author = p.writer and p.id = :post",
+      "write.sql": "insert into posts(writer,id) values (:author,:post) returning *",
+      "mixed.sql": "select id::int as cast_id, writer + 0 as expr from posts where id=:x or writer=:x",
+      "cast.sql": "select 1 as n from posts where id=:x::int",
+      "view.sql": "select id from names where id=:x",
+      "multiple.sql": "select x from links where x=:x",
+      "pending.sql": "select x from pending where x=:x",
+      "shared.sql": "select id from shared where id=:x",
+      "members.sql": "insert into members values (:a,:p) returning *",
+      "update.sql": "update posts set writer=:a where id=:p returning writer",
+      "same.sql": "select id from authors where id=:x or id=:x",
+      "derived.sql": "select id from (select id::int from authors) t where id=:x",
+      "expand.sql": "insert into activity select t.*, :post from (values (1, 2)) t",
+    });
+    const author = 'Id<number, "public.authors.id">';
+    const post = 'Id<number, "public.posts.id">';
+    assert.ok(files["read.sql"]!.includes(`export type Row = { id: ${author}; writer: ${post} };`), files["read.sql"]!);
+    assert.ok(files["read.sql"]!.includes(`export type Params = { author: ${author}; post: ${post} };`), files["read.sql"]!);
+    assert.ok(files["write.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null };`), files["write.sql"]!);
+    assert.ok(files["write.sql"]!.includes(`export type Params = { author?: ${author} | null; post: ${post} };`), files["write.sql"]!);
+    assert.ok(files["members.sql"]!.includes(`export type Params = { a: ${author}; p: ${post} };`), files["members.sql"]!);
+    assert.ok(files["update.sql"]!.includes(`export type Params = { a?: ${author} | null; p: ${post} };`), files["update.sql"]!);
+    assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
+    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand"]) assert.doesNotMatch(files[file + ".sql"]!, /Id</);
+    const { tsc } = tscProject(undefined, {
+      "author.sql": "select id from authors where id = :id",
+      "post.sql": "select id from posts where id = :id",
+      "add.sql": "insert into posts(id,writer) values (:post,:author) returning id",
+      "main.ts": `import author from "./author.sql";
+import post from "./post.sql";
+import add from "./add.sql";
+declare const db: Parameters<typeof post.run>[0];
+const a = await author.run(db, { id: 1 });
+const p = await post.run(db, { id: Number("1") });
+if (a && p) {
+  add.bindParams({ post: p.id, author: a.id });
+  // @ts-expect-error an author is not a post
+  await post.run(db, { id: a.id });
+  // @ts-expect-error the two inputs are swapped
+  add.bindParams({ post: a.id, author: p.id });
+  const raw: number = a.id;
+  post.bindParams({ id: raw });
+}`,
+    }, own.url);
+    assert.deepEqual(tsc(), []);
+    assert.deepEqual(tsc("--exactOptionalPropertyTypes"), []);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's cast as `$1::jsonb`", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_compiled");
   const url = new URL(own.url);
@@ -363,13 +430,13 @@ test("the comment naming the file is sent and left out of sql, sqlcommenter: fal
   }
 });
 
-// `tsc` as a project runs it, with runExternalCode, over a SQLite project whose files are `files`:
+// `tsc` as a project runs it, with runExternalCode, over a project whose files are `files`:
 // what it prints, a line per error, sorted. TypeScript's own launcher, run by this Node:
 // node_modules/.bin holds a shell script, which Windows cannot start.
-function tscProject(setup: string, files: Record<string, string>) {
+function tscProject(setup: string | undefined, files: Record<string, string>, url = "file:./app.db") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-tsc-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
-  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
@@ -380,7 +447,7 @@ function tscProject(setup: string, files: Record<string, string>) {
     handle.exec(sql);
     handle.close();
   };
-  db(setup);
+  if (setup !== undefined) db(setup);
   const tsc = (...flags: string[]) => {
     const r = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false", ...flags], { cwd: root, encoding: "utf8" });
     return (r.stdout + r.stderr).trim().split("\n").filter(Boolean).sort();

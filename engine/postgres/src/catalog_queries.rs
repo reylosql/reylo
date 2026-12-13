@@ -277,6 +277,7 @@ const UNFINGERPRINTED_COLUMNS: &[(&str, &str)] = &[
     ("conenforced", "whether a constraint is enforced, which pg_get_constraintdef writes as NOT ENFORCED"),
     ("connoinherit", "whether a constraint is inherited, which pg_get_constraintdef writes as NO INHERIT"),
     ("confrelid", "the table a foreign key refers to, which pg_get_constraintdef writes"),
+    ("confkey", "the columns a foreign key refers to, which pg_get_constraintdef writes"),
     ("confdeltype", "a foreign key's ON DELETE, which pg_get_constraintdef writes"),
     ("confupdtype", "a foreign key's ON UPDATE, which pg_get_constraintdef writes"),
     ("indkey", "an index's columns, which pg_get_indexdef writes"),

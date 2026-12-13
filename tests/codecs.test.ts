@@ -496,7 +496,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     assert.match(text, /min: import\("decimal\.js"\)\.Decimal/);
     // TypeScript reads the class from the app's install, from the declaration's own place.
     const declared = text.split("\n").filter((line) => /^export type (Params|Row) =/.test(line) || /^\s/.test(line)).join("\n");
-    writeFileSync(join(dir, "types.ts"), text.slice(text.indexOf("export type Params"), text.indexOf("export type QueryError")));
+    writeFileSync(join(dir, "types.ts"), text.slice(text.indexOf("\n") + 1, text.indexOf("export type QueryError")));
     writeFileSync(join(dir, "main.ts"), `import type { Params, Row } from "./types.js";\ndeclare const row: Row;\nexport const total: string = row.price.plus(1).toFixed();\nexport const params: Params = { min: row.price };\n// @ts-expect-error a parameter takes the class, not its text\nexport const text: Params = { min: "1.5" };\n`);
     writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "nodenext", moduleResolution: "nodenext", types: [] }, files: ["main.ts"] }));
     const tsc = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", dir], { encoding: "utf8" });

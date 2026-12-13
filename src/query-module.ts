@@ -54,7 +54,8 @@ export function queryName(fileName: string): string {
 export function reyloImport(...types: string[]): string {
   const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
   const names = ["Cardinality", "Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";`;
+  const id = text.includes("Id<") ? '\ntype Id<T, K extends string> = T & { readonly "~reylo:id"?: K };' : "";
+  return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";${id}`;
 }
 
 /**

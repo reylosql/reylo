@@ -1257,6 +1257,13 @@ pub(crate) const NO_PARAMS: &str = "Record<string, never>";
 /// refusal, and a statement a typed file cannot hold (src/engine-core.ts, `UNTYPED_CODES`).
 pub(crate) const UNTYPED: [u64; 6] = [1, 2, 3, 5, 6, 10];
 
+fn with_identity(slot: &Value, ty: String) -> String {
+    match slot.get("identity").and_then(Value::as_str) {
+        Some(key) => format!("Id<{ty}, {}>", js_string(key)),
+        None => ty,
+    }
+}
+
 fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> ModuleTypes {
     let empty = Map::new();
     let domains = written.get("domains").and_then(Value::as_object).unwrap_or(&empty);
@@ -1280,7 +1287,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
     let column_types: Vec<(String, Option<&str>)> = last_of_each_name(&columns)
         .into_iter()
         .map(|c| {
-            let ty = render_type(&c["type"], dialect, codecs);
+            let ty = with_identity(c, render_type(&c["type"], dialect, codecs));
             (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), if is_true(&c["nullable"]) { or_null(&ty) } else { ty }), c.get("comment").and_then(Value::as_str))
         })
         .collect();
@@ -1288,7 +1295,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
         .iter()
         .map(|q| {
             let members = q.get("members").filter(|m| !m.is_null());
-            let rendered = render_param_type(&q["type"], dialect, false, members, codecs);
+            let rendered = with_identity(q, render_param_type(&q["type"], dialect, false, members, codecs));
             let ty = if kind(&q["type"]) == "unknown" {
                 "unknown".to_string()
             } else if is_true(&q["nullable"]) {
@@ -1435,7 +1442,8 @@ pub(crate) fn reylo_import(types: &[&str]) -> String {
         }
     }
     let prefix: String = names.into_iter().map(|n| format!("{n}, ")).collect();
-    format!("import type {{ {prefix}Query, QueryColumns }} from \"reylo\";")
+    let id = if text.contains("Id<") { "\ntype Id<T, K extends string> = T & { readonly \"~reylo:id\"?: K };" } else { "" };
+    format!("import type {{ {prefix}Query, QueryColumns }} from \"reylo\";{id}")
 }
 
 /// A row count as the query's type names it (src/query-module.ts, `cardinalityType`).
@@ -1468,7 +1476,7 @@ pub(crate) fn standard_columns_type(columns: &[Value], dialect: Dialect, codecs:
         .iter()
         .map(|c| {
             let name = js_string(c["name"].as_str().unwrap_or_default());
-            let ty = render_type(&c["type"], dialect, codecs);
+            let ty = with_identity(c, render_type(&c["type"], dialect, codecs));
             format!("{{ readonly name: {name}; decode(value: {raw}): {ty} }}")
         })
         .collect();
@@ -1631,7 +1639,7 @@ pub(crate) fn full_module_types(
     let column_types: Vec<(String, Option<&str>)> = kept
         .into_iter()
         .map(|c| {
-            let ty = render_type(&c["type"], dialect, codecs);
+            let ty = with_identity(c, render_type(&c["type"], dialect, codecs));
             (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), if is_true(&c["nullable"]) { or_null(&ty) } else { ty }), c.get("comment").and_then(Value::as_str))
         })
         .collect();
@@ -1639,7 +1647,7 @@ pub(crate) fn full_module_types(
         .iter()
         .map(|q| {
             let members = q.get("members").filter(|m| !m.is_null());
-            let rendered = render_param_type(&q["type"], dialect, false, members, codecs);
+            let rendered = with_identity(q, render_param_type(&q["type"], dialect, false, members, codecs));
             let ty = if kind(&q["type"]) == "unknown" {
                 "unknown".to_string()
             } else if is_true(&q["nullable"]) {

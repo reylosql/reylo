@@ -433,7 +433,7 @@ test("postgres: a built import's columns decode the types the database created a
     const line = declared.split("\n").find((l) => l.startsWith("export interface StandardQuery "));
     assert.equal(
       line,
-      `export interface StandardQuery { readonly query: { readonly columns: readonly [{ readonly name: "id"; decode(value: string): number }, { readonly name: "mood"; decode(value: string): "happy" | "sad" }, { readonly name: "moods"; decode(value: string): ("happy" | "sad" | null)[] }, { readonly name: "prefs"; decode(value: string): Record<string, string | null> }, { readonly name: "history"; decode(value: string): (Record<string, string | null> | null)[] }, { readonly name: "at"; decode(value: string): string }, { readonly name: "big"; decode(value: string): bigint }]; readonly ordered: true } }`,
+      `export interface StandardQuery { readonly query: { readonly columns: readonly [{ readonly name: "id"; decode(value: string): Id<number, "public.notes.id"> }, { readonly name: "mood"; decode(value: string): "happy" | "sad" }, { readonly name: "moods"; decode(value: string): ("happy" | "sad" | null)[] }, { readonly name: "prefs"; decode(value: string): Record<string, string | null> }, { readonly name: "history"; decode(value: string): (Record<string, string | null> | null)[] }, { readonly name: "at"; decode(value: string): string }, { readonly name: "big"; decode(value: string): bigint }]; readonly ordered: true } }`,
     );
     // Of two columns with one name the row keeps the last, while `columns` lists both: a JSON column
     // only `columns` names still has its type imported.
