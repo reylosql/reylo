@@ -36,6 +36,7 @@ test("Rolldown's missing input watches stay local to the package that reads them
     }
     assert.deepEqual([...b].filter(changed), []);
     await plugin.buildEnd.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
+    plugin.buildStart();
     assert.ok([...a].some((file) => size(file) === undefined));
     assert.deepEqual([...b].filter(changed), []);
   } finally {

@@ -102,6 +102,22 @@ export default function reylo() {
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
+  // A write during the build can precede the host's subscription. Keep the invalidation
+  // until watchChange acknowledges it, spacing writes out past the host's build delay.
+  const unobserved = new Map<string, NodeJS.Timeout>();
+  function observed(signal: string) {
+    clearTimeout(unobserved.get(signal));
+    unobserved.delete(signal);
+  }
+  function invalidate(signal: string, delay = 500) {
+    observed(signal);
+    writeFileSync(signal, String(++serial));
+    // A host filter can deliberately exclude the signal. Never keep writing an ignored file.
+    if (!filtered && delay < 2 ** 30) unobserved.set(signal, setTimeout(() => invalidate(signal, delay * 2), delay).unref());
+  }
+  // The host can still watch the previous graph through writeBundle. Removing its
+  // signals then starts another build. Stop polling now, but unlink at the next start.
+  const retired = new Set<string>();
   const pending = new Map<string, { signal: string | undefined; ids: Set<string>; stop: () => void; directory: boolean }>();
   const inputs = new Map<string, Set<string>>();
   function watchChanges(id: string, missing: string[], directories: string[]) {
@@ -113,7 +129,10 @@ export default function reylo() {
       if (!watch.ids.size) {
         watch.stop();
         pending.delete(path);
-        if (watch.signal) rmSync(watch.signal, { force: true });
+        if (watch.signal) {
+          observed(watch.signal);
+          retired.add(watch.signal);
+        }
       }
     }
     if (next.size) inputs.set(id, next);
@@ -133,7 +152,7 @@ export default function reylo() {
         }
         const ids = watch?.ids ?? new Set<string>();
         const stop = watchInput(file, directory, () => {
-          if (signal) writeFileSync(signal, String(++serial));
+          if (signal) invalidate(signal);
           else for (const query of ids) dev?.emit("change", query);
         });
         pending.set(file, (watch = { signal, ids, stop, directory }));
@@ -144,6 +163,9 @@ export default function reylo() {
     return files;
   }
   function closeWatches() {
+    retired.clear();
+    for (const timer of unobserved.values()) clearTimeout(timer);
+    unobserved.clear();
     for (const watch of pending.values()) watch.stop();
     pending.clear();
     inputs.clear();
@@ -163,6 +185,8 @@ export default function reylo() {
       disabled = config.server?.watch === null;
     },
     buildStart() {
+      for (const file of retired) rmSync(file, { force: true });
+      retired.clear();
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
       if (!dev) build = {};
     },
@@ -307,6 +331,9 @@ export default function reylo() {
         listed(path, event.endsWith("Dir"));
       });
       server.watcher.on("change", (path) => changed(path));
+    },
+    watchChange(id: string) {
+      if (unobserved.size) observed(resolve(id));
     },
     closeWatcher: closeWatches,
     closeBundle() {
