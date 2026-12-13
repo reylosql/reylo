@@ -117,6 +117,13 @@ impl Connection {
     /// dropped it; a failure is the answer the program gives for it.
     async fn analyze(&mut self, sql: &str) -> Result<Analysis, Value> {
         let mut result = answers::analyze(&mut self.conn, sql, &mut self.answers).await;
+        // A prepare left unanswered: its reply may still come on this connection, so another
+        // serves what follows, and the statement's analysis fails with why.
+        if let Err(e @ ReplayError::Host(crate::HostError { kind: HostErrorKind::Unanswered, .. })) = &result {
+            let failed = crate::failed(e, false);
+            self.reopen().await?;
+            return Err(failed);
+        }
         if matches!(result, Err(ReplayError::Host(_))) && self.lost().await {
             self.reopen().await?;
             result = answers::analyze(&mut self.conn, sql, &mut self.answers).await;

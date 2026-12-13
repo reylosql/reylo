@@ -170,12 +170,12 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             cut_off.push(file.clone());
             notes.push(format!("{file}: runs over a seeded state were skipped after {TIMEOUTS_BEFORE_SKIPPING} of them timed out there"));
         }
-        if tally.refused.is_none() && tally.timed_out == 0 && tally.ran > tally.ran_empty {
+        if tally.refused.is_none() && tally.timed_out == 0 && tally.wrote_another_kind.is_none() && tally.ran > tally.ran_empty {
             ran_whole.push(file.clone());
         }
         let runs = tally.ran + tally.timed_out + tally.failed;
         let why = || {
-            tally.first_error.clone().or_else(|| tally.wrote_another_kind.as_ref().map(|column| format!("every run that ran wrote a value of another kind than its declared type into {column}, outside a STRICT table"))).unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))
+            tally.wrote_another_kind.as_ref().map(|column| format!("every run that ran wrote a value of another kind than its declared type into {column}, outside a STRICT table")).or_else(|| tally.first_error.clone()).unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))
         };
         if let Some(why) = &tally.refused {
             unchecked.push((file.clone(), why.clone()));
