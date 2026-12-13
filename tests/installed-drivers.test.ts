@@ -560,7 +560,7 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
     assert.equal(await load(), initial);
     const swap = (dir: string, text?: string) => {
       const next = join(root, "next");
-      mkdirSync(join(next, "src"), { recursive: true });
+      mkdirSync(join(next, dir === db ? "lib" : "src"), { recursive: true });
       if (text) writeFileSync(join(next, "package.json"), text);
       renameSync(dir, join(root, "old-" + (dir === extra ? "extra" : "db")));
       renameSync(next, dir);
@@ -581,6 +581,51 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
   } finally {
     await server.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an ignored member swap rebinds native watches below it without reloading SQL", async (t) => {
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const app = pkg({ dependencies: { pg: "*", db: "*", later: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
+  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  const next = join(root, "next");
+  const src = join(db, "src");
+  mkdirSync(src);
+  mkdirSync(join(next, "src"), { recursive: true });
+  // The directory moves even when the manifest itself keeps its identity.
+  fs.linkSync(join(db, "package.json"), join(next, "package.json"));
+  // Linux keeps the old subtree's watch without delivering an event on src.
+  const native = fs.watch;
+  const stale = Object.assign(new EventEmitter(), { close: t.mock.fn() });
+  t.mock.method(fs, "watch", (dir: string, options: { persistent: boolean }, listener: fs.WatchListener<string>) =>
+    dir === src && !stale.close.mock.callCount() ? stale : native(dir, options, listener));
+  syncBuiltinESMExports();
+  const plugin = vite();
+  const watcher = Object.assign(new EventEmitter(), { getWatched: () => ({ [app]: ["package.json"] }) });
+  const id = join(app, "q.sql");
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  try {
+    assert.equal((await load())?.code, "pgDriver");
+    renameSync(db, join(root, "previous"));
+    renameSync(next, db);
+    for (const deadline = Date.now() + 5000; !stale.close.mock.callCount(); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("watch is still attached to the old src");
+    }
+    assert.equal(changed.size, 0);
+    pkg({ name: "later", dependencies: { "@neondatabase/serverless": "*" } }, {}, join(src, "later"));
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("new member under the replacement was missed");
+    }
+    assert.match((await load())!.code, /neonDriver/);
+  } finally {
+    plugin.closeBundle();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 
