@@ -5194,9 +5194,9 @@ fn a_sqlserver_migration_that_ends_the_runs_transaction_is_reported() {
 fn a_sqlserver_money_reads_back_exactly() {
     on_a_sqlserver_stack(|| async {
         let Some(p) = P::new(Dialect::Sqlserver).await else { return };
-        let rows = p.rows("select cast(900719925474099.0001 as money) as m, cast(922337203685477.5807 as money) as top, cast(-214748.3648 as smallmoney) as small, cast(null as money) as none").await;
-        assert_eq!([rows[0].text("m"), rows[0].text("top"), rows[0].text("small")], ["900719925474099.0001", "922337203685477.5807", "-214748.3648"]);
-        assert_eq!(rows[0].get("none"), None);
+        let rows = p.rows("select cast(900719925474099.0001 as money) as m, cast(922337203685477.5807 as money) as largest, cast(-214748.3648 as smallmoney) as small, cast(null as money) as missing").await;
+        assert_eq!([rows[0].text("m"), rows[0].text("largest"), rows[0].text("small")], ["900719925474099.0001", "922337203685477.5807", "-214748.3648"]);
+        assert_eq!(rows[0].get("missing"), None);
         let url = p.url.clone();
         forget(&url).await;
     })
