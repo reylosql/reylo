@@ -109,8 +109,13 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
         ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.strictParams, resolved.allowNestedArrays, resolved.sqlcommenter, resolved.codecs, resolved.drivers])
         : key;
       let session = tsconfig.sessions.get(sessionKey);
+      const reused = session !== undefined;
       if (!session) tsconfig.sessions.set(sessionKey, (session = Session.openResolved(resolved, from, process.env, Infinity, dir)));
-      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session })));
+      const currentSession = session;
+      tsconfig.projects.set(key, (shared = (async () => {
+        if (reused && tsconfig.answered) await currentSession.then((s) => s.retryOffline());
+        return { key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
+      })()));
       const dirs = recorded(tsconfig.record) ?? [];
       if (tsconfig.answered && !dirs.includes(from)) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...dirs, from].sort()) + "\n");
     }

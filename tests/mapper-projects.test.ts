@@ -37,6 +37,22 @@ test("a workspace checks every query with a five-connection Postgres role", { sk
       lines.push(`import type { Row as R${i} } from "./packages/p${i}/query.sql"; declare const r${i}: R${i}; export const x${i}: string = r${i}.title;`);
     }
     writeFileSync(join(root, "main.ts"), lines.join("\n"));
+    // A package discovered after an offline open gets one retry of the shared session.
+    await db.sql.unsafe(`alter role ${role} connection limit 0`);
+    const mapper = mapperHandlers();
+    try {
+      await mapper.openProject!({ projectHandle: "recovery", configFileName: join(root, "tsconfig.json") });
+      for (let i = 0; i < 2; i++) {
+        const offline = await mapper.transform!({ projectHandle: "recovery", fileName: join(root, "packages/p0/query.sql"), content: "select *, 0 as n from items" });
+        assert.equal(reportedDiagnostics(offline as Parameters<typeof reportedDiagnostics>[0]).length, 1);
+      }
+      await db.sql.unsafe(`alter role ${role} connection limit 5`);
+      const result = await mapper.transform!({ projectHandle: "recovery", fileName: join(root, "packages/p1/query.sql"), content: "select *, 1 as n from items" });
+      assert.deepEqual(reportedDiagnostics(result as Parameters<typeof reportedDiagnostics>[0]), []);
+      assert.match((result as { text: string }).text, /title: string/);
+    } finally {
+      await mapper.closeProject!({ projectHandle: "recovery" });
+    }
     assert.deepEqual(tsc(root), []);
     assert.deepEqual(tsc(root), []);
     await db.sql.unsafe("alter table items rename column title to display_name");

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { request } from "node:http";
 import { join } from "node:path";
 import { startPlay } from "../src/play.ts";
+import { pgLive, postgresDatabase } from "./helpers.ts";
 
 // `reylo play` (src/play.ts) serves the page it finds in the install; these tests give it one, so
 // that they need no build of it.
@@ -28,6 +29,24 @@ const get = async (url: string, headers: Record<string, string> = {}): Promise<{
   const res = await fetch(url, { headers });
   return { status: res.status, body: res.headers.get("content-type")?.startsWith("application/json") ? await res.json() : await res.text() };
 };
+
+test("a warmed playground reports a lost database on the first repeated query", { skip: pgLive }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { url, drop } = await postgresDatabase("reylo_play", "create table users (name text not null)");
+  let query: string;
+  try {
+    const play = await startPlay({ cwd: project({}), port: 0, env: { DATABASE_URL: url } });
+    t.after(() => play.close());
+    query = `${play.url}api/analyze?q=select%20*%20from%20users`;
+    assert.equal((await get(query)).body.returns, "{ name: string }[]");
+  } finally {
+    await drop();
+  }
+  const { body } = await get(query);
+  assert.equal(body.returns, "unknown");
+  assert.equal(body.diagnostics[0].code, 5);
+  assert.doesNotMatch(body.diagnostics[0].message, /\.cache/);
+});
 
 test("reylo play analyzes each statement against the project's database, without running it or writing reylo/.cache/", async () => {
   const root = project({ ".reylo.yaml": 'direct_url: "file:./app.db"\n' });

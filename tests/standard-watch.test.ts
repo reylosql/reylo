@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { batch, count, defineQuery, where, type Cardinality, type Query, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
+import { batch, count, defineQuery, limit, orderBy, where, type Cardinality, type Query, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
 
 // A query is watched on any client that implements Standard Watch (`~standard.watch`): the client
 // owns its options, its live handle and which queries it refuses, and declares them as types read
@@ -226,17 +226,37 @@ test(".bindClient() and .bindParams() watch as .watch() does", async () => {
 
 test(".extend() watches the statement with its clauses: their parameters, cardinality and order", async () => {
   const db = new DatabaseSync(":memory:");
-  const evens = squares.extend(where`${squares.$n} % 2 = ${0}`);
-  assert.deepEqual(await collect(evens.watch(pollClient(db), { below: 4 }, { times: 1 })), [[{ n: 4 }, { n: 16 }]]);
-  const counted = squares.extend(count());
+  const page = squares.extend(limit(2));
+  assert.deepEqual(await collect(page.watch(pollClient(db), { below: 4 }, { times: 1 })), [[{ n: 1 }, { n: 4 }]]);
+  const counted = squares.extend(orderBy`n`).extend(count());
   assert.deepEqual(await collect(counted.watch(pollClient(db), { below: 5 }, { times: 1 })), [5]);
   const q = counted["~standard"].query;
   assert.equal(q.cardinality, "one");
   assert.equal(q.key, undefined);
   // A list with clauses is no longer in a total order the client can rely on, as its query says.
-  const some = unordered.extend(where`${unordered.$id} > ${1}`);
+  const some = unordered.extend(limit(1));
   assert.equal(some["~standard"].query.ordered, undefined);
   await assert.rejects(Promise.resolve().then(() => some.watch(diffClient() as never, { owner: "ada" })), /needs a total order/);
+});
+
+test("a poller cannot replay a filter or sort, including through bound watches", () => {
+  const poll = pollClient(new DatabaseSync(":memory:"));
+  const evens = squares.extend(where`${squares.$n} % 2 = ${0}`);
+  assert.throws(() => evens.watch(poll), /only reads/);
+  assert.throws(() => evens.extend(count()).bindClient(poll).watch(), /only reads/);
+  assert.throws(() => squares.extend(orderBy`random()`).bindParams().watch(poll), /only reads/);
+});
+
+test("Kyber's own watch can enforce read-only execution of a filter on a read-only base", () => {
+  const subscribe = (query: StandardQueryV1<unknown, unknown, "postgres">) => query;
+  const client = { watch: subscribe, "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe } } } as const;
+  const filtered = unordered.extend(where`${unordered.$id} > ${1}`, count());
+  assert.equal(filtered.readOnly, false);
+  assert.equal(filtered.watch(client), filtered);
+  assert.throws(() => filtered.watch({ ...client, watch: () => {} }), /only reads/);
+  assert.throws(() => filtered.watch({ ...client, "~standard": { ...client["~standard"], vendor: "poll" } }), /only reads/);
+  const unsafe = defineQuery<{}, { id: number }, "many", "postgres">({ dialect: "postgres", sql: "select nextval('seq') as id", params: [], columns: [["id", "int"]], cardinality: "many", outer: {} });
+  assert.throws(() => unsafe.extend(where`id > 0`).watch(client), /only reads/);
 });
 
 test("a client without ~standard.watch, or for another database, is refused when .watch() is called", () => {

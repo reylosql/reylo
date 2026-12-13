@@ -1032,16 +1032,16 @@
   color: #fbc40e;
 }
 
-.reylo-switcher-tile.is-migrate {
-  border-color: hsl(0, 0%, 86%);
-  background: hsl(0, 0%, 95%);
-  color: hsl(0, 0%, 24%);
+.reylo-migrate-mark-dark {
+  display: none;
 }
 
-.dark .reylo-switcher-tile.is-migrate {
-  border-color: hsl(0, 0%, 22%);
-  background: hsl(0, 0%, 12.5%);
-  color: hsl(0, 0%, 88%);
+.dark .reylo-migrate-mark-light {
+  display: none;
+}
+
+.dark .reylo-migrate-mark-dark {
+  display: inline;
 }
 
 .reylo-switcher-meta {

@@ -37,7 +37,7 @@ function project(): { root: string; env: Record<string, string> } {
 }
 
 // Each session stands for a process of its own: the type check, a build.
-async function analyze(root: string, env: Record<string, string>, sql: string, options: { force?: boolean } = {}) {
+async function analyze(root: string, env: Record<string, string>, sql: string, options: { force?: boolean; store?: boolean } = {}) {
   const session = await Session.open(root, env);
   try {
     return await session.analyze(sql, options);
@@ -64,6 +64,41 @@ test("a statement is analyzed against the database once, and read from reylo/.ca
   const second = await analyze(root, env, SELECT);
   assert.ok(second.ok);
   assert.deepEqual([second.source, second.entry, second.analysis], ["cache", first.entry, first.analysis]);
+});
+
+test("live analysis neither reads nor replaces a cached statement, even offline", async () => {
+  const { root, env } = project();
+  const sql = "select * from users";
+  const first = await analyze(root, env, sql);
+  assert.ok(first.ok);
+  const live = { store: false };
+  const warm = await analyze(root, env, sql, live);
+  assert.ok(warm.ok);
+  assert.equal(warm.source, "database");
+
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("alter table users rename column name to display_name");
+  db.close();
+  const renamed = await analyze(root, env, sql, live);
+  assert.ok(renamed.ok);
+  assert.deepEqual(renamed.analysis.columns.map((c) => c.name), ["id", "display_name"]);
+
+  renameSync(join(root, "app.db"), join(root, "gone.db"));
+  for (const statement of [sql, sql + " "]) {
+    const offline = await analyze(root, env, statement, live);
+    assert.ok(!offline.ok);
+    assert.equal(offline.code, 5);
+    assert.match(offline.message, /^Cannot open the database .*app\.db /);
+    assert.doesNotMatch(offline.message, /\.cache/);
+    const bare = await analyze(root, {}, statement, live);
+    assert.ok(!bare.ok);
+    assert.equal(bare.code, 4);
+    assert.match(bare.message, /^No database URL:/);
+  }
+  const build = await analyze(root, env, sql);
+  assert.ok(build.ok);
+  assert.deepEqual([build.source, build.analysis], ["cache", first.analysis]);
+  assert.match(build.unverified ?? "", /building from reylo\/\.cache/);
 });
 
 test("a change to the schema makes the entry stale, and the statement is analyzed again", async () => {
@@ -295,6 +330,42 @@ async function withConnections<T>(dialect: "sqlite", change: (c: Connection) => 
     e.open = open;
   }
 }
+
+test("overlapping live analyses clear answers in turn and preserve a lost connection's cause", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { root, env } = project();
+  const calls: string[] = [];
+  await withConnections(
+    "sqlite",
+    (c) => ({
+      ...c,
+      forget: () => {
+        calls.push("forget");
+        return c.forget();
+      },
+      analyzeFor: (sql, label) => {
+        calls.push("analyze");
+        if (calls.length === 4) throw new Unreachable(new Error("database went away"));
+        return c.analyzeFor(sql, label);
+      },
+    }),
+    async () => {
+      const session = await Session.open(root, env);
+      try {
+        await session.schema();
+        const live = () => session.analyze(SELECT, { store: false });
+        const [first, lost, queued] = await Promise.all([live(), live(), live()]);
+        assert.ok(first.ok);
+        assert.ok(!lost.ok);
+        assert.match(lost.message, /database went away/);
+        assert.deepEqual(queued, lost);
+        assert.deepEqual(calls, ["forget", "analyze", "forget", "analyze"]);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
 
 test("on SQLite, a schema changed and changed back while a statement is analyzed leaves no entry of the schema in between", async () => {
   const { root, env } = project();

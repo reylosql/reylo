@@ -3,7 +3,7 @@ correlated_on_own.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
 cube_where_filter.sql: many () -> { j: jsonb { xs: string[]?, v: string? }? }
 empty_set_top.sql: one () -> { j: jsonb { xs: string[]? }? }
 having_lateral.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
-having_top.sql: many () -> { j: jsonb { xs: string[]?, v: string? } }
+having_top.sql: at_most_one () -> { j: jsonb { xs: string[]?, v: string? } }
 inner_filter_outer_arg.sql: many () -> { id: int4, j: jsonb { xs: string[]? } } key (id)
 inner_filter_outer_arg_untested.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
 merge_filter_then_plain.sql: one () -> { j: jsonb { xs: string?[]?, v: string? } }
@@ -28,5 +28,5 @@ window_tested_where.sql: many () -> { j: jsonb ({ v: string })[]? }
 window_untested_lateral.sql: many () -> { j: jsonb ({ x: string })[]? }
 window_untested_lateral_on.sql: many () -> { j: jsonb ({ x: string? })[]? }
 window_untested_lateral_true.sql: many () -> { j: jsonb ({ x: string? })[]? }
-window_untested_top_filter.sql: many () -> { j: jsonb ({ v: string })[]? }
-window_untested_top_on.sql: many () -> { j: jsonb ({ v: string? })[]? }
+window_untested_top_filter.sql: at_most_one () -> { j: jsonb ({ v: string })[]? }
+window_untested_top_on.sql: at_most_one () -> { j: jsonb ({ v: string? })[]? }

@@ -65,6 +65,133 @@ test("a value is checked as the JSON it is stored as: a key whose value is undef
   assert.equal(validate({ const: { a: 1 } }, { a: 1, b: undefined }), undefined);
 });
 
+test("a string with no length bound needs no code point iteration", () => {
+  const iterator = String.prototype[Symbol.iterator];
+  let calls = 0;
+  try {
+    String.prototype[Symbol.iterator] = function () {
+      calls++;
+      return iterator.call(this);
+    };
+    assert.equal(validate({ type: "string" }, "😀".repeat(1000)), undefined);
+  } finally {
+    String.prototype[Symbol.iterator] = iterator;
+  }
+  assert.equal(calls, 0);
+});
+
+test("length bounds count Unicode code points, including lone surrogates", () => {
+  const value = "a😀\ud800";
+  assert.equal(validate({ minLength: 3, maxLength: 3 }, value), undefined);
+  assert.match(validate({ minLength: 4 }, value)!.message, /at least 4/);
+  assert.match(validate({ maxLength: 2 }, value)!.message, /at most 2/);
+  assert.match(validate({ maxLength: 0 }, "😀")!.message, /at most 0/);
+  assert.match(validate({ pattern: "^a" }, "😀")!.message, /must match/);
+});
+
+test("uniqueItems reports the same first pair in small and large arrays", () => {
+  const schema = { uniqueItems: true };
+  const failure = (i: number, j: number) => ({ path: "", message: `must have no two equal items (${i} and ${j})` });
+  const big = 2 ** 60;
+  const pairs = [
+    [big, BigInt(big)], [-0, 0n], [0, -0], [null, undefined], [Symbol(), () => 0],
+    [[, 1], [null, 1n]],
+    [{ a: [{ n: 1 }], b: 2 }, { b: 2n, skip: undefined, a: [{ n: 1n, f: () => 0, s: Symbol() }] }],
+    [{ ["__proto__"]: 1, constructor: null }, { constructor: null, ["__proto__"]: 1n }],
+  ];
+  for (const n of [2, 64]) {
+    const fill = Array.from({ length: n }, (_, id) => ({ id }));
+    for (const [a, b] of pairs) {
+      assert.deepEqual(validate(schema, [...fill, a, b]), failure(n, n + 1));
+      assert.deepEqual(validate(schema, ["z", "y", a, ...fill, { id: 0 }, b, a]), failure(2, n + 4));
+    }
+    assert.deepEqual(validate(schema, [...fill, , null]), failure(n, n + 1));
+    assert.equal(validate(schema, [...fill, big, BigInt(big) + 1n, BigInt(String(big)), true, 1, "1", 1.5, null, false, 0, [], {}, [1, 2], [2, 1], ["a,b"], ["a", "b"], { a: null }, { b: null }]), undefined);
+  }
+});
+
+test("uniqueItems stops at a repeat of the first item before reading later items", () => {
+  const values = Array.from({ length: 32 }, (_, i) => i);
+  values[4] = 0;
+  Object.defineProperty(values, 5, { get: () => assert.fail("read past duplicate") });
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(0 and 4\)/);
+});
+
+test("a repeat in the prefix can have an earlier match outside it", () => {
+  const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+  let reads = 0;
+  values[61] = { get id() { reads++; return 61; } };
+  values[62] = { id: 62 };
+  const check = (changes: Record<number, number>) => validate({ uniqueItems: true }, Object.assign([...values], changes))!.message;
+  assert.match(check({ 60: 1 }), /\(1 and 60\)/);
+  assert.match(check({ 3: 2 }), /\(2 and 3\)/);
+  assert.match(check({ 5: 4, 60: 2 }), /\(2 and 60\)/);
+  assert.equal(reads, 0);
+});
+
+test("only the input-order comparison calls a getter, whether in the prefix or in the sorted tail", () => {
+  for (const index of [5, 61]) for (const array of [false, true]) {
+    const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+    let reads = 0;
+    const get = () => { throw new Error("failed read " + ++reads); };
+    values[index] = Object.defineProperty(array ? [] : {}, "0", { get, enumerable: true });
+    values[index + 1] = array ? [3] : { 0: 3 };
+    values[60] = 2;
+    assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 60\)/);
+    values[60] = 60;
+    assert.equal(reads, 0);
+    assert.throws(() => validate({ uniqueItems: true }, values), /failed read 1/);
+    assert.equal(reads, 1);
+  }
+});
+
+test("uniqueItems compares array elements by indexed reads, not descriptors", () => {
+  const values: unknown[] = Array.from({ length: 64 }, (_, i) => i);
+  values[61] = new Proxy([1], { get: (a, k) => k === "0" ? 2 : Reflect.get(a, k) });
+  values[62] = [2];
+  values[63] = [1.5];
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(61 and 62\)/);
+  values[61] = new Proxy([2], { getOwnPropertyDescriptor() { throw new Error("no inspection"); } });
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(61 and 62\)/);
+  values[60] = 2;
+  values[61] = new Proxy({ x: 2 }, { getOwnPropertyDescriptor() { throw new Error("no inspection"); } });
+  values[62] = { x: 3 };
+  assert.match(validate({ uniqueItems: true }, values)!.message, /\(2 and 60\)/);
+});
+
+test("uniqueItems compares a scalar field before a nested payload, whatever their alphabetical order", () => {
+  let reads = 0;
+  const values = Array.from({ length: 64 }, (_, id) => ({ id, attributes: { get name() { reads++; return "same"; } } }));
+  assert.equal(validate({ uniqueItems: true }, values), undefined);
+  assert.equal(reads, 0);
+});
+
+test("uniqueItems does not compare every pair of objects with the same keys and a common prefix", () => {
+  let reads = 0;
+  const rows = Object.freeze(Array.from({ length: 256 }, (_, i) => new Proxy({ a: ["same", null], b: (i * 73) % 256 }, {
+    get(target, key) { reads++; return Reflect.get(target, key); },
+  })));
+  assert.equal(validate({ uniqueItems: true }, rows), undefined);
+  assert.ok(reads < rows.length * (rows.length - 1) / 2, `${reads} reads`);
+});
+
+test("uniqueItems keeps the direct comparison where equality isn't an ordering", () => {
+  const fill = Array.from({ length: 32 }, (_, i) => i);
+  const shared = { a: NaN };
+  const hidden = Object.defineProperty({ b: 2 }, "a", { value: 1 });
+  const schema = { uniqueItems: true };
+  assert.equal(validate(schema, [...fill, NaN, NaN]), undefined);
+  assert.match(validate(schema, [...fill, shared, { a: NaN }, shared])!.message, /\(32 and 34\)/);
+  assert.match(validate(schema, [...fill, { a: 1 }, hidden])!.message, /\(32 and 33\)/);
+  assert.equal(validate(schema, [...fill, hidden, { a: 1 }]), undefined);
+  assert.match(validate(schema, [1, 2, 2, ...fill])!.message, /\(0 and 4\)/);
+  const deep = (value: unknown) => {
+    for (let i = 0; i < 256; i++) value = [value];
+    return value;
+  };
+  assert.match(validate(schema, [...fill, deep(1), deep(2), deep(1n)])!.message, /\(32 and 34\)/);
+});
+
 test("multipleOf holds a value to a whole multiple, each number read as the decimal JSON writes it", () => {
   for (const [value, of] of [[4.35, 0.01], [0.3, 0.1], [19.99, 0.01], [12391239123, 1e-8], [0, 5], [-15, 5], [1e308, 0.5], [0.075, 0.025], [-0, 5], [1e308, 5e-324]] as const) assert.equal(validate({ multipleOf: of }, value), undefined, `${value} / ${of}`);
   for (const [value, of] of [[4e-9, 5], [1.0000000001, 1], [0.0100000000001, 0.01], [7, 5], [0.0075, 0.01], [3000000000000001, 3], [9007199254740992, 3], [1e17, 7], [1.0000000000000002, 1], [0.30000000000000004, 0.1]] as const) assert.match(validate({ multipleOf: of }, value)?.message ?? "", /must be a multiple of/, `${value} / ${of}`);
