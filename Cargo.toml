@@ -67,7 +67,7 @@ reylo-macros = { path = "rust/reylo-macros", version = "=0.11.1" }
 reylo = { path = "rust/reylo", version = "=0.11.1", default-features = false }
 reylo-build = { path = "rust/reylo-build", version = "=0.11.1", default-features = false }
 syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.11.1" }
-tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.0", default-features = false }
+tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.1", default-features = false }
 
 [profile.release]
 # 3 rather than "s": 7 µs less CPU on a 50-row read (71 against 78 with the other fixes), for a

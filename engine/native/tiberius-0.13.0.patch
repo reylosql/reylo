@@ -10,7 +10,8 @@ diff -ru a/Cargo.toml b/Cargo.toml
 +# that a build compiles no C for TLS, published under a name of its own so that Reylo's crates build
 +# from crates.io. Its library keeps the name `tiberius`.
 +name = "reylo-tiberius"
- version = "0.13.0"
+-version = "0.13.0"
++version = "0.13.1"
  authors = [
      "Steffen Butzer <steffen.butzer@outlook.com>",
 @@ -26,16 +29,16 @@
@@ -19,7 +20,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  autobenches = false
 -description = "A TDS (MSSQL) driver"
 -documentation = "https://docs.rs/tiberius/"
-+description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs, for Reylo's engine."
++description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs and its encryption negotiated as the TDS specification has it, for Reylo's engine."
  readme = "README.md"
  keywords = [
      "tds",
