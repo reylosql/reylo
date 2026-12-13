@@ -241,17 +241,17 @@ fn instance_port(answer: &[u8], instance: &str) -> Option<Option<u16>> {
     None
 }
 
-/// A named pipe, opened as Windows opens one: a pipe whose instances are all busy is waited for.
+/// A named pipe, opened as Windows opens one: a pipe whose instances are all busy is waited for, for
+/// as long as the connection's own deadline, `Connect Timeout`, allows.
 #[cfg(windows)]
 async fn pipe(path: &str) -> Result<Reached, String> {
     use tokio::net::windows::named_pipe::ClientOptions;
     /// Windows's `ERROR_PIPE_BUSY`.
     const PIPE_BUSY: i32 = 231;
-    let started = std::time::Instant::now();
     let client = loop {
         match ClientOptions::new().open(path) {
             Ok(client) => break client,
-            Err(e) if e.raw_os_error() == Some(PIPE_BUSY) && started.elapsed() < Duration::from_secs(15) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) if e.raw_os_error() == Some(PIPE_BUSY) => tokio::time::sleep(Duration::from_millis(50)).await,
             Err(e) => return Err(format!("cannot open the pipe {path}: {e}")),
         }
     };
@@ -266,9 +266,11 @@ async fn pipe(path: &str) -> Result<Reached, String> {
 }
 
 /// A LocalDB instance, started if it is not running, and reached over the pipe LocalDB gives it.
+/// Starting it waits on LocalDB, so it runs off the connection's task, whose deadline still holds.
 #[cfg(windows)]
 async fn local_db(instance: &str) -> Result<Reached, String> {
-    let path = localdb::start(instance)?;
+    let instance = instance.to_string();
+    let path = tokio::task::spawn_blocking(move || localdb::start(&instance)).await.map_err(|e| format!("cannot start LocalDB: {e}"))??;
     pipe(path.strip_prefix("np:").unwrap_or(&path)).await
 }
 

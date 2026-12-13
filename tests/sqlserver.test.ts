@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -291,30 +292,44 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
   // A login whose password a connection string must quote, as it holds a `;` and a `'`.
   const login = `reylo_ado_${process.pid}`;
   const password = "Semi;colon'q-1A";
-  await db.pool.request().batch(`create login [${login}] with password = N'${password.replaceAll("'", "''")}', check_policy = off; create user [${login}] for login [${login}]; alter role db_owner add member [${login}]`);
-  // A stand-in SQL Server Browser on UDP 1434, which gives every instance the test server's port.
   const url = new URL(db.url);
   const port = Number(url.port || 1433);
+  // A relay on this machine to the test server, wherever that runs, and a stand-in SQL Server Browser
+  // on this machine's UDP 1434, which gives every instance the relay's port.
+  const relayedSockets = new Set<Socket>();
+  const relay = createServer((client) => {
+    const server = connect(port, url.hostname);
+    relayedSockets.add(client).add(server);
+    client.on("error", () => server.destroy());
+    server.on("error", () => client.destroy());
+    client.pipe(server).pipe(client);
+  });
   const browser = createSocket("udp4");
-  await new Promise<void>((done, fail) => {
-    browser.once("error", fail);
-    browser.bind(1434, url.hostname, () => done());
-  });
-  browser.on("message", (ask, from) => {
-    const text = `ServerName;TEST;InstanceName;${ask.subarray(1).toString("latin1").replace(/\0+$/, "")};IsClustered;No;Version;16.0;tcp;${port};;`;
-    const head = Buffer.from([0x05, 0, 0]);
-    head.writeUInt16LE(text.length, 1);
-    browser.send(Buffer.concat([head, Buffer.from(text, "latin1")]), from.port, from.address);
-  });
   try {
+    await db.pool.request().batch(`create login [${login}] with password = N'${password.replaceAll("'", "''")}', check_policy = off; create user [${login}] for login [${login}]; alter role db_owner add member [${login}]`);
+    await new Promise<void>((done, fail) => {
+      relay.once("error", fail);
+      relay.listen(0, "127.0.0.1", () => done());
+    });
+    const relayed = (relay.address() as AddressInfo).port;
+    await new Promise<void>((done, fail) => {
+      browser.once("error", fail);
+      browser.bind(1434, "127.0.0.1", () => done());
+    });
+    browser.on("message", (ask, from) => {
+      const text = `ServerName;TEST;InstanceName;${ask.subarray(1).toString("latin1").replace(/\0+$/, "")};IsClustered;No;Version;16.0;tcp;${relayed};;`;
+      const head = Buffer.from([0x05, 0, 0]);
+      head.writeUInt16LE(text.length, 1);
+      browser.send(Buffer.concat([head, Buffer.from(text, "latin1")]), from.port, from.address);
+    });
     const database = url.pathname.slice(1);
     const tls = `Encrypt=${url.searchParams.get("encrypt") !== "false"};TrustServerCertificate=${url.searchParams.get("trustServerCertificate") === "true"}`;
     const signIn = `User ID=${login};Password="${password}"`;
     const connections = {
       "the URL": db.url,
       "a connection string": `Server=tcp:${url.hostname},${port};Initial Catalog=${database};${signIn};${tls}`,
-      "a connection string naming an instance": `Data Source=${url.hostname}\\SQLEXPRESS;Database=${database};${signIn};${tls};Application Name=reylo-test`,
-      "a URL naming an instance": `sqlserver://${login}:${encodeURIComponent(password)}@${url.hostname}/SQLEXPRESS/${database}${url.search}`,
+      "a connection string naming an instance": `Data Source=127.0.0.1\\SQLEXPRESS;Database=${database};${signIn};${tls};Application Name=reylo-test`,
+      "a URL naming an instance": `sqlserver://${login}:${encodeURIComponent(password)}@127.0.0.1/SQLEXPRESS/${database}${url.search}`,
       // Encryption of the login alone checks no certificate, as SqlClient's does: the test server's is self-signed.
       "a connection string encrypting the login alone": `Server=${url.hostname},${port};Database=${database};${signIn};Encrypt=False`,
     };
@@ -327,7 +342,11 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
     assert.match(out["row.sql"]!.diagnostics[0]!.messageText, /Failover Partner=elsewhere is not a setting Reylo can connect with/);
     assert.doesNotMatch(out["row.sql"]!.diagnostics[0]!.messageText, /colon/);
   } finally {
-    browser.close();
+    try {
+      browser.close();
+    } catch {}
+    relay.close();
+    for (const socket of relayedSockets) socket.destroy();
     await db.pool.request().batch(`drop user if exists [${login}]; if suser_id(N'${login}') is not null drop login [${login}]`);
     await db.drop();
   }
