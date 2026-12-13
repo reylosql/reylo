@@ -14,13 +14,7 @@ import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { installedDrivers } from "./installed-drivers.ts";
-
-type WatchInputs = {
-  watched: string[];
-  missing: string[];
-  directories: string[];
-};
+import { installedDrivers, type WatchInputs } from "./installed-drivers.ts";
 
 export type SqlModule = WatchInputs & {
   code: string;
@@ -55,7 +49,7 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
 export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (WatchInputs & { error: Error })> {
   const session = await Session.for(dirname(path));
-  let installed: Partial<WatchInputs> | undefined;
+  let installed: WatchInputs | undefined;
   try {
     const module = await moduleInputOf(path, sql, app, session, build);
     installed = module.installed;
@@ -77,7 +71,7 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchInputs {
+function watchInputs(session: Session, installed?: WatchInputs): WatchInputs {
   const watched = new Set<string>();
   const missing = new Set<string>();
   for (const file of session.project.watched) {
@@ -86,7 +80,7 @@ function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchI
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
   for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
-  return { watched: [...watched], missing: [...missing], directories: installed?.directories ?? [] };
+  return { watched: [...watched], missing: [...missing], directories: installed?.directories ?? [], manifestDirs: installed?.manifestDirs ?? [] };
 }
 
 // Vite dev and Turbopack have no build boundary. Share one validation among loads already

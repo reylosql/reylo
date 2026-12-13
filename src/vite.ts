@@ -185,7 +185,7 @@ export default function reylo() {
           return { code, map: null };
         }
         const result = await (await tooling(dirname(id))).bundledModule(id, readSqlFile(id), root, dev ? undefined : build);
-        const { watched, missing, directories } = result;
+        const { watched, missing, directories, manifestDirs = [] } = result;
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
         for (const file of watched) this.addWatchFile(file);
@@ -195,10 +195,13 @@ export default function reylo() {
           let paths = workspacePaths.get(directories);
           // The walk never follows symlinks below the workspace. Check one listed directory
           // in case the workspace itself moved behind a symlink without its stamps changing.
-          const anchor = directories[0] && canonical(directories[0]);
+          const first = directories[0] ?? manifestDirs[0];
+          const anchor = first && canonical(first);
           if (!paths || paths.anchor !== anchor) {
             const resolved = new Map(directories.map((dir) => [dir, canonical(dir)]));
-            paths = { anchor, dirs: new Set(resolved.values()), file: (path) => selector(path, resolved) };
+            const dirs = new Set(resolved.values());
+            for (const dir of manifestDirs) resolved.set(dir, canonical(dir));
+            paths = { anchor, dirs, file: (path) => selector(path, resolved) };
             workspacePaths.set(directories, paths);
           }
           const files = new Set(watched.map(paths.file));

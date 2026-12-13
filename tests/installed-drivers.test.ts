@@ -293,6 +293,34 @@ test("Vite dev refreshes real paths when the workspace moves behind a symlink", 
   }
 });
 
+test("Vite dev shares flat workspace manifest paths without watching their directories recursively", async (t) => {
+  mockAnalysis(t);
+  const root = pkg({ workspaces: ["packages/*"] });
+  const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app"));
+  const siblings = Array.from({ length: 50 }, (_, i) => join(root, "packages", String(i)));
+  for (const [i, dir] of siblings.entries()) {
+    if (i % 2) pkg({ name: String(i) }, {}, dir);
+    else mkdirSync(dir);
+  }
+  const plugin = vite();
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher: new EventEmitter() });
+  const watched = new Set<string>();
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (path) => watched.add(path), warn: assert.fail }, id);
+  const ids = Array.from({ length: 40 }, (_, i) => join(app, `${i}.sql`));
+  for (const id of ids) writeFileSync(id, "select 1");
+  try {
+    await Promise.all(ids.map(load));
+    const paths = t.mock.method(fs.realpathSync, "native").mock;
+    await Promise.all(ids.map(load));
+    assert.ok(paths.callCount() < 1000, String(paths.callCount()));
+    assert.ok(watched.has(join(root, "packages")));
+    assert.ok(!siblings.some((dir) => watched.has(dir)));
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
 test("a filesystem can resolve package.json under a different spelling in the listing", (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
   const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "web"));

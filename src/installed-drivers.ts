@@ -129,7 +129,13 @@ function withCarried(dialect: Dialect, names: Iterable<string>): Set<string> {
 
 type Manifest = { name?: string; packageManager?: string; engines?: Record<string, string>; workspaces?: string[] | { packages?: string[] }; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
 
-type Watches = { watched: string[]; missing: string[]; directories: string[] };
+type WorkspacePaths = {
+  /** Listings that can gain or lose a package directory. */
+  directories: string[];
+  /** Other directories checked for package.json. Watch only the file, not its directory. */
+  manifestDirs: string[];
+};
+export type WatchInputs = WorkspacePaths & { watched: string[]; missing: string[] };
 
 /** Keep the inputs even where a file is missing, doesn't parse, or the answer is undefined. */
 class Inputs {
@@ -187,7 +193,7 @@ function stamp(path: string): string | undefined {
   }
 }
 
-const cache = new Map<string, { read: Read; inputs: Inputs[]; directories: string[] }>();
+const cache = new Map<string, { read: Read; inputs: Inputs[]; paths: WorkspacePaths | undefined }>();
 const workspaces = new Map<string, { packages: ReturnType<typeof workspacePackages>; inputs: Inputs }>();
 /**
  * The names an app declares, those it declares for its run time apart (a runtime dependency, or
@@ -207,7 +213,7 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefin
  * A host with a bounded build passes a fresh `build` object for each build, never a dev server's
  * lifetime. Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined } = {}): ({ drivers: string[] } & Watches) | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
@@ -240,7 +246,7 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
       else if (!input.directories.has(path)) watched.add(path);
     }
   }
-  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], directories: result?.directories ?? [] };
+  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], ...(result?.paths ?? { directories: [], manifestDirs: [] }) };
 }
 
 /** Resolve owners afresh: a nearer manifest can appear under a cached package. */
@@ -274,7 +280,7 @@ function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean,
   const root = found === appDir || members?.member(appDir) ? found : undefined;
   // A build rooted at a workspace's root builds whichever of its apps it is given, which the root does not say.
   const read = root === appDir && !workspace ? undefined : dependencies(appDir, sqlDir, workspace, files, root, members);
-  const result = { read, inputs, directories: members?.directories ?? [] };
+  const result = { read, inputs, paths: members?.paths };
   cache.set(key, result);
   return result;
 }
@@ -385,6 +391,7 @@ function workspacePackages(root: string, files: Inputs) {
   };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
+  const manifestDirs: string[] = [];
   // Prune only simple patterns. Expansion and normalization can erase a literal prefix,
   // as in apps/{../packages,web}/*, so decide before descending into any part of a pattern.
   const walk = included.map((pattern) => {
@@ -392,13 +399,15 @@ function workspacePackages(root: string, files: Inputs) {
     return parts.every((part) => /^[\w@*?-][\w@.*?-]*$/.test(part)) ? parts : ["**"];
   });
   for (const d of directories(root, 10, walk, files)) {
-    if (!member(d) || !files.record(join(d, "package.json"))) continue;
+    if (!member(d)) continue;
+    if (!files.directories.has(d)) manifestDirs.push(d);
+    if (!files.record(join(d, "package.json"))) continue;
     dirs.push(d);
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
-  // The same array identifies one validated workspace snapshot across apps and SQL files.
-  return { byName, dirs, member, directories: [...files.directories] };
+  // The directories array identifies one validated workspace snapshot across apps and SQL files.
+  return { byName, dirs, member, paths: { directories: [...files.directories], manifestDirs } };
 }
 
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
