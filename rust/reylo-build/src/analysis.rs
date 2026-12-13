@@ -60,9 +60,9 @@ struct Session<C, D> {
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 impl<C, D> Session<C, D> {
-    fn fresh(&self, entry: Option<&Value>) -> Option<Result<String, String>> {
+    fn fresh(&self, file: &Path, entry: Option<&Value>) -> Option<Result<String, String>> {
         let (schema, at) = self.schema.as_ref()?;
-        if schema.as_ref().is_ok_and(|fp| crate::cache::changed_since(entry, fp, *at)) {
+        if schema.as_ref().is_ok_and(|fp| crate::cache::needs_recheck(file, entry, fp, *at)) {
             return None;
         }
         (at.elapsed().ok()? < if schema.is_ok() { SCHEMA_TTL } else { OFFLINE_TTL }).then(|| schema.clone())
@@ -347,7 +347,7 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
-    let schema = match session.fresh(entry.as_ref()) {
+    let schema = match session.fresh(&own, entry.as_ref()) {
         Some(schema) => schema,
         None => postgres_schema(session).await?,
     };
@@ -419,7 +419,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
-    let schema = match session.fresh(entry.as_ref()) {
+    let schema = match session.fresh(&own, entry.as_ref()) {
         Some(schema) => schema,
         None => mysql_schema(session).await?,
     };

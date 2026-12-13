@@ -118,8 +118,10 @@ export class Session {
   #busy = 0;
   #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
-  /** What `reylo/.cache/queries` held when first checked under this fingerprint. */
-  #listing: string[] | undefined;
+  /** Query files grouped by statement. Writers update their own listing under the directory lock. */
+  #listing: { modified: bigint; byStatement: Map<string, Set<string>> } | undefined;
+  /** Concurrent imports can share a live check, never a completed one, before promoting history. */
+  #verifying: Promise<{ value: string | null; error?: string; fatal?: boolean }> | undefined;
   /** The schema's fingerprint read last, with its stamp where the database keeps one (`Schema`), and when. */
   #schema: { value: string | null; stamp?: number | null; at: number; error?: string; fatal?: boolean } | undefined;
   /** The fingerprint and stamp read last, or the unverified value that stood in for them, which a spell offline leaves in place: the engine's answers are of that schema. */
@@ -229,18 +231,10 @@ export class Session {
     const entry = readEntry(own);
     if (entry) return { file: own, entry };
     if (!others) return undefined;
-    const dir = join(this.project.cache, "queries");
-    const prefix = `${this.#statementKey(sql)}-`;
-    let names: string[];
-    try {
-      names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith(".json"));
-    } catch {
-      return undefined;
-    }
     // Newest by the time the entry records, since a copy (`cp -r`, `fs.cpSync`, a CI artifact) may
     // reset the file's.
     let newest: { file: string; entry: Entry } | undefined;
-    for (const file of names.map((n) => join(dir, n))) {
+    for (const file of this.#entries(this.#statementKey(sql))) {
       const other = readEntry(file);
       if (other && (!newest || (other.at ?? -Infinity) > (newest.entry.at ?? -Infinity))) newest = { file, entry: other };
     }
@@ -248,23 +242,35 @@ export class Session {
   }
 
   /** The file names `reylo/.cache/queries` holds of a statement, by its key. */
-  #entries(sql: string): string[] {
+  #entries(key: string): Set<string> {
     const dir = join(this.project.cache, "queries");
-    const prefix = `${this.#statementKey(sql)}-`;
-    // Share the listing across lookups. A change of schema invalidates it, as does adding a URL.
     try {
-      this.#listing ??= readdirSync(dir);
+      const modified = statSync(dir, { bigint: true }).mtimeNs;
+      if (this.#listing?.modified !== modified) {
+        const byStatement = new Map<string, Set<string>>();
+        for (const name of readdirSync(dir)) {
+          if (!name.endsWith(".json")) continue;
+          const key = name.slice(0, name.indexOf("-"));
+          let files = byStatement.get(key);
+          if (!files) byStatement.set(key, (files = new Set()));
+          files.add(join(dir, name));
+        }
+        this.#listing = { modified, byStatement };
+      }
+      let files = this.#listing.byStatement.get(key);
+      if (!files) this.#listing.byStatement.set(key, (files = new Set()));
+      return files;
     } catch {
-      this.#listing = [];
+      this.#listing = undefined;
+      return new Set();
     }
-    return this.#listing.filter((n) => n.startsWith(prefix) && n.endsWith(".json")).map((n) => join(dir, n));
   }
 
   /** Only a live fingerprint can select a previous analysis, here or at another URL. */
   #sameSchema(sql: string, schema: string, own: string, current?: RecordOnDisk): Entry | undefined {
     if (schema.startsWith("unverified ")) return undefined;
     let best = current?.previous?.schema === schema ? current.previous : undefined;
-    for (const file of this.#entries(sql)) {
+    for (const file of this.#entries(this.#statementKey(sql))) {
       if (file === own) continue;
       const entry = readEntry(file);
       if (entry?.dialect !== this.project.dialect) continue;
@@ -274,24 +280,24 @@ export class Session {
     return best;
   }
 
-  /** A per-build database has a new URL each time. Count under the writer's lock, not from the session's listing. */
-  #prune(sql: string, written: string): void {
-    this.#listing = undefined;
-    const others = this.#entries(sql).filter((f) => f !== written);
-    if (others.length < ENTRIES_KEPT) return;
+  /** A per-build database has a new URL each time. Keep the last few. */
+  #prune(files: Set<string>, written: string): void {
+    if (files.size <= ENTRIES_KEPT) return;
+    const others = [...files].filter((f) => f !== written);
     const at = (file: string) => readEntry(file)?.at ?? -Infinity;
     const oldest = others.map((file) => [at(file), file] as const).sort((a, b) => a[0] - b[0]);
     for (const [, file] of oldest.slice(0, others.length - ENTRIES_KEPT + 1)) {
       try {
         rmSync(file, { force: true });
+        files.delete(file);
       } catch {}
     }
-    this.#listing = undefined;
   }
 
-  async #publish(sql: string, file: string, observed: RecordOnDisk | undefined, next?: Omit<Entry, "at">): Promise<void> {
-    const lock = join(dirname(file), this.#statementKey(sql) + ".lock");
-    if (!(await acquire(lock))) return;
+  async #publish(key: string, file: string, observed: RecordOnDisk | undefined, next?: Omit<Entry, "at">): Promise<void> {
+    // The lock lives outside queries, so taking it doesn't invalidate the directory listing.
+    const lock = join(this.project.cache, "queries.lock");
+    if (!acquire(lock) && !(await retryLock(lock))) return;
     try {
       // Another process may have checked a newer schema during the lookup or analysis.
       const old = readEntry(file);
@@ -308,8 +314,12 @@ export class Session {
         delete (previous as RecordOnDisk).previous;
         record.previous = previous;
       }
-      // Replacing an existing file can't grow the set, but older writers left some sets unbounded.
-      if (writeCache(this.project.cache, file, JSON.stringify(record) + "\n") && (!old || this.#entries(sql).length > ENTRIES_KEPT)) this.#prune(sql, file);
+      const files = this.#entries(key);
+      if (writeCache(this.project.cache, file, JSON.stringify(record) + "\n")) {
+        files.add(file);
+        this.#prune(files, file);
+        if (this.#listing) this.#listing.modified = statSync(dirname(file), { bigint: true }).mtimeNs;
+      }
     } catch {
       // A read-only cache is a miss, not a build error.
     } finally {
@@ -392,7 +402,19 @@ export class Session {
     const engine = this.#engine;
     if (engine instanceof MissingEngine) return { ok: false, message: engine.message, code: DIAGNOSTIC.project };
     const file = this.entryFile(sql);
-    let schema = await this.schema();
+    const observed = options.store === false ? undefined : readEntry(file);
+    const entry = canRead && observed?.dialect === this.project.dialect ? observed : undefined;
+    const cached = this.#schema;
+    let schema = await (this.#verifying ?? this.schema());
+    // A TTL hit can read the current answer, but cannot switch the offline choice. Check again
+    // if another writer saw a change, or if this fingerprint would promote a cached answer.
+    const candidate = (value: string | null) => canRead && value !== null && entry?.schema !== value ? this.#sameSchema(sql, value, file, entry) : undefined;
+    let shared = candidate(schema.value);
+    if (cached && schema === cached && schema.value !== null && (shared || (entry && entry.schema !== schema.value && entry.at >= cached.at))) {
+      this.#verifying ??= this.recheck().then(() => this.schema()).finally(() => { this.#verifying = undefined; });
+      schema = await this.#verifying;
+      if (schema.value !== cached.value) shared = candidate(schema.value);
+    }
     if (schema.fatal) return { ok: false, message: schema.error!, code: DIAGNOSTIC.unreachable };
     if (schema.value === null) {
       if (options.store === false) return { ok: false, message: this.cannotConnect(schema.error), code: DIAGNOSTIC.unreachable };
@@ -404,23 +426,10 @@ export class Session {
       const next = elsewhere ? `${cache} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL` : `${cache} has no analysis of this statement, so run the type check or a build where the database can be reached first`;
       return { ok: false, message: `${this.cannotConnect(schema.error)}; ${next}.`, code: DIAGNOSTIC.unreachable };
     }
-    const observed = options.store === false ? undefined : readEntry(file);
-    const entry = canRead && observed?.dialect === this.project.dialect ? observed : undefined;
-    // An entry for another fingerprint, written since this session read its own, is another
-    // process's analysis of a schema that changed since (the type check's after a migration, while
-    // a build step still trusts the fingerprint it read): the fingerprint is read again before
-    // either is used, so the build step neither builds from the old schema nor writes it back.
-    if (entry && entry.schema !== schema.value && entry.at >= this.#schema!.at) {
-      await this.recheck();
-      schema = await this.schema();
-      if (schema.fatal) return { ok: false, message: schema.error!, code: DIAGNOSTIC.unreachable };
-      if (schema.value === null) return { ok: true, analysis: entry.analysis, source: "cache", entry: file, unverified: this.#unverified(entry, schema.error) };
-    }
     if (entry && entry.schema === schema.value) return { ok: true, analysis: entry.analysis, source: "cache", entry: file };
-    const shared = canRead ? this.#sameSchema(sql, schema.value, file, entry) : undefined;
     if (shared) {
       // Publish under this URL, never the donor's: the next offline build must see this schema.
-      await this.#publish(sql, file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: schema.value, analysis: shared.analysis, analyzedAt: shared.analyzedAt ?? shared.at });
+      await this.#publish(this.#statementKey(sql), file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: schema.value, analysis: shared.analysis, analyzedAt: shared.analyzedAt ?? shared.at });
       return { ok: true, analysis: shared.analysis, source: "cache", entry: file };
     }
     let analysis: Analysis;
@@ -485,11 +494,11 @@ export class Session {
     // throughout, though nothing shows it wrong: the next analysis asks again.
     const kept = keptAnalysis(this.project.dialect, analysis);
     if (options.store !== false && kept && replicas) {
-      await this.#publish(sql, file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: label, analysis });
+      await this.#publish(this.#statementKey(sql), file, observed, { version: ENTRY_VERSION, dialect: this.project.dialect, schema: label, analysis });
     } else if (options.store !== false && !kept) {
       // An entry of an older schema is no answer where the database now refuses the statement, so
       // a build with the database out of reach does not build from it.
-      await this.#publish(sql, file, observed);
+      await this.#publish(this.#statementKey(sql), file, observed);
     }
     return { ok: true, analysis, source: "database", entry: file };
   }
@@ -535,10 +544,7 @@ export class Session {
     // The engine's answers describe the old schema too, and outlast a spell offline: a schema
     // whose stamp moved may have been another in between, whatever its fingerprint is now.
     const known = JSON.stringify([value, stamp]);
-    if (this.#known !== undefined && this.#known !== known) {
-      this.#listing = undefined;
-      await io.forget().catch(() => {});
-    }
+    if (this.#known !== undefined && this.#known !== known) await io.forget().catch(() => {});
     this.#known = known;
     this.#schema = { value, stamp, at };
   }
@@ -839,16 +845,20 @@ function readEntry(file: string): RecordOnDisk | undefined {
 
 // Coordinate with reylo-build/src/cache.rs. Only the short read/replace/prune takes the lock.
 // Give up on a busy cache, and recover a directory left by a killed writer.
-async function acquire(lock: string): Promise<boolean> {
+function acquire(lock: string): boolean {
+  try {
+    mkdirSync(lock);
+    return true;
+  } catch {}
+  return false;
+}
+
+async function retryLock(lock: string): Promise<boolean> {
   try {
     mkdirSync(dirname(lock), { recursive: true });
     for (const delay of [1, 2, 4, 8, 16]) {
-      try {
-        mkdirSync(lock);
-        return true;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
-      }
+      if (acquire(lock)) return true;
+      if (!existsSync(lock)) return false;
       try {
         if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
       } catch {}

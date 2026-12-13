@@ -15,7 +15,7 @@ use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, RESERVED, UNTYPED,
 };
-use reylo_build::generate::{cacheable, changed_since, forget_entry, matching, newest_entry, read_entry, write_entry};
+use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
@@ -336,7 +336,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     // Read live schema fingerprint + stamp, trusting a cached read for SCHEMA_TTL.
                     let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match runner.schemas.get(&session_key) {
                         Some((cached, at)) if at.elapsed().is_ok_and(|age| age < SCHEMA_TTL)
-                            && !cached.as_ref().is_some_and(|s| changed_since(entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
+                            && !cached.as_ref().is_some_and(|s| needs_recheck(&own_cache, entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
                         _ => match session.schema().await {
                             Ok(s) => {
                                 if let Some((Some(prev), _)) = runner.schemas.get(&session_key) {

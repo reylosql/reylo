@@ -3,10 +3,12 @@
 
 use reylo_engine::Dialect;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const ENTRY_VERSION: u64 = 1;
@@ -35,24 +37,59 @@ pub fn read_entry(file: &Path) -> Option<Value> {
     valid(&entry).then_some(entry)
 }
 
-fn entries(queries: &Path, statement: &str) -> impl Iterator<Item = PathBuf> {
-    let prefix = format!("{statement}-");
-    fs::read_dir(queries).into_iter().flatten().flatten().filter_map(move |e| {
-        let name = e.file_name();
-        let name = name.to_str()?;
-        (name.starts_with(&prefix) && name.ends_with(".json")).then(|| e.path())
-    })
+// Reuse one directory walk across the queries in a build. Under queries.lock a writer can update
+// just its statement and remember the new directory time. An outside change invalidates the walk.
+#[derive(Default)]
+struct Listing {
+    dir: PathBuf,
+    modified: Option<SystemTime>,
+    statements: HashMap<String, Vec<PathBuf>>,
+}
+
+fn listing(dir: &Path) -> MutexGuard<'static, Listing> {
+    static LISTING: std::sync::LazyLock<Mutex<Listing>> = std::sync::LazyLock::new(Mutex::default);
+    let mut index = LISTING.lock().unwrap_or_else(|e| e.into_inner());
+    let modified = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if index.dir != dir || modified.is_none() || index.modified != modified {
+        index.dir = dir.to_owned();
+        index.modified = modified;
+        index.statements.clear();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some((key, _)) = name.to_str().filter(|n| n.ends_with(".json")).and_then(|n| n.split_once('-')) else { continue };
+            index.statements.entry(key.to_owned()).or_default().push(entry.path());
+        }
+    }
+    index
+}
+
+fn entries(dir: &Path, statement: &str) -> impl Iterator<Item = PathBuf> {
+    listing(dir).statements.get(statement).cloned().unwrap_or_default().into_iter()
 }
 
 pub fn newest_entry(queries: &Path, statement: &str) -> Option<Value> {
     entries(queries, statement).filter_map(|p| read_entry(&p)).max_by_key(|e| e["at"].as_u64())
 }
 
-/// A process with a still-trusted fingerprint must not promote history over another process's
-/// newer write without asking the database again.
+/// A TTL hit can answer from the current entry, but cannot change the offline choice.
 #[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
-pub fn changed_since(entry: Option<&Value>, schema: &str, read: SystemTime) -> bool {
-    entry.is_some_and(|e| e["schema"] != schema && e["at"].as_u64().is_some_and(|at| at >= millis(read)))
+pub fn needs_recheck(file: &Path, entry: Option<&Value>, schema: &str, read: SystemTime) -> bool {
+    if let Some(e) = entry {
+        if e["schema"] == schema {
+            return false;
+        }
+        if e["at"].as_u64().is_some_and(|at| at >= millis(read)) || previous(e).is_some_and(|p| p["schema"] == schema) {
+            return true;
+        }
+    }
+    // Another URL could supply an answer even when the requesting URL has none.
+    siblings(file).next().is_some()
+}
+
+fn siblings(file: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let key = file.file_name().and_then(|n| n.to_str()?.split_once('-')).map_or("", |(k, _)| k);
+    entries(dir, key).filter(move |p| p != file)
 }
 
 fn previous(entry: &Value) -> Option<&Value> {
@@ -71,9 +108,8 @@ pub fn matching(file: &Path, own: Option<&Value>, dialect: Dialect, schema: &str
     if let Some(entry) = own.filter(|e| e["schema"] == schema) {
         return Some(entry["analysis"].clone());
     }
-    let statement = file.file_name()?.to_str()?.split_once('-')?.0;
     let mut best = own.and_then(previous).filter(|e| e["schema"] == schema).cloned();
-    for path in entries(file.parent()?, statement).filter(|p| p != file) {
+    for path in siblings(file) {
         let Some(entry) = read_entry(&path).filter(|e| e["dialect"] == dialect.name()) else { continue };
         let hit = if entry["schema"] == schema { Some(&entry) } else { previous(&entry).filter(|e| e["schema"] == schema) };
         if let Some(hit) = hit.filter(|hit| best.as_ref().is_none_or(|b| analyzed_at(hit) > analyzed_at(b))) {
@@ -125,7 +161,7 @@ fn publish(file: &Path, observed: Option<&Value>, next: Option<Value>) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let Some(_lock) = acquire(dir.join(format!("{statement}.lock"))) else { return };
+    let Some(_lock) = acquire(cache.join("queries.lock")) else { return };
     // Do not promote an old answer over a concurrent write, or delete that write on refusal.
     if read_entry(file).as_ref() != observed {
         return;
@@ -149,6 +185,7 @@ fn publish(file: &Path, observed: Option<&Value>, next: Option<Value>) {
     }
     // Threads of one build can write the same statement. Only the creator owns the temporary
     // file, and only a successful rename publishes the pair or permits eviction.
+    let mut index = listing(dir);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let Ok(mut out) = fs::File::create_new(&tmp) else { return };
@@ -159,14 +196,20 @@ fn publish(file: &Path, observed: Option<&Value>, next: Option<Value>) {
         return;
     }
     // Older build scripts did not bound the set. Trim it on replacements too.
-    let others = entries(dir, statement).filter(|p| p != file).collect::<Vec<_>>();
-    if others.len() >= ENTRIES_KEPT {
-        let mut oldest = others.into_iter().map(|p| (read_entry(&p).and_then(|e| e["at"].as_u64()), p)).collect::<Vec<_>>();
+    let files = index.statements.entry(statement.to_owned()).or_default();
+    if !files.iter().any(|p| p == file) {
+        files.push(file.to_owned());
+    }
+    if files.len() > ENTRIES_KEPT {
+        let mut oldest = files.iter().filter(|p| p.as_path() != file).map(|p| (read_entry(p).and_then(|e| e["at"].as_u64()), p.clone())).collect::<Vec<_>>();
         oldest.sort();
         for (_, path) in oldest.iter().take(oldest.len() - ENTRIES_KEPT + 1) {
-            let _ = fs::remove_file(path);
+            if fs::remove_file(path).is_ok() {
+                files.retain(|p| p != path);
+            }
         }
     }
+    index.modified = fs::metadata(dir).and_then(|m| m.modified()).ok();
 }
 
 #[cfg(test)]
@@ -183,6 +226,13 @@ mod tests {
         write("a");
         write("b");
         let before = read_entry(&file);
+        #[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
+        {
+            let later = SystemTime::now() + Duration::from_secs(1);
+            assert!(needs_recheck(&file, before.as_ref(), "a", later));
+            assert!(!needs_recheck(&file, before.as_ref(), "b", later));
+            assert!(!needs_recheck(&file, before.as_ref(), "c", later));
+        }
         write("c");
         assert_eq!(matching(&file, before.as_ref(), dialect, "a").unwrap()["of"], "a");
         forget_entry(&file, before.as_ref());

@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -288,13 +289,49 @@ test("a statement keeps the entries of a few databases, and the newest of them",
   assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
 });
 
+test("writers adding different URLs to a shared cache prune the same statement together", async () => {
+  const { root, env } = project();
+  assert.ok((await analyze(root, env, SELECT)).ok);
+  const builds = await Promise.all(Array.from({ length: 8 }, (_, i) => {
+    cpSync(join(root, "app.db"), join(root, `build${i}.db`));
+    return Session.open(root, { DATABASE_URL: `file:./build${i}.db` });
+  }));
+  try {
+    const hits = await Promise.all(builds.map((s) => s.analyze(SELECT)));
+    assert.ok(hits.every((hit) => hit.ok && hit.source === "cache"));
+    assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
+  } finally {
+    await Promise.all(builds.map((s) => s.close()));
+  }
+});
+
+test("a cold build indexes the query directory once across distinct statements", async (t) => {
+  const { root, env } = project();
+  const session = await Session.open(root, env);
+  const dir = join(root, "reylo", ".cache", "queries");
+  mkdirSync(dir, { recursive: true });
+  const listing = t.mock.method(fs, "readdirSync");
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 20; i++) {
+      const result = await session.analyze(`select id from users where id = ${i}`);
+      assert.ok(result.ok && result.source === "database");
+    }
+    assert.equal(listing.mock.calls.filter((call) => call.arguments[0] === dir).length, 1);
+  } finally {
+    listing.mock.restore();
+    syncBuiltinESMExports();
+    await session.close();
+  }
+});
+
 test("a writer recovers an abandoned lock and trims older builds' excess URLs on replacement", async () => {
   const { root, env } = project();
   const first = await analyze(root, env, SELECT);
   assert.ok(first.ok);
   const key = first.entry.slice(0, first.entry.lastIndexOf("-"));
   for (let i = 0; i < 5; i++) cpSync(first.entry, `${key}-${i}.json`);
-  const lock = `${key}.lock`;
+  const lock = join(root, "reylo", ".cache", "queries.lock");
   mkdirSync(lock);
   utimesSync(lock, new Date(0), new Date(0));
   const db = new DatabaseSync(join(root, "app.db"));
@@ -305,6 +342,63 @@ test("a writer recovers an abandoned lock and trims older builds' excess URLs on
   assert.ok(JSON.parse(readFileSync(first.entry, "utf8")).previous);
   assert.ok(!existsSync(lock));
   assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
+});
+
+test("overlapping promotions share one live fingerprint check, a later promotion checks again", async () => {
+  const { root, env } = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  const queries = ["select id from users", "select name from users", "select * from users"];
+  try {
+    for (const sql of queries) assert.ok((await analyze(root, env, sql)).ok);
+    db.exec("alter table users add column email text");
+    for (const sql of queries) assert.ok((await analyze(root, env, sql)).ok);
+    db.exec("alter table users drop column email");
+    let checks = 0;
+    await withConnections("sqlite", (c) => ({ ...c, schema: () => { checks++; return c.schema(); } }), async () => {
+      const build = await Session.open(root, env);
+      try {
+        await build.schema();
+        const hits = await Promise.all(queries.slice(0, 2).map((sql) => build.analyze(sql)));
+        assert.ok(hits.every((hit) => hit.ok && hit.source === "cache"));
+        assert.equal(checks, 2);
+        db.exec("alter table users add column email text");
+        const last = await build.analyze(queries[2]!);
+        assert.ok(last.ok && last.analysis.columns.length === 3);
+        assert.equal(checks, 3);
+      } finally {
+        await build.close();
+      }
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("a kept fingerprint cannot promote history after the database changes again without a cache write", async () => {
+  const { root, env } = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  const sql = "select * from users";
+  const migrate = "alter table users add column email text";
+  const build = await Session.open(root, env);
+  try {
+    assert.ok((await analyze(root, env, sql)).ok);
+    db.exec(migrate);
+    const b = await analyze(root, env, sql);
+    assert.ok(b.ok);
+    const disk = JSON.parse(readFileSync(b.entry, "utf8"));
+    disk.at = 1; // Not a write newer than the build's read of A.
+    writeFileSync(b.entry, JSON.stringify(disk));
+    db.exec("alter table users drop column email");
+    assert.equal((await build.schema()).value, disk.previous.schema);
+    db.exec(migrate);
+    const hit = await build.analyze(sql);
+    assert.ok(hit.ok && hit.source === "cache");
+    assert.deepEqual(hit.analysis, b.analysis);
+    assert.deepEqual(JSON.parse(readFileSync(b.entry, "utf8")), disk);
+  } finally {
+    await build.close();
+    db.close();
+  }
 });
 
 test("a session that still trusts its fingerprint takes another process's newer entry, and never writes the old schema back", async () => {
