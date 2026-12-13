@@ -175,23 +175,20 @@ export default function reylo() {
     const delay = dev?.options?.awaitWriteFinish?.stabilityThreshold;
     if (!delay) return notifyQueries([file]);
     waiting.add(file);
-    if (settling) {
-      settling.refresh();
-      return;
-    }
-    const replacements = () => {
+    // Listing churn is not a write. Only a manifest version change starts
+    // another interval, even when the replacement kept the same inode.
+    if (settling) return;
+    const snapshot = () => {
       const watched = dev?.getWatched?.();
-      const versions: string[] = [];
-      for (const [path, identity] of memberIdentities) {
-        if (!subscribed(dirname(path), watched)) continue;
-        const next = stamp(path);
-        if (next && next.identity !== identity) versions.push(next.version);
+      const versions: [string, string | undefined][] = [];
+      for (const path of memberIdentities.keys()) {
+        if (subscribed(dirname(path), watched)) versions.push([path, stamp(path)?.version]);
       }
       return JSON.stringify(versions);
     };
-    let before = replacements();
+    let before = snapshot();
     const check = () => {
-      const after = replacements();
+      const after = snapshot();
       if (before !== after) {
         before = after;
         settling = setTimeout(check, delay).unref();
@@ -249,7 +246,7 @@ export default function reylo() {
         const child = directory?.manifest === null ? join(file, "package.json") : undefined;
         let stopLink: (() => void) | undefined;
         let present = false;
-        const identities = new Map<string, string | undefined>();
+        const versions = new Map<string, string | undefined>();
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
@@ -260,19 +257,20 @@ export default function reylo() {
               if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) stopLink = watchInput(child, false, notify);
             } catch {}
           }
-          // A swap can leave the parent listing unchanged and Vite watching the old manifest.
+          // The first sample also covers edits between emission and Vite
+          // attaching its asynchronous watch to the replacement manifest.
           let watched: Record<string, string[]> | undefined;
-          let swapped = false;
+          let edited = false;
           for (const [dir, before] of directory?.members ?? []) {
             rebindTree(join(file, basename(dir)));
-            const next = stamp(join(dir, "package.json"));
-            const previous = identities.has(dir) ? identities.get(dir) : before.identity;
-            if (next?.identity === previous) continue;
-            identities.set(dir, next?.identity);
+            const next = stamp(join(dir, "package.json"))?.version;
+            const previous = versions.has(dir) ? versions.get(dir) : before.version;
+            if (next === previous) continue;
+            versions.set(dir, next);
             watched ??= dev?.getWatched?.();
-            if (subscribed(dir, watched)) swapped = true;
+            if (subscribed(dir, watched)) edited = true;
           }
-          if (current.listing === after && present === found && !swapped) return;
+          if (current.listing === after && present === found && !edited) return;
           present = found;
           current.listing = after;
           if (directory) afterWrites(file);

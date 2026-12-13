@@ -584,6 +584,59 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
   }
 });
 
+test("only manifest writes extend Vite's stability window across a directory swap", async (t) => {
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
+  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  const other = pkg({ name: "other" }, {}, join(root, "packages", "other"));
+  const manifest = join(db, "package.json");
+  mkdirSync(join(db, "src"));
+  mkdirSync(join(root, "next", "lib"), { recursive: true });
+  fs.linkSync(manifest, join(root, "next", "package.json"));
+  const listeners = new Map<string, () => void>();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(fs, "watch", (file: string, _options: unknown, notify: fs.WatchListener<string>) => {
+    listeners.set(file, () => notify("rename", "child"));
+    return Object.assign(new EventEmitter(), { close() {} });
+  });
+  syncBuiltinESMExports();
+  const plugin = vite();
+  const watcher = Object.assign(new EventEmitter(), { options: { awaitWriteFinish: { stabilityThreshold: 700 } } });
+  const changed: string[] = [];
+  watcher.on("change", (path) => changed.push(path));
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const id = join(app, "q.sql");
+  try {
+    await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+    t.mock.timers.tick(250);
+    renameSync(db, join(root, "previous"));
+    renameSync(join(root, "next"), db);
+    writeFileSync(manifest, "{");
+    listeners.get(db)!();
+    t.mock.timers.tick(500);
+    writeFileSync(manifest, '{"name":');
+    t.mock.timers.tick(200);
+    assert.deepEqual(changed, []);
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, []);
+    mkdirSync(join(other, "cache"));
+    listeners.get(other)!();
+    t.mock.timers.tick(350);
+    rmSync(join(other, "cache"), { recursive: true });
+    listeners.get(other)!();
+    t.mock.timers.tick(350);
+    assert.deepEqual(changed, [id]);
+  } finally {
+    plugin.closeBundle();
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("an ignored member swap rebinds native watches below it without reloading SQL", async (t) => {
   const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
   const app = pkg({ dependencies: { pg: "*", db: "*", later: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
@@ -651,9 +704,11 @@ test("a literal member swap and later edit invalidate Vite SQL", async (t) => {
     }
     assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
     changed.clear();
+    // The edit can precede Vite's asynchronous subscription to the new inode.
     pkg({ name: "other" }, {}, db);
-    watcher.emit("change", join(db, "package.json"));
-    assert.ok(changed.has(id));
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("edit before subscription was missed");
+    }
     assert.equal((await load())?.code, "pgDriver");
   } finally {
     plugin.closeBundle();
