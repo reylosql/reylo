@@ -456,7 +456,7 @@ test("Vite dev refreshes real paths when the workspace moves behind a symlink", 
 test("Vite dev shares flat workspace manifest paths without watching their directories recursively", async (t) => {
   mockAnalysis(t);
   const root = pkg({ workspaces: ["packages/*"] });
-  const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app"));
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "app"));
   const siblings = Array.from({ length: 50 }, (_, i) => join(root, "packages", String(i)));
   for (const [i, dir] of siblings.entries()) {
     if (i % 2) pkg({ name: String(i) }, {}, dir);
@@ -464,18 +464,29 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
   }
   const plugin = vite();
   plugin.configResolved({ root: app });
-  plugin.configureServer({ watcher: new EventEmitter() });
+  const watcher = new EventEmitter();
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configureServer({ watcher });
   const watched = new Set<string>();
   const load = (id: string) => plugin.load.handler.call({ addWatchFile: (path) => watched.add(path), warn: assert.fail }, id);
   const ids = Array.from({ length: 40 }, (_, i) => join(app, `${i}.sql`));
   for (const id of ids) writeFileSync(id, "select 1");
   try {
-    await Promise.all(ids.map(load));
+    for (const result of await Promise.all(ids.map(load))) assert.equal(result?.code, "pgDriver");
     const paths = t.mock.method(fs.realpathSync, "native").mock;
     await Promise.all(ids.map(load));
     assert.ok(paths.callCount() < 1000, String(paths.callCount()));
     assert.ok(!watched.has(join(root, "packages")));
     assert.ok(!siblings.some((dir) => watched.has(dir)));
+    // An exact watch can stay on the old manifest when its directory is swapped out.
+    const replacement = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "replacement"));
+    renameSync(siblings[1]!, join(root, "previous"));
+    renameSync(replacement, siblings[1]!);
+    for (const deadline = Date.now() + 5000; changed.size !== ids.length; await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for same-name replacement");
+    }
+    assert.equal((await load(ids[0]!))?.code, "pgDriver,postgresJsDriver");
   } finally {
     plugin.closeBundle();
   }

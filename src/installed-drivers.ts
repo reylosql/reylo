@@ -15,7 +15,7 @@
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
 
 /**
@@ -131,7 +131,13 @@ type Manifest = { name?: string; packageManager?: string; engines?: Record<strin
 
 /** Only a workspace member's absent manifest is shared. A nearer manifest of an
  * individual SQL file still belongs to that query, even in a listed directory. */
-export type WorkspaceListing = { identity: string; children: string | undefined; missingManifest: boolean };
+export type WorkspaceListing = {
+  identity: string;
+  children: string | undefined;
+  missingManifest: boolean;
+  /** A flat glob stops at these members. Their manifests identify them across same-name swaps. */
+  members?: Map<string, string>;
+};
 
 type WorkspacePaths = {
   /** Listings that can gain or lose a package directory. */
@@ -410,9 +416,14 @@ function workspacePackages(root: string, files: Inputs) {
     if (!member(d)) continue;
     const listing = files.listings.get(d);
     if (!listing) manifestDirs.push(d);
-    if (!files.record(join(d, "package.json"))) {
+    const manifest = join(d, "package.json");
+    if (!files.record(manifest)) {
       if (listing) listing.missingManifest = true;
       continue;
+    }
+    if (!listing) {
+      const parent = files.listings.get(dirname(d));
+      if (parent) (parent.members ??= new Map()).set(basename(d), files.stamps.get(manifest)!.identity);
     }
     dirs.push(d);
     const name = files.manifest(d)?.name;

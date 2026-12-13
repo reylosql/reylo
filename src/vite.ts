@@ -48,10 +48,16 @@ function selector(path: string, resolved?: Map<string, string>): string {
 
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
  * timestamp too, and rebuilding on that would start the same build over again. */
-function children(dir: string, identity: string): string | undefined {
+function children(dir: string, listing: WorkspaceListing): string | undefined {
   try {
-    const s = statSync(dir, { bigint: true });
-    if (`${s.dev}:${s.ino}` !== identity) return undefined;
+    const identity = (path: string) => {
+      const s = statSync(path, { bigint: true });
+      return `${s.dev}:${s.ino}`;
+    };
+    if (identity(dir) !== listing.identity) return undefined;
+    for (const [name, before] of listing.members ?? []) {
+      if (identity(join(dir, name, "package.json")) !== before) return undefined;
+    }
     return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
   } catch {
     return undefined;
@@ -113,7 +119,7 @@ export default function reylo() {
   let serial = 0;
   const pending = new Map<string, {
     signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void;
-    identity: string | undefined; listing: string | undefined; manifest: boolean; native: boolean;
+    directory: WorkspaceListing | undefined; listing: string | undefined; native: boolean;
   }>();
   const inputs = new Map<string, Set<string>>();
   function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>) {
@@ -139,16 +145,15 @@ export default function reylo() {
     for (const file of next) {
       let watch = pending.get(file);
       const directory = listings?.get(file);
-      const identity = directory?.identity;
       const listing = directory?.children;
-      const manifest = directory?.missingManifest ?? false;
       // A native watch follows its inode when an ancestor moves. Check the path at
       // each literal prefix; a new identity rebinds the whole subtree on reload.
       const native = !!directory && !!listings?.has(dirname(file));
       // A manifest event can trigger a load before the directory watch sees the removal.
       // Start that load's watch from the new listing so a quick re-add isn't missed.
-      if (!watch || watch.identity !== identity || watch.listing !== listing || watch.manifest !== manifest || watch.native !== native) {
-        if (watch?.identity && directory) watch.notify();
+      if (!watch || watch.native !== native || watch.listing !== listing || watch.directory?.identity !== directory?.identity
+        || watch.directory?.missingManifest !== directory?.missingManifest || watch.directory?.members !== directory?.members) {
+        if (watch?.directory && directory) watch.notify();
         watch?.stop();
         let signal = watch?.signal;
         if (!dev && !signal) {
@@ -157,13 +162,13 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
-        const child = manifest ? join(file, "package.json") : undefined;
+        const child = directory?.missingManifest ? join(file, "package.json") : undefined;
         let stopLink: (() => void) | undefined;
         let present = false;
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
-          const after = directory ? children(file, directory.identity) : existsSync(file) ? "present" : undefined;
+          const after = directory ? children(file, directory) : existsSync(file) ? "present" : undefined;
           const found = child !== undefined && existsSync(child);
           if (child && !found && !stopLink) {
             try {
@@ -181,7 +186,7 @@ export default function reylo() {
         };
         const unsubscribe = watchInput(file, native, notify);
         const stop = () => { unsubscribe(); stopLink?.(); };
-        pending.set(file, (watch = { signal, ids, notify, stop, identity, listing, manifest, native }));
+        pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, native }));
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
