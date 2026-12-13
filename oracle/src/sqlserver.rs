@@ -305,9 +305,7 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Boolean(_), Bit(_)) => true,
         (Kind::Float(_), F32(_)) => label == "real" || label == "float",
         (Kind::Float(_), F64(_)) => label == "float",
-        // tiberius reads money as a float; the run time's driver reads it as a decimal.
-        (Kind::Decimal(_), F64(_)) => matches!(label, "money" | "smallmoney"),
-        (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric"),
+        (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric" | "money" | "smallmoney"),
         (Kind::String(_), String(_)) => true,
         (Kind::Bytes(_), Binary(_)) => true,
         (Kind::Uuid(_), Guid(_)) => true,
@@ -880,10 +878,9 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                                     continue;
                                 };
                                 let Some(ty) = &types[i] else { continue };
-                                let money = matches!(ty.label.as_deref(), Some("money" | "smallmoney"));
                                 let why = variant_contradiction(ty, value)
                                     .or_else(|| sized_contradiction(ty, value, text))
-                                    .or_else(|| if money || matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
+                                    .or_else(|| if matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
                                 if let Some(why) = why {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }

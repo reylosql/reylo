@@ -9,8 +9,8 @@
 # Every crate a Rust project builds from crates.io carries what it compiles, so none needs a step of
 # this repository's: `reylo-sql`, the parsers generated from Postgres's, SQLite's and TiDB's grammars
 # (`engine/syntax`, whose generated files are committed); `reylo-tiberius`, SQL Server's client (tiberius
-# 0.13.0 with `engine/native/tiberius-0.13.0.patch`, which makes ring its TLS fallback, fetched and
-# patched into `engine/native/.patched/tiberius`); and the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
+# 0.13.0 with `engine/native/tiberius-0.13.0.patch`, which makes ring its TLS fallback and decodes money
+# exactly, fetched and patched into `engine/native/.patched/tiberius`); and the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
 # `reylo-engine-sqlite` packages. Run the prepare step once before any cargo command here.
 [workspace]
 resolver = "2"
@@ -67,7 +67,8 @@ reylo-macros = { path = "rust/reylo-macros", version = "=0.11.1" }
 reylo = { path = "rust/reylo", version = "=0.11.1", default-features = false }
 reylo-build = { path = "rust/reylo-build", version = "=0.11.1", default-features = false }
 syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.11.1" }
-tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.0", default-features = false }
+# `exact-money`: money and smallmoney as exact decimals, not floats that lose digits past 2^53.
+tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.1", default-features = false, features = ["exact-money"] }
 
 [profile.release]
 # 3 rather than "s": 7 µs less CPU on a 50-row read (71 against 78 with the other fixes), for a
