@@ -103,6 +103,9 @@
         },
         {
           "$ref": "#/$defs/RefType"
+        },
+        {
+          "$ref": "#/$defs/NeverType"
         }
       ]
     },
@@ -271,6 +274,9 @@
         "nan": {
           "description": "Also holds NaN.",
           "const": true
+        },
+        "multiple_of": {
+          "type": "string"
         }
       },
       "required": [
@@ -368,7 +374,7 @@
           "$ref": "#/$defs/TextSize"
         },
         "pattern": {
-          "description": "An I-Regexp (RFC 9485) every value matches whole: `[^@]+@[^@]+`. Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD.",
+          "description": "An ECMAScript (ECMA-262) regular expression in Unicode mode (`/u`) that matches somewhere in every value, as JSON Schema's `pattern` does; write `^` and `$` to match whole (`^[^@]+@[^@]+$`). Matched against ill-formed text as decoded, each ill-formed sequence read as U+FFFD.",
           "type": "string"
         },
         "media_type": {
@@ -1370,6 +1376,27 @@
       ],
       "unevaluatedProperties": false
     },
+    "NeverType": {
+      "description": "The empty type, which holds no value, in a non-nullable slot: a field that cannot appear, an array that must be empty, or a schema no value satisfies (JSON Schema's `false`).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "never"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
     "StatementDescriptor": {
       "description": "What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from.",
       "type": "object",
@@ -1418,12 +1445,19 @@
           "$ref": "#/$defs/TableType"
         },
         "types": {
-          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot.",
+          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` or `never` kind, each of which stands only in its own slot.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Type",
             "not": {
-              "$ref": "#/$defs/NullType"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NullType"
+                },
+                {
+                  "$ref": "#/$defs/NeverType"
+                }
+              ]
             }
           },
           "propertyNames": {
@@ -1553,7 +1587,7 @@
       ],
       "properties": {
         "pattern": {
-          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`.",
+          "description": "The keys this field covers: every key the pattern matches, in the dialect of a string's `pattern`.",
           "type": "string"
         },
         "title": {

@@ -248,12 +248,20 @@ pub(crate) fn mark_nesting(t: &Value, parameter: bool) -> Value {
     out
 }
 
+/// Whether a JSON Schema object admits no value (`{"not": {}}` or `{"not": true}`).
+pub(crate) fn is_false_schema(m: &Map<String, Value>) -> bool {
+    m.get("not").is_some_and(|n| *n == Value::Bool(true) || n.as_object().is_some_and(Map::is_empty))
+}
+
 /// Whether a JSON Schema admits an array at its top, which an array of its items may then hold
 /// (src/engine-type.ts, `admitsArray`).
 pub(crate) fn admits_array(schema: &Value) -> bool {
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
+            if is_false_schema(m) {
+                return false;
+            }
             if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
                 return any_of.iter().any(admits_array);
             }
@@ -504,7 +512,7 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             }
             if dialect == Dialect::Postgres { "text" } else { "unknown" }.into()
         }
-        "unknown" | "tuple" | "table" | "intersection" | "null" => "unknown".into(),
+        "unknown" | "tuple" | "table" | "intersection" | "null" | "never" => "unknown".into(),
         _ => "text".into(),
     }
 }
@@ -757,6 +765,7 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
             let range = range_of(&render_type(&t["subtype"], dialect, codecs), false);
             return if k == "range" { range } else { format!("({range})[]") };
         }
+        "never" => return "never".into(),
         "unknown" => return "unknown".into(),
         _ => {}
     }
@@ -1163,7 +1172,7 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         }
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
-            let inner = if in_row { or_null(&element) } else { element };
+            let inner = if in_row && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
             if nests_any_deep(t) {
                 return format!("NestedArray<{inner}>");
             }
@@ -2511,5 +2520,23 @@ mod tests {
             full_doc_comment("One user.", Some("select ```1```"), None, ""),
             "/**\n * One user.\n *\n * ````sql\n * select ```1```\n * ````\n */\n"
         );
+    }
+
+    #[test]
+    fn never_renders_as_never() {
+        let never = json!({ "kind": "never" });
+        let arr = json!({ "kind": "array", "element": { "type": { "kind": "never" } } });
+        let row = json!({ "kind": "struct", "fields": [{ "name": "xs", "type": arr }] });
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver, Dialect::Clickhouse] {
+            assert_eq!(render_type(&never, dialect, NO_CODECS), "never", "{dialect:?}");
+            assert_eq!(render_param_type(&never, dialect, false, None, NO_CODECS), "never", "{dialect:?}");
+            assert_eq!(render_type(&arr, dialect, NO_CODECS), "never[]", "{dialect:?}");
+            assert_eq!(render_param_type(&row, dialect, false, Some(&json!([{"written": "never[]"}])), NO_CODECS), "{ xs: never[] }", "{dialect:?}");
+        }
+        // `{"not": {}}` never admits arrays or numbers, so decimal decoding in unions stays on.
+        assert!(!admits_array(&json!({ "not": {} })));
+        let decimal_or_never = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "not": {} }] } });
+        let digits = Some(DecimalReading { type_: "string", at: "decimal", dialect: Dialect::Postgres });
+        assert_eq!(schema_type(&decimal_or_never, false, false, digits), "string[]");
     }
 }

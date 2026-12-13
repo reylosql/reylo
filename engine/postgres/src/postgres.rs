@@ -4809,11 +4809,11 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
                     out = std::mem::take(&mut out).and(CheckFacts { multiple_of: Some(divisor), ..CheckFacts::default() });
                 }
             }
-            // A LIKE, as the I-Regexp of the same values (its escape the default backslash), and a
-            // case-sensitive regular expression, where an I-Regexp matches exactly the values it finds
-            // a match in ([`reylo_engine_core::pattern::from_postgres_regex`]). An ILIKE and a
-            // case-insensitive expression are tested too, and say nothing: no I-Regexp is known to
-            // match exactly what they do.
+            // A LIKE, as the ECMAScript regex of the same values (its escape the default backslash),
+            // and a case-sensitive regular expression, where an ECMAScript expression matches
+            // exactly the values it finds a match in ([`reylo_engine_core::pattern::from_postgres_regex`]).
+            // An ILIKE and a case-insensitive expression are tested too, and say nothing: case
+            // folding depends on collation and locale.
             "~~" | "~~*" | "~" | "~*" if deterministic => {
                 let ty = string_column(l)?;
                 let (source, constant_ty) = string_constant(r)?;
@@ -6057,15 +6057,16 @@ mod tests {
         assert_eq!(facts("(qty % 1) = 0", "qty", oid::INT4).multiple_of, None);
         // A pattern, on a varchar through the server's own cast, and a domain's on `VALUE`.
         let pattern = |text: &str, ty: u32| facts(text, "e", ty).pattern;
-        assert_eq!(pattern("(e)::text ~~ 'a%'::text", oid::VARCHAR).as_deref(), Some("a(.|\\n|\\r)*"));
-        // A case-sensitive regular expression is the I-Regexp of the values it finds a match in, where
-        // one matches exactly those; an ILIKE and a case-insensitive expression say nothing.
-        assert_eq!(pattern("e ~ '^a'::text", oid::TEXT).as_deref(), Some("a(.|\\n|\\r)*"));
-        assert_eq!(pattern("((e)::text ~ '^[A-Z]{3}$'::text)", oid::VARCHAR).as_deref(), Some("[A-Z]{3}"));
+        assert_eq!(pattern("(e)::text ~~ 'a%'::text", oid::VARCHAR).as_deref(), Some("^a"));
+        // A case-sensitive regular expression is the ECMAScript regex of the values it finds a
+        // match in, where one matches exactly those; an ILIKE and a case-insensitive expression
+        // say nothing.
+        assert_eq!(pattern("e ~ '^a'::text", oid::TEXT).as_deref(), Some("^a"));
+        assert_eq!(pattern("((e)::text ~ '^[A-Z]{3}$'::text)", oid::VARCHAR).as_deref(), Some("^[A-Z]{3}$"));
         assert_eq!(pattern("e ~ '^\\d+$'::text", oid::TEXT), None);
         assert_eq!(pattern("e ~~* 'a%'::text", oid::TEXT), None);
         assert_eq!(pattern("e ~* 'a'::text", oid::TEXT), None);
-        assert_eq!(check_facts("(VALUE)::text ~~ '%@%'::text", "value", (Some(16500), Some(oid::VARCHAR)), true, &trust).unwrap().pattern.as_deref(), Some("(.|\\n|\\r)*@(.|\\n|\\r)*"));
+        assert_eq!(check_facts("(VALUE)::text ~~ '%@%'::text", "value", (Some(16500), Some(oid::VARCHAR)), true, &trust).unwrap().pattern.as_deref(), Some("@"));
         // Not a padded string, nor a nondeterministic collation's.
         assert_eq!(pattern("e ~~ 'a%'::text", oid::BPCHAR), None);
         assert_eq!(check_facts("e ~~ 'a%'::text", "e", (Some(oid::TEXT), Some(oid::TEXT)), false, &trust).unwrap().pattern, None);

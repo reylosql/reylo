@@ -229,3 +229,16 @@ test("an hstore member takes an object of its keys, written as the text hstore r
   assert.throws(() => prepareRows("settings", settings, { prefs: { n: 1 } }, "postgres", true), /prefs.* is hstore, whose values are strings or null, and its key "n" holds 1/);
   assert.throws(() => prepareRows("settings", settings, { prefs: 1 }, "postgres", true), /prefs.* is hstore, an object of its keys/);
 });
+
+test("a never member refuses every value", () => {
+  const empty = structured(true, [["x", { kind: "never" }, "never", false, false]]).rows;
+  assert.throws(() => prepareRows("e", empty, { x: "anything" }, "postgres", true), /"x" is never, which holds no value; got "anything"/);
+  const emptyArray = structured(true, [["xs", array({ kind: "never" }, false), "never[]", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", emptyArray, { xs: [] }, "postgres", true).value, { xs: [] });
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [null] }, "postgres", true), /"xs" element 1 is never, which holds no value; got null/);
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [[]] }, "postgres", true), /"xs" element 1 is never, which holds no value; got an array/);
+  const composite = structured(true, [["c", record([field("x", { kind: "never" }), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: '(,"{}")' });
+  assert.throws(() => prepareRows("e", composite, { c: { x: "a", xs: [] } }, "postgres", true), /field "x" is never, which holds no value/);
+  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" is never, which holds no value/);
+});

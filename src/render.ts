@@ -7,7 +7,7 @@
 // or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, asList, bareName, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
+import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
 import { columnKind, holdsDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -121,6 +121,8 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
         return t.kind === "range" ? range : `(${range})[]`;
       }
       break;
+    case "never":
+      return "never";
     // A value nothing types (SQLite's `json_extract`, a column of no declared type) may be any value.
     case "unknown":
       return "unknown";
@@ -157,6 +159,7 @@ function admitsNumber(schema: unknown): boolean {
   if (schema === false) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (isFalseSchema(m)) return false;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(admitsNumber);
   if (Array.isArray(m.enum)) return m.enum.some((v) => typeof v === "number");
   if ("const" in m) return typeof m.const === "number";
@@ -260,6 +263,7 @@ function holdsNumber(schema: unknown): boolean {
   if (schema === false) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (isFalseSchema(m)) return false;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(holdsNumber);
   const literal = (v: unknown): boolean => typeof v === "number" || (v !== null && typeof v === "object" && Object.values(v as object).some(literal));
   if (Array.isArray(m.enum)) return m.enum.some(literal);
@@ -561,7 +565,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     // which the parameter takes back beside an array of each row's own text.
     if (dialect === "postgres" && kind === "text" && bareName(t.element.type) === "record") return "string | string[]";
     if (kind.endsWith("[]")) {
-      const inner = inRow ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
+      const inner = inRow && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
       if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
       return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }

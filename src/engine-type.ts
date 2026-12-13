@@ -44,6 +44,9 @@ export function schemaOf(t: Type): JsonSchema | undefined {
 
 const isEmptyObject = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0;
 
+/** Whether a JSON Schema object admits no value (`{"not": {}}` or `{"not": true}`). */
+export const isFalseSchema = (m: Record<string, unknown>): boolean => m.not === true || isEmptyObject(m.not);
+
 /** A type's name without the schema that qualifies it: `vector` of `public.vector`, `"Odd"` of `app."Odd"` unquoted. */
 export function bareName(t: Type): string {
   const name = "label" in t ? (t.label ?? "") : "";
@@ -108,6 +111,7 @@ export function admitsArray(schema: unknown): boolean {
   if (schema === false) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (isFalseSchema(m)) return false;
   if (Array.isArray(m.anyOf)) return m.anyOf.some(admitsArray);
   if (Array.isArray(m.enum)) return m.enum.some(Array.isArray);
   const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];

@@ -42,6 +42,13 @@ pub fn violations(analysis: &Value) -> Vec<String> {
                 Ok(again) => out.push(format!("{at}: its type {} reads back as {}", cut(written), cut(&again))),
                 Err(e) => out.push(format!("{at}: its type does not write again: {e}")),
             }
+            let nullable = position["nullable"].as_bool().unwrap_or(false);
+            if matches!(ty.kind, reylo_engine_core::types::Kind::Null) && !nullable {
+                out.push(format!("{at}: the null kind stands only in a nullable slot"));
+            }
+            if matches!(ty.kind, reylo_engine_core::types::Kind::Never) && nullable {
+                out.push(format!("{at}: the never kind stands only in a non-nullable slot"));
+            }
             if let Err(e) = ty.check() {
                 out.push(format!("{at}: {e}"));
             }
@@ -132,5 +139,13 @@ mod tests {
         let no_kind = json!({"columns": [{"name": "e", "type": {"kind": "array", "element": {"type": {"kind": "no such kind"}}}}]});
         let found = violations(&no_kind);
         assert!(found.iter().any(|v| v == "column e: its type is no Type of the format's JSON Schema: at \"/element/type\": its kind is none this position takes"), "{found:?}");
+        // Top-level nullability rules for `null` and `never`.
+        let slot_rules = json!({"columns": [
+            {"name": "n", "nullable": false, "type": {"kind": "null"}},
+            {"name": "v", "nullable": true, "type": {"kind": "never"}},
+        ]});
+        let found = violations(&slot_rules);
+        assert!(found.iter().any(|v| v == "column n: the null kind stands only in a nullable slot"), "{found:?}");
+        assert!(found.iter().any(|v| v == "column v: the never kind stands only in a non-nullable slot"), "{found:?}");
     }
 }
