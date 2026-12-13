@@ -17,6 +17,8 @@ derived_agg_outer.sql: one () -> { j: jsonb { k: int64?, c: int64 }? }
 derived_carrier.sql: one () -> { j: jsonb { a: int64[], m: int32, k: string }? }
 derived_rollup_outer.sql: many () -> { j: jsonb { k: int64?, c: int64, a: int64[] }? }
 distinct_aggregates.sql: one () -> { j: jsonb { s: string, c: int64, a: string?[], m: int32? }? }
+empty_group_filtered.sql: one () -> { n: int8?, j: jsonb { n: int64?, x: int32? } }
+empty_group_values.sql: one () -> { n: int8, j: jsonb { n: int64, m: int32? } }
 empty_table.sql: one () -> { j: jsonb { c: int64, m: int32?, a: int32[]?, s: int64? } }
 empty_table_grouped.sql: one () -> { j: jsonb { c: int64, m: int32, a: int32[] }? }
 filter_outer.sql: many () -> { j: jsonb { t: string, c: int64 }? }
@@ -50,7 +52,7 @@ no_from_own.sql: many () -> { j: jsonb { m: int32?, c: int64, a: int32[]? } }
 null_funcs_grouped_sub.sql: one () -> { j: jsonb { ni: int32?, y: int32?, m: string?, c: int64, z: int32? }? }
 order_outer.sql: many () -> { j: jsonb { t: string, s: string? }? }
 outer_col_in_inner_agg.sql: many () -> { j: jsonb { m: int64, a: int64[], c: int64 }? }
-own_empty_set.sql: one () -> { j: jsonb }
+own_empty_set.sql: one () -> { j: jsonb { a: int32[]? } }
 own_rollup.sql: one () -> { j: jsonb? }
 own_rollup_empty.sql: one () -> { j: jsonb? }
 returning_sub.sql: many () -> { j: jsonb { c: int64, m: int32, a: string[] }? }
@@ -77,7 +79,7 @@ sub_row_to_json.sql: one () -> { j: jsonb { a: ({ id: int64, user_id: int64, tit
 sub_window_frame.sql: one () -> { j: jsonb { w: int64[]? }? }
 top_cube_filter.sql: many () -> { id: int8?, j: jsonb { a: string[]?, k: int64? }? }
 top_cube_outer.sql: many () -> { id: int8?, j: jsonb { k: int64?, c: int64? }? }
-top_empty_set_outer.sql: many () -> { j: jsonb { c: int64?, m: int32? }? }
+top_empty_set_outer.sql: one () -> { j: jsonb { c: int64?, m: int32? }? }
 top_rollup_lateral.sql: many () -> { id: int8?, j: jsonb { k: int64, c: int64 }? }
 top_rollup_outer.sql: many () -> { id: int8?, j: jsonb { k: int64?, c: int64?, a: int64?[]? }? }
 top_rollup_sub_agg_arg.sql: many () -> { id: int8?, j: jsonb { a: ({ k: int64?, p: int64? }?)[]? }? }

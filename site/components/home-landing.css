@@ -202,15 +202,20 @@
   border-color: color-mix(in oklab, var(--dk-accent) 50%, transparent);
 }
 
-/* The badge's capitals sat 1.1px high in it, measured by their ink, so its text sits a pixel lower: 5px over it, 3px under. */
+/* Whole-pixel 20px pill (4px top/bottom on an 11px/12px Geist Mono line) so NEW never sits low
+   toward the bottom rim; symmetric padding centres Geist Mono capitals cleanly (ink-align.mjs). */
 .rh-news-badge {
   flex: none;
-  padding: 0.3125rem 0.625rem 0.1875rem;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 0.625rem;
   border-radius: 999px;
   background: var(--dk-accent);
   font-family: var(--font-code);
-  font-size: 0.7rem;
+  font-size: 0.6875rem;
   font-weight: 500;
+  line-height: 12px;
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: #160c08;

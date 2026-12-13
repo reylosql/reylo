@@ -12,11 +12,11 @@
 //!
 //! A `SELECT` returns exactly one row when all of these hold:
 //!
-//! 1. It has the shape of one row, which is [`infer::single_row`]'s reading: no set operation, no
-//!    `VALUES`, no `GROUP BY` (a row per group, and none over no rows), no `HAVING` (it can drop
+//! 1. It has the shape of one row: no set operation, no
+//!    `VALUES`, no grouping keys (a row per group, and none over no rows), no `HAVING` (it can drop
 //!    the one group), no `LIMIT` or `OFFSET` that can drop the row (`LIMIT 0`, `LIMIT $1`,
 //!    `OFFSET 1`; a constant `LIMIT` of one row or more drops nothing).
-//! 2. It aggregates, or it has neither a `FROM` nor a `WHERE`, or its `FROM` is one row and it has
+//! 2. It aggregates or groups by `()`, or it has neither a `FROM` nor a `WHERE`, or its `FROM` is one row and it has
 //!    no `WHERE`. An aggregate with no `GROUP BY` is one group over any input, empty included
 //!    (`SELECT count(*) FROM t WHERE false` and even `SELECT count(*) WHERE false` are one row on
 //!    both dialects); whether a target aggregates is [`infer::aggregates`]'s reading. Without
@@ -67,7 +67,7 @@
 
 use crate::analysis::KeyClause;
 use crate::dialect::Dialect;
-use crate::infer::{self, Trust};
+use crate::infer::{self, group_keys, Trust};
 use crate::resolution::{Kind, Operand};
 use crate::jsonshape::last_string;
 use crate::levels::{Columns, Level, Withs};
@@ -792,17 +792,19 @@ fn exactly_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
             None => Ok(()),
         };
     }
-    if !(if limited { infer::single_row(s) } else { infer::single_row_unlimited(s) }) {
-        return Err(not_one_row_shaped(s).to_string());
+    scalar_select(s, dialect, catalog)?;
+    if group_keys(s, dialect).next().is_some() {
+        return Err("GROUP BY returns one row per group, and none when nothing matches".into());
     }
-    if s.into_clause.is_some() {
-        return Err("SELECT INTO creates a table and returns no rows".into());
+    if s.having_clause.is_some() {
+        return Err("HAVING can remove the row".into());
     }
-    if dialect == Dialect::Postgres {
-        let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(&s.distinct_clause).chain(&s.window_clause).chain(&s.group_clause);
-        if let Some(why) = calls_at_this_level(at_this_level).set_returning(catalog) {
-            return Err(why);
-        }
+    if limited && (s.limit_count.is_some() || s.limit_offset.is_some()) {
+        return Err("a LIMIT or an OFFSET can remove the row (LIMIT 0, OFFSET 1)".into());
+    }
+    // GROUP BY () produces its row even over no input, with or without an aggregate.
+    if !s.group_clause.is_empty() {
+        return Ok(());
     }
     // Inside another statement, only an aggregate that is this query's own makes it one row.
     let level = catalog.nested.then(|| {
@@ -1061,21 +1063,13 @@ fn at_most_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
             None => Ok(()),
         };
     }
-    let grouped = !s.group_clause.is_empty() && s.larg.is_none() && s.rarg.is_none() && s.values_lists.is_empty() && s.into_clause.is_none();
-    if let Some(why) = not_key_shaped(s) {
-        // A GROUP BY has its own proof below; every other shape ends here.
-        if !grouped {
-            return Err(why.to_string());
-        }
-    }
-    if dialect == Dialect::Postgres {
-        let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(&s.distinct_clause).chain(&s.window_clause).chain(&s.group_clause);
-        if let Some(why) = calls_at_this_level(at_this_level).set_returning(catalog) {
-            return Err(why);
-        }
-    }
-    if grouped {
+    scalar_select(s, dialect, catalog)?;
+    if !s.group_clause.is_empty() {
         return one_group(s, dialect, trust, catalog);
+    }
+    // HAVING alone makes one group on Postgres, even without an aggregate.
+    if s.having_clause.is_some() {
+        return if dialect == Dialect::Postgres { Ok(()) } else { Err("HAVING leaves a row per group".into()) };
     }
     // A WITH query of any number of rows may still be pinned to one by a key of its own.
     match cte_passthrough(s, dialect, trust, catalog) {
@@ -1137,7 +1131,10 @@ fn cte_passthrough(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Ca
 /// FROM posts WHERE author_id = $1 GROUP BY author_id`.
 fn one_group(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
     const WHY: &str = "GROUP BY returns one row per group; the engine proves one group only when every GROUP BY expression is pinned to one value: a column of a relation whose unique key the WHERE pins, or a column the WHERE equates to a value";
-    if s.group_clause.iter().any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
+    if group_keys(s, dialect).next().is_none() {
+        return Ok(());
+    }
+    if group_keys(s, dialect).any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
         return Err("GROUPING SETS, ROLLUP and CUBE return a row per grouping set".into());
     }
     let from = From::read(s, catalog);
@@ -1156,7 +1153,7 @@ fn one_group(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog)
         },
         _ => from.pinned(g, &constant, catalog),
     };
-    if s.group_clause.iter().all(pinned) {
+    if group_keys(s, dialect).all(pinned) {
         Ok(())
     } else {
         Err(WHY.into())
@@ -2667,7 +2664,7 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
     if !s.values_lists.is_empty() || s.into_clause.is_some() {
         return Vec::new();
     }
-    if s.group_clause.iter().any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
+    if group_keys(s, dialect).any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
         return Vec::new();
     }
     if dialect == Dialect::Postgres {
@@ -2728,7 +2725,7 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
     };
     let mut keys = Vec::new();
     if !s.group_clause.is_empty() {
-        keys.extend(s.group_clause.iter().map(|g| part(g, false)).collect::<Option<Key>>());
+        keys.extend(group_keys(s, dialect).map(|g| part(g, false)).collect::<Option<Key>>().filter(|key| !key.is_empty()));
         return keys;
     }
     if !distinct.is_empty() {
@@ -2884,7 +2881,7 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
     if !s.values_lists.is_empty() || s.into_clause.is_some() {
         return Vec::new();
     }
-    if s.group_clause.iter().any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
+    if group_keys(s, Dialect::Postgres).any(|g| matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(_)))) {
         return Vec::new();
     }
     let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(&s.distinct_clause).chain(&s.window_clause).chain(&s.group_clause);
@@ -2895,7 +2892,7 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
     let positions = target_positions(s);
     let mut keys = Vec::new();
     if !s.group_clause.is_empty() {
-        keys.extend(s.group_clause.iter().map(|g| clause_column(s, &from, g, KeyClause::GroupBy, &positions, catalog, columns)).collect::<Option<Vec<usize>>>());
+        keys.extend(group_keys(s, Dialect::Postgres).map(|g| clause_column(s, &from, g, KeyClause::GroupBy, &positions, catalog, columns)).collect::<Option<Vec<usize>>>().filter(|key| !key.is_empty()));
         return keys;
     }
     // The keys of the FROM's rows, which DISTINCT only thins out, a table's primary key first.
@@ -3712,20 +3709,22 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
     }
 }
 
-fn not_key_shaped(s: &SelectStmt) -> Option<&'static str> {
+/// Both bounds require one SELECT whose projection cannot multiply or remove its rows.
+fn scalar_select(s: &SelectStmt, dialect: Dialect, catalog: &Catalog) -> Result<(), String> {
     if s.larg.is_some() || s.rarg.is_some() {
-        Some("a set operation (UNION, INTERSECT, EXCEPT) returns any number of rows")
+        return Err("a set operation (UNION, INTERSECT, EXCEPT) returns any number of rows".into());
     } else if !s.values_lists.is_empty() {
-        Some("a VALUES list returns a row per row it lists")
-    } else if !s.group_clause.is_empty() {
-        Some("GROUP BY returns one row per group")
-    } else if s.having_clause.is_some() {
-        Some("HAVING leaves a row per group")
+        return Err("a VALUES list returns a row per row it lists".into());
     } else if s.into_clause.is_some() {
-        Some("SELECT INTO creates a table and returns no rows")
-    } else {
-        None
+        return Err("SELECT INTO creates a table and returns no rows".into());
     }
+    if dialect == Dialect::Postgres {
+        let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(&s.distinct_clause).chain(&s.window_clause).chain(&s.group_clause);
+        if let Some(why) = calls_at_this_level(at_this_level).set_returning(catalog) {
+            return Err(why);
+        }
+    }
+    Ok(())
 }
 
 /// The key proof over the whole FROM: every item is determined ([`From`]), so the FROM has one
@@ -4493,31 +4492,8 @@ fn one_select(sql: &str, dialect: Dialect) -> Result<Box<SelectStmt>, String> {
         return Err("it is not exactly one statement".into());
     }
     match stmts.pop().and_then(|s| s.stmt).and_then(|n| n.node) {
-        Some(NodeEnum::SelectStmt(mut s)) => {
-            // `GROUP BY ()` groups every row into the one empty grouping set, and beside other
-            // grouping items it is the identity of their cross product: dropped, the statement is
-            // the plain aggregate it is (`SELECT count(*) FROM t GROUP BY ()` is one row). Without
-            // an aggregate the statement then reads as ungrouped, which is many rows, never fewer.
-            s.group_clause.retain(|g| !matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(set)) if set.kind == protobuf::GroupingSetKind::GroupingSetEmpty as i32));
-            Ok(s)
-        }
+        Some(NodeEnum::SelectStmt(s)) => Ok(s),
         _ => Err("only a SELECT is proven".into()),
-    }
-}
-
-/// Which of `single_row`'s conditions a statement breaks, for the diagnostic. The decision is
-/// `single_row`'s; this only names it.
-fn not_one_row_shaped(s: &SelectStmt) -> &'static str {
-    if s.larg.is_some() || s.rarg.is_some() {
-        "a set operation (UNION, INTERSECT, EXCEPT) returns any number of rows"
-    } else if !s.values_lists.is_empty() {
-        "a VALUES list returns a row per row it lists"
-    } else if !s.group_clause.is_empty() {
-        "GROUP BY returns one row per group, and none when nothing matches"
-    } else if s.having_clause.is_some() {
-        "HAVING can remove the row"
-    } else {
-        "a LIMIT or an OFFSET can remove the row (LIMIT 0, OFFSET 1)"
     }
 }
 
@@ -5417,8 +5393,19 @@ mod tests {
         assert_eq!(exactly_one("SELECT count(*) AS n FROM pg_class WHERE false GROUP BY ()", Dialect::Postgres, &Trust::default(), &c), Ok(()));
         assert!(exactly_one("SELECT count(*) AS n FROM pg_class GROUP BY () HAVING count(*) > 1", Dialect::Postgres, &Trust::default(), &c).is_err());
         assert!(at_most_one("SELECT relkind, count(*) AS n FROM pg_class GROUP BY relkind, ()", Dialect::Postgres, &Trust::default(), &c).is_err());
-        // Without an aggregate it reads as ungrouped: many rows, never fewer than it returns.
-        assert!(at_most_one("SELECT 1 AS x FROM pg_class GROUP BY ()", Dialect::Postgres, &Trust::default(), &c).is_err());
+        assert_eq!(pg("SELECT 1 AS x FROM pg_class WHERE false GROUP BY ()"), Ok(()));
+        for sql in [
+            "SELECT count(*) FROM pg_class HAVING count(*) > 1",
+            "SELECT 1 FROM pg_class HAVING false",
+            "SELECT 1 FROM pg_class GROUP BY () HAVING false",
+            "SELECT 1 FROM pg_class GROUP BY () LIMIT 0",
+            "SELECT 1 FROM pg_class GROUP BY () OFFSET 1",
+            "SELECT id FROM todos WHERE id = $1 GROUP BY id, () HAVING true",
+        ] {
+            assert!(pg(sql).is_err(), "{sql}");
+            assert_eq!(pg_most(sql), Ok(()), "{sql}");
+        }
+        assert!(at_most_one("SELECT 1 FROM todos HAVING true", Dialect::Mysql, &Trust::default(), &c).is_err());
     }
 
     #[test]

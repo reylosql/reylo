@@ -4,6 +4,9 @@
   "buildCommand": "pnpm run build",
   "outputDirectory": "build/client",
   "functions": {
+    "api/sections.mjs": {
+      "includeFiles": "build/{sections.json,client/docs/**/index.html}"
+    },
     "api/play/*.mjs": {
       "memory": 1024,
       "maxDuration": 30,
@@ -169,6 +172,16 @@
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
+    },
+    {
+      "src": "^(/docs(?:/[a-z0-9-]+)*)/?$",
+      "has": [
+        {
+          "type": "query",
+          "key": "section"
+        }
+      ],
+      "dest": "/api/sections?doc=$1"
     },
     {
       "src": "^/migrate/?$",

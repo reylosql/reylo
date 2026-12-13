@@ -749,7 +749,7 @@ impl Builder<'_> {
                 // A probe carries the statement's WITH, so a subquery's own WITH, whose queries
                 // hide the statement's and its tables of their names, is no context a probe can
                 // stand in; nor is a subquery's grouping set, which nulls what it groups by.
-                if select.with_clause.is_some() || has_grouping_sets(select) {
+                if select.with_clause.is_some() || (has_grouping_sets(select) && !crate::infer::empty_group(select, self.dialect)) {
                     return Shape::Unknown;
                 }
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
@@ -773,7 +773,7 @@ impl Builder<'_> {
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
-                // A scalar subquery is one row only when it is an ungrouped aggregate of its own
+                // A scalar subquery with a FROM needs an empty group or an aggregate of its own
                 // (one over columns of a query around it is that query's, `levels`); anything
                 // else can match nothing and hand back NULL, whatever its value is.
                 if crate::infer::one_row(select, &inner, self.dialect, self.trust) || (crate::infer::keeps_one_row(select, &inner, self.dialect, self.trust) && (aggregates(&inner, &level, self.trust) || crate::infer::aggregates(&inner, self.dialect, self.trust, Some(&level), Some(&self.fields), &|n| level.column_type(n, self.columns)))) {
@@ -1136,6 +1136,9 @@ impl Builder<'_> {
     /// The GROUP BY a query's own expressions are read under: its own, where it names no column of
     /// its select list, or none where it aggregates without one.
     fn group_of(&self, select: &SelectStmt, level: &Level) -> Option<Vec<Node>> {
+        if crate::infer::empty_group(select, self.dialect) {
+            return Some(Vec::new());
+        }
         if !select.group_clause.is_empty() {
             return (!has_grouping_sets(select) && !select.group_clause.iter().any(|g| names_output(g, &select.target_list))).then(|| select.group_clause.clone());
         }

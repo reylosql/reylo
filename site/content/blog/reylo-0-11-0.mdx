@@ -127,6 +127,9 @@ Calling `batch()` checks and encodes every parameter before sending and resolves
 
 ## Schema-scoped Postgres migrations
 
+> [!NOTE]
+> [Reylo v0.11.1](/blog/reylo-0-11-1#upgrading-from-v0110) removed schema-scoped Postgres migrations ([#821](https://github.com/reylosql/reylo/pull/821)), so Reylo Migrate owns the whole database again. List other apps' schemas under `migrate.exclude`, or give projects that shared a database separate databases.
+
 On Postgres, Reylo Migrate now owns only the schemas your migrations populate, letting multiple applications or Reylo projects share one database without tripping drift checks ([#779](https://github.com/reylosql/reylo/pull/779)):
 
 ```sql title="reylo/schema.sql"

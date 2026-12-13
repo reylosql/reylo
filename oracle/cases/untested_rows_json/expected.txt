@@ -18,7 +18,7 @@ scalar_count.sql: many () -> { j: jsonb { x: string?, n: int64 } }
 scalar_inner_join_on.sql: one () -> { j: jsonb { v: string? }, c: int8 }
 subquery_outside_agg.sql: one () -> { j: jsonb { v: string? }?, c: int8 }
 top_count.sql: one () -> { j: jsonb { v: string? }, c: int8 }
-top_empty_set.sql: many () -> { j: jsonb { v: string? }? }
-top_having.sql: many () -> { j: jsonb { v: string? } }
+top_empty_set.sql: one () -> { j: jsonb { v: string? }? }
+top_having.sql: at_most_one () -> { j: jsonb { v: string? } }
 top_inner_join_on.sql: one () -> { j: jsonb { v: string? }, c: int8 }
 top_nested_count.sql: one () -> { j: jsonb { v: string?, n: int64 } }
