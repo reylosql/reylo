@@ -3,7 +3,8 @@ import { test, type TestContext } from "node:test";
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Session } from "../src/analyze.ts";
@@ -168,12 +169,16 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
-function mockAnalysis(t: TestContext) {
+function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => void) {
   t.mock.method(Session, "for", async () => ({
     project: { watched: [], dialect: "postgres" },
-    analyze: () => ({ ok: true, analysis: { diagnostics: [], params: [], columns: [] } }),
+    analyze: () => ({ ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } }),
     lex: () => ({ params: [] }),
-    emit: ({ drivers }: { drivers: string[] }) => ({ libraries: [], code: drivers.join(",") }),
+    emit: ({ drivers }: { drivers: string[] }) => {
+      duringEmit?.();
+      duringEmit = undefined;
+      return { libraries: [], code: entry ? `export default ${JSON.stringify(drivers)}` : drivers.join(",") };
+    },
   }));
 }
 
@@ -285,7 +290,9 @@ test("Vite dev refreshes real paths when the workspace moves behind a symlink", 
     await load();
     const dir = join(moved, "workspace", "packages", "db");
     mkdirSync(dir);
-    watcher.emit("addDir", dir);
+    for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for moved workspace");
+    }
     assert.deepEqual(changed, [id]);
   } finally {
     plugin.closeBundle();
@@ -314,10 +321,44 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
     const paths = t.mock.method(fs.realpathSync, "native").mock;
     await Promise.all(ids.map(load));
     assert.ok(paths.callCount() < 1000, String(paths.callCount()));
-    assert.ok(watched.has(join(root, "packages")));
+    assert.ok(!watched.has(join(root, "packages")));
     assert.ok(!siblings.some((dir) => watched.has(dir)));
   } finally {
     plugin.closeBundle();
+  }
+});
+
+// The client imports every path passed to addWatchFile. An SSR transform skips that resolution.
+test("Vite client transforms watch external workspace listings without importing them", {
+  skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
+}, async (t) => {
+  const { createServer } = createRequire(new URL("../lab/jest/package.json", import.meta.url))("vite");
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "app"));
+  const db = join(root, "packages", "db");
+  writeFileSync(join(app, "q.sql"), "select 1");
+  // A member can appear after the loader chose drivers but before the watcher subscribes.
+  const add = () => pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+  mockAnalysis(t, join(app, "package.json"), add);
+  const server = await createServer({ root: app, configFile: false, envDir: false, server: { middlewareMode: true, hmr: false }, plugins: [vite()] });
+  try {
+    const load = async () => (await server.transformRequest("/q.sql")).code;
+    assert.match(await load(), /\["pgDriver"\]/);
+    const expect = async (pattern: RegExp) => {
+      for (const deadline = Date.now() + 5000; ; await sleep(50)) {
+        const code = await load();
+        if (pattern.test(code)) return;
+        if (Date.now() > deadline) assert.fail(`expected ${pattern}, got ${code}`);
+      }
+    };
+    await expect(/\["pgDriver","postgresJsDriver"\]/);
+    rmSync(db, { recursive: true });
+    await expect(/\["pgDriver"\]/);
+    add();
+    await expect(/\["pgDriver","postgresJsDriver"\]/);
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

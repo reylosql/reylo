@@ -132,6 +132,8 @@ type Manifest = { name?: string; packageManager?: string; engines?: Record<strin
 type WorkspacePaths = {
   /** Listings that can gain or lose a package directory. */
   directories: string[];
+  /** Immediate subdirectories at discovery, before the loader awaits emission. */
+  listings: ReadonlyMap<string, string | undefined>;
   /** Other directories checked for package.json. Watch only the file, not its directory. */
   manifestDirs: string[];
 };
@@ -140,7 +142,7 @@ export type WatchInputs = WorkspacePaths & { watched: string[]; missing: string[
 /** Keep the inputs even where a file is missing, doesn't parse, or the answer is undefined. */
 class Inputs {
   stamps = new Map<string, string | undefined>();
-  directories = new Set<string>();
+  listings = new Map<string, string | undefined>();
   absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
   private validated = new WeakSet<object>();
@@ -243,10 +245,10 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
     for (const [path, present] of input.prefixes) if (!present) missing.add(path);
     for (const [path, value] of input.stamps) {
       if (value === undefined) missing.add(path);
-      else if (!input.directories.has(path)) watched.add(path);
+      else if (!input.listings.has(path)) watched.add(path);
     }
   }
-  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], ...(result?.paths ?? { directories: [], manifestDirs: [] }) };
+  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], ...(result?.paths ?? { directories: [], listings: new Map(), manifestDirs: [] }) };
 }
 
 /** Resolve owners afresh: a nearer manifest can appear under a cached package. */
@@ -400,14 +402,14 @@ function workspacePackages(root: string, files: Inputs) {
   });
   for (const d of directories(root, 10, walk, files)) {
     if (!member(d)) continue;
-    if (!files.directories.has(d)) manifestDirs.push(d);
+    if (!files.listings.has(d)) manifestDirs.push(d);
     if (!files.record(join(d, "package.json"))) continue;
     dirs.push(d);
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
   // The directories array identifies one validated workspace snapshot across apps and SQL files.
-  return { byName, dirs, member, paths: { directories: [...files.directories], manifestDirs } };
+  return { byName, dirs, member, paths: { directories: [...files.listings.keys()], listings: files.listings, manifestDirs } };
 }
 
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
@@ -441,7 +443,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       return present;
     });
   } else {
-    if (files.record(dir)) files.directories.add(dir);
+    if (files.record(dir)) files.listings.set(dir, undefined);
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       // The directory stamp already covers creation. Keep the missing path for watchers, but
@@ -449,6 +451,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       // A filesystem can fold non-ASCII names differently from JavaScript (e.g. package.jſon).
       if (!entries.some((e) => /[^\x00-\x7f]|^package\.json$/i.test(e.name))) files.absentFromListing.add(join(dir, "package.json"));
       names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+      if (files.listings.has(dir)) files.listings.set(dir, JSON.stringify(names.toSorted()));
     } catch {
       return [];
     }

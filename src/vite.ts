@@ -68,17 +68,17 @@ export default function reylo() {
   const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
   // Each workspace snapshot has its own directory list. Resolve just those directories
   // once, not the other paths each query watches.
-  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; dirs: Set<string>; file: (path: string) => string }>();
+  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, string | undefined>; file: (path: string) => string }>();
   let dev: { emit(event: "change", path: string): boolean } | undefined;
   // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean }>();
+  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean; listing: string | undefined }>();
   const inputs = new Map<string, Set<string>>();
-  function watchChanges(id: string, missing: string[], directories: string[]) {
-    const next = new Set([...missing, ...directories]);
+  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, string | undefined>) {
+    const next = new Set([...missing, ...(listings?.keys() ?? [])]);
     for (const path of inputs.get(id) ?? []) {
       if (next.has(path)) continue;
       const watch = pending.get(path)!;
@@ -91,12 +91,15 @@ export default function reylo() {
     }
     if (next.size) inputs.set(id, next);
     else inputs.delete(id);
-    const listed = new Set(directories);
     const files: string[] = [];
     for (const file of next) {
       let watch = pending.get(file);
-      const directory = listed.has(file);
-      if (!watch || watch.directory !== directory) {
+      const directory = listings?.has(file) ?? false;
+      const listing = listings?.get(file);
+      // A manifest event can trigger a load before the directory poll sees the removal.
+      // Start that load's watch from the new listing so a quick re-add isn't missed.
+      if (!watch || watch.directory !== directory || watch.listing !== listing) {
+        if (watch?.directory && directory) watch.notify();
         if (watch) unwatchFile(file, watch.notify);
         let signal = watch?.signal;
         if (!dev && !signal) {
@@ -105,19 +108,19 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
-        let before = directory ? children(file) : undefined;
         const notify = () => {
-          if (pending.get(file)?.notify !== notify) return;
+          const current = pending.get(file);
+          if (current?.notify !== notify) return;
           const after = directory ? children(file) : existsSync(file) ? "present" : undefined;
-          if (before === after) return;
-          before = after;
+          if (current.listing === after) return;
+          current.listing = after;
           if (signal) writeFileSync(signal, String(++serial));
           else for (const query of ids) dev?.emit("change", query);
         };
-        pending.set(file, (watch = { signal, ids, notify, directory }));
+        pending.set(file, (watch = { signal, ids, notify, directory, listing }));
         watchFile(file, { persistent: false, interval: 250 }, notify);
-        // A missing driver input can have appeared during analysis, before watchFile's first stat.
-        if (!directory && existsSync(file)) setTimeout(notify, 250).unref();
+        // A package can appear between discovery and watchFile's first asynchronous stat.
+        if (directory || existsSync(file)) setTimeout(notify, 250).unref();
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -191,17 +194,25 @@ export default function reylo() {
         for (const file of watched) this.addWatchFile(file);
         if (dev && !disabled) {
           // Use one source of events per path, even if another plugin watches the parent too.
-          const prefix = canonical(root) + sep;
+          const base = canonical(root);
+          const prefix = base + sep;
           let paths = workspacePaths.get(directories);
           // The walk never follows symlinks below the workspace. Check one listed directory
           // in case the workspace itself moved behind a symlink without its stamps changing.
           const first = directories[0] ?? manifestDirs[0];
           const anchor = first && canonical(first);
-          if (!paths || paths.anchor !== anchor) {
+          if (!paths || paths.anchor !== anchor || paths.root !== base) {
             const resolved = new Map(directories.map((dir) => [dir, canonical(dir)]));
-            const dirs = new Set(resolved.values());
+            // Vite treats addWatchFile paths as imports in a client transform. It already
+            // watches the root; check only the immediate children of outside directories.
+            const dirs = new Set<string>();
+            const outside = new Map<string, string | undefined>();
+            for (const [path, dir] of resolved) {
+              if (dir === base || dir.startsWith(prefix)) dirs.add(dir);
+              else outside.set(dir, result.listings.get(path));
+            }
             for (const dir of manifestDirs) resolved.set(dir, canonical(dir));
-            paths = { anchor, dirs, file: (path) => selector(path, resolved) };
+            paths = { anchor, root: base, dirs, outside, file: (path) => selector(path, resolved) };
             workspacePaths.set(directories, paths);
           }
           const files = new Set(watched.map(paths.file));
@@ -211,8 +222,7 @@ export default function reylo() {
             else outside.push(path);
           }
           selectors.set(id, { files, dirs: paths.dirs });
-          watchChanges(id, outside, []);
-          for (const dir of directories) this.addWatchFile(dir);
+          watchChanges(id, outside, paths.outside);
         } else if (!dev && this.meta?.watchMode) {
           // An error stops Rollup before transform. Its shared watcher misses siblings on
           // Linux, so use signals too unless a filter requires the original paths.
@@ -221,8 +231,8 @@ export default function reylo() {
             for (const file of missing) this.addWatchFile(file);
             transforms.set(id, missing.sort());
           }
-          for (const file of watchChanges(id, signals ? missing : [], directories)) this.addWatchFile(file);
-        } else for (const file of missing) this.addWatchFile(file);
+          for (const file of watchChanges(id, signals ? missing : [], result.listings)) this.addWatchFile(file);
+        } else if (!dev) for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
         return { code: result.code, map: null };
@@ -294,7 +304,7 @@ export default function reylo() {
           const removed = canonical(path);
           for (const id of selectors.keys()) if (canonical(id) === removed) {
             selectors.delete(id);
-            watchChanges(id, [], []);
+            watchChanges(id, []);
           }
         }
         listed(path, event.endsWith("Dir"));
@@ -312,7 +322,7 @@ export default function reylo() {
       // its inputs must survive so the next fix can rebuild it.
       if (!dev && !error && inputs.size) {
         const live = new Set(this.getModuleIds());
-        for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, [], []);
+        for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, []);
       }
       await releaseConnections();
     },
