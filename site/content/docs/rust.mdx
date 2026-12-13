@@ -96,6 +96,8 @@ cargo clean -p my-app --release && cargo build -p my-app --release
 
 Edits to `reylo/schema.sql` or `reylo/reylo.lock` recompile crates using `#[reylo::query]`. Standalone `#[reylo::reflect]` doesn't watch those files.
 
+Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected target directory and invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.
+
 ### Command line
 
 The `reylo` command runs your migrations and writes modules to files. Install it once:

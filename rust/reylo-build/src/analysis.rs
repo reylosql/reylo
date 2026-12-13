@@ -251,10 +251,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
     // command in `direct_url` nor a variable it names can fail.
     let (url, source) = match given {
         Some(url) => (Some(url.to_string()), "--url".to_string()),
-        // A command failure can quote both the command and its stderr in a compiler diagnostic.
-        None => project.analysis_url().map_err(|why| {
-            if project.url_runs_command() { "Could not resolve direct_url. Check its variables and run its command separately.".to_string() } else { why }
-        })?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
+        None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
     let located = Located {

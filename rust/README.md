@@ -74,3 +74,5 @@ cargo clean -p my-app && cargo check -p my-app
 ```
 
 A crate using `#[reylo::query]` recompiles when `reylo/schema.sql` or `reylo/reylo.lock` changes. Standalone `#[reylo::reflect]` doesn't watch those files.
+
+Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected target directory and invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.

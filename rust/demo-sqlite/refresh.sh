@@ -3,7 +3,7 @@
 set -euo pipefail
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
-unset DATABASE_URL REYLO_ANALYSIS_URL REYLO_ANALYSIS_KEY
+unset DATABASE_URL REYLO_ANALYSIS_URL REYLO_ANALYSIS_KEY REYLO_MISSING_HOST
 export REYLO_CONFIG="$project/.reylo.yaml"
 mkdir "$project/reylo"
 cp rust/demo-sqlite/schema.sql "$project/reylo/schema.sql"
@@ -56,13 +56,18 @@ for source in variable dotenv; do
 done
 
 # Compiler diagnostics go to Cargo too. Neither the URL nor a failed command belongs there.
-for url in 'file:///bad%2Fpath?key=private-marker' 'sqlite:.?key=private-marker' '$(echo private-marker >&2; exit 1)'; do
-    printf 'direct_url: "%s"\n' "$url" > "$REYLO_CONFIG"
+diagnostic() {
+    printf '%s\n' "$1" > "$REYLO_CONFIG"
     cargo clean -p demo-sqlite
     if build --message-format=short 2>"$project/error"; then exit 1; fi
-    grep -Eq 'Cannot read the SQLite URL|cannot open|Could not resolve direct_url' "$project/error"
     if grep -q private-marker "$project/error"; then
         echo 'A compiler error included a credential' >&2
         exit 1
     fi
-done
+    grep -Fq "$2" "$project/error"
+}
+diagnostic 'direct_url: "file:///bad%2Fpath?key=private-marker"' 'Cannot read the SQLite URL'
+diagnostic 'direct_url: "sqlite:.?key=private-marker"' 'cannot open'
+diagnostic 'direct_url: "$(echo private-marker >&2; exit 1)"' 'command in direct_url failed'
+diagnostic 'direct_url: "$(echo private-marker)${REYLO_MISSING_HOST}"' '${REYLO_MISSING_HOST}'
+diagnostic 'direct_url postgres://u:private-marker@h/db' '.reylo.yaml:1:1: invalid project file'

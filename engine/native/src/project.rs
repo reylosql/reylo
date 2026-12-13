@@ -294,7 +294,11 @@ impl Project {
             if let Some(at) = types_key(&text) {
                 return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)));
             }
-            config = config::parse(&text).map_err(|e| format!("{}:{}: {}", shown(cwd, path), place(&text, e.start), e.message))?;
+            config = config::parse(&text).map_err(|e| {
+                // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
+                let why = if env.contains_key("CARGO_MANIFEST_DIR") { "invalid project file" } else { &e.message };
+                format!("{}:{}: {why}", shown(cwd, path), place(&text, e.start))
+            })?;
         }
         let env_files = config.env.clone().unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect();
         // The files that decide which package is the project: configuration of its own in each
@@ -463,7 +467,14 @@ impl Project {
             match part {
                 Part::Text(_) => url.push_str(texts[k].as_deref().unwrap_or_default()),
                 Part::Command(c) => {
-                    let value = self.command_output(c).map_err(|why| format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file()))?;
+                    let value = self.command_output(c).map_err(|why| {
+                        // Neither the command nor its stderr belongs in Cargo's diagnostics.
+                        if self.env.contains_key("CARGO_MANIFEST_DIR") {
+                            format!("{}: a command in direct_url failed. Run it separately to see the error.", self.shown_file())
+                        } else {
+                            format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file())
+                        }
+                    })?;
                     url.push_str(&if encoded.contains(&k) { percent_encode(&value) } else { value });
                 }
             }
