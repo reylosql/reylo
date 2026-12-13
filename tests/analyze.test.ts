@@ -404,6 +404,45 @@ test("a joined older schema read cannot promote history over a newer disk entry"
   });
 });
 
+test("a caller joining verification rechecks a migration without a cache write", async () => {
+  const { root, env } = project();
+  const sql = "select * from users";
+  assert.ok((await analyze(root, env, sql)).ok);
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("alter table users add column email text");
+  assert.ok((await analyze(root, env, sql)).ok);
+  db.exec("alter table users drop column email");
+  let checks = 0, started!: () => void, release!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+      const result = await c.schema();
+      if (++checks === 2) { started(); await gate; }
+      return result;
+    } }), async () => {
+      const session = await Session.open(root, env);
+      try {
+        await session.schema();
+        const first = session.analyze(sql);
+        await entered;
+        db.exec("alter table users add column email text");
+        const second = session.analyze(sql);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        release();
+        await first;
+        const result = await second;
+        assert.ok(result.ok);
+        assert.equal(result.analysis.columns.length, 3);
+      } finally {
+        await session.close();
+      }
+    });
+  } finally {
+    db.close();
+  }
+});
+
 test("overlapping promotions share one live fingerprint check, a later promotion checks again", async () => {
   const { root, env } = project();
   const db = new DatabaseSync(join(root, "app.db"));
