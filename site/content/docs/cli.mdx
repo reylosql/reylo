@@ -572,7 +572,7 @@ id,email,bio
 2,grace@example.com,
 ```
 
-Each value is the database's own text, so numbers are strings and binary data is hex after `\x`. A `NULL` is `null` in JSON and an empty field in CSV, where an empty string is `""`. CSV holds one result, so a run that returns several takes `json`.
+Each value is the database's own text, so numbers are strings and binary data is hex after `\x`, as Postgres writes it by default. A `NULL` is `null` in JSON and an empty field in CSV, where an empty string is `""`. A one-column row is never blank, so there both are `""`. CSV holds one result, so a run that returns several takes `json`.
 
 On a SQLite file that isn't there, it refuses rather than make an empty database.
 

@@ -57,14 +57,20 @@ pub(crate) fn rendered(format: Format, table: &Table, terminal: bool) -> Result<
 }
 
 /// A line of CSV: a field is quoted where it holds a comma, a quote or a line break, and where it is
-/// the empty string, which tells it from null, an empty field, as Postgres's `COPY` does.
+/// the empty string, which tells it from null, an empty field, as Postgres's `COPY` does. No line is
+/// blank, since CSV readers skip one: a null that is its line's only field is written `""` too.
 fn csv_line<'a>(fields: impl Iterator<Item = Option<&'a str>>) -> String {
     let field = |value: Option<&str>| match value {
         None => String::new(),
         Some(text) if text.is_empty() || text.contains([',', '"', '\r', '\n']) => format!("\"{}\"", text.replace('"', "\"\"")),
         Some(text) => text.to_string(),
     };
-    fields.map(field).collect::<Vec<_>>().join(",")
+    let line = fields.map(field).collect::<Vec<_>>().join(",");
+    if line.is_empty() {
+        "\"\"".to_string()
+    } else {
+        line
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +87,8 @@ mod tests {
         let rows: &[&[Option<&str>]] = &[&[Some("a,b"), Some("say \"hi\"")], &[Some("two\nlines"), Some("")], &[None, Some(" spaced ")]];
         assert_eq!(rendered(Format::Csv, &table(&["x", "y,z"], rows), false).unwrap(), "x,\"y,z\"\n\"a,b\",\"say \"\"hi\"\"\"\n\"two\nlines\",\"\"\n, spaced ");
         assert_eq!(rendered(Format::Csv, &table(&["x"], &[]), false).unwrap(), "x");
+        // A row of one column is a line a reader doesn't skip, whatever it holds.
+        assert_eq!(rendered(Format::Csv, &table(&["x"], &[&[None], &[Some("")], &[Some("a")]]), false).unwrap(), "x\n\"\"\n\"\"\na");
     }
 
     #[test]

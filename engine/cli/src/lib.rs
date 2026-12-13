@@ -124,8 +124,8 @@ Formats, for the rows a statement returns:
   csv      Every row of one result, under a line of the columns' names
 
 Outside the table, each value is the database's own text, and null is null in
-JSON and an empty field in CSV. Only the rows go to standard output, and an
-error goes to standard error.";
+JSON and an empty field in CSV, written \"\" where it is a line's only one. Only
+the rows go to standard output, and an error goes to standard error.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
