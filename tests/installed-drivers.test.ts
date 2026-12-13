@@ -169,14 +169,15 @@ test("a build validates a recursive workspace once across apps and queries, and 
   run(["pgDriver", "postgresJsDriver"]);
 });
 
-function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => void) {
+function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown) {
   t.mock.method(Session, "for", async () => ({
     project: { watched: [], dialect: "postgres" },
     analyze: () => ({ ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } }),
     lex: () => ({ params: [] }),
-    emit: ({ drivers }: { drivers: string[] }) => {
-      duringEmit?.();
+    emit: async ({ drivers }: { drivers: string[] }) => {
+      const run = duringEmit;
       duringEmit = undefined;
+      await run?.();
       return { libraries: [], code: entry ? `export default ${JSON.stringify(drivers)}` : drivers.join(",") };
     },
   }));
@@ -257,6 +258,82 @@ test("Vite dev resolves shared workspace directories once and watches new member
     watcher.emit("add", join(local, "package.json"));
     assert.deepEqual(changed, new Set([query]));
     assert.equal((await load(query))?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
+test("an in-root workspace event during SQL emission reaches the first Vite load", async (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "web"));
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t, undefined, () => {
+    const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(web, "db"));
+    watcher.emit("addDir", db);
+    watcher.emit("add", join(db, "package.json"));
+  });
+  try {
+    const result = await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(web, "q.sql"));
+    assert.equal(result?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
+test("Vite dev watches recursive workspace listings and absent manifests without polling each one", async (t) => {
+  const { web, worker } = recursiveWorkspace();
+  const id = join(web, "q.sql");
+  writeFileSync(id, "select 1");
+  mockAnalysis(t);
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  const polls = t.mock.method(fs, "watchFile").mock;
+  syncBuiltinESMExports();
+  try {
+    const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+    assert.equal((await load())?.code, "pgDriver");
+    assert.ok(polls.callCount() < 30, String(polls.callCount()));
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(worker, "0"));
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for new manifest");
+    }
+    assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+    polls.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a second Vite query joins an external watch even if the manifest appeared during emission", async (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1", "b.sql": "select 2" }, join(root, "packages", "web"));
+  const db = join(root, "packages", "db");
+  mkdirSync(db);
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  const load = (name: string) => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(web, name));
+  try {
+    mockAnalysis(t);
+    assert.equal((await load("a.sql"))?.code, "pgDriver");
+    mockAnalysis(t, undefined, async () => {
+      let changed = false;
+      watcher.on("change", (path) => { if (path === join(web, "a.sql")) changed = true; });
+      pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+      for (const deadline = Date.now() + 5000; !changed; await sleep(50)) {
+        if (Date.now() > deadline) assert.fail("no rebuild for first query");
+      }
+    });
+    assert.equal((await load("b.sql"))?.code, "pgDriver,postgresJsDriver");
   } finally {
     plugin.closeBundle();
   }

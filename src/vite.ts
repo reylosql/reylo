@@ -8,7 +8,7 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
@@ -55,6 +55,38 @@ function children(dir: string): string | undefined {
   }
 }
 
+// Watch only immediate children. Fall back to polling if the host can't watch this
+// directory, or if a link's target can appear without an event in its parent.
+function watchInput(file: string, directory: boolean, notify: () => void) {
+  let watcher: ReturnType<typeof watch> | undefined;
+  let initial: NodeJS.Timeout;
+  const poll = () => {
+    watcher?.close();
+    watcher = undefined;
+    watchFile(file, { persistent: false, interval: 250 }, notify);
+    // The first asynchronous stat can already include a change, even on fallback.
+    clearTimeout(initial);
+    initial = setTimeout(notify, 250).unref();
+  };
+  if (directory) {
+    try {
+      watcher = watch(file, { persistent: false }, (event, name) => {
+        // A native watch can stay on the old inode after the directory is replaced.
+        if (event === "rename" && (!name || name === basename(file))) poll();
+        notify();
+      }).on("error", poll);
+      initial = setTimeout(notify, 250).unref();
+    } catch {
+      poll();
+    }
+  } else poll();
+  return () => {
+    clearTimeout(initial);
+    if (watcher) watcher.close();
+    else unwatchFile(file, notify);
+  };
+}
+
 export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
@@ -66,6 +98,7 @@ export default function reylo() {
   // entry added to or removed from it changes them.
   const listers = new Map<string, Set<string>>();
   const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
+  const loading = new Set<Set<string>>();
   // Each workspace snapshot has its own directory list. Resolve just those directories
   // once, not the other paths each query watches.
   const workspacePaths = new WeakMap<string[], { anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, string | undefined>; file: (path: string) => string }>();
@@ -75,16 +108,23 @@ export default function reylo() {
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; directory: boolean; listing: string | undefined }>();
+  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; directory: boolean; listing: string | undefined; manifest: boolean }>();
   const inputs = new Map<string, Set<string>>();
   function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, string | undefined>) {
-    const next = new Set([...missing, ...(listings?.keys() ?? [])]);
+    const next = new Set(listings?.keys());
+    const manifests = new Set<string>();
+    for (const file of missing) {
+      // In a recursive workspace nearly every directory lacks a package.json.
+      // Use the listing's subscription for its creation, not a second watcher.
+      if (basename(file) === "package.json" && listings?.has(dirname(file))) manifests.add(dirname(file));
+      else next.add(file);
+    }
     for (const path of inputs.get(id) ?? []) {
       if (next.has(path)) continue;
       const watch = pending.get(path)!;
       watch.ids.delete(id);
       if (!watch.ids.size) {
-        unwatchFile(path, watch.notify);
+        watch.stop();
         pending.delete(path);
         if (watch.signal) rmSync(watch.signal, { force: true });
       }
@@ -96,11 +136,12 @@ export default function reylo() {
       let watch = pending.get(file);
       const directory = listings?.has(file) ?? false;
       const listing = listings?.get(file);
-      // A manifest event can trigger a load before the directory poll sees the removal.
+      const manifest = manifests.has(file);
+      // A manifest event can trigger a load before the directory watch sees the removal.
       // Start that load's watch from the new listing so a quick re-add isn't missed.
-      if (!watch || watch.directory !== directory || watch.listing !== listing) {
+      if (!watch || watch.directory !== directory || watch.listing !== listing || watch.manifest !== manifest) {
         if (watch?.directory && directory) watch.notify();
-        if (watch) unwatchFile(file, watch.notify);
+        watch?.stop();
         let signal = watch?.signal;
         if (!dev && !signal) {
           signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -108,19 +149,31 @@ export default function reylo() {
           writeFileSync(signal, "");
         }
         const ids = watch?.ids ?? new Set<string>();
+        const child = manifest ? join(file, "package.json") : undefined;
+        let stopLink: (() => void) | undefined;
+        let present = false;
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
           const after = directory ? children(file) : existsSync(file) ? "present" : undefined;
-          if (current.listing === after) return;
+          const found = child !== undefined && existsSync(child);
+          if (child && !found && !stopLink) {
+            try {
+              if (lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) stopLink = watchInput(child, false, notify);
+            } catch {}
+          }
+          if (current.listing === after && present === found) return;
+          present = found;
           current.listing = after;
           if (signal) writeFileSync(signal, String(++serial));
-          else for (const query of ids) dev?.emit("change", query);
+          else {
+            for (const changes of loading) changes.add(file);
+            for (const query of ids) dev?.emit("change", query);
+          }
         };
-        pending.set(file, (watch = { signal, ids, notify, directory, listing }));
-        watchFile(file, { persistent: false, interval: 250 }, notify);
-        // A package can appear between discovery and watchFile's first asynchronous stat.
-        if (directory || existsSync(file)) setTimeout(notify, 250).unref();
+        const unsubscribe = watchInput(file, directory, notify);
+        const stop = () => { unsubscribe(); stopLink?.(); };
+        pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, manifest }));
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -128,7 +181,7 @@ export default function reylo() {
     return files;
   }
   function closeWatches() {
-    for (const [file, { notify }] of pending) unwatchFile(file, notify);
+    for (const { stop } of pending.values()) stop();
     pending.clear();
     inputs.clear();
     selectors.clear();
@@ -187,12 +240,18 @@ export default function reylo() {
           }
           return { code, map: null };
         }
-        const result = await (await tooling(dirname(id))).bundledModule(id, readSqlFile(id), root, dev ? undefined : build);
-        const { watched, missing, directories, manifestDirs = [] } = result;
-        // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
-        // and so does a change to the project file or a `.env` file, which the module's text reads.
-        for (const file of watched) this.addWatchFile(file);
-        if (dev && !disabled) {
+        const { bundledModule } = await tooling(dirname(id));
+        let result: Awaited<ReturnType<typeof bundledModule>>;
+        for (;;) {
+          const changes = new Set<string>();
+          if (dev && !disabled) loading.add(changes);
+          try {
+            result = await bundledModule(id, readSqlFile(id), root, dev ? undefined : build);
+          } finally {
+            loading.delete(changes);
+          }
+          if (!dev || disabled) break;
+          const { watched, missing, directories, manifestDirs = [] } = result;
           // Use one source of events per path, even if another plugin watches the parent too.
           const base = canonical(root);
           const prefix = base + sep;
@@ -221,9 +280,18 @@ export default function reylo() {
             if (path.startsWith(prefix)) files.add(path);
             else outside.push(path);
           }
+          // Vite may already have delivered a matching event while emission was in flight.
+          // Recompute before returning the module, since Vite has nothing to invalidate yet.
+          if ([...changes].some((path) => files.has(path) || paths.dirs.has(path) || paths.outside.has(path) || outside.includes(path))) continue;
           selectors.set(id, { files, dirs: paths.dirs });
           watchChanges(id, outside, paths.outside);
-        } else if (!dev && this.meta?.watchMode) {
+          break;
+        }
+        const { watched, missing } = result;
+        // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
+        // and so does a change to the project file or a `.env` file, which the module's text reads.
+        for (const file of watched) this.addWatchFile(file);
+        if (!dev && this.meta?.watchMode) {
           // An error stops Rollup before transform. Its shared watcher misses siblings on
           // Linux, so use signals too unless a filter requires the original paths.
           const signals = this.meta.rolldownVersion || ("error" in result && !filtered);
@@ -283,8 +351,12 @@ export default function reylo() {
       dev = server.watcher;
       let notifying = false;
       const changed = (path: string, directory = false) => {
-        if (notifying || !selectors.size) return;
+        if (notifying || (!selectors.size && !loading.size)) return;
         const key = selector(path);
+        for (const changes of loading) {
+          changes.add(key);
+          if (directory) changes.add(dirname(key));
+        }
         notifying = true;
         try {
           for (const [id, { files, dirs }] of selectors) {
