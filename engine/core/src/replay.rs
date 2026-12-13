@@ -315,12 +315,9 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
             let waiting = &owners[id(need)];
             match result {
                 Some(Ok(given)) => {
+                    // A refusal can be the answer a probe expects. Give it to everyone who
+                    // asked this round, but never to a later request (AnswerCache::put).
                     cache.put(need, &given);
-                    if matches!(given, Answer::Error { .. }) && waiting.len() > 1 {
-                        // A refusal is not a cache entry, even for a statement already waiting.
-                        interrupted = true;
-                        continue;
-                    }
                     for &at in waiting {
                         answers[at].insert(id(need).to_string(), given.clone());
                     }
@@ -566,6 +563,7 @@ mod tests {
     struct Together {
         asked: std::sync::atomic::AtomicUsize,
         answered: std::sync::atomic::AtomicUsize,
+        probes: std::sync::atomic::AtomicUsize,
         minimum: usize,
     }
 
@@ -590,8 +588,12 @@ mod tests {
 
     impl ConcurrentAnswerer<String> for Together {
         type Error = String;
-        fn describe(&self, sql: &str) -> impl Future<Output = Result<Result<String, DbError>, String>> + Send {
-            self.once_both_asked(Ok(Ok(format!("described {sql}"))))
+        async fn describe(&self, sql: &str) -> Result<Result<String, DbError>, String> {
+            if sql == "select n + 1" {
+                self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Err(DbError { message: "unknown column n".into(), code: Some("42703".into()), position: Some(8) }));
+            }
+            self.once_both_asked(Ok(Ok(format!("described {sql}")))).await
         }
         fn query(&self, _sql: &str, _params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, String>> + Send {
             self.once_both_asked(Ok(Ok(vec![vec![json!("18.0")]])))
@@ -636,6 +638,35 @@ mod tests {
         }
         settled(run_window::<Toy, _>(&statements, &host, &mut cache));
         assert_eq!(host.asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_shared_refusal_answers_this_round_without_serializing_the_next() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // As when Postgres distinguishes a function argument from a column in its body.
+        struct Probed;
+        impl Database for Probed {
+            const DIALECT: Dialect = Dialect::Postgres;
+            const FINGERPRINT: &'static str = "probed";
+            type Describe = String;
+
+            fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+                let refusal = host.describe("select n + 1")?.unwrap_err();
+                assert_eq!(refusal.code.as_deref(), Some("42703"));
+                Toy::analyze(sql, host)
+            }
+        }
+
+        // Neither describe nor the version query answers until all three are in flight.
+        let host = Together { minimum: 3, ..Together::default() };
+        let mut cache = AnswerCache::until_cleared();
+        for pass in 1..=2 {
+            let sql = ["select add_one(1)", "select add_one(2)"];
+            let results = settled(run_window::<Probed, _>(&sql, &host, &mut cache));
+            assert!(results.iter().all(|slot| matches!(slot, Some(Ok(_)))));
+            assert_eq!(host.probes.load(SeqCst), pass);
+            assert_eq!(host.asked.load(SeqCst), 3);
+        }
     }
 
     /// A host that loses the connection on one of Toy's two needs: on the describe with the query never answered, or on the query after the describe is answered.
