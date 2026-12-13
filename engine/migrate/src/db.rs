@@ -3374,15 +3374,15 @@ mod url_tests {
 
     #[test]
     fn a_transaction_pooler_is_refused_with_the_direct_connection() {
-        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
-        assert!(neon.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
-        assert!(neon.starts_with("postgresql://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
+        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
+        assert!(neon.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
+        assert!(neon.starts_with("postgresql://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
         // The query's port and host replace the URL's own.
         assert!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com/postgres?port=6543", "").is_some());
-        assert!(transaction_pooler("postgres://u@/neondb?host=ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
+        assert!(transaction_pooler("postgres://u@/neondb?host=ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
         assert_eq!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:6543/postgres?port=5432", ""), None);
         // Each host the driver may try, with its own port or the one port.
         assert!(transaction_pooler("postgres://u@/postgres?host=direct.example,aws-1-us-east-1.pooler.supabase.com&port=5432,6543", "").is_some());
@@ -3390,8 +3390,8 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@direct.example:5432,aws-1-us-east-1.pooler.supabase.com:6543/postgres", "").is_some());
         assert!(transaction_pooler("postgres://u@,aws-1-us-east-1.pooler.supabase.com/postgres?port=5432,6543", "").is_some());
         // An app's own pool has no project file's key to name.
-        let pool = transaction_pooler("postgres://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
-        assert!(pool.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech"), "{pool}");
+        let pool = transaction_pooler("postgres://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
+        assert!(pool.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech"), "{pool}");
         let dedicated = transaction_pooler("postgres://postgres:secret@db.abc.supabase.co:6543/postgres", "direct_url").expect("Supabase's dedicated pooler");
         assert!(dedicated.contains("dedicated") && dedicated.contains("direct connection, port 5432") && !dedicated.contains("secret"), "{dedicated}");
         assert!(transaction_pooler("postgres://postgres@DB.abc.supabase.co.:6543/postgres", "").is_some(), "the host's absolute form");
@@ -3403,7 +3403,7 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@abc123-pooler.us-east-1.xata.sh:5432/app", "").is_some(), "Xata's pooled host");
         // The direct connections, Supabase's session pooler and any other host are no transaction pooler.
         for url in [
-            "postgresql://neondb_owner:secret@ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
+            "postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
             "postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:5432/postgres",
             "postgres://postgres:secret@db.abc.supabase.co:5432/postgres",
             "postgres://u@db.a.b.supabase.co:6543/app",
