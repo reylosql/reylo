@@ -297,7 +297,12 @@ export class Session {
   async #publish(key: string, file: string, observed: RecordOnDisk | undefined, next?: Omit<Entry, "at">): Promise<void> {
     // The lock lives outside queries, so taking it doesn't invalidate the directory listing.
     const lock = join(this.project.cache, "queries.lock");
-    if (!acquire(lock) && !(await retryLock(lock))) return;
+    try {
+      mkdirSync(this.project.cache, { recursive: true });
+      if (!acquire(lock) && !(await retryLock(lock))) return;
+    } catch {
+      return;
+    }
     try {
       // Another process may have checked a newer schema during the lookup or analysis.
       const old = readEntry(file);
@@ -849,22 +854,20 @@ function acquire(lock: string): boolean {
   try {
     mkdirSync(lock);
     return true;
-  } catch {}
-  return false;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    return false;
+  }
 }
 
 async function retryLock(lock: string): Promise<boolean> {
-  try {
-    mkdirSync(dirname(lock), { recursive: true });
-    for (const delay of [1, 2, 4, 8, 16]) {
-      if (acquire(lock)) return true;
-      if (!existsSync(lock)) return false;
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
-      } catch {}
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  } catch {}
+  for (const delay of [1, 2, 4, 8, 16]) {
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (acquire(lock)) return true;
+  }
   return false;
 }
 

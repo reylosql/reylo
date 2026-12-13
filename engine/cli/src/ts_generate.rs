@@ -333,12 +333,14 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                 Ok(session) => {
                     let entry = read_entry(&own_cache);
                     let started = SystemTime::now();
+                    let mut destination = None;
                     // Read live schema fingerprint + stamp, trusting a cached read for SCHEMA_TTL.
                     let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match runner.schemas.get(&session_key) {
                         Some((cached, at)) if at.elapsed().is_ok_and(|age| age < SCHEMA_TTL)
                             && !cached.as_ref().is_some_and(|s| needs_recheck(&own_cache, entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
                         _ => match session.schema().await {
                             Ok(s) => {
+                                destination = Some(own_cache.as_path());
                                 if let Some((Some(prev), _)) = runner.schemas.get(&session_key) {
                                     if prev != &s {
                                         session.forget();
@@ -358,7 +360,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     match schema_res {
                         Err(e) => Err(e),
                         Ok(mut live_schema) => {
-                            let cached_hit = live_schema.as_ref().and_then(|s| matching(&own_cache, entry.as_ref(), dialect, &s.fingerprint));
+                            let cached_hit = live_schema.as_ref().and_then(|s| matching(destination, entry.as_ref(), dialect, &s.fingerprint));
                             if let Some(hit) = cached_hit {
                                 Ok(hit)
                             } else {

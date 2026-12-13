@@ -325,6 +325,29 @@ test("a cold build indexes the query directory once across distinct statements",
   }
 });
 
+test("a writer retries EEXIST even when the lock is already gone by the time it checks", async (t) => {
+  const { root, env } = project();
+  const lock = join(root, "reylo", ".cache", "queries.lock");
+  const mkdir = fs.mkdirSync;
+  let attempts = 0;
+  const mock = t.mock.method(fs, "mkdirSync", (path: fs.PathLike, ...args: unknown[]) => {
+    if (path === lock && ++attempts <= 2) throw Object.assign(new Error("another writer just released the lock"), { code: "EEXIST" });
+    return Reflect.apply(mkdir, fs, [path, ...args]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const live = await analyze(root, env, SELECT);
+    assert.ok(live.ok && live.source === "database");
+    assert.equal(attempts, 3);
+    const offline = await analyze(root, {}, SELECT);
+    assert.ok(offline.ok && offline.source === "cache");
+    assert.deepEqual(offline.analysis, live.analysis);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("a writer recovers an abandoned lock and trims older builds' excess URLs on replacement", async () => {
   const { root, env } = project();
   const first = await analyze(root, env, SELECT);

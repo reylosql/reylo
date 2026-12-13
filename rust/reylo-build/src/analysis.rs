@@ -347,15 +347,15 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
-    let schema = match session.fresh(&own, entry.as_ref()) {
-        Some(schema) => schema,
-        None => postgres_schema(session).await?,
+    let (schema, destination) = match session.fresh(&own, entry.as_ref()) {
+        Some(schema) => (schema, None),
+        None => (postgres_schema(session).await?, Some(own.as_path())),
     };
     let mut schema = match schema {
         Ok(schema) => schema,
         Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
     };
-    if let Some(hit) = matching(&own, entry.as_ref(), reylo_engine::Dialect::Postgres, &schema) {
+    if let Some(hit) = matching(destination, entry.as_ref(), reylo_engine::Dialect::Postgres, &schema) {
         return Ok(hit);
     }
     for tries in 1.. {
@@ -419,15 +419,15 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
-    let schema = match session.fresh(&own, entry.as_ref()) {
-        Some(schema) => schema,
-        None => mysql_schema(session).await?,
+    let (schema, destination) = match session.fresh(&own, entry.as_ref()) {
+        Some(schema) => (schema, None),
+        None => (mysql_schema(session).await?, Some(own.as_path())),
     };
     let mut schema = match schema {
         Ok(schema) => schema,
         Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
     };
-    if let Some(hit) = matching(&own, entry.as_ref(), reylo_engine::Dialect::Mysql, &schema) {
+    if let Some(hit) = matching(destination, entry.as_ref(), reylo_engine::Dialect::Mysql, &schema) {
         return Ok(hit);
     }
     for tries in 1.. {
@@ -515,7 +515,7 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Val
     let mut schema = sqlite_schema(&conn)?;
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     let entry = read_entry(&own);
-    if let Some(hit) = matching(&own, entry.as_ref(), reylo_engine::Dialect::Sqlite, &schema.fingerprint) {
+    if let Some(hit) = matching(Some(&own), entry.as_ref(), reylo_engine::Dialect::Sqlite, &schema.fingerprint) {
         return Ok(hit);
     }
     for tries in 1.. {

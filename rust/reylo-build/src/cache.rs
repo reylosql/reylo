@@ -101,13 +101,14 @@ fn analyzed_at(entry: &Value) -> u64 {
     entry["analyzedAt"].as_u64().or_else(|| entry["at"].as_u64()).unwrap_or(0)
 }
 
-/// Keep the URL's own current hit read-only. On a switch, prefer the most recently analyzed
-/// matching answer, without changing another URL's offline choice.
-pub fn matching(file: &Path, own: Option<&Value>, dialect: Dialect, schema: &str) -> Option<Value> {
+/// Only a live fingerprint supplies a destination. A cached one may read the current answer,
+/// but cannot select a sibling that appeared after the decision not to recheck.
+pub fn matching(destination: Option<&Path>, own: Option<&Value>, dialect: Dialect, schema: &str) -> Option<Value> {
     let own = own.filter(|e| e["dialect"] == dialect.name());
     if let Some(entry) = own.filter(|e| e["schema"] == schema) {
         return Some(entry["analysis"].clone());
     }
+    let file = destination?;
     let mut best = own.and_then(previous).filter(|e| e["schema"] == schema).cloned();
     for path in siblings(file) {
         let Some(entry) = read_entry(&path).filter(|e| e["dialect"] == dialect.name()) else { continue };
@@ -234,14 +235,16 @@ mod tests {
             assert!(!needs_recheck(&file, before.as_ref(), "c", later));
         }
         write("c");
-        assert_eq!(matching(&file, before.as_ref(), dialect, "a").unwrap()["of"], "a");
+        assert_eq!(matching(Some(&file), before.as_ref(), dialect, "a").unwrap()["of"], "a");
         forget_entry(&file, before.as_ref());
         let current = read_entry(&file).unwrap();
         assert_eq!(current["schema"], "c");
         assert_eq!(current["previous"]["schema"], "b");
         assert!(current["previous"].get("previous").is_none());
-        assert!(matching(&file, Some(&current), dialect, "a").is_none());
-        assert_eq!(matching(&file, Some(&current), dialect, "b").unwrap()["of"], "b");
+        assert!(matching(Some(&file), Some(&current), dialect, "a").is_none());
+        assert!(matching(None, Some(&current), dialect, "b").is_none());
+        assert_eq!(matching(None, Some(&current), dialect, "c").unwrap()["of"], "c");
+        assert_eq!(matching(Some(&file), Some(&current), dialect, "b").unwrap()["of"], "b");
         assert_eq!(newest_entry(&queries, "statement").unwrap()["schema"], "b");
         for i in 0..6 {
             let other = queries.join(format!("statement-{i}.json"));
@@ -254,6 +257,21 @@ mod tests {
         write_entry(&existing, read_entry(&existing).as_ref(), dialect, "e", &json!({"diagnostics": []}));
         assert_eq!(fs::read_dir(&queries).unwrap().count(), ENTRIES_KEPT);
         assert_eq!(read_entry(&existing).unwrap()["previous"]["schema"], "d");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(feature = "generate", feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn a_sibling_arriving_after_the_ttl_check_needs_a_live_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("reylo-late-sibling-{}", std::process::id()));
+        let own = dir.join("queries/statement-own.json");
+        let other = dir.join("queries/statement-other.json");
+        assert!(!needs_recheck(&own, None, "a", SystemTime::now()));
+        write_entry(&other, None, Dialect::Postgres, "a", &json!({"diagnostics": []}));
+        assert!(matching(None, None, Dialect::Postgres, "a").is_none());
+        assert!(!own.exists());
+        assert!(matching(Some(&own), None, Dialect::Postgres, "a").is_some());
+        assert!(own.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
