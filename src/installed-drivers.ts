@@ -14,9 +14,10 @@
 // an app that declares no driver of the dialect (one that declares only a wrapper such as
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
-import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
+import { stamp, type FileStamp } from "./file-stamp.ts";
 
 /**
  * A driver as "reylo/module" exports it, the names that declare it, any one of which brings it, and
@@ -135,8 +136,8 @@ export type WorkspaceListing = {
   identity: string;
   children: string | undefined;
   missingManifest: boolean;
-  /** A flat glob stops at these members. Their manifests identify them across same-name swaps. */
-  members?: Map<string, string>;
+  /** Immediate members. Their manifests identify them across same-name swaps. */
+  members?: Map<string, FileStamp>;
 };
 
 type WorkspacePaths = {
@@ -151,7 +152,7 @@ export type WatchInputs = WorkspacePaths & { watched: string[]; missing: string[
 
 /** Keep the inputs even where a file is missing, doesn't parse, or the answer is undefined. */
 class Inputs {
-  stamps = new Map<string, ReturnType<typeof stamp>>();
+  stamps = new Map<string, FileStamp | undefined>();
   listings = new Map<string, WorkspaceListing>();
   absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
@@ -193,17 +194,6 @@ class Inputs {
     }
     if (build) this.validated.add(build);
     return true;
-  }
-}
-
-function stamp(path: string) {
-  try {
-    const s = statSync(path, { bigint: true, throwIfNoEntry: false });
-    if (!s) return undefined;
-    const identity = `${s.dev}:${s.ino}`;
-    return { identity, version: `${identity}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` };
-  } catch {
-    return undefined;
   }
 }
 
@@ -421,10 +411,8 @@ function workspacePackages(root: string, files: Inputs) {
       if (listing) listing.missingManifest = true;
       continue;
     }
-    if (!listing) {
-      const parent = files.listings.get(dirname(d));
-      if (parent) (parent.members ??= new Map()).set(basename(d), files.stamps.get(manifest)!.identity);
-    }
+    const parent = files.listings.get(dirname(d));
+    if (parent) (parent.members ??= new Map()).set(basename(d), files.stamps.get(manifest)!);
     dirs.push(d);
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);

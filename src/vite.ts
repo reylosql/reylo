@@ -8,13 +8,14 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import type { WorkspaceListing } from "./installed-drivers.ts";
+import { stamp } from "./file-stamp.ts";
 
 /** What Vitest hands a plugin's `configureVitest`, as far as it is used here. */
 type VitestContext = {
@@ -50,18 +51,18 @@ function selector(path: string, resolved?: Map<string, string>): string {
  * timestamp too, and rebuilding on that would start the same build over again. */
 function children(dir: string, listing: WorkspaceListing): string | undefined {
   try {
-    const identity = (path: string) => {
-      const s = statSync(path, { bigint: true });
-      return `${s.dev}:${s.ino}`;
-    };
-    if (identity(dir) !== listing.identity) return undefined;
+    if (stamp(dir)?.identity !== listing.identity) return undefined;
     for (const [name, before] of listing.members ?? []) {
-      if (identity(join(dir, name, "package.json")) !== before) return undefined;
+      if (stamp(join(dir, name, "package.json"))?.identity !== before.identity) return undefined;
     }
     return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
   } catch {
     return undefined;
   }
+}
+
+function usesPolling(options: unknown): boolean {
+  return !!options && typeof options === "object" && "usePolling" in options && options.usePolling === true;
 }
 
 // Watch only immediate children. Fall back to polling if the host can't watch this
@@ -101,6 +102,7 @@ export default function reylo() {
   let root = process.cwd();
   let build: object | undefined;
   let disabled = false;
+  let polling = false;
   let filtered = false;
   const transforms = new Map<string, string[]>();
   // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
@@ -110,7 +112,10 @@ export default function reylo() {
   const loading = new Set<Set<string>>();
   // Each workspace snapshot has its own directory list. Resolve just those directories
   // once, not the other paths each query watches.
-  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, WorkspaceListing>; file: (path: string) => string }>();
+  const workspacePaths = new WeakMap<string[], {
+    anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, WorkspaceListing>;
+    members: Map<string, string>; file: (path: string) => string;
+  }>();
   let dev: { emit(event: "change", path: string): boolean } | undefined;
   // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
@@ -119,11 +124,12 @@ export default function reylo() {
   let serial = 0;
   const pending = new Map<string, {
     signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void;
-    directory: WorkspaceListing | undefined; listing: string | undefined; native: boolean;
+    directory: WorkspaceListing | undefined; listing: string | undefined; native: boolean; version: string | undefined;
   }>();
   const inputs = new Map<string, Set<string>>();
-  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>) {
+  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>, members?: ReadonlyMap<string, string>) {
     const next = new Set(listings?.keys());
+    for (const file of members?.keys() ?? []) next.add(file);
     for (const file of missing) {
       // In a recursive workspace nearly every directory lacks a package.json.
       // Use the listing's subscription for its creation, not a second watcher.
@@ -145,15 +151,16 @@ export default function reylo() {
     for (const file of next) {
       let watch = pending.get(file);
       const directory = listings?.get(file);
-      const listing = directory?.children;
+      const version = members?.get(file);
+      const listing = directory?.children ?? version;
       // A native watch follows its inode when an ancestor moves. Check the path at
       // each literal prefix; a new identity rebinds the whole subtree on reload.
-      const native = !!directory && !!listings?.has(dirname(file));
+      const native = !polling && (version !== undefined || (!!directory && !!listings?.has(dirname(file))));
       // A manifest event can trigger a load before the directory watch sees the removal.
       // Start that load's watch from the new listing so a quick re-add isn't missed.
-      if (!watch || watch.native !== native || watch.listing !== listing || watch.directory?.identity !== directory?.identity
+      if (!watch || watch.native !== native || watch.version !== version || watch.listing !== listing || watch.directory?.identity !== directory?.identity
         || watch.directory?.missingManifest !== directory?.missingManifest || watch.directory?.members !== directory?.members) {
-        if (watch?.directory && directory) watch.notify();
+        if (watch && (directory || version)) watch.notify();
         watch?.stop();
         let signal = watch?.signal;
         if (!dev && !signal) {
@@ -168,7 +175,7 @@ export default function reylo() {
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
-          const after = directory ? children(file, directory) : existsSync(file) ? "present" : undefined;
+          const after = directory ? children(file, directory) : version ? stamp(file)?.version : existsSync(file) ? "present" : undefined;
           const found = child !== undefined && existsSync(child);
           if (child && !found && !stopLink) {
             try {
@@ -186,7 +193,7 @@ export default function reylo() {
         };
         const unsubscribe = watchInput(file, native, notify);
         const stop = () => { unsubscribe(); stopLink?.(); };
-        pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, native }));
+        pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, native, version }));
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -210,7 +217,9 @@ export default function reylo() {
     },
     configResolved(config: { root: string; server?: { watch?: unknown } }) {
       root = config.root;
-      disabled = config.server?.watch === null;
+      const options = config.server?.watch;
+      disabled = options === null;
+      polling = usesPolling(options);
     },
     buildStart() {
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
@@ -279,15 +288,32 @@ export default function reylo() {
             // watches the root; check only the immediate children of outside directories.
             const dirs = new Set<string>();
             const outside = new Map<string, WorkspaceListing>();
+            const members = new Map<string, string>();
             for (const [path, dir] of resolved) {
               if (dir === base || dir.startsWith(prefix)) dirs.add(dir);
-              else outside.set(dir, result.listings.get(path)!);
+              else {
+                const listing = result.listings.get(path)!;
+                outside.set(dir, listing);
+                // Vite may still be watching the old inode after a member swap. Own
+                // these exact subscriptions so we can rebind just the replaced ones.
+                for (const [name, before] of listing.members ?? []) {
+                  const file = join(dir, name, "package.json");
+                  if (!file.startsWith(prefix)) members.set(file, before.version);
+                }
+              }
             }
             for (const dir of manifestDirs) resolved.set(dir, canonical(dir));
-            paths = { anchor, root: base, dirs, outside, file: (path) => selector(path, resolved) };
+            paths = { anchor, root: base, dirs, outside, members, file: (path) => selector(path, resolved) };
             workspacePaths.set(directories, paths);
           }
-          const files = new Set(watched.map(paths.file));
+          const files = new Set<string>();
+          const host: string[] = [];
+          for (const path of watched) {
+            const file = paths.file(path);
+            if (paths.members.has(file)) continue;
+            files.add(file);
+            host.push(path);
+          }
           const outside: string[] = [];
           for (const path of missing.map(paths.file)) {
             if (path.startsWith(prefix)) files.add(path);
@@ -295,15 +321,16 @@ export default function reylo() {
           }
           // Vite may already have delivered a matching event while emission was in flight.
           // Recompute before returning the module, since Vite has nothing to invalidate yet.
-          if ([...changes].some((path) => files.has(path) || paths.dirs.has(path) || paths.outside.has(path) || outside.includes(path))) continue;
+          if ([...changes].some((path) => files.has(path) || paths.dirs.has(path) || paths.outside.has(path) || paths.members.has(path) || outside.includes(path))) continue;
+          for (const path of host) this.addWatchFile(path);
           selectors.set(id, { files, dirs: paths.dirs });
-          watchChanges(id, outside, paths.outside);
+          watchChanges(id, outside, paths.outside, paths.members);
           break;
         }
         const { watched, missing } = result;
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
-        for (const file of watched) this.addWatchFile(file);
+        if (!dev || disabled) for (const file of watched) this.addWatchFile(file);
         if (!dev && this.meta?.watchMode) {
           // An error stops Rollup before transform. Its shared watcher misses siblings on
           // Linux, so use signals too unless a filter requires the original paths.
@@ -362,6 +389,7 @@ export default function reylo() {
     // it watches under the path as given, which on Windows is not the path Vitest looks it up by.
     configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir" | "change", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
       dev = server.watcher;
+      if ("options" in server.watcher) polling ||= usesPolling(server.watcher.options);
       let notifying = false;
       const changed = (path: string, directory = false) => {
         if (notifying || (!selectors.size && !loading.size)) return;

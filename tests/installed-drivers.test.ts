@@ -312,6 +312,36 @@ test("Vite dev watches recursive workspace listings and absent manifests without
   }
 });
 
+test("Vite's polling mode also applies to external workspace members", async (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1" }, join(root, "packages", "web"));
+  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const id = join(web, "a.sql");
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: web, server: { watch: { usePolling: true } } });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const native = t.mock.method(fs, "watch").mock;
+  syncBuiltinESMExports();
+  try {
+    const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+    assert.equal((await load())?.code, "pgDriver");
+    assert.equal(native.callCount(), 0);
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for a polled manifest");
+    }
+    assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+    native.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("a second Vite query joins an external watch even if the manifest appeared during emission", async (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1", "b.sql": "select 2" }, join(root, "packages", "web"));
@@ -487,6 +517,12 @@ test("Vite dev shares flat workspace manifest paths without watching their direc
       if (Date.now() > deadline) assert.fail("no rebuild for same-name replacement");
     }
     assert.equal((await load(ids[0]!))?.code, "pgDriver,postgresJsDriver");
+    changed.clear();
+    writeFileSync(join(siblings[1]!, "package.json"), JSON.stringify({ name: "other" }));
+    for (const deadline = Date.now() + 5000; !changed.has(ids[0]!); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for an edit to the replacement");
+    }
+    assert.equal((await load(ids[0]!))?.code, "pgDriver");
   } finally {
     plugin.closeBundle();
   }
@@ -519,6 +555,12 @@ test("Vite client transforms watch external workspace listings without importing
     rmSync(db, { recursive: true });
     await expect(/\["pgDriver"\]/);
     add();
+    await expect(/\["pgDriver","postgresJsDriver"\]/);
+    const replacement = pkg({ name: "other" }, {}, join(root, "replacement"));
+    renameSync(db, join(root, "previous"));
+    renameSync(replacement, db);
+    await expect(/\["pgDriver"\]/);
+    add(); // Edit the new manifest in place, without another directory change.
     await expect(/\["pgDriver","postgresJsDriver"\]/);
   } finally {
     await server.close();
