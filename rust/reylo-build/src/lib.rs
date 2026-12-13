@@ -31,6 +31,8 @@
 
 mod names;
 mod types;
+#[cfg(feature = "analyze")]
+mod cache;
 
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
