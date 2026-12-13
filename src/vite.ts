@@ -112,8 +112,10 @@ export default function reylo() {
   function invalidate(signal: string, delay = 500) {
     observed(signal);
     writeFileSync(signal, String(++serial));
-    // A host filter can deliberately exclude the signal. Never keep writing an ignored file.
-    if (!filtered && delay < 2 ** 30) unobserved.set(signal, setTimeout(() => invalidate(signal, delay * 2), delay).unref());
+    // Only the host knows whether its filters include the signal. Allow a minute for
+    // startup with filters, then stop if the host never reports it. Node timers are signed 32-bit.
+    if (delay > (filtered ? 32_000 : 2 ** 31 - 1)) return;
+    unobserved.set(signal, setTimeout(() => invalidate(signal, delay * 2), delay).unref());
   }
   // The host can still watch the previous graph through writeBundle. Removing its
   // signals then starts another build. Stop polling now, but unlink at the next start.

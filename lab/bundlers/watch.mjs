@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sqlModule } from "../../src/loader.ts";
 import { releaseConnections } from "../../src/analyze.ts";
 
-async function watch(host, root, built, { include, disabled, cache, startup }) {
+async function watch(host, root, built, { include, exclude, disabled, cache, startup }) {
   const input = join(root, "q.sql");
   const file = join(root, "out.js");
   const external = /^reylo(\/|$)/;
@@ -40,7 +40,7 @@ async function watch(host, root, built, { include, disabled, cache, startup }) {
   }
   const { watch } = await import(host);
   const plugins = [cache?.plugin, reylo(), startup].filter(Boolean);
-  const watcher = await watch({ input: cache?.entry ?? input, external: [external], plugins, output: { file, format: "es" }, ...(include && { watch: { include } }) });
+  const watcher = await watch({ input: cache?.entry ?? input, external: [external], plugins, output: { file, format: "es" }, watch: { include, exclude } });
   watcher.on("event", event => {
     if (event.code === "ERROR") built(String(event.error));
     if (event.code === "BUNDLE_END") {
@@ -51,7 +51,7 @@ async function watch(host, root, built, { include, disabled, cache, startup }) {
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rolldown", "rolldown startup", "webpack", "rspack", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rolldown", "rolldown startup", "rolldown filtered startup", "webpack", "rspack", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -98,6 +98,7 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       next.resolve(code);
     }, {
       include: name === "rollup filtered" ? [query, join(repo, ".env"), ...selectors.map(([path]) => path)] : undefined,
+      exclude: name === "rolldown filtered startup" ? "**/unrelated.txt" : undefined,
       disabled: name === "vite disabled",
       cache: name === "rollup" ? { entry, plugin } : undefined,
       startup: startup && {
