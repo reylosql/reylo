@@ -1,7 +1,7 @@
 derived.sql: one () -> { m: text(¬NUL)? }
 filter.sql: one () -> { mode: text(¬NUL)? } value
 grouped.sql: many () -> { mode: text(¬NUL) } value
-having.sql: many () -> { mode: text(¬NUL)? } value
+having.sql: at_most_one () -> { mode: text(¬NUL)? } value
 in_expression.sql: one () -> { top: text(¬NUL) }
 in_subquery.sql: one () -> { m: text(¬NUL)? }
 mode.sql: one () -> { mode: text(¬NUL)? } value

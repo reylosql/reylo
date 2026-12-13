@@ -7,21 +7,21 @@
 // emitter.
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { Session } from "./analyze.ts";
 import { libraryProblem, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { installedDrivers } from "./installed-drivers.ts";
+import { installedDrivers, workspaceListings, type WatchInputs } from "./installed-drivers.ts";
 
-type WatchInputs = {
-  watched: string[];
-  missing: string[];
-  directories: string[];
+type ModuleWatches = WatchInputs & {
+  /** Recheck membership while Vite waits for writes, before another SQL load. */
+  currentListings?: () => WatchInputs["listings"];
 };
 
-export type SqlModule = WatchInputs & {
+export type SqlModule = ModuleWatches & {
   code: string;
   /** The `reylo/.cache/` entry the module was built from. A bundler watches it, so that the module is built again when the type check analyzes the statement anew (after a migration). */
   entry: string;
@@ -52,9 +52,9 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
-export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (WatchInputs & { error: Error })> {
+export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (ModuleWatches & { error: Error })> {
   const session = await Session.for(dirname(path));
-  let installed: Partial<WatchInputs> | undefined;
+  let installed: WatchInputs | undefined;
   try {
     const module = await moduleInputOf(path, sql, app, session, build);
     installed = module.installed;
@@ -76,7 +76,7 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchInputs {
+function watchInputs(session: Session, installed?: WatchInputs): ModuleWatches {
   const watched = new Set<string>();
   const missing = new Set<string>();
   for (const file of session.project.watched) {
@@ -85,7 +85,22 @@ function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchI
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
   for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
-  return { watched: [...watched], missing: [...missing], directories: installed?.directories ?? [] };
+  const root = installed?.root;
+  return {
+    watched: [...watched], missing: [...missing], directories: installed?.directories ?? [],
+    listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
+    ...(root ? { currentListings: () => workspaceListings(root) } : {}),
+  };
+}
+
+// Vite dev and Turbopack have no build boundary. Share one validation among loads already
+// waiting for drivers, retiring the token before any of them resumes.
+let pending: Promise<object> | undefined;
+function driverBatch(): Promise<object> {
+  return pending ??= setImmediate().then(() => {
+    pending = undefined;
+    return {};
+  });
 }
 
 /**
@@ -130,6 +145,7 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
   // The drivers the app declares, or the project file names, which the module passes, so that the
   // app bundles theirs alone.
+  if (!build && app !== null) build = await driverBatch();
   const options = { dir: dirname(path), declared: session.project.drivers, build };
   const installed = installedDrivers(dialect, app, options);
   if (installed) input.drivers = installed.drivers;

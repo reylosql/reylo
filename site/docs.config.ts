@@ -28,6 +28,31 @@ export default defineSite({
     fonts: [{ name: 'Geist', file: 'assets/fonts/Geist-600.ttf', weight: 600 }],
     titleFont: 'Geist',
     colors: { background: '#0e0e0e', title: '#fafafa', mark: 'rgba(251, 196, 14, 0.2)' },
+    sections: {
+      '/docs/migrate/usage#api': {
+        title: '`migrate(db)`',
+        name: 'Reylo Migrate',
+        description: 'Run migrations from your application code instead of the CLI.',
+      },
+      '/docs/postgres#effect': {
+        title: '`reylo/effect`',
+        description: 'Run typed Reylo queries inside Effect with reylo/effect and @effect/sql-pg using SqlClient from context.',
+      },
+      '/docs/configuration#jscodecs': {
+        description: 'Configure the TypeScript types Reylo uses for decimals, dates, bytes, and other value families in .reylo.yaml.',
+      },
+      '/docs/configuration#migrateschema': {
+        description: "Read Reylo Migrate's desired SQL schema from a command or custom source in .reylo.yaml instead of reylo/schema.sql.",
+      },
+      '/docs/typescript#editors': {
+        title: 'Go to definition',
+        description: 'Jump from a TypeScript query row property to its column in the .sql file, and find references back from SQL.',
+      },
+      '/docs/turso#turso-engine': {
+        title: 'Turso engine',
+        description: "Run typed SQLite queries in-process on Turso's database engine (@tursodatabase/database) with Reylo.",
+      },
+    },
   },
   software: { language: ['TypeScript', 'SQL'], platform: 'Node.js', license: 'https://opensource.org/licenses/MIT' },
 });

@@ -649,9 +649,11 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     std::fs::write(dir.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
     let project = Project(dir);
     let table = format!("lsp_locked_{}", std::process::id());
-    run_in(&project.0, &format!("drop table if exists {table}; create table {table} (id int primary key, name text not null)"));
+    // Separate tables distinguish a pending retry from the other client's first describe.
+    let nested = format!("{table}_nested");
+    run_in(&project.0, &format!("drop table if exists {table}, {nested}; create table {table} (id int primary key, name text not null); create table {nested} (like {table})"));
     // Another session holds the table's lock for longer than the editor waits for one.
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {table} in access exclusive mode; select pg_sleep(60)")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {table}, {nested} in access exclusive mode; select pg_sleep(60)")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let held = format!("select 'held-' || count(*) as h from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'");
     let until = Instant::now() + Duration::from_secs(30);
     while !run_in(&project.0, &held).contains("held-1") {
@@ -659,10 +661,31 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let sqlite = Project::new("beside-lock");
     let mut client = Client::start(&project.0);
     let uri = project.uri("q.sql");
     let text = format!("select id, name from {table}\n");
     client.open(&uri, &text);
+    // Wait for the describe itself, not just the holder. The same request must still be
+    // waiting when the other project's database diagnostic arrives.
+    let waiting = |relation: &str| run_in(&project.0, &format!("select 'wait' || 'ing-' || pid || '-' || waitstart as w from pg_locks where relation = '{relation}'::regclass and mode = 'AccessShareLock' and not granted and waitstart is not null"));
+    let wait_for_describe = |relation: &str| {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let locks = waiting(relation);
+            if locks.contains("waiting-") {
+                break locks;
+            }
+            assert!(Instant::now() < until, "the describe never waited for the lock");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let before = wait_for_describe(&table);
+    let other = sqlite.uri("q.sql");
+    client.open(&other, "select nope from users");
+    client.wait_for(&other, "no such column: nope");
+    assert_eq!(waiting(&table), before, "the other project's diagnostic waited for the lock");
+
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let message = client.receive(until).expect("no log of the lock");
@@ -672,9 +695,37 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     }
     assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
 
+    // The same text can change projects while its old analysis waits. The new root
+    // must answer first, and the old success must not clear that diagnostic.
+    let package = project.0.join("package");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("package.json"), "{}").unwrap();
+    // Use a second client so the save cannot trigger the first client's automatic retry.
+    let mut switching = Client::start(&project.0);
+    let moved = project.uri("package/q.sql");
+    switching.open(&moved, &format!("select id, name from {nested}"));
+    let before = wait_for_describe(&nested);
+    std::fs::write(package.join("app.db"), "").unwrap();
+    std::fs::write(package.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+    run_in(&package, &format!("create table {nested} (id integer)"));
+    switching.notify("textDocument/didSave", json!({ "textDocument": { "uri": moved } }));
+    let missing = switching.wait_for(&moved, "no such column: name");
+    let since = switching.diagnostics.len();
+    assert_eq!(waiting(&nested), before, "the new root waited for the old one");
+
     // The holding session ends, which a client stopped mid-`pg_sleep` would not end until it woke.
     run_in(&project.0, &format!("select pg_terminate_backend(pid) from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'"));
     let _ = holder.wait();
+    // The next analysis at the old root cannot finish before the delayed reply.
+    switching.open(&uri, &format!("select nope from {table}"));
+    switching.wait_for(&uri, "nope");
+    for (file, diagnostics) in &switching.diagnostics[since..] {
+        if file == &moved {
+            assert_eq!(diagnostics, &missing);
+        }
+    }
+    switching.finish();
+
     let until = Instant::now() + Duration::from_secs(40);
     loop {
         let hover = client.at("textDocument/hover", &uri, &text, "name", false);
@@ -686,7 +737,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     }
     assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
     client.finish();
-    run_in(&project.0, &format!("drop table {table}"));
+    run_in(&project.0, &format!("drop table {table}, {nested}"));
 }
 
 

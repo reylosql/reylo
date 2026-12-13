@@ -80,7 +80,7 @@ Cut each of these on sight. None carries a fact.
 
 - **What the reader picks never changes by itself.** No tab, dialect or example turns on a timer: it shows Postgres, or the first, until the reader picks another. No script reads the scroll position to move, hide or restyle anything; an element that should travel with the page and stay is `position: sticky`.
 - **Every new or changed UI gets an optical pass** before anyone sees it: icons against their labels, labels against their buttons, measured from the ink, not the boxes. A chip, a code token or a badge looks the same wherever it appears: the table of contents, the page list, the pager and the prose.
-- **A design that doesn't exist yet is a page, not a screenshot.** Mock it as one self-contained HTML file, every image inside it as a `data:` URI.
+- **Show screenshots in every UI review, not just a live link.** Capture clean 2× screenshots (dark and light, desktop and phone, with any prototype chrome hidden) and include them directly when handing off a visual change or variant set — paired with a self-contained HTML gallery (all images inlined as `data:` URIs) when comparing multiple variants or states. Live dev servers stop across restarts and cannot be opened away from the machine.
 - **Light and dark both**, and a phone.
 
 ## Copy someone hands you
@@ -102,4 +102,4 @@ reylo.dev serves the `release` branch, which each release moves to its tag, so t
 
   It prints every sentence over 20 words or with three or more joints (commas, colons, semicolons, a parenthesis), with its line.
 - Read the rendered page, not the source: a component such as `<Analyzed>` or a tab group can put two blocks side by side that the source doesn't show.
-- Screenshot every section you changed, desktop and phone, dark and light, and look at it.
+- Screenshot every section you changed, desktop and phone, dark and light, look at it, and include the decisive screenshots in the handoff.

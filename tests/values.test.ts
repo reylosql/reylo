@@ -104,6 +104,13 @@ test("a Postgres row value is an object of its fields, each decoded and bound as
   refuse("(x,1)", /^TypeError: public\.address, an object of its fields \(street, zip, tags, at, spot, boxes\); got "\(x,1\)"\.$/);
   refuse({ stret: "x" }, /^TypeError: public\.address, which has no field "stret"; its fields are street, zip, tags, at, spot, boxes\.$/);
   refuse({ spot: "(1,2)" }, /^TypeError: public\.address, whose field "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
+  // A composite with a `never` field refuses explicit null and any value; omission follows `optional`.
+  const optNever = record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.opt_never");
+  assert.equal(postgresLiteral(optNever, { a: 1 }, (m) => assert.fail(m)), '("1",)');
+  assert.throws(() => postgresLiteral(optNever, { a: 1, b: null }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got null/);
+  assert.throws(() => postgresLiteral(optNever, { a: 1, b: "x" }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got "x"/);
+  const reqNever = record([field("a", pg("int4")), field("b", { kind: "never" })], "public.req_never");
+  assert.throws(() => postgresLiteral(reqNever, { a: 1 }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got undefined/);
 });
 
 test("a range is an object of its bounds and their brackets, each bound in its subtype's form, and goes back as the text it came from", () => {

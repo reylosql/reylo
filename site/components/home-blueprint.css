@@ -1,0 +1,558 @@
+/* ── Homepage blueprint layout (components/home-landing.tsx) ──────────────────
+   Full-page architectural blueprint layout over a centered sentence-and-visual scroll and closing
+   CTA: sticky announcement banner above the nav, continuous 1024px (16 × 64px exact) vertical rails
+   with `+` crosshairs, glowing yellow beat indices, and an open glowing emblem hero over a 64px
+   drafting grid. Whole-pixel line heights throughout; zero scroll listeners. */
+
+/* Keep the nav's "Leave a star!" note above the hero grid beneath it, yet below the sticky top bar. */
+.rh-bp-page .ml-nav {
+  position: relative;
+  z-index: 10;
+}
+
+/* Inline code inside sentence headings and commentary notes. */
+.rh-beat-h code {
+  font-family: var(--font-code);
+  font-size: 0.85em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  padding: 0.08em 0.32em;
+  border-radius: 0.4375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-headings);
+}
+
+.rh-beat-note code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.14em 0.38em;
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* ── Optically balanced NEW chip ──
+   Whole-pixel 20px pill on an 11px/12px Geist Mono line; symmetric flex centering puts the capitals
+   dead-centre vertically rather than sinking toward the bottom rim (measured at 6x: 0.00px offset). */
+.rh-new-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--dk-accent);
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 12px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #160c08;
+}
+
+.rh-new-chip > span {
+  display: block;
+}
+
+/* ── Sticky top announcement banner (above the main navigation bar) ── */
+.rh-top-banner {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  width: 100%;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-card) 86%, var(--color-fd-background));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.dark .rh-top-banner {
+  background: rgb(18 18 18 / 0.86);
+}
+
+.rh-top-banner-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  max-width: 1026px;
+  min-height: 2.5rem;
+  margin: 0 auto;
+  padding: 0.5rem 1.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+}
+
+.rh-top-banner-title {
+  color: var(--color-fd-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-top-banner-arrow {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  /* Unicode arrow sat +0.92px low against the 13px title cap band (6x ink measurement); lift to level. */
+  translate: 0 -0.75px;
+  transition: transform 150ms, color 150ms;
+}
+
+.rh-top-banner-link:hover .rh-top-banner-title,
+.rh-top-banner-link:hover .rh-top-banner-arrow {
+  color: var(--color-fd-headings);
+}
+
+.rh-top-banner-link:hover .rh-top-banner-arrow {
+  transform: translateX(3px);
+}
+
+/* ── Hero actions (scoped to the hero so .ml-end keeps the original 4rem CTA sizing) ── */
+.rh-hero-actions .ml-big {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem;
+}
+
+.rh-hero-actions .ml-install.ml-centered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.rh-hero-actions .ml-centered .ml-agent {
+  display: inline-flex;
+  margin-inline: auto;
+}
+
+.rh-hero-actions .ml-cmd {
+  height: 3.25rem;
+  padding: 0 0.5rem 0 1.25rem;
+  font-size: 1rem;
+  border-radius: 0.75rem;
+}
+
+.rh-hero-actions .ml-copybtn {
+  width: 2.375rem;
+  height: 2.375rem;
+  margin-left: auto;
+}
+
+.rh-hero-actions .ml-docs {
+  height: 3.25rem;
+  padding: 0 1.375rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0.75rem;
+}
+
+.rh-hero-actions .ml-docs-primary {
+  height: calc(3.25rem - 1px);
+}
+
+/* Override global.css's -0.94px (sized for a 4rem button) for the 3.25rem hero button. */
+.rh-hero-actions .ml-docs-primary svg {
+  translate: 0 -0.3125px;
+}
+
+/* ── Open glowing emblem, wordmark & tagline ── */
+.rh-bp-mark {
+  display: block;
+  width: auto;
+  height: 4.5rem;
+  color: var(--dk-accent);
+  overflow: visible;
+}
+
+.rh-bp-word {
+  margin: 1.375rem 0 0;
+  font-family: 'Orbitron', var(--font-text);
+  font-size: clamp(3rem, 6.5vw, 4.5rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--color-fd-headings);
+}
+
+.rh-bp-tagline {
+  margin: 1rem auto 0;
+  max-width: 44rem;
+  font-size: clamp(1.0625rem, 1.9vw, 1.25rem);
+  font-weight: 450;
+  line-height: 1.75rem;
+  letter-spacing: -0.015em;
+  color: color-mix(in oklab, var(--color-fd-foreground) 72%, var(--color-fd-muted-foreground));
+  text-wrap: balance;
+}
+
+/* ── Full-page blueprint architectural system ────────────────────────────────
+   Two continuous 1px vertical rails at 1024px (16 × 64px exact) running from nav to footer, with
+   full-width horizontal hairline seams and precision `+` drafting crosshairs at every intersection.
+   The hero grid cell is 64px × 64px anchored at (0, 0) so every vertical line hits both rails exact. */
+.rh-bp-nav-wrap {
+  position: relative;
+  z-index: 10;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+/* Align nav and footer flush with the exact 1026px vertical blueprint rails. */
+.rh-bp-page .ml-nav,
+.rh-bp-page .ml-foot {
+  max-width: 1026px;
+  padding-inline: 0;
+}
+
+.rh-bp-rails {
+  /* 1024px inner width + 2px borders = 1026px box so 16 × 64px grid lines meet both rails exact. */
+  width: min(1026px, calc(100% - 3rem));
+  margin: 0 auto;
+  border-left: 1px solid var(--color-fd-border);
+  border-right: 1px solid var(--color-fd-border);
+}
+
+.rh-bp-band {
+  position: relative;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+/* Precision `+` crosshairs centred on the 1px vertical/horizontal intersections. */
+.rh-xhair {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.rh-xhair::before,
+.rh-xhair::after {
+  content: '';
+  position: absolute;
+  background: var(--color-fd-muted-foreground);
+  opacity: 0.65;
+}
+
+.rh-xhair::before {
+  top: 5px;
+  left: 0;
+  width: 11px;
+  height: 1px;
+}
+
+.rh-xhair::after {
+  left: 5px;
+  top: 0;
+  width: 1px;
+  height: 11px;
+}
+
+.rh-xhair-tl { top: -6px; left: -6px; }
+.rh-xhair-tr { top: -6px; right: -6px; }
+.rh-xhair-bl { bottom: -6px; left: -6px; }
+.rh-xhair-br { bottom: -6px; right: -6px; }
+
+/* Blueprint hero cell — background layers clip inside .rh-bp-bg so the top `+` crosshairs sit
+   cleanly on the nav-to-rail intersection without clipping. */
+.rh-bp-hero {
+  position: relative;
+  padding: 4.75rem 2.5rem 4.25rem;
+  text-align: center;
+}
+
+.rh-bp-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.rh-bp-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+}
+
+.rh-bp-aura {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, color-mix(in oklab, var(--dk-accent) 11%, transparent), transparent 72%);
+}
+
+.dark .rh-bp-aura {
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, rgb(251 196 14 / 0.12), transparent 72%);
+}
+
+.rh-bp-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.rh-bp-hero .rh-hero-actions {
+  margin-top: 2rem;
+}
+
+/* ── Blueprint beat cells (unboxed centered sentence-and-visual rhythm) ── */
+.rh-bp-beat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5.25rem 3rem;
+  scroll-margin-top: 2.75rem;
+}
+
+/* Upper-left beat index (`01`–`12`): signature Reylo lightsaber yellow with warm glow. */
+.rh-bp-index {
+  position: absolute;
+  top: 1.25rem;
+  left: 1.5rem;
+  font: 600 0.8125rem/1rem var(--font-code);
+  letter-spacing: 0.08em;
+  color: hsl(39 94% 36%);
+  text-shadow: 0 0 10px rgb(251 196 14 / 0.34);
+  user-select: none;
+}
+
+.dark .rh-bp-index {
+  color: #ffd43b;
+  text-shadow:
+    0 0 6px rgb(255 212 59 / 0.72),
+    0 0 16px rgb(255 184 0 / 0.5),
+    0 0 28px rgb(255 184 0 / 0.24);
+}
+
+.rh-bp-migrate-start {
+  padding-top: 4.75rem;
+}
+
+.rh-bp-blade {
+  display: block;
+  width: 3.25rem;
+  height: 3px;
+  margin-bottom: 2.25rem;
+  border-radius: 999px;
+  background: var(--dk-accent);
+}
+
+.dark .rh-bp-blade {
+  filter: var(--saber-glow-strong);
+}
+
+.rh-beat-head {
+  max-width: 44rem;
+  text-align: center;
+}
+
+.rh-beat-h {
+  margin: 0;
+  font-size: clamp(1.625rem, 3vw, 2.375rem);
+  font-weight: 560;
+  line-height: 2.875rem;
+  letter-spacing: -0.028em;
+  color: var(--color-fd-headings);
+  text-wrap: balance;
+}
+
+.rh-beat-note {
+  margin: 1rem auto 0;
+  max-width: 39rem;
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: balance;
+}
+
+.rh-bp-beat .rh-visual {
+  width: 100%;
+  margin-top: 2.75rem;
+}
+
+.rh-bp-beat.rh-beat-code .rh-visual {
+  max-width: 44rem;
+}
+
+.rh-bp-beat.rh-beat-medium .rh-visual {
+  max-width: 48rem;
+}
+
+.rh-bp-beat.rh-beat-wide .rh-visual {
+  max-width: 100%;
+}
+
+.rh-bp-end.ml-end {
+  max-width: none;
+  margin: 0;
+  padding: 6rem 2.5rem 6.5rem;
+  border-top: 0;
+}
+
+.rh-bp-end .rh-bp-blade {
+  margin-inline: auto;
+  margin-bottom: 2.5rem;
+}
+
+.rh-bp-page .ml-foot {
+  border-top: 0;
+}
+
+/* ── Unboxed visual adaptations inside single-column beats ── */
+.rh-bp-page .rh-examples {
+  padding: 0;
+  max-width: none;
+}
+
+.rh-bp-page .rh-logos {
+  padding: 0.5rem 0;
+  max-width: none;
+}
+
+.rh-diagram-plain {
+  max-width: 42rem;
+  margin: 0 auto;
+}
+
+.rh-diagram-plain figure {
+  margin: 0;
+}
+
+.rh-workflow {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.rh-workflow-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem;
+}
+
+.rh-workflow-tabs button {
+  /* Label sat -0.89px high on symmetric 7px padding (ink-align.mjs); 8px/6px centres it to +0.02px. */
+  padding: 8px 12px 6px;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  font: 500 0.8125rem/18px var(--font-text);
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.rh-workflow-tabs button:hover {
+  color: var(--color-fd-foreground);
+}
+
+.rh-workflow-tabs button.on {
+  border-color: var(--color-fd-border);
+  background: var(--color-fd-card);
+  color: var(--color-fd-headings);
+}
+
+.rh-workflow-panel {
+  text-align: left;
+}
+
+.rh-bp-page .rh-import .ml-editor {
+  width: 78%;
+}
+
+.rh-bp-page .rh-import .ml-under {
+  margin-left: 10%;
+}
+
+.rh-bp-page .rh-agent .ml-editor {
+  width: 86%;
+}
+
+/* ── Medium & narrow screens ── */
+@media (max-width: 1074px) {
+  .rh-bp-page .ml-nav,
+  .rh-bp-page .ml-foot {
+    padding-inline: 1.5rem;
+  }
+}
+
+@media (max-width: 699px) {
+  .rh-top-banner-link {
+    padding: 0.4375rem 0.875rem;
+  }
+
+  .rh-bp-page .ml-nav,
+  .rh-bp-page .ml-foot {
+    padding-inline: 0.75rem;
+  }
+
+  .rh-bp-rails {
+    width: calc(100% - 1.5rem);
+  }
+
+  .rh-bp-hero {
+    padding: 3.25rem 1.25rem 3rem;
+  }
+
+  .rh-bp-mark {
+    height: 3.75rem;
+  }
+
+  .rh-bp-beat {
+    padding: 3.5rem 1.125rem 3.25rem;
+  }
+
+  .rh-bp-index {
+    top: 0.75rem;
+    left: 1rem;
+  }
+
+  .rh-hero-actions {
+    width: 100%;
+  }
+
+  .rh-hero-actions .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+  }
+
+  .rh-hero-actions .ml-box,
+  .rh-hero-actions .ml-cmd,
+  .rh-hero-actions .ml-docs {
+    width: 100%;
+  }
+
+  .rh-hero-actions .ml-docs {
+    justify-content: center;
+  }
+
+  .rh-beat-h {
+    font-size: 1.5rem;
+    line-height: 2rem;
+  }
+
+  .rh-beat-note {
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+
+  .rh-bp-page .rh-import .ml-editor,
+  .rh-bp-page .rh-agent .ml-editor {
+    width: auto;
+  }
+
+  .rh-bp-page .rh-import .ml-under {
+    margin-left: 0;
+  }
+}

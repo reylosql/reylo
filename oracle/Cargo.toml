@@ -30,7 +30,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 # A JSON Schema 2020-12 validator, which holds every type the engine infers to the format's own
 # schema, spec/typedefs.schema.json (`src/validity.rs`).
 boon = "0.6"
-# A text's pattern, an I-Regexp, matched as the ECMAScript expression it maps to.
+# A string's pattern, an ECMAScript regular expression, matched against returned values.
 regex = "1"
 
 [build-dependencies]

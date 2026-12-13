@@ -16,8 +16,10 @@ test("Rolldown observes the first directory change but not ordinary files in the
   const member = join(dir, "db");
   mkdirSync(dir);
   writeFileSync(id, "select 1");
+  const info = statSync(dir, { bigint: true });
   t.mock.method(await tooling(), "bundledModule", async () => ({
     code: "", entry: id, watched: [], missing: [], directories: [dir],
+    listings: new Map([[dir, { identity: `${info.dev}:${info.ino}`, children: "[]" }]]),
   }));
   const plugin = reylo();
   const files = new Set<string>();

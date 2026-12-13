@@ -1,48 +1,84 @@
-//! A text's `pattern` is an I-Regexp (RFC 9485), which matches a whole value; each database's
-//! engine reads the patterns its CHECKs hold a column to and writes the I-Regexp that matches
+//! A string's `pattern` is an ECMAScript (ECMA-262) regular expression in Unicode mode (`/u`),
+//! matched anywhere in the value unless anchored with `^` and `$`; each database's engine reads
+//! the patterns its CHECKs hold a column to and writes the ECMAScript expression that matches
 //! exactly the same values, or none where it cannot.
 
-/// What matches any one character, a newline and a carriage return included: I-Regexp's `.` leaves
-/// out the two (RFC 9485 §5.2).
-const ANY: &str = "(.|\\n|\\r)";
+/// What matches any one character, a line terminator included: ECMAScript's `.` without `/s`
+/// leaves out `\n`, `\r`, `\u2028` and `\u2029`.
+const ANY: &str = "[\\s\\S]";
 
-/// The I-Regexp matching the values a SQL `LIKE` pattern matches, case for case: `%` any run of
-/// characters, `_` any one, and `escape` making the character after it literal. `None` for a
-/// pattern that ends in its escape, which the database refuses.
+enum LikePart {
+    AnyRun,
+    AnyChar,
+    Literal(char),
+}
+
+/// The ECMAScript (ECMA-262, Unicode mode `/u`) regular expression matching the values a SQL
+/// `LIKE` pattern matches, case for case: `%` any run of characters, `_` any one, and `escape`
+/// making the character after it literal. `None` for a pattern that ends in its escape, which
+/// the database refuses.
 pub fn from_like(like: &str, escape: Option<char>) -> Option<String> {
-    let mut out = String::with_capacity(like.len() * 2);
+    let mut parts = Vec::new();
     let mut chars = like.chars();
     while let Some(c) = chars.next() {
         match c {
-            _ if Some(c) == escape => push_literal(&mut out, chars.next()?),
+            _ if Some(c) == escape => parts.push(LikePart::Literal(chars.next()?)),
             '%' => {
+                if !matches!(parts.last(), Some(LikePart::AnyRun)) {
+                    parts.push(LikePart::AnyRun);
+                }
+            }
+            '_' => parts.push(LikePart::AnyChar),
+            _ => parts.push(LikePart::Literal(c)),
+        }
+    }
+    if parts.is_empty() {
+        return Some("^$".to_string());
+    }
+    let start = !matches!(parts.first(), Some(LikePart::AnyRun));
+    let end = !matches!(parts.last(), Some(LikePart::AnyRun));
+    let mut slice = parts.as_slice();
+    if !start {
+        slice = &slice[1..];
+    }
+    if !end && !slice.is_empty() {
+        slice = &slice[..slice.len() - 1];
+    }
+    let mut out = String::with_capacity(like.len() * 2 + 2);
+    if start {
+        out.push('^');
+    }
+    for part in slice {
+        match *part {
+            LikePart::AnyRun => {
                 out.push_str(ANY);
                 out.push('*');
             }
-            '_' => out.push_str(ANY),
-            _ => push_literal(&mut out, c),
+            LikePart::AnyChar => out.push_str(ANY),
+            LikePart::Literal(c) => push_literal(&mut out, c),
         }
+    }
+    if end {
+        out.push('$');
     }
     Some(out)
 }
 
-/// The I-Regexp matching the values a Postgres regular expression finds a match in, as `~` reads
-/// it: an advanced regular expression, case-sensitive, whose `.` and bracket expressions match a
-/// newline, and whose `^` and `$` match only at the value's ends. `~` matches anywhere in the value,
-/// so a branch not anchored at an end is padded with any run of characters there. `None` for a
-/// construct with no exact I-Regexp: a back reference, a lookaround, embedded options (`(?i)`,
-/// `***=`), a class shorthand (`\d`, `\w`), a constraint escape (`\m`, `\y`, `\A`), a character
-/// class, collating element or equivalence class in brackets (`[[:alpha:]]`, `[[.a.]]`), an anchor
-/// inside a group, and any escape or bound this does not read. Brackets' ranges are by code point,
-/// as Postgres's are.
+/// The ECMAScript (ECMA-262, Unicode mode `/u`) regular expression matching the values a Postgres
+/// regular expression finds a match in, as `~` reads it: an advanced regular expression,
+/// case-sensitive, whose `.` and bracket expressions match a newline, and whose `^` and `$` match
+/// only at the value's ends. `None` for a construct with no exact portable equivalent read here: a
+/// back reference, a lookaround, embedded options (`(?i)`, `***=`), a class shorthand (`\d`,
+/// `\w`), a constraint escape (`\m`, `\y`, `\A`), a character class, collating element or
+/// equivalence class in brackets (`[[:alpha:]]`, `[[.a.]]`), an anchor inside a group, and any
+/// escape or bound this does not read. Brackets' ranges are by code point, as Postgres's are.
 pub fn from_postgres_regex(re: &str) -> Option<String> {
     let chars: Vec<char> = re.chars().collect();
     let mut parser = Regex { s: &chars, at: 0, depth: 0 };
     let mut branches = Vec::new();
     loop {
         let (start, body, end) = parser.branch(true)?;
-        let pad = |anchored: bool| if anchored { String::new() } else { format!("{ANY}*") };
-        branches.push(if body.is_empty() && !start && !end { pad(false) } else { format!("{}{body}{}", pad(start), pad(end)) });
+        branches.push(format!("{}{body}{}", if start { "^" } else { "" }, if end { "$" } else { "" }));
         match parser.next() {
             None => break,
             Some('|') => {}
@@ -76,7 +112,7 @@ impl Regex<'_> {
         Some(c)
     }
 
-    /// One branch, up to a `|`, a `)` or the end, as I-Regexp; at the top, whether it is anchored
+    /// One branch, up to a `|`, a `)` or the end, as ECMAScript; at the top, whether it is anchored
     /// at its start (`^`) and at its end (`$`).
     fn branch(&mut self, top: bool) -> Option<(bool, String, bool)> {
         let start = top && self.peek() == Some('^');
@@ -104,7 +140,7 @@ impl Regex<'_> {
         match self.next()? {
             '(' => {
                 if self.peek() == Some('?') {
-                    // Only a group that captures nothing; a lookaround or options have no I-Regexp.
+                    // Only a group that captures nothing; a lookaround or options are left unread.
                     if self.s.get(self.at + 1) != Some(&':') {
                         return None;
                     }
@@ -241,14 +277,14 @@ impl Regex<'_> {
             }
         }
         out.push(']');
-        // Two `&` or two `~` in a row are an operator in some regular expressions' classes, which an
-        // I-Regexp reader may translate to.
+        // Two `&` or two `~` in a row are an operator in some regular expressions' classes, which a
+        // reader may translate to.
         (!out.contains("&&") && !out.contains("~~")).then_some(out)
     }
 }
 
-/// A character as an I-Regexp bracket expression holds it: `-`, `[`, `\`, `]` and `^` escaped, and
-/// a line break, a carriage return and a tab as their escapes.
+/// A character as an ECMAScript `/u` character class holds it: `-`, `[`, `\`, `]` and `^` escaped,
+/// and a line break, a carriage return and a tab as their escapes.
 fn push_class_char(out: &mut String, c: char) {
     match c {
         '-' | '[' | '\\' | ']' | '^' => {
@@ -262,11 +298,12 @@ fn push_class_char(out: &mut String, c: char) {
     }
 }
 
-/// A character as I-Regexp matches it literally: a metacharacter escaped (RFC 9485's
-/// `SingleCharEsc`), a newline and a carriage return and a tab written as their escapes.
+/// A character as ECMAScript's Unicode mode (`/u`) matches it literally: a syntax character
+/// escaped (ECMA-262 `SyntaxCharacter`), and a newline, carriage return and tab as their escapes.
+/// `-` is left unescaped outside a character class, since `/u` refuses `\-` there.
 fn push_literal(out: &mut String, c: char) {
     match c {
-        '.' | '\\' | '?' | '*' | '+' | '{' | '}' | '(' | ')' | '[' | ']' | '|' | '-' | '^' => {
+        '.' | '\\' | '?' | '*' | '+' | '{' | '}' | '(' | ')' | '[' | ']' | '|' | '^' | '$' => {
             out.push('\\');
             out.push(c);
         }
@@ -282,36 +319,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_like_pattern_is_the_i_regexp_of_the_same_values() {
-        assert_eq!(from_like("a%", Some('\\')).as_deref(), Some("a(.|\\n|\\r)*"));
-        assert_eq!(from_like("%@%", Some('\\')).as_deref(), Some("(.|\\n|\\r)*@(.|\\n|\\r)*"));
-        assert_eq!(from_like("a_c", Some('\\')).as_deref(), Some("a(.|\\n|\\r)c"));
-        // A metacharacter is literal, and so is what the escape marks.
-        assert_eq!(from_like("1.5 (x)", Some('\\')).as_deref(), Some("1\\.5 \\(x\\)"));
-        assert_eq!(from_like("100\\%", Some('\\')).as_deref(), Some("100%"));
-        assert_eq!(from_like("a\\_b", Some('\\')).as_deref(), Some("a_b"));
-        assert_eq!(from_like("a!%", Some('!')).as_deref(), Some("a%"));
-        assert_eq!(from_like("a\\%", None).as_deref(), Some("a\\\\(.|\\n|\\r)*"));
+    fn a_like_pattern_is_the_ecma_regex_of_the_same_values() {
+        assert_eq!(from_like("a%", Some('\\')).as_deref(), Some("^a"));
+        assert_eq!(from_like("%a", Some('\\')).as_deref(), Some("a$"));
+        assert_eq!(from_like("%@%", Some('\\')).as_deref(), Some("@"));
+        assert_eq!(from_like("%", Some('\\')).as_deref(), Some(""));
+        assert_eq!(from_like("%%", Some('\\')).as_deref(), Some(""));
+        assert_eq!(from_like("", Some('\\')).as_deref(), Some("^$"));
+        assert_eq!(from_like("a_c", Some('\\')).as_deref(), Some("^a[\\s\\S]c$"));
+        assert_eq!(from_like("a%%b", Some('\\')).as_deref(), Some("^a[\\s\\S]*b$"));
+        assert_eq!(from_like("%_%", Some('\\')).as_deref(), Some("[\\s\\S]"));
+        assert_eq!(from_like("%_", Some('\\')).as_deref(), Some("[\\s\\S]$"));
+        assert_eq!(from_like("_%", Some('\\')).as_deref(), Some("^[\\s\\S]"));
+        // A metacharacter is literal (`$` escaped, `-` left bare for `/u`), and so is what the escape marks.
+        assert_eq!(from_like("1.5 (x)-$5", Some('\\')).as_deref(), Some("^1\\.5 \\(x\\)-\\$5$"));
+        assert_eq!(from_like("100\\%", Some('\\')).as_deref(), Some("^100%$"));
+        assert_eq!(from_like("a\\_b", Some('\\')).as_deref(), Some("^a_b$"));
+        assert_eq!(from_like("a!%", Some('!')).as_deref(), Some("^a%$"));
+        assert_eq!(from_like("a\\%", None).as_deref(), Some("^a\\\\"));
         // A pattern ending in its escape is no pattern.
         assert_eq!(from_like("a\\", Some('\\')), None);
     }
 
     #[test]
-    fn a_postgres_regex_is_the_i_regexp_of_the_values_it_finds_a_match_in() {
-        let any = "(.|\\n|\\r)";
-        // Anchored at both ends, the expression itself; unanchored, padded at each open end.
-        assert_eq!(from_postgres_regex("^[a-z]+$").as_deref(), Some("[a-z]+"));
-        assert_eq!(from_postgres_regex("^ab").as_deref(), Some(format!("ab{any}*")).as_deref());
-        assert_eq!(from_postgres_regex("@").as_deref(), Some(format!("{any}*@{any}*")).as_deref());
-        assert_eq!(from_postgres_regex("").as_deref(), Some(format!("{any}*")).as_deref());
-        assert_eq!(from_postgres_regex("^a$|^b").as_deref(), Some(format!("a|b{any}*")).as_deref());
+    fn a_postgres_regex_is_the_ecma_regex_of_the_values_it_finds_a_match_in() {
+        // Anchors stay where written; unanchored ends stay open.
+        assert_eq!(from_postgres_regex("^[a-z]+$").as_deref(), Some("^[a-z]+$"));
+        assert_eq!(from_postgres_regex("^ab").as_deref(), Some("^ab"));
+        assert_eq!(from_postgres_regex("@").as_deref(), Some("@"));
+        assert_eq!(from_postgres_regex("").as_deref(), Some(""));
+        assert_eq!(from_postgres_regex("^a$|^b").as_deref(), Some("^a$|^b"));
+        assert_eq!(from_postgres_regex("x$|^y").as_deref(), Some("x$|^y"));
         // `.` matches a line break, and a quantifier's preference changes nothing.
-        assert_eq!(from_postgres_regex("^a.c$").as_deref(), Some(format!("a{any}c")).as_deref());
-        assert_eq!(from_postgres_regex("^a+?b{2,3}?(?:c|d)*$").as_deref(), Some("a+b{2,3}(c|d)*"));
-        assert_eq!(from_postgres_regex("^[^-a\\]]-x{3,}$").as_deref(), Some("[^\\-a\\]]\\-x{3,}"));
-        assert_eq!(from_postgres_regex("^\\.\\$\\n[\\t ]$").as_deref(), Some("\\.$\\n[\\t ]"));
-        assert_eq!(from_postgres_regex("^[]a]$").as_deref(), Some("[\\]a]"));
-        // What has no exact I-Regexp.
+        assert_eq!(from_postgres_regex("^a.c$").as_deref(), Some("^a[\\s\\S]c$"));
+        assert_eq!(from_postgres_regex("^a+?b{2,3}?(?:c|d)*$").as_deref(), Some("^a+b{2,3}(c|d)*$"));
+        assert_eq!(from_postgres_regex("^[^-a\\]]-x{3,}$").as_deref(), Some("^[^\\-a\\]]-x{3,}$"));
+        assert_eq!(from_postgres_regex("^\\.\\$\\n[\\t ]$").as_deref(), Some("^\\.\\$\\n[\\t ]$"));
+        assert_eq!(from_postgres_regex("^[]a]$").as_deref(), Some("^[\\]a]$"));
+        // What is left unread.
         for refused in [
             "^(a)\\1$", "^(?=a)", "(?i)^a$", "***=a", "^\\d+$", "^\\w$", "\\ma", "\\Aa", "^[[:alpha:]]$", "^[[.a.]]$", "^[[=a=]]$", "(^a)", "a^b", "a$b", "*a", "a**", "a{2}{3}", "a{,3}", "a{3,2}", "a{256}", "^[a-c-e]$", "^[z-a]$", "a\\", "(a", "a)", "]", "}", "^[a&&b]$", "\\x41", "\\u0041",
         ] {

@@ -107,7 +107,7 @@ pub struct CheckFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiple_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// An I-Regexp every value matches ([`reylo_engine_core::pattern`]).
+    /// An ECMAScript regular expression every value matches ([`reylo_engine_core::pattern`]).
     pub pattern: Option<String>,
     /// The RFC 9562 version a `uuid` column's `uuid_extract_version` is held equal to, which says
     /// nothing alone: the function is NULL for a UUID of another variant, and a CHECK lets NULL
@@ -189,6 +189,7 @@ impl CheckFacts {
             }
             Kind::Float(mut f) => {
                 self.bound(&mut f.bounds, None);
+                f.multiple_of = self.multiple_of.clone().or(f.multiple_of);
                 Kind::Float(f)
             }
             Kind::Decimal(mut d) => {
