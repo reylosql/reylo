@@ -81,13 +81,12 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         return refuse(vec![Diagnostic { message: GO.into(), start: at, length: 2, code: 10, server_code: None }]);
     }
     let rewritten = lex::rewrite(sql, &lexed, Target::AtNumbered);
+    let (apart, uses) = each_use_apart(&rewritten, &lexed);
     // The author's text for each `@p_n` the server's messages name.
     let authored = |message: &str| -> String {
         let mut out = message.to_string();
-        for (i, name) in rewritten.order.iter().enumerate().rev() {
-            if let Some(p) = lexed.placeholders.iter().find(|p| &p.name == name) {
-                out = out.replace(&format!("@p_{}", i + 1), &sql[p.start..p.end]);
-            }
+        for (i, p) in uses.iter().enumerate().rev() {
+            out = out.replace(&format!("@p_{}", i + 1), &sql[p.start..p.end]);
         }
         out
     };
@@ -111,18 +110,23 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Vec::new()
     } else {
         let collation = host.query(DATABASE_COLLATION, Vec::new(), Scope::Session);
-        let undeclared = host.query(UNDECLARED, vec![json!(each_use_apart(&rewritten, &lexed))], Scope::Statement);
+        let undeclared = host.query(UNDECLARED, vec![json!(apart)], Scope::Statement);
         let collation = collation?.ok().and_then(|rows| rows.first()?.first().and_then(as_str).map(String::from));
         match undeclared? {
             Ok(rows) => deduced(&rows, rewritten.order.len(), collation.as_deref()),
             Err(e) => {
                 let message = authored(&e.message);
                 // A parameter the server cannot type takes a cast, at the parameter.
-                let at = cannot_deduce(&e.code).then(|| rewritten.order.iter().enumerate().find(|(i, _)| e.message.contains(&format!("'@p_{}'", i + 1)))).flatten();
-                return match at.and_then(|(_, name)| lexed.placeholders.iter().find(|p| &p.name == name)) {
-                    Some(p) => {
+                let at = cannot_deduce(&e.code).then(|| uses.iter().enumerate().find(|(i, _)| e.message.contains(&format!("'@p_{}'", i + 1)))).flatten();
+                return match at {
+                    Some((i, p)) => {
                         let written = &sql[p.start..p.end];
-                        let message = format!("SQL Server cannot tell the type of {written} here ({}): give it one, as in cast({written} as int).", message.trim_end_matches('.'));
+                        // Error 11506 can name sql_variant and xml, neither of which OPENJSON takes.
+                        let message = if e.code.as_deref() == Some("11506") && crate::params::openjson(&apart, i) {
+                            format!("SQL Server cannot tell the type of {written} in openjson: cast it to nvarchar(max), as in openjson(cast({written} as nvarchar(max))).")
+                        } else {
+                            format!("SQL Server cannot tell the type of {written} here ({}): give it one, as in cast({written} as int).", message.trim_end_matches('.'))
+                        };
                         refuse(vec![Diagnostic { message, start: p.start, length: p.end - p.start, code: 6, server_code: e.code.clone() }])
                     }
                     None => refuse(vec![whole(sql, message, 6, e.code.clone())]),
@@ -302,19 +306,29 @@ fn cannot_deduce(code: &Option<String>) -> bool {
 /// (11508), so each use of a parameter after its first is a parameter of its own there, numbered
 /// past the statement's. The first use's type is the parameter's, and the analysis holds the
 /// others to it ([`crate::uses`]).
-fn each_use_apart(rewritten: &lex::Rewritten, lexed: &Lexed) -> String {
-    let (mut out, mut last, mut next) = (String::with_capacity(rewritten.sql.len()), 0, rewritten.order.len() + 1);
+/// Keep the use behind each number for the position and cast in a diagnostic.
+fn each_use_apart<'a>(rewritten: &lex::Rewritten, lexed: &'a Lexed) -> (String, Vec<&'a lex::Placeholder>) {
+    if lexed.placeholders.is_empty() {
+        return Default::default();
+    }
+    let (mut out, mut last) = (String::with_capacity(rewritten.sql.len()), 0);
+    let mut seen = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    let mut repeated = Vec::new();
     for (k, &(_, _, start, end)) in rewritten.spans.iter().enumerate() {
-        if !lexed.placeholders[..k].iter().any(|p| p.name == lexed.placeholders[k].name) {
+        let p = &lexed.placeholders[k];
+        if seen.insert(&p.name) {
+            uses.push(p);
             continue;
         }
+        repeated.push(p);
         out.push_str(&rewritten.sql[last..start]);
-        out.push_str(&format!("@p_{next}"));
-        next += 1;
+        out.push_str(&format!("@p_{}", rewritten.order.len() + repeated.len()));
         last = end;
     }
     out.push_str(&rewritten.sql[last..]);
-    out
+    uses.extend(repeated);
+    (out, uses)
 }
 
 /// Each parameter's deduced type, in binding order, by the name the rewrite gave it (`@p_1`).
@@ -636,6 +650,32 @@ mod tests {
         assert_eq!(a.diagnostics.len(), 1);
         assert_eq!((a.diagnostics[0].start, a.diagnostics[0].length), (7, 2));
         assert!(a.diagnostics[0].message.starts_with("SQL Server cannot tell the type of :p here (The parameter type for ':p' cannot be uniquely deduced"), "{}", a.diagnostics[0].message);
+    }
+
+    #[test]
+    fn only_the_untyped_openjson_document_gets_the_json_cast() {
+        let sql = "select :other from t cross apply openjson(:doc) with (id int) j";
+        for n in [1, 2] {
+            let a = analyzed(sql, &|query, _| {
+                if query == DATABASE_COLLATION {
+                    return Ok(vec![]);
+                }
+                Err(crate::api::DbError { message: format!("Cannot deduce '@p_{n}'."), code: Some("11506".into()), position: None })
+            });
+            let d = &a.diagnostics[0];
+            assert_eq!(d.server_code.as_deref(), Some("11506"));
+            assert_eq!(&sql[d.start..d.start + d.length], if n == 2 { ":doc" } else { ":other" });
+            assert_eq!(d.message.contains("openjson(cast(:doc as nvarchar(max)))"), n == 2, "{}", d.message);
+        }
+        let sql = "select cast(:doc as nvarchar(max)) as original from openjson(:doc)";
+        let a = analyzed(sql, &|query, _| {
+            if query == DATABASE_COLLATION {
+                return Ok(vec![]);
+            }
+            Err(crate::api::DbError { message: "Cannot deduce '@p_2'.".into(), code: Some("11506".into()), position: None })
+        });
+        assert_eq!(a.diagnostics[0].start, sql.rfind(":doc").unwrap());
+        assert!(a.diagnostics[0].message.contains("openjson(cast(:doc as nvarchar(max)))"));
     }
 
     #[test]

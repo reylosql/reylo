@@ -272,6 +272,10 @@ test("SQL Server: a statement the server refuses is a diagnostic at its place, a
     assert.match(out["two.sql"]!.diagnostics[0]!.messageText, /Reylo types a batch's first result set, and a typed \.sql file returns one/);
     assert.match(out["go.sql"]!.diagnostics[0]!.messageText, /leave it out/);
     assert.match(out["temp.sql"]!.diagnostics[0]!.messageText, /use a table variable/);
+    const json = await transform(root, { "json.sql": "select * from openjson(@doc)" });
+    assert.equal(json["json.sql"]!.diagnostics[0]!.messageText, "SQL Server cannot tell the type of @doc in openjson: cast it to nvarchar(max), as in openjson(cast(@doc as nvarchar(max))).");
+    const items = await built(root, "items", "select value from openjson(cast(@doc as nvarchar(max)))");
+    assert.deepEqual(plain(await items.run(db.pool, { doc: "[1]" })), [{ value: "1" }]);
     const insert = await built(root, "dupe", "insert into t (id, flag) values (:id, 0)");
     await assert.rejects(insert.run(db.pool, { id: 1 }), (e: any) => e.name === "RequestError" && e.number === 2627);
     const { error } = await insert.try(db.pool, { id: 1 });

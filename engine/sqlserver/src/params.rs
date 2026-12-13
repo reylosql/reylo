@@ -7,8 +7,9 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject};
+use sqlparser::ast::{AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 /// Each column of the table `@P1` names, and whether it takes NULL, for a user table of this
 /// database alone. A view's columns are left out: whether one takes NULL is the base table's, which
@@ -47,14 +48,35 @@ pub fn columns(statement: &Statement, host: &Host) -> Lazy<Columns> {
     Some(Columns { nullable })
 }
 
-/// The parameter a placeholder of the rewritten statement is, by the name the rewrite gave it
-/// (`@p_2` is the second of `order`).
-fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
+/// The index a rewritten placeholder names (`@p_2` is the second parameter).
+fn param_index(e: &Expr) -> Option<usize> {
     match e {
-        Expr::Nested(inner) => param(inner, order),
-        Expr::Identifier(i) => i.value.strip_prefix("@p_").and_then(|n| n.parse::<usize>().ok()).and_then(|n| order.get(n.checked_sub(1)?)),
+        Expr::Nested(inner) => param_index(inner),
+        Expr::Identifier(i) if i.quote_style.is_none() => i.value.strip_prefix("@p_")?.parse::<usize>().ok()?.checked_sub(1),
         _ => None,
     }
+}
+
+fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
+    order.get(param_index(e)?)
+}
+
+/// Whether the parameter the server could not type is OPENJSON's document.
+pub fn openjson(sql: &str, index: usize) -> bool {
+    struct Document(usize);
+    impl Visitor for Document {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::OpenJsonTable { json_expr, .. } = factor {
+                if param_index(json_expr) == Some(self.0) {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    crate::batch::parse(sql).is_some_and(|statements| statements.visit(&mut Document(index)).is_break())
 }
 
 /// The parameters the caller may pass null for, by name.
