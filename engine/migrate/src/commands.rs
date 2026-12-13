@@ -15464,31 +15464,35 @@ mod tests {
     #[test]
     fn status_looks_up_the_table_of_a_pending_validation() {
         let pg = Dialect::Postgres;
-        let sql = r#"select 1; alter table /* job */ async if exists public. /* table */ "Old Books" * validate constraint "Price Check";"#;
-        assert_eq!(validation_target(&split_statements(sql, pg)[1]), Some((r#"public."Old Books""#.into(), "Price Check".into())));
-        for (target, table) in [("async", "async"), ("async *", "async"), ("async.people", "async.people"), ("people", "people"), ("async people *", "people")] {
-            let sql = format!("alter table {target} validate constraint Age;");
-            assert_eq!(validation_target(&split_statements(&sql, pg)[0]), Some((table.into(), "age".into())));
-            assert_eq!(tables_of(&sql, pg), [table.rsplit('.').next().unwrap()]);
+        for table in ["async", "async *", "async.people", "people"] {
+            let sql = format!("alter table {table} validate constraint Age;");
+            let name = table.trim_end_matches(" *");
+            assert_eq!(validation_target(&split_statements(&sql, pg)[0]), Some((name.into(), "age".into())));
+            assert_eq!(tables_of(&sql, pg), [name.rsplit('.').next().unwrap()]);
         }
-        assert!(related("alter table people add constraint age check (age > 0) not valid;", "alter table async public.people validate constraint age;", pg));
-        assert!(!related("alter table async add column age int;", "alter table async people validate constraint age;", pg));
         let sql = r#"alter table people validate constraint age, add constraint mask check ((u & 1) = 0 and U&"f\006cag") not valid;"#;
         assert_eq!(validation_target(&split_statements(sql, pg)[0]), Some(("people".into(), "age".into())));
+        let sql = "alter table async add constraint mask check ((u & 1) = 0) not valid, validate constraint age;";
+        assert_eq!(validation_target(&split_statements(sql, pg)[0]), Some(("async".into(), "age".into())));
+        assert_eq!(tables_of(sql, pg), ["async"]);
         #[cfg(not(feature = "cli"))]
         for sql in [r#"alter table public.U&"p\0065ople" validate constraint age"#, r#"alter table people validate constraint U&"a\0067e""#] {
             assert_eq!(validation_target(&split_statements(sql, pg)[0]), None);
         }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn status_reads_dsql_validations_with_the_postgres_parser() {
+        let pg = Dialect::Postgres;
+        let sql = r#"select 1; alter table /* job */ async if exists public. /* table */ "Old Books" * validate constraint "Price Check";"#;
+        assert_eq!(validation_target(&split_statements(sql, pg)[1]), Some((r#"public."Old Books""#.into(), "Price Check".into())));
+        assert!(related("alter table people add constraint age check (age > 0) not valid;", "alter table async public.people validate constraint age;", pg));
+        assert!(!related("alter table async add column age int;", "alter table async people validate constraint age;", pg));
         for modifier in ["", "async "] {
             let sql = format!(r#"alter table {modifier}U&"p\0065ople" validate constraint U&"a!0067e" uescape '!';"#);
-            let target = validation_target(&split_statements(&sql, pg)[0]);
-            #[cfg(feature = "cli")]
-            {
-                assert_eq!(target, Some(("people".into(), "age".into())));
-                assert_eq!(tables_of(&sql, pg), ["people"]);
-            }
-            #[cfg(not(feature = "cli"))]
-            assert_eq!(target, None);
+            assert_eq!(validation_target(&split_statements(&sql, pg)[0]), Some(("people".into(), "age".into())));
+            assert_eq!(tables_of(&sql, pg), ["people"]);
         }
     }
 

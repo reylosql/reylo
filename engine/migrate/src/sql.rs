@@ -450,6 +450,7 @@ pub fn alters_table(statement: &Statement) -> bool {
 pub(crate) struct PgAlterTable {
     pub table: String,
     pub validation: Option<String>,
+    #[cfg(feature = "cli")]
     pub asynchronous: bool,
 }
 
@@ -488,6 +489,7 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
 }
 
 /// Embedded status has no Postgres parser. Read ordinary names, never the U of an escaped name.
+/// A host connection is never DSQL, so `async` here is always a name.
 #[cfg(not(feature = "cli"))]
 pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
     fn identifier(tokens: &[Token]) -> Option<&str> {
@@ -499,10 +501,6 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
     }
 
     let mut rest = s.tokens.get(2..)?;
-    let asynchronous = matches!(rest, [keyword, table, .., v, c, _] if keyword.upper() == "ASYNC" && !matches!(table.text.as_str(), "." | "*") && v.upper() == "VALIDATE" && c.upper() == "CONSTRAINT");
-    if asynchronous {
-        rest = &rest[1..];
-    }
     if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
         rest = &rest[2..];
     }
@@ -522,7 +520,7 @@ pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
             None => name.to_ascii_lowercase(),
         }
     });
-    Some(PgAlterTable { table, validation, asynchronous })
+    Some(PgAlterTable { table, validation })
 }
 
 fn head_of(tokens: &[Token], count: usize) -> String {
