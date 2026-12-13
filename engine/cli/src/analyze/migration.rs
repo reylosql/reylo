@@ -38,7 +38,8 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         }
         Ok(descriptors)
     };
-    let (before, after) = match compare_migrations(opts, range, read).await {
+    let comparison = crate::in_scope(opts.exclude.clone(), database.given, false, compare_migrations(opts, range, read));
+    let (before, after) = match comparison.await {
         Ok(pair) => pair,
         Err(e) => return fail(&e.message),
     };

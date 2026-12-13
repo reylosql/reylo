@@ -128,6 +128,11 @@ test("analyze follows the lock before drafts, even when a draft sorts first", (t
   const missing = compare();
   assert.equal(missing.status, 2);
   assert.match(missing.err, /Missing locked migration init\.sql/);
+  writeFileSync(join(home, "reylo.lock"), "migrations: [");
+  const invalid = reylo(root, ["analyze", "--sql", "select 1", "--migration", draft, "--url", "file:./other.db"]);
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.err, /reylo migrate history pull --url <url>/);
+  assert.doesNotMatch(invalid.err, /other\.db/);
 });
 
 test("analyze reports nullability changes and a lost column without changing the Postgres target", { skip: pgLive }, async (t) => {
