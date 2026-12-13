@@ -381,6 +381,65 @@ test("the fingerprint the engine read after an analysis stands for the session's
   assert.equal((JSON.parse(readFileSync(outcome.entry, "utf8")) as { schema: string }).schema, "another schema");
 });
 
+test("concurrent schema reads share a request, but a forced recheck reads after an earlier request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-schema-pending-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table t (a int)");
+  db.close();
+  let reads = 0;
+  let unblock!: () => void;
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+    reads++;
+    if (reads === 1) { started(); await gate; }
+    return c.schema();
+  } }), async () => {
+    const session = await Session.open(root, { DATABASE_URL: "file:./app.db" });
+    try {
+      const first = session.schema();
+      await entered;
+      const second = session.schema();
+      const forced = session.recheck();
+      unblock();
+      await Promise.all([first, second, forced]);
+      assert.equal(reads, 2);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+test("overlapping rechecks each report a schema change from their starting fingerprint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-schema-rechecks-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table t (a int)");
+  db.close();
+  let reads = 0, unblock!: () => void, started!: () => void;
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+    reads++;
+    if (reads === 2) { started(); await gate; }
+    return { fingerprint: reads === 1 ? "before" : "after", stamp: null };
+  } }), async () => {
+    const session = await Session.open(root, { DATABASE_URL: "file:./app.db" });
+    try {
+      await session.schema();
+      const first = session.recheck();
+      await entered;
+      const second = session.recheck();
+      unblock();
+      assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
 test("the engine's answers from while the fingerprint query failed are dropped once it runs again", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-unverified-"));
   writeFileSync(join(root, "package.json"), "{}");

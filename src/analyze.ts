@@ -115,7 +115,8 @@ export class Session {
   /** What `reylo/.cache/queries` held when this session first looked. */
   #listing: string[] | undefined;
   /** The schema's fingerprint read last, with its stamp where the database keeps one (`Schema`), and when. */
-  #schema: { value: string | null; stamp?: number | null; at: number; error?: string; fatal?: boolean } | undefined;
+  #schema: { value: string | null; stamp?: number | null; at: number; error?: string; fatal?: boolean; notMysql?: NotMysql } | undefined;
+  #schemaPending: Promise<{ value: string | null; error?: string; fatal?: boolean; notMysql?: NotMysql }> | undefined;
   /** The fingerprint and stamp read last, or the unverified value that stood in for them, which a spell offline leaves in place: the engine's answers are of that schema. */
   #known: string | undefined;
 
@@ -177,6 +178,12 @@ export class Session {
   static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
     const { project, engine } = await openProject(dir, env, undefined, from);
     return new Session(engine, project, idle, dir, env, undefined, from);
+  }
+
+  /** Opens the project snapshot a caller already resolved, without resolving it a second time. */
+  static async openResolved(project: ResolvedProject, from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
+    const own = await engine(project.dialect).catch((e: unknown) => (e instanceof MissingEngine ? e : new MissingEngine((e as Error).message)));
+    return new Session(own, project, idle, dir, env, undefined, from);
   }
 
   /** Every build-step session this process opened, for a caller that ends them (a test). */
@@ -279,7 +286,7 @@ export class Session {
    * database. `store: false` neither reads nor writes `reylo/.cache/`, for a statement that is no file of
    * the project (`reylo play`'s, analyzed at each keystroke).
    */
-  async analyze(sql: string, options: { force?: boolean; store?: boolean } = {}): Promise<Outcome> {
+  async analyze(sql: string, options: { force?: boolean; store?: boolean; project?: ResolvedProject } = {}): Promise<Outcome> {
     clearTimeout(this.#timer);
     this.#busy++;
     try {
@@ -324,28 +331,29 @@ export class Session {
     return outcome;
   }
 
-  async #analyze(sql: string, options: { force?: boolean; store?: boolean }): Promise<Outcome> {
+  async #analyze(sql: string, options: { force?: boolean; store?: boolean; project?: ResolvedProject }): Promise<Outcome> {
+    const project = options.project && !options.project.error ? options.project : this.project;
     if (this.project.error) return { ok: false, message: this.project.error, code: DIAGNOSTIC.project };
     // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
       const hit = this.#engine instanceof MissingEngine || options.force ? undefined : this.#offlineEntry(sql);
-      return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry) } : { ok: false, message: this.project.missingUrl, code: DIAGNOSTIC.noDatabase };
+      return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, undefined, project) } : { ok: false, message: project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
     // The URL names the database, whose engine reylo has to be able to run.
     const engine = this.#engine;
     if (engine instanceof MissingEngine) return { ok: false, message: engine.message, code: DIAGNOSTIC.project };
     const file = this.entryFile(sql);
     let schema = await this.schema();
-    if (schema.fatal) return { ok: false, message: schema.error!, code: DIAGNOSTIC.unreachable };
+    if (schema.fatal) return { ok: false, message: schema.notMysql ? this.notMysql(schema.notMysql, project) : schema.error!, code: DIAGNOSTIC.unreachable };
     if (schema.value === null) {
       const hit = options.force ? undefined : this.#offlineEntry(sql);
-      if (hit) return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, schema.error) };
+      if (hit) return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, schema.error, project) };
       // Another database's analysis is no answer for the one the URL names.
       const elsewhere = !options.force && this.#offlineEntry(sql, true) !== undefined;
       const cache = this.#cacheName();
       const next = elsewhere ? `${cache} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL` : `${cache} has no analysis of this statement, so run the type check or a build where the database can be reached first`;
-      return { ok: false, message: `${this.cannotConnect(schema.error)}; ${next}.`, code: DIAGNOSTIC.unreachable };
+      return { ok: false, message: `${this.cannotConnect(schema.error, project)}; ${next}.`, code: DIAGNOSTIC.unreachable };
     }
     const entry = options.force || options.store === false ? undefined : readEntry(file);
     // An entry for another fingerprint, written since this session read its own, is another
@@ -355,8 +363,8 @@ export class Session {
     if (entry && entry.schema !== schema.value && entry.at >= this.#schema!.at) {
       await this.recheck();
       schema = await this.schema();
-      if (schema.fatal) return { ok: false, message: schema.error!, code: DIAGNOSTIC.unreachable };
-      if (schema.value === null) return { ok: true, analysis: entry.analysis, source: "cache", entry: file, unverified: this.#unverified(entry, schema.error) };
+      if (schema.fatal) return { ok: false, message: schema.notMysql ? this.notMysql(schema.notMysql, project) : schema.error!, code: DIAGNOSTIC.unreachable };
+      if (schema.value === null) return { ok: true, analysis: entry.analysis, source: "cache", entry: file, unverified: this.#unverified(entry, schema.error, project) };
     }
     if (entry && entry.schema === schema.value) return { ok: true, analysis: entry.analysis, source: "cache", entry: file };
     // A database with this schema, at another URL: a fresh one built by the same migrations.
@@ -378,12 +386,12 @@ export class Session {
         if (e instanceof Unreachable) {
           this.#drop(io);
           this.#schema = { value: null, at: Date.now(), error: reason(e) };
-          return { ok: false, message: this.cannotConnect(reason(e)), code: DIAGNOSTIC.unreachable };
+          return { ok: false, message: this.cannotConnect(reason(e), project), code: DIAGNOSTIC.unreachable };
         }
         if (e instanceof NotMysql) {
           this.#drop(io);
-          this.#schema = { value: null, at: Date.now(), error: this.notMysql(e), fatal: true };
-          return { ok: false, message: this.#schema.error!, code: DIAGNOSTIC.unreachable };
+          this.#schema = { value: null, at: Date.now(), error: this.notMysql(e), notMysql: e, fatal: true };
+          return { ok: false, message: this.notMysql(e, project), code: DIAGNOSTIC.unreachable };
         }
         return { ok: false, message: (e as Error).message, code: DIAGNOSTIC.unreachable };
       }
@@ -440,16 +448,27 @@ export class Session {
    * check refuses (MariaDB, `NotMysql`). A server that refuses the
    * fingerprint query gets a value no entry matches, so every statement is analyzed live.
    */
-  async schema(): Promise<{ value: string | null; error?: string; fatal?: boolean }> {
+  async schema(): Promise<{ value: string | null; error?: string; fatal?: boolean; notMysql?: NotMysql }> {
     const now = Date.now();
     if (this.#schema && now - this.#schema.at < (this.#schema.value === null ? OFFLINE_TTL : SCHEMA_TTL)) return this.#schema;
+    if (this.#schemaPending) return this.#schemaPending;
+    const pending = this.#readSchema(now);
+    this.#schemaPending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.#schemaPending === pending) this.#schemaPending = undefined;
+    }
+  }
+
+  async #readSchema(now: number): Promise<{ value: string | null; error?: string; fatal?: boolean; notMysql?: NotMysql }> {
     const pending = this.#connection();
     let io: Io;
     try {
       io = await pending;
     } catch (e) {
       this.#drop(pending);
-      this.#schema = e instanceof Unreachable ? { value: null, at: now, error: reason(e) } : { value: null, at: now, error: e instanceof NotMysql ? this.notMysql(e) : (e as Error).message, fatal: true };
+      this.#schema = e instanceof Unreachable ? { value: null, at: now, error: reason(e) } : e instanceof NotMysql ? { value: null, at: now, error: this.notMysql(e), notMysql: e, fatal: true } : { value: null, at: now, error: (e as Error).message, fatal: true };
       return this.#schema;
     }
     try {
@@ -496,6 +515,8 @@ export class Session {
   /** Reads the schema's fingerprint again now, however recent the last read; whether it changed. */
   async recheck(): Promise<boolean> {
     const before = this.#schema?.value;
+    // A forced check must start after the analysis that requested it, not join an older read.
+    if (this.#schemaPending) await this.#schemaPending;
     if (this.#schema) this.#schema = { ...this.#schema, at: -Infinity };
     return (await this.schema()).value !== before;
   }
@@ -504,8 +525,8 @@ export class Session {
    * What an analysis read from `reylo/.cache/` with no schema to hold it to says of itself
    * (`Outcome.unverified`): why the database was not asked, and the day the entry was written.
    */
-  #unverified(entry: Entry, why?: string): string {
-    const found = this.project.url ? this.cannotConnect(why) : "no database URL is set";
+  #unverified(entry: Entry, why?: string, project = this.project): string {
+    const found = this.project.url ? this.cannotConnect(why, project) : "no database URL is set";
     const day = Number.isFinite(entry.at) ? `, analyzed ${new Date(entry.at).toISOString().slice(0, 10)}` : "";
     return `${found[0]!.toLowerCase()}${found.slice(1)}; building from ${this.#cacheName()}/${day}`;
   }
@@ -516,15 +537,15 @@ export class Session {
   }
 
   /** Where the database was looked for, and where that came from; never the credentials. */
-  cannotConnect(why?: string): string {
-    const { dialect, url, root, urlSource } = this.project;
+  cannotConnect(why?: string, project = this.project): string {
+    const { dialect, url, root, urlSource } = project;
     if (dialect === "sqlite") return `Cannot open the database ${sqlitePath(url ?? "", root)} (${urlSource})${why ? `: ${why}` : ""}`;
     return `Cannot connect to the database at ${this.where()} (${urlSource})${why ? `: ${why}` : ""}`;
   }
 
   /** Why a server the type check cannot read is refused, and what to point it at instead. */
-  notMysql(e: NotMysql): string {
-    return `Cannot type-check against the database at ${this.where()} (${this.project.urlSource}): it is ${e.server}, and Reylo type-checks MySQL statements against MySQL. Point the type check's URL at a MySQL server, 8.4 or later, with the same schema.`;
+  notMysql(e: NotMysql, project = this.project): string {
+    return `Cannot type-check against the database at ${this.where()} (${project.urlSource}): it is ${e.server}, and Reylo type-checks MySQL statements against MySQL. Point the type check's URL at a MySQL server, 8.4 or later, with the same schema.`;
   }
 
   /**
