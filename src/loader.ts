@@ -16,7 +16,12 @@ import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
 import { installedDrivers, type WatchInputs } from "./installed-drivers.ts";
 
-export type SqlModule = WatchInputs & {
+type ModuleWatches = WatchInputs & {
+  /** Recheck membership while Vite waits for writes, before another SQL load. */
+  currentListings?: () => WatchInputs["listings"] | undefined;
+};
+
+export type SqlModule = ModuleWatches & {
   code: string;
   /** The `reylo/.cache/` entry the module was built from. A bundler watches it, so that the module is built again when the type check analyzes the statement anew (after a migration). */
   entry: string;
@@ -47,16 +52,16 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
-export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (WatchInputs & { error: Error })> {
+export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (ModuleWatches & { error: Error })> {
   const session = await Session.for(dirname(path));
   let installed: WatchInputs | undefined;
   try {
     const module = await moduleInputOf(path, sql, app, session, build);
     installed = module.installed;
     const code = await emit(path, session, module.input);
-    return { code, entry: module.entry, ...watchInputs(session, installed) };
+    return { code, entry: module.entry, ...watchInputs(session, app, installed) };
   } catch (error) {
-    return { error: error as Error, ...watchInputs(session, installed) };
+    return { error: error as Error, ...watchInputs(session, app, installed) };
   }
 }
 
@@ -71,7 +76,7 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, installed?: WatchInputs): WatchInputs {
+function watchInputs(session: Session, app: string | null, installed?: WatchInputs): ModuleWatches {
   const watched = new Set<string>();
   const missing = new Set<string>();
   for (const file of session.project.watched) {
@@ -80,7 +85,12 @@ function watchInputs(session: Session, installed?: WatchInputs): WatchInputs {
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
   for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
-  return { watched: [...watched], missing: [...missing], directories: installed?.directories ?? [], listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [] };
+  const { dialect } = session.project;
+  return {
+    watched: [...watched], missing: [...missing], directories: installed?.directories ?? [],
+    listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
+    ...(app && installed ? { currentListings: () => installedDrivers(dialect, app)?.listings } : {}),
+  };
 }
 
 // Vite dev and Turbopack have no build boundary. Share one validation among loads already

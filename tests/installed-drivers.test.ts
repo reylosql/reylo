@@ -629,11 +629,59 @@ test("only manifest writes extend Vite's stability window across a directory swa
     listeners.get(other)!();
     t.mock.timers.tick(350);
     assert.deepEqual(changed, [id]);
+    // A new member was not in the last SQL load's list at all.
+    mkdirSync(join(other, "cache"));
+    listeners.get(other)!();
+    t.mock.timers.tick(550);
+    const added = join(other, "added");
+    mkdirSync(added);
+    writeFileSync(join(added, "package.json"), "{");
+    listeners.get(other)!();
+    t.mock.timers.tick(150);
+    assert.deepEqual(changed, [id]);
+    pkg({ name: "added" }, {}, added);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, [id]);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, [id, id]);
   } finally {
     plugin.closeBundle();
     t.mock.timers.reset();
     t.mock.restoreAll();
     syncBuiltinESMExports();
+  }
+});
+
+for (const delay of [0, 700]) test(`Vite and the registration sample report each manifest edit once (stability ${delay}ms)`, async (t) => {
+  const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
+  const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
+  const plugin = vite();
+  const watcher = Object.assign(new EventEmitter(), { options: { awaitWriteFinish: { stabilityThreshold: delay } } });
+  const id = join(app, "q.sql");
+  const changed: string[] = [];
+  watcher.on("change", (path) => { if (path === id) changed.push(path); });
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  try {
+    assert.equal((await load())?.code, "pgDriver");
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    t.mock.timers.tick(250);
+    watcher.emit("change", join(db, "package.json"));
+    t.mock.timers.tick(1000);
+    assert.deepEqual(changed, [id]);
+    assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
+    // This time Vite delivers the edit before the registration sample.
+    pkg({ name: "db" }, {}, db);
+    watcher.emit("change", join(db, "package.json"));
+    assert.equal((await load())?.code, "pgDriver");
+    t.mock.timers.tick(1000);
+    assert.deepEqual(changed, [id, id]);
+  } finally {
+    plugin.closeBundle();
   }
 });
 

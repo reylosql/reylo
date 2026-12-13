@@ -126,7 +126,16 @@ export default function reylo() {
     getWatched?(): Record<string, string[]>;
     options?: { cwd?: string; awaitWriteFinish?: { stabilityThreshold: number } };
   } | undefined;
-  const memberIdentities = new Map<string, string>();
+  let activeMembers: ReadonlyMap<string, FileStamp> = new Map();
+  let currentListings: (() => ReadonlyMap<string, WorkspaceListing> | undefined) | undefined;
+  // Vite and the registration sample can report the same edit in either order.
+  const reported = new Map<string, string | undefined>();
+  function firstReport(path: string) {
+    const version = stamp(path)?.version;
+    if (reported.has(path) && reported.get(path) === version) return false;
+    reported.set(path, version);
+    return true;
+  }
   // Use the host's actual subscriptions rather than interpreting ignore patterns again.
   function subscribed(dir: string, watched: Record<string, string[]> | undefined) {
     const key = dev?.options?.cwd ? relative(dev.options.cwd, dir) || "." : dir;
@@ -156,13 +165,14 @@ export default function reylo() {
   }
   // A swap can change several listings before the manifest watch fires. Batch
   // all those notifications until the external manifests have stopped changing.
-  const waiting = new Set<string>();
+  const waiting = new Map<string, string>();
   let settling: NodeJS.Timeout | undefined;
-  function notifyQueries(files: Iterable<string>) {
+  function notifyQueries(files: Iterable<[string, string]>) {
     const queries = new Set<string>();
-    for (const file of files) {
+    for (const [source, file] of files) {
       const watch = pending.get(file);
       if (!watch) continue;
+      if (source !== file && !firstReport(source)) continue;
       if (watch.signal) writeFileSync(watch.signal, String(++serial));
       else {
         for (const changes of loading) changes.add(file);
@@ -171,20 +181,24 @@ export default function reylo() {
     }
     for (const id of queries) dev?.emit("change", id);
   }
-  function afterWrites(file: string) {
+  function afterWrites(file: string, source = file) {
     const delay = dev?.options?.awaitWriteFinish?.stabilityThreshold;
-    if (!delay) return notifyQueries([file]);
-    waiting.add(file);
+    if (!delay) return notifyQueries([[source, file]]);
+    waiting.set(source, file);
     // Listing churn is not a write. Only a manifest version change starts
     // another interval, even when the replacement kept the same inode.
     if (settling) return;
     const snapshot = () => {
       const watched = dev?.getWatched?.();
-      const versions: [string, string | undefined][] = [];
-      for (const path of memberIdentities.keys()) {
-        if (subscribed(dirname(path), watched)) versions.push([path, stamp(path)?.version]);
+      // A directory can acquire a new package mid-window. Sample discovery's
+      // current members, not just the files Vite already knows about.
+      const versions: [string, string][] = [];
+      for (const listing of currentListings?.()?.values() ?? []) {
+        for (const [dir, value] of listing.members ?? []) {
+          if (!activeMembers.has(join(dir, "package.json")) || subscribed(dir, watched)) versions.push([dir, value.version]);
+        }
       }
-      return JSON.stringify(versions);
+      return JSON.stringify(versions.sort());
     };
     let before = snapshot();
     const check = () => {
@@ -260,21 +274,21 @@ export default function reylo() {
           // The first sample also covers edits between emission and Vite
           // attaching its asynchronous watch to the replacement manifest.
           let watched: Record<string, string[]> | undefined;
-          let edited = false;
           for (const [dir, before] of directory?.members ?? []) {
-            rebindTree(join(file, basename(dir)));
+            const member = join(file, basename(dir));
+            rebindTree(member);
             const next = stamp(join(dir, "package.json"))?.version;
             const previous = versions.has(dir) ? versions.get(dir) : before.version;
             if (next === previous) continue;
             versions.set(dir, next);
             watched ??= dev?.getWatched?.();
-            if (subscribed(dir, watched)) edited = true;
+            const path = join(member, "package.json");
+            if (subscribed(dir, watched) && (!reported.has(path) || reported.get(path) !== next)) afterWrites(file, path);
           }
-          if (current.listing === after && present === found && !edited) return;
+          if (current.listing === after && present === found) return;
           present = found;
           current.listing = after;
-          if (directory) afterWrites(file);
-          else notifyQueries([file]);
+          afterWrites(file);
         };
         let unsubscribe = watchInput(file, native, notify);
         const rebind = () => {
@@ -297,7 +311,9 @@ export default function reylo() {
     pending.clear();
     inputs.clear();
     selectors.clear();
-    memberIdentities.clear();
+    activeMembers = new Map();
+    currentListings = undefined;
+    reported.clear();
     if (signals) rmSync(signals, { recursive: true, force: true });
     signals = undefined;
   }
@@ -411,7 +427,7 @@ export default function reylo() {
           // only replaced external manifests, keeping Vite's ignore and write rules.
           let stale = false;
           for (const [file, { identity, version }] of paths.members) {
-            const previous = memberIdentities.get(file);
+            const previous = activeMembers.get(file)?.identity;
             if (previous === identity) continue;
             if (previous && dev.unwatch && dev.add) {
               dev.unwatch(file);
@@ -422,7 +438,10 @@ export default function reylo() {
               stale = true;
               for (const pending of loading) pending.add(paths.file(file));
             }
-            memberIdentities.set(file, identity);
+          }
+          if (result.currentListings) {
+            activeMembers = paths.members;
+            currentListings = result.currentListings;
           }
           if (stale) continue;
           selectors.set(id, { files, dirs: paths.dirs });
@@ -496,6 +515,7 @@ export default function reylo() {
       const changed = (path: string, directory = false) => {
         if (notifying || (!selectors.size && !loading.size)) return;
         const key = selector(path);
+        if (basename(key) === "package.json" && pending.get(dirname(dirname(key)))?.directory?.members && !firstReport(key)) return;
         for (const changes of loading) {
           changes.add(key);
           if (directory) changes.add(dirname(key));
