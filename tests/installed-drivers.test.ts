@@ -339,6 +339,82 @@ test("a second Vite query joins an external watch even if the manifest appeared 
   }
 });
 
+test("a shared Vite listing preserves the nearer manifest of a query excluded from the workspace", async (t) => {
+  const root = pkg({ workspaces: ["packages/**", "!packages/other/**"] });
+  const web = pkg({ dependencies: { pg: "*" } }, { "a.sql": "select 1" }, join(root, "packages", "web"));
+  const other = join(root, "packages", "other");
+  mkdirSync(other);
+  const id = join(other, "b.sql");
+  writeFileSync(id, "select 2");
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const load = (path: string) => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, path);
+  try {
+    assert.equal((await load(id))?.code, "pgDriver");
+    await load(join(web, "a.sql"));
+    pkg({ dependencies: { postgres: "*" } }, {}, other);
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for nearer manifest");
+    }
+    assert.deepEqual(changed, new Set([id]));
+    assert.equal((await load(id))?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
+test("Vite rebinds workspace watches when a literal prefix is replaced with the same directory names", async (t) => {
+  const root = pkg({ workspaces: ["apps/*", "shared/**"] });
+  const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "a.sql": "select 1" }, join(root, "apps", "web"));
+  const db = join(root, "shared", "libs", "data");
+  mkdirSync(db, { recursive: true });
+  // A Linux native watch stays attached to the old inode, without an event.
+  const native = fs.watch;
+  const stale = Object.assign(new EventEmitter(), { close: t.mock.fn() });
+  const libs = fs.realpathSync(join(root, "shared", "libs"));
+  t.mock.method(fs, "watch", (dir: string, options: { persistent: boolean }, listener: fs.WatchListener<string>) =>
+    dir === libs ? stale : native(dir, options, listener));
+  syncBuiltinESMExports();
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  const id = join(web, "a.sql");
+  const changed = new Set<string>();
+  watcher.on("change", (path) => changed.add(path));
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  mockAnalysis(t);
+  const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  const refresh = async () => {
+    for (const deadline = Date.now() + 5000; !changed.has(id); await sleep(50)) {
+      if (Date.now() > deadline) assert.fail("no rebuild for replacement workspace");
+    }
+    changed.clear();
+    return (await load())?.code;
+  };
+  try {
+    assert.equal((await load())?.code, "pgDriver");
+    // The same directory is now the first listing, without a watched parent.
+    pkg({ workspaces: ["apps/*", "shared/libs/**"] }, {}, root);
+    assert.equal((await load())?.code, "pgDriver");
+    assert.equal(stale.close.mock.callCount(), 1);
+    changed.clear();
+    renameSync(join(root, "shared"), join(root, "old"));
+    mkdirSync(db, { recursive: true });
+    assert.equal(await refresh(), "pgDriver");
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    assert.equal(await refresh(), "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("Vite dev refreshes real paths when the workspace moves behind a symlink", async (t) => {
   mockAnalysis(t);
   const root = mkdtempSync(join(tmpdir(), "reylo-move-"));

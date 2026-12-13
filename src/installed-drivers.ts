@@ -129,11 +129,15 @@ function withCarried(dialect: Dialect, names: Iterable<string>): Set<string> {
 
 type Manifest = { name?: string; packageManager?: string; engines?: Record<string, string>; workspaces?: string[] | { packages?: string[] }; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
 
+/** Only a workspace member's absent manifest is shared. A nearer manifest of an
+ * individual SQL file still belongs to that query, even in a listed directory. */
+export type WorkspaceListing = { identity: string; children: string | undefined; missingManifest: boolean };
+
 type WorkspacePaths = {
   /** Listings that can gain or lose a package directory. */
   directories: string[];
   /** Immediate subdirectories at discovery, before the loader awaits emission. */
-  listings: ReadonlyMap<string, string | undefined>;
+  listings: ReadonlyMap<string, WorkspaceListing>;
   /** Other directories checked for package.json. Watch only the file, not its directory. */
   manifestDirs: string[];
 };
@@ -141,8 +145,8 @@ export type WatchInputs = WorkspacePaths & { watched: string[]; missing: string[
 
 /** Keep the inputs even where a file is missing, doesn't parse, or the answer is undefined. */
 class Inputs {
-  stamps = new Map<string, string | undefined>();
-  listings = new Map<string, string | undefined>();
+  stamps = new Map<string, ReturnType<typeof stamp>>();
+  listings = new Map<string, WorkspaceListing>();
   absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
   private validated = new WeakSet<object>();
@@ -179,17 +183,19 @@ class Inputs {
     if (build && this.validated.has(build)) return true;
     for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
     for (const [path, before] of this.stamps) {
-      if (!this.absentFromListing.has(path) && stamp(path) !== before) return false;
+      if (!this.absentFromListing.has(path) && stamp(path)?.version !== before?.version) return false;
     }
     if (build) this.validated.add(build);
     return true;
   }
 }
 
-function stamp(path: string): string | undefined {
+function stamp(path: string) {
   try {
     const s = statSync(path, { bigint: true, throwIfNoEntry: false });
-    return s && `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+    if (!s) return undefined;
+    const identity = `${s.dev}:${s.ino}`;
+    return { identity, version: `${identity}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` };
   } catch {
     return undefined;
   }
@@ -402,8 +408,12 @@ function workspacePackages(root: string, files: Inputs) {
   });
   for (const d of directories(root, 10, walk, files)) {
     if (!member(d)) continue;
-    if (!files.listings.has(d)) manifestDirs.push(d);
-    if (!files.record(join(d, "package.json"))) continue;
+    const listing = files.listings.get(d);
+    if (!listing) manifestDirs.push(d);
+    if (!files.record(join(d, "package.json"))) {
+      if (listing) listing.missingManifest = true;
+      continue;
+    }
     dirs.push(d);
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
@@ -443,7 +453,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       return present;
     });
   } else {
-    if (files.record(dir)) files.listings.set(dir, undefined);
+    if (files.record(dir)) files.listings.set(dir, { identity: files.stamps.get(dir)!.identity, children: undefined, missingManifest: false });
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       // The directory stamp already covers creation. Keep the missing path for watchers, but
@@ -451,7 +461,8 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       // A filesystem can fold non-ASCII names differently from JavaScript (e.g. package.jſon).
       if (!entries.some((e) => /[^\x00-\x7f]|^package\.json$/i.test(e.name))) files.absentFromListing.add(join(dir, "package.json"));
       names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-      if (files.listings.has(dir)) files.listings.set(dir, JSON.stringify(names.toSorted()));
+      const listing = files.listings.get(dir);
+      if (listing) listing.children = JSON.stringify(names.toSorted());
     } catch {
       return [];
     }

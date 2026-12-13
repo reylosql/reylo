@@ -8,12 +8,13 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
+import type { WorkspaceListing } from "./installed-drivers.ts";
 
 /** What Vitest hands a plugin's `configureVitest`, as far as it is used here. */
 type VitestContext = {
@@ -47,8 +48,10 @@ function selector(path: string, resolved?: Map<string, string>): string {
 
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
  * timestamp too, and rebuilding on that would start the same build over again. */
-function children(dir: string): string | undefined {
+function children(dir: string, identity: string): string | undefined {
   try {
+    const s = statSync(dir, { bigint: true });
+    if (`${s.dev}:${s.ino}` !== identity) return undefined;
     return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
   } catch {
     return undefined;
@@ -57,7 +60,7 @@ function children(dir: string): string | undefined {
 
 // Watch only immediate children. Fall back to polling if the host can't watch this
 // directory, or if a link's target can appear without an event in its parent.
-function watchInput(file: string, directory: boolean, notify: () => void) {
+function watchInput(file: string, native: boolean, notify: () => void) {
   let watcher: ReturnType<typeof watch> | undefined;
   let initial: NodeJS.Timeout;
   const poll = () => {
@@ -68,7 +71,7 @@ function watchInput(file: string, directory: boolean, notify: () => void) {
     clearTimeout(initial);
     initial = setTimeout(notify, 250).unref();
   };
-  if (directory) {
+  if (native) {
     try {
       watcher = watch(file, { persistent: false }, (event, name) => {
         // A native watch can stay on the old inode after the directory is replaced.
@@ -101,23 +104,24 @@ export default function reylo() {
   const loading = new Set<Set<string>>();
   // Each workspace snapshot has its own directory list. Resolve just those directories
   // once, not the other paths each query watches.
-  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, string | undefined>; file: (path: string) => string }>();
+  const workspacePaths = new WeakMap<string[], { anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, WorkspaceListing>; file: (path: string) => string }>();
   let dev: { emit(event: "change", path: string): boolean } | undefined;
   // Rolldown only watches existing paths. On Linux Vite can miss all but one missing file in
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
   let serial = 0;
-  const pending = new Map<string, { signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; directory: boolean; listing: string | undefined; manifest: boolean }>();
+  const pending = new Map<string, {
+    signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void;
+    identity: string | undefined; listing: string | undefined; manifest: boolean; native: boolean;
+  }>();
   const inputs = new Map<string, Set<string>>();
-  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, string | undefined>) {
+  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>) {
     const next = new Set(listings?.keys());
-    const manifests = new Set<string>();
     for (const file of missing) {
       // In a recursive workspace nearly every directory lacks a package.json.
       // Use the listing's subscription for its creation, not a second watcher.
-      if (basename(file) === "package.json" && listings?.has(dirname(file))) manifests.add(dirname(file));
-      else next.add(file);
+      if (basename(file) !== "package.json" || !listings?.get(dirname(file))?.missingManifest) next.add(file);
     }
     for (const path of inputs.get(id) ?? []) {
       if (next.has(path)) continue;
@@ -134,13 +138,17 @@ export default function reylo() {
     const files: string[] = [];
     for (const file of next) {
       let watch = pending.get(file);
-      const directory = listings?.has(file) ?? false;
-      const listing = listings?.get(file);
-      const manifest = manifests.has(file);
+      const directory = listings?.get(file);
+      const identity = directory?.identity;
+      const listing = directory?.children;
+      const manifest = directory?.missingManifest ?? false;
+      // A native watch follows its inode when an ancestor moves. Check the path at
+      // each literal prefix; a new identity rebinds the whole subtree on reload.
+      const native = !!directory && !!listings?.has(dirname(file));
       // A manifest event can trigger a load before the directory watch sees the removal.
       // Start that load's watch from the new listing so a quick re-add isn't missed.
-      if (!watch || watch.directory !== directory || watch.listing !== listing || watch.manifest !== manifest) {
-        if (watch?.directory && directory) watch.notify();
+      if (!watch || watch.identity !== identity || watch.listing !== listing || watch.manifest !== manifest || watch.native !== native) {
+        if (watch?.identity && directory) watch.notify();
         watch?.stop();
         let signal = watch?.signal;
         if (!dev && !signal) {
@@ -155,7 +163,7 @@ export default function reylo() {
         const notify = () => {
           const current = pending.get(file);
           if (current?.notify !== notify) return;
-          const after = directory ? children(file) : existsSync(file) ? "present" : undefined;
+          const after = directory ? children(file, directory.identity) : existsSync(file) ? "present" : undefined;
           const found = child !== undefined && existsSync(child);
           if (child && !found && !stopLink) {
             try {
@@ -171,9 +179,9 @@ export default function reylo() {
             for (const query of ids) dev?.emit("change", query);
           }
         };
-        const unsubscribe = watchInput(file, directory, notify);
+        const unsubscribe = watchInput(file, native, notify);
         const stop = () => { unsubscribe(); stopLink?.(); };
-        pending.set(file, (watch = { signal, ids, notify, stop, directory, listing, manifest }));
+        pending.set(file, (watch = { signal, ids, notify, stop, identity, listing, manifest, native }));
       }
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
@@ -265,10 +273,10 @@ export default function reylo() {
             // Vite treats addWatchFile paths as imports in a client transform. It already
             // watches the root; check only the immediate children of outside directories.
             const dirs = new Set<string>();
-            const outside = new Map<string, string | undefined>();
+            const outside = new Map<string, WorkspaceListing>();
             for (const [path, dir] of resolved) {
               if (dir === base || dir.startsWith(prefix)) dirs.add(dir);
-              else outside.set(dir, result.listings.get(path));
+              else outside.set(dir, result.listings.get(path)!);
             }
             for (const dir of manifestDirs) resolved.set(dir, canonical(dir));
             paths = { anchor, root: base, dirs, outside, file: (path) => selector(path, resolved) };
