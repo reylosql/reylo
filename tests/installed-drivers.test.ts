@@ -5,7 +5,9 @@ import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "n
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Session } from "../src/analyze.ts";
 import { CARRIERS, DRIVERS, driverNames, installedDrivers } from "../src/installed-drivers.ts";
+import { bundledModule } from "../src/loader.ts";
 import * as reyloModule from "../src/module.ts";
 import { postgresDrivers } from "../src/decode.ts";
 import { mysqlDrivers } from "../src/decode-mysql.ts";
@@ -125,7 +127,7 @@ test("forty query directories share one package decision and two apps share one 
   }
 });
 
-test("a build validates a recursive workspace once across apps and queries, and the next build checks again", (t) => {
+function recursiveWorkspace() {
   const root = pkg({ workspaces: ["packages/**"] });
   const app = { dependencies: { pg: "*", db: "*" } };
   const web = pkg(app, {}, join(root, "packages", "web"));
@@ -133,6 +135,11 @@ test("a build validates a recursive workspace once across apps and queries, and 
   const queries = Array.from({ length: 40 }, (_, i) => join(web, "src", String(i), "queries"));
   for (const dir of queries) mkdirSync(dir, { recursive: true });
   for (let i = 0; i < 500; i++) mkdirSync(join(worker, String(i)));
+  return { web, worker, queries };
+}
+
+test("a build validates a recursive workspace once across apps and queries, and the next build checks again", (t) => {
+  const { web, worker, queries } = recursiveWorkspace();
   const run = (expected: string[]) => {
     const build = {};
     for (const [i, dir] of queries.entries()) {
@@ -157,6 +164,36 @@ test("a build validates a recursive workspace once across apps and queries, and 
   }
   pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(worker, "0"));
   run(["pgDriver", "postgresJsDriver"]);
+});
+
+test("without a build, concurrent SQL loads share validation but the very next load checks again", async (t) => {
+  const { web, worker, queries } = recursiveWorkspace();
+  t.mock.method(Session, "for", async () => ({
+    project: { watched: [], dialect: "postgres" },
+    analyze: () => ({ ok: true, analysis: { diagnostics: [], params: [], columns: [] } }),
+    lex: () => ({ params: [] }),
+    emit: ({ drivers }: { drivers: string[] }) => ({ libraries: [], code: drivers.join(",") }),
+  }));
+  const load = async (dir: string, i: number) => {
+    const result = await bundledModule(join(dir, "query.sql"), "select 1", i % 2 ? worker : web);
+    if ("error" in result) throw result.error;
+    return result.code;
+  };
+  const run = () => Promise.all(queries.map(load));
+  const cold = await run();
+  const stats = t.mock.method(fs, "statSync").mock;
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(await run(), cold);
+    assert.ok(stats.callCount() < 1000, String(stats.callCount()));
+  } finally {
+    stats.restore();
+    syncBuiltinESMExports();
+  }
+  const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(worker, "0"));
+  assert.equal(await load(queries[0]!, 0), "pgDriver,postgresJsDriver");
+  rmSync(join(db, "package.json"));
+  assert.equal(await load(queries[0]!, 0), "pgDriver");
 });
 
 test("a filesystem can resolve package.json under a different spelling in the listing", (t) => {

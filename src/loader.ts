@@ -7,6 +7,7 @@
 // emitter.
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { Session } from "./analyze.ts";
 import { libraryProblem, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
@@ -88,6 +89,16 @@ function watchInputs(session: Session, installed?: Partial<WatchInputs>): WatchI
   return { watched: [...watched], missing: [...missing], directories: installed?.directories ?? [] };
 }
 
+// Vite dev and Turbopack have no build boundary. Share one validation among loads already
+// waiting for drivers, retiring the token before any of them resumes.
+let pending: Promise<object> | undefined;
+function driverBatch(): Promise<object> {
+  return pending ??= setImmediate().then(() => {
+    pending = undefined;
+    return {};
+  });
+}
+
 /**
  * What the module of the statement `sql`, read from the file at `path`, is written from, for the app
  * at `app`, typed by the project's database, with the session that analyzed it and the
@@ -130,6 +141,7 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
   // The drivers the app declares, or the project file names, which the module passes, so that the
   // app bundles theirs alone.
+  if (!build && app !== null) build = await driverBatch();
   const options = { dir: dirname(path), declared: session.project.drivers, build };
   const installed = installedDrivers(dialect, app, options);
   if (installed) input.drivers = installed.drivers;
