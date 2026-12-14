@@ -26,6 +26,9 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Each SELECT or RETURNING target's span in the described result, where known.
+type TargetPlaces = Vec<Option<std::ops::Range<usize>>>;
+
 /// How many statements one analysis may synthesize to settle its columns beside those the
 /// queries it writes stand for ([`QUERY_PROBES`]): a view's statement, a JSON constructor
 /// context. Each is a describe, asked together with the others ([`Engine::prewarm_tree`]), so the
@@ -767,7 +770,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
             Err(e) => return Some(Err(e)),
         };
         let trust = Trust { param_types: raw.params.clone(), ..trust };
-        let columns = engine.shaped_columns(sql, &described.columns, &trust, &columns, &raw.params)?;
+        let (columns, _) = engine.shaped_columns(sql, &described.columns, &trust, &columns, &raw.params)?;
         let names: Vec<String> = columns.iter().flatten().flat_map(|c| c.ty.names()).collect();
         let domains = engine.registry.borrow().domain_bases(&names);
         Some(Ok(ShapedStatement { columns, domains }))
@@ -1262,7 +1265,7 @@ impl<'a> Engine<'a> {
 
         // What the statement builds: the JSON its constructors build, the JSON it reads straight from
         // a WITH query or a derived table, and the fields of the rows it reads whole.
-        let shaped = self.shaped_columns(&rewritten.sql, &described.columns, &trust, &catalog.columns, &raw.params)?;
+        let (shaped, places) = self.shaped_columns(&rewritten.sql, &described.columns, &trust, &catalog.columns, &raw.params)?;
         let registry = self.registry.borrow();
         let mut unresolved = Vec::new();
         let mut columns = Vec::with_capacity(described.columns.len());
@@ -1384,7 +1387,7 @@ impl<'a> Engine<'a> {
             places: Default::default(),
         };
         if !self.identities.borrow().is_empty() {
-            self.identify(&mut analysis, &raw, lexed, &trust, &catalog.columns, &bare_written);
+            self.identify(&mut analysis, &raw, lexed, &trust, &catalog.columns, &bare_written, &places);
         }
         // The domains its types name, with the base type each is made from.
         let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
@@ -1607,34 +1610,16 @@ impl<'a> Engine<'a> {
     /// Describe can report an origin even for a cast to the same type. Require a bare
     /// reference as well. For a parameter the server reports only a type: every occurrence
     /// must point directly to the same key in the statement's own scope.
-    fn identify(&self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust, columns: &Columns, bare_written: &[(i32, u32, i32)]) -> Option<()> {
+    fn identify(
+        &self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust,
+        columns: &Columns, bare_written: &[(i32, u32, i32)], places: &[Option<std::ops::Range<usize>>],
+    ) -> Option<()> {
         use crate::levels::{Level, Withs};
         use crate::resolution::{Kind, Operand};
         use syntax::postgres::protobuf::{AExprKind, Node};
 
         fn name(n: &Node) -> Option<&str> {
             if let NodeEnum::String(s) = n.node.as_ref()? { Some(&s.sval) } else { None }
-        }
-        // A star in an INSERT source or row assignment can shift the following
-        // parameter past its syntactic position. This applies to writes in WITH too.
-        fn expands(n: &Node) -> bool {
-            match &n.node {
-                Some(NodeEnum::ResTarget(t)) => t.val.as_deref().is_some_and(expands),
-                Some(NodeEnum::List(row)) => row.items.iter().any(expands),
-                Some(NodeEnum::MultiAssignRef(_)) => true,
-                _ => infer::spreads(n),
-            }
-        }
-        fn shifted(stmt: &NodeEnum) -> bool {
-            match stmt {
-                NodeEnum::InsertStmt(s) => {
-                    let source = s.select_stmt.as_deref().and_then(|n| n.node.as_ref());
-                    matches!(source, Some(NodeEnum::SelectStmt(q)) if q.target_list.iter().chain(&q.values_lists).any(expands))
-                        || s.on_conflict_clause.as_ref().is_some_and(|c| c.target_list.iter().any(expands))
-                }
-                NodeEnum::UpdateStmt(s) => s.target_list.iter().any(expands),
-                _ => false,
-            }
         }
         let tree = crate::stack::parse(&analysis.rewritten.sql).ok()?;
         let [stmt] = tree.protobuf.stmts.as_slice() else { return None };
@@ -1693,17 +1678,13 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let level = Level::with_joins(&from, &withs, columns, &mut equalities);
+        let writing = !matches!(top, NodeEnum::SelectStmt(_));
+        let level = Level::with_joins(&from, &withs, columns, writing, &mut equalities);
         if let Some(clause) = predicate {
             equalities(&level, clause);
         }
-        let shifted_with = with.iter().flat_map(|w| &w.ctes).any(|n| {
-            matches!(&n.node, Some(NodeEnum::CommonTableExpr(c)) if c.ctequery.as_deref().and_then(|n| n.node.as_ref()).is_some_and(shifted))
-        });
-        if !shifted(top) && !shifted_with {
-            for &(number, rel, att) in bare_written {
-                record(number, (rel, att), false);
-            }
+        for &(number, rel, att) in bare_written {
+            record(number, (rel, att), false);
         }
         let mut counts = HashMap::new();
         for p in &lexed.placeholders {
@@ -1717,30 +1698,29 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // Place each target separately: even an unknown-width star can leave the
-        // direct references to its left and right unambiguous.
-        let projected: Vec<_> = targets.iter().map(|target| {
-            let NodeEnum::ResTarget(t) = target.node.as_ref()? else { return None };
-            let val = t.val.as_deref()?;
-            let Some(NodeEnum::ColumnRef(c)) = &val.node else {
-                return (!infer::spreads(val)).then(|| vec![None]);
-            };
-            if !jsonshape::is_star(val) {
-                return Some(vec![resolve(&level, &c.fields)]);
-            }
-            let (_, prefix) = c.fields.split_last()?;
-            let qualifier = prefix.iter().map(name).collect::<Option<Vec<_>>>()?;
-            Some(level.star_sources(&qualifier)?.into_iter().map(|(rel, col)| attribute(rel?, col)).collect())
-        }).collect();
-        let widths: Vec<_> = projected.iter().map(|keys| keys.as_ref().map(Vec::len)).collect();
-        for (keys, place) in projected.into_iter().zip(crate::analysis::places(&widths, raw.columns.len())) {
-            let (Some(keys), Some(place)) = (keys, place) else { continue };
-            for (key, i) in keys.into_iter().zip(place) {
+        // Use the same places as the shape analysis, including the server's
+        // widths when more than one star can expand. An origin alone cannot
+        // distinguish a bare read from the same column cast to its own type.
+        for (target, place) in targets.iter().zip(places) {
+            let (Some(NodeEnum::ResTarget(t)), Some(place)) = (&target.node, place) else { continue };
+            let Some(val) = t.val.as_deref() else { continue };
+            let Some(NodeEnum::ColumnRef(c)) = &val.node else { continue };
+            let mut mark = |i: usize, key| {
                 let col = &raw.columns[i];
                 let origin = (col.table, col.attnum);
                 if key == Some(origin) && types.get(&origin).is_some_and(|t| t.0 == col.oid) {
                     analysis.columns[i].identity = ids.get(&origin).cloned();
                 }
+            };
+            if jsonshape::is_star(val) {
+                let (_, prefix) = c.fields.split_last()?;
+                let qualifier = prefix.iter().map(name).collect::<Option<Vec<_>>>()?;
+                let Some(sources) = level.star_sources(&qualifier).filter(|s| s.len() == place.len()) else { continue };
+                for (i, (relation, column)) in place.clone().zip(sources) {
+                    mark(i, relation.and_then(|r| attribute(r, column)));
+                }
+            } else if place.len() == 1 {
+                mark(place.start, resolve(&level, &c.fields));
             }
         }
         Some(())
@@ -1924,7 +1904,7 @@ impl<'a> Engine<'a> {
     /// type the catalog has or of an array of rows, the JSON or the rows it reads straight from a
     /// WITH query or a derived table, and a WITH query's SEARCH or CYCLE column of rows. `None`
     /// where the describe's type stands.
-    fn shaped_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<Vec<Option<Shaped>>> {
+    fn shaped_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
         let (plan, outcomes) = self.shapes(sql, trust, columns, params, MAX_ITEM_DEPTH)?;
         // Each target's shape, in the column the target is.
         let places = self.places(sql, described.len(), trust)?;
@@ -1974,7 +1954,7 @@ impl<'a> Engine<'a> {
                 _ => None,
             });
         }
-        Some(out)
+        Some((out, places))
     }
 
     /// Ask for the describes the JSON shapes of `sql` read ahead of the rounds that read them: the
@@ -2125,7 +2105,7 @@ impl<'a> Engine<'a> {
                     let Some(probe) = star.and_then(|name| jsonshape::column_probe(sql, name, column)) else { continue };
                     match self.probe(&probe, trust) {
                         Some(Some(found)) if found.columns.len() == 1 => match self.shaped_columns(&probe, &found.columns, trust, columns, params) {
-                            Some(mut shaped) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
+                            Some((mut shaped, _)) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
                             None => pending = true,
                         },
                         Some(_) => {}
@@ -2166,7 +2146,7 @@ impl<'a> Engine<'a> {
     /// `count` result columns ([`crate::analysis::places`]). One `*` is what the other targets leave; of
     /// several, each is as wide as the server describes it alone over the statement's FROM
     /// ([`jsonshape::star_probes`]). Empty where the statement has no such list.
-    fn places(&self, sql: &str, count: usize, trust: &Trust) -> Lazy<Vec<Option<std::ops::Range<usize>>>> {
+    fn places(&self, sql: &str, count: usize, trust: &Trust) -> Lazy<TargetPlaces> {
         let Some(mut widths) = infer::target_widths(sql) else { return Some(Vec::new()) };
         if widths.iter().filter(|w| w.is_none()).count() > 1 {
             let mut pending = false;

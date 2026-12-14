@@ -284,7 +284,10 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     // `SET (a, b) = ($1, $2)` is a target per column, each the `colno`th element
                     // of the row (`MultiAssignRef`); a subquery's column is no value written whole.
                     let val = match rt.get("val").and_then(|v| v.get("node")).and_then(|n| n.get("MultiAssignRef")) {
-                        Some(multi) => multi.get("colno").and_then(|c| c.as_i64()).and_then(|c| usize::try_from(c).ok()?.checked_sub(1)).and_then(|i| multi.get("source")?.get("node")?.get("RowExpr")?.get("args")?.as_array()?.get(i)),
+                        Some(multi) => multi.get("colno").and_then(|c| c.as_i64()).and_then(|c| usize::try_from(c).ok()?.checked_sub(1)).and_then(|i| {
+                            let args = multi.get("source")?.get("node")?.get("RowExpr")?.get("args")?.as_array()?;
+                            args.iter().take_while(|arg| !spreads(arg)).nth(i)
+                        }),
                         None => rt.get("val"),
                     };
                     if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
@@ -317,6 +320,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     for row in rows.into_iter().flatten() {
                         let items = row.get("node").and_then(|n| n.get("List")).and_then(|l| l.get("items")).and_then(|i| i.as_array());
                         for (i, item) in items.into_iter().flatten().enumerate() {
+                            if spreads(item) { break }
                             let Some(n) = direct_param_number(item) else { continue };
                             if let Some(column) = column_at(i) {
                                 filled.push((n, relation.to_string(), column.clone()));
@@ -333,6 +337,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     let targets = select.filter(|_| plain && rows.is_none_or(|r| r.is_empty())).and_then(|s| s.get("target_list")).and_then(|t| t.as_array());
                     for (i, target) in targets.into_iter().flatten().enumerate() {
                         let val = target.get("node").and_then(|n| n.get("ResTarget")).and_then(|rt| rt.get("val"));
+                        if val.is_some_and(spreads) { break }
                         let (Some(n), Some(column)) = (val.and_then(direct_param_number), column_at(i)) else { continue };
                         selected.push((n, relation.to_string(), column.clone()));
                         written_at.extend(val.and_then(param_location));
@@ -839,7 +844,15 @@ fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
     }
 }
 
-/// A node wrapper (`{"node": {"ParamRef": …}}`) that is a parameter, possibly through casts.
+/// In a VALUES row, a SELECT list or a row assignment, a star shifts every
+/// following value out of its syntactic position. See [`crate::infer::spreads`].
+fn spreads(wrapper: &Value) -> bool {
+    let Some(node) = wrapper.get("node") else { return false };
+    let fields = node.get("ColumnRef").and_then(|c| c.get("fields"))
+        .or_else(|| node.get("AIndirection")?.get("indirection"));
+    fields.and_then(Value::as_array).is_some_and(|items| items.iter().any(|n| n.get("node").is_some_and(|v| v.get("AStar").is_some())))
+}
+
 /// The parameter a node is, bare: no cast around it.
 fn bare_param_number(wrapper: &Value) -> Option<i32> {
     wrapper.get("node")?.get("ParamRef")?.get("number").and_then(|n| n.as_i64()).map(|n| n as i32)
@@ -854,6 +867,7 @@ fn param_location(wrapper: &Value) -> Option<usize> {
     inner.get("TypeCast")?.get("arg").and_then(param_location)
 }
 
+/// A node wrapper (`{"node": {"ParamRef": …}}`) that is a parameter, possibly through casts.
 fn direct_param_number(wrapper: &Value) -> Option<i32> {
     let inner = wrapper.get("node")?;
     if let Some(p) = inner.get("ParamRef") {
@@ -934,6 +948,9 @@ mod tests {
         assert_eq!(a.bare, vec![named(1, "a")]);
         assert_eq!(analyze("INSERT INTO notes SELECT $1, $2").unwrap().bare, vec![(1, "notes".into(), Position(0)), (2, "notes".into(), Position(1))]);
         assert!(analyze("INSERT INTO notes (a) SELECT $1 UNION ALL SELECT $2").unwrap().bare.is_empty());
+        assert_eq!(analyze("INSERT INTO notes SELECT $1, t.*, $2 FROM t").unwrap().bare, vec![(1, "notes".into(), Position(0))]);
+        assert_eq!(analyze("INSERT INTO notes VALUES ($1, (row(1,2)).*, $2)").unwrap().bare, vec![(1, "notes".into(), Position(0))]);
+        assert_eq!(analyze("UPDATE notes SET (a,b,c,d) = ($1, (row(1,2)).*, $2), e = $3").unwrap().bare, vec![named(1, "a"), named(3, "e")]);
         assert_eq!(analyze("UPDATE notes SET a = $1, b = $2::text WHERE id = $3").unwrap().bare, vec![named(1, "a")]);
         // A relation named with its schema keeps it, as the write set names it.
         let a = analyze("UPDATE app.notes SET a = $1 WHERE id = $2").unwrap();

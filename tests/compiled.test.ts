@@ -196,6 +196,13 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "on.sql": "select p.id from posts p join authors a on p.writer = a.id and :id = p.id",
       "nested.sql": "select p.id from authors a, posts p join (select 1 as n) q on id = :id",
       "schemas.sql": "select public.posts.id from public.posts, archive.posts where public.posts.id = :id",
+      "archive.sql": "select archive.posts.id from posts, archive.posts where archive.posts.id = :id",
+      "path.sql": "select public.posts.id from posts, archive.posts where public.posts.id = :id",
+      "values.sql": "select v.*, p.id::int as cast_id, p.id, q.* from posts p cross join (values ((row(1,2)).*)) v cross join generate_series(1,1) q(n)",
+      "target.sql": "with posts as (select 1 as id) delete from posts where posts.id = :id returning posts.id",
+      "source.sql": "with posts as (select 1 as id) update posts p set writer = null from posts q where q.id = :id returning q.id",
+      "separate.sql": "with changed as (update activity set (n, author) = (1, null)) insert into members(author, post) values (1, :id) returning post as id",
+      "prefix.sql": "insert into members select :author, t.* from (values (1)) t",
       "conflict.sql": "select 1 as n from posts p join authors a on p.id = :id where a.id = :id",
       "shadow.sql": "with posts as (select id::int from public.posts) select id from posts where id = :id",
       "merged.sql": "select id from posts p join authors a using (id) where id = :id",
@@ -217,12 +224,15 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     assert.ok(files["update.sql"]!.includes(`export type Params = { a?: ${author} | null; p: ${post} };`), files["update.sql"]!);
     assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
     assert.ok(files["after.sql"]!.includes(`post_id: ${post}`), files["after.sql"]!);
-    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited"]) {
+    assert.ok(files["values.sql"]!.includes(`cast_id: number; id: ${post}`), files["values.sql"]!);
+    assert.ok(files["prefix.sql"]!.includes(`export type Params = { author: ${author} };`), files["prefix.sql"]!);
+    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source"]) {
       assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
     }
     const event = 'Id<number, "public.events.id">';
     for (const [file, id] of Object.entries({
       qualified: post, with: post, beside: post, using: post, on: post, nested: post, schemas: post,
+      archive: 'Id<number, "archive.posts.id">', path: post, target: post, separate: post,
       events: event, attendees: event, follows: author, star: author,
     })) {
       const text = files[file + ".sql"]!;

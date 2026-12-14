@@ -197,14 +197,16 @@ pub struct Level {
 
 impl Level {
     pub fn of(from: &[Node], withs: &Withs, columns: &Columns) -> Level {
-        Level::with_joins(from, withs, columns, &mut |_, _| {})
+        Level::with_joins(from, withs, columns, false, &mut |_, _| {})
     }
 
     /// Each ON clause sees just its join's two sides, before the join's alias hides them.
-    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, on: &mut dyn FnMut(&Level, &Node)) -> Level {
+    /// A write's first item is its target table, never a same-named WITH query.
+    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, writing: bool, on: &mut dyn FnMut(&Level, &Node)) -> Level {
         let mut level = Level::default();
-        for item in from {
-            level.read(item, withs, columns, on);
+        let empty = Withs::default();
+        for (i, item) in from.iter().enumerate() {
+            level.read(item, if writing && i == 0 { &empty } else { withs }, columns, on);
         }
         level
     }
@@ -338,13 +340,14 @@ impl Level {
                 named.next().is_none().then_some(item)
             }
             [schema] | [_, schema] => {
-                // After a successful describe, schema.table.col can name a table
-                // written as just table in FROM, but not an alias of another table.
+                // After a successful describe an explicit schema.table in FROM
+                // wins. Only in its absence can the search-path table be meant.
                 let full = crate::analyze::relation_name(schema, name);
+                if let Some(item) = named.clone().find(|i| i.relation.as_ref() == Some(&full)) {
+                    return Some(item);
+                }
                 let short = crate::analyze::relation_name("", name);
-                let mut matching = named.filter(|i| i.relation.as_ref().is_some_and(|r| *r == full || *r == short));
-                let item = matching.next()?;
-                matching.next().is_none().then_some(item)
+                named.find(|i| i.relation.as_ref() == Some(&short))
             }
             _ => None,
         }
@@ -606,7 +609,7 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
     }
     if let Some(row) = select.values_lists.first() {
         let width = match row.node.as_ref() {
-            Some(NodeEnum::List(l)) => l.items.len(),
+            Some(NodeEnum::List(l)) if !l.items.iter().any(crate::infer::spreads) => l.items.len(),
             _ => return Shown::unknown(),
         };
         return Shown { names: (1..=width).map(|i| Some(format!("column{i}"))).collect(), exact: true };
@@ -615,6 +618,10 @@ fn shown_by(select: &SelectStmt, withs: &Withs, columns: &Columns) -> Shown {
     let mut shown = Shown { names: Vec::new(), exact: true };
     for target in &select.target_list {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return Shown::unknown() };
+        // A row expression's .* can stand for any number of columns.
+        if rt.val.as_deref().is_some_and(|v| crate::infer::spreads(v) && !crate::jsonshape::is_star(v)) {
+            return Shown::unknown();
+        }
         if !rt.name.is_empty() {
             shown.names.push(Some(rt.name.clone()));
             continue;
