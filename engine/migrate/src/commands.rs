@@ -6516,7 +6516,7 @@ fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bo
     // told another app shares.
     match opts.drift_check {
         true => problem,
-        false => problem.note("History push compares the whole database: on one another app shares, list that app's objects (its tables, functions, procedures and triggers) under migrate.exclude first."),
+        false => problem.note("History push compares the whole database: on one another app shares, list every object of that app under migrate.exclude first."),
     }
 }
 

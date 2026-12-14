@@ -3913,7 +3913,7 @@ async fn a_deploy_with_no_drift_check_runs_beside_another_apps_tables(mut p: P) 
         p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027120000_v.sql', 'create table v (id int);', null)").await;
         p.output();
         assert_eq!(p.migrate_unchecked().await, 1);
-        assert_has!(p.output(), r"list that app's objects \(its tables, functions, procedures and triggers\) under migrate\.exclude first");
+        assert_has!(p.output(), r"list every object of that app under migrate\.exclude first");
         p.exec("delete from __reylo_migrations where applied_at is null").await;
         std::fs::remove_file(p.dir.join("migrations").join("20261027120000_v.sql")).unwrap();
     }
