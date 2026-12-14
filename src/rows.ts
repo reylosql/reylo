@@ -200,9 +200,11 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
         // it holds, and goes as its text, as a parameter of its own does: Postgres reads a JSON
         // array inside a member as one more dimension.
         const whole = dialect === "postgres" && holdsWholeArrays(type);
+        const never = type.element.type.kind === "never";
         return v.map((e, i) => {
-          if (e === null) return null;
+          if (e === null && !never) return null;
           const at = (message: string) => fail(`element ${i + 1} ${message}`);
+          if (never) return check(type.element.type, element, e, dialect, at);
           if (whole) {
             const checked = check(type.element.type, element, e, dialect, at);
             const inner = type.element.type;
@@ -223,6 +225,8 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
     case "multirange":
       if (dialect === "postgres") return postgresLiteral(type, v, (message) => fail(`is ${message}`));
       break;
+    case "never":
+      return fail(`is ${written}, which holds no value; got ${describe(v)}.`);
     case "map":
     case "unknown":
       if (columnKind(type, dialect) !== "hstore") return v;

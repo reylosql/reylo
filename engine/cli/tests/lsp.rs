@@ -465,6 +465,7 @@ fn the_same_relative_url_in_a_new_project_names_another_database() {
 
     std::fs::write(package.join("app.db"), "").unwrap();
     std::fs::write(package.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+    std::fs::write(package.join(".reylo.yaml"), "{}\n").unwrap();
     run_in(&package, "create table orders (id integer)");
     client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
     client.wait_for(&uri, "no such table: users");
@@ -647,6 +648,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     std::fs::create_dir_all(dir.join("reylo")).unwrap();
     std::fs::write(dir.join("package.json"), "{}").unwrap();
     std::fs::write(dir.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    std::fs::write(dir.join(".reylo.yaml"), "{}\n").unwrap();
     let project = Project(dir);
     let table = format!("lsp_locked_{}", std::process::id());
     // Separate tables distinguish a pending retry from the other client's first describe.
@@ -676,7 +678,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
             if locks.contains("waiting-") {
                 break locks;
             }
-            assert!(Instant::now() < until, "the describe never waited for the lock");
+            assert!(Instant::now() < until, "the describe of {relation} never waited for the lock");
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -707,6 +709,7 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     let before = wait_for_describe(&nested);
     std::fs::write(package.join("app.db"), "").unwrap();
     std::fs::write(package.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
+    std::fs::write(package.join(".reylo.yaml"), "{}\n").unwrap();
     run_in(&package, &format!("create table {nested} (id integer)"));
     switching.notify("textDocument/didSave", json!({ "textDocument": { "uri": moved } }));
     let missing = switching.wait_for(&moved, "no such column: name");

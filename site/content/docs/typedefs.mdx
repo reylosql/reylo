@@ -73,6 +73,7 @@ Every type has one of these kinds:
 | [`geometry`](#geometry) | An OGC simple feature |
 | [`xml`](#xml) | XML |
 | [`null`](#null) | Always null |
+| [`never`](#never) | Holds no value |
 | [`opaque`](#opaque) | A type the format doesn't structure |
 | [`unknown`](#unknown) | Nothing is known |
 
@@ -132,6 +133,9 @@ Its exponent and mantissa widths fix its range and precision. A program picks th
 
 // A single-precision float above 0
 { "kind": "float", "exponent_bits": 8, "mantissa_bits": 23, "exclusive_min": "0" }
+
+// A double that is a multiple of 0.5
+{ "kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "multiple_of": "0.5" }
 ```
 
 </TypeDef>
@@ -156,7 +160,7 @@ Its `precision` counts its digits, and its scale the digits after the point. A d
 
 ### `string`
 
-With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is an [I-Regexp](https://www.rfc-editor.org/rfc/rfc9485) every value matches whole. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
+With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is a Unicode-mode `/u` [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) regular expression, matching JSON Schema's `pattern`. It matches anywhere in the value unless anchored with `^` and `$`. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
 
 <TypeDef holds={["\"ada@example.com\"", "\"happy\"", "\"\""]} types={{"postgres": ["text", "varchar", "char", "name"], "mysql": ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"], "sqlite": ["text"], "clickhouse": ["String", "FixedString", "IPv4", "IPv6"], "sqlserver": ["char", "varchar", "text", "nchar", "nvarchar", "ntext"]}}>
 
@@ -167,8 +171,8 @@ With no `encoding`, it's any valid Unicode text. An `encoding` names its charact
 // Any character but NUL, as Postgres's text holds
 { "kind": "string", "code_points": [[1, 1114111]] }
 
-// Text with an @ in it
-{ "kind": "string", "pattern": "[^@]+@[^@]+" }
+// Text with an @ in it, matched whole
+{ "kind": "string", "pattern": "^[^@]+@[^@]+$" }
 
 // Text meant to be an email address, by JSON Schema's format name
 { "kind": "string", "format": "email" }
@@ -421,7 +425,7 @@ Its `elements` are always there. Its `optional_elements` may be missing from the
 
 Named fields, in order.
 
-Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/rfc/rfc9485) `pattern` matching whole keys. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. Pattern fields come after named fields, are never optional, and have no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
+Each field is a slot with a `name`, or an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) `pattern` matching keys, as JSON Schema's `patternProperties` does. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. Pattern fields come after named fields, are never optional, and have no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
 
 <TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"], "clickhouse": ["a Tuple with names"]}}>
 
@@ -458,7 +462,7 @@ Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/
   "kind": "struct",
   "fields": [
     { "name": "id", "type": { "kind": "integer", "bits": 64 } },
-    { "pattern": "x-.*", "type": { "kind": "string" } }
+    { "pattern": "^x-", "type": { "kind": "string" } }
   ],
   "extra": { "type": { "kind": "string" } }
 }
@@ -628,7 +632,7 @@ Every value carries its tag beside the value, even where the value is null. Unli
 
 A reference to a named type.
 
-Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` object beside `params` and `result`. A name is letters, digits, `.`, `-` and `_`, so it needs no JSON Pointer escaping. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must target an entry in `types`, and no named type may be `null`. A type cannot cycle back to itself through refs, unions, and intersections alone. Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends. Reylo's engine doesn't emit refs yet.
+Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` object beside `params` and `result`. A name is letters, digits, `.`, `-` and `_`, so it needs no JSON Pointer escaping. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must target an entry in `types`, and no named type may be `null` or `never`. A type cannot cycle back to itself through refs, unions, and intersections alone. Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends. Reylo's engine doesn't emit refs yet.
 
 <TypeDef holds={["{ \"body\": \"hi\", \"replies\": [] }"]} types={{}}>
 
@@ -731,6 +735,21 @@ It stands in a nullable slot, for a value a statement always writes as null.
 
 </TypeDef>
 
+### `never`
+
+Holds no value.
+
+It stands only in a non-nullable slot, matching JSON Schema's `false` for an impossible field or an always-empty array. A slot that holds only null uses [`null`](#null) instead. It cannot appear in `types`, unions, or intersections. Enum and literal base types forbid it, as do range and multirange subtypes. Neither struct `extra`, tuple `rest`, nor a defaulted field may hold it.
+
+<TypeDef types={{}}>
+
+```jsonc
+// An empty type
+{ "kind": "never" }
+```
+
+</TypeDef>
+
 ### `opaque`
 
 A type the format doesn't structure.
@@ -782,6 +801,7 @@ Unlike a [`json`](#json) value, a reader uses the value's type to interpret each
 | --- | --- |
 | Finite `integer`, `decimal`, `float` | JSON number, at any length |
 | `boolean`, `null` | `true`, `false`, or `null` |
+| `never` | None (holds no value) |
 | `array`, `tuple`, `table` | JSON array of parts |
 | `struct`, string-keyed `map` | JSON object (`[key, value]` array for non-string map keys) |
 | `union`, `tagged_union` | The member's JSON, or `{ "tag": ..., "value": ... }` |

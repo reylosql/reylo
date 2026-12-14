@@ -1,25 +1,28 @@
 diff -ru a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -12,7 +12,10 @@
+@@ -12,8 +12,12 @@
  [package]
  edition = "2021"
  rust-version = "1.88"
 -name = "tiberius"
+-version = "0.13.0"
 +# tiberius 0.13.0 (tiberius-rs/tiberius) with ring as its TLS fallback in place of aws-lc-rs, so
-+# that a build compiles no C for TLS, published under a name of its own so that Reylo's crates build
-+# from crates.io. Its library keeps the name `tiberius`.
++# that a build compiles no C for TLS, and with tiberius-rs/tiberius#461's `exact-money` feature,
++# published under a name of its own so that Reylo's crates build from crates.io. Its library keeps
++# the name `tiberius`.
 +name = "reylo-tiberius"
- version = "0.13.0"
++version = "0.13.1"
  authors = [
      "Steffen Butzer <steffen.butzer@outlook.com>",
-@@ -26,16 +29,16 @@
+     "Julius de Bruijn <bruijn@prisma.io>",
+@@ -26,16 +30,16 @@
  autoexamples = false
  autotests = false
  autobenches = false
 -description = "A TDS (MSSQL) driver"
 -documentation = "https://docs.rs/tiberius/"
-+description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs, for Reylo's engine."
++description = "tiberius 0.13.0, the TDS (SQL Server) driver, with ring as its TLS fallback in place of aws-lc-rs and money decoded exactly, for Reylo's engine."
  readme = "README.md"
  keywords = [
      "tds",
@@ -34,7 +37,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [package.metadata.docs.rs]
  features = ["all"]
-@@ -45,31 +48,25 @@
+@@ -45,31 +49,28 @@
  ]
  
  [features]
@@ -69,10 +72,13 @@ diff -ru a/Cargo.toml b/Cargo.toml
 -    "async-native-tls",
 -    "rustls-pki-types",
 -]
++# `money` and `smallmoney` as an exact scale-4 `Numeric` rather than an `f64`, which loses digits past
++# 2^53 (tiberius-rs/tiberius#461).
++exact-money = []
  rustls = [
      "tokio-rustls",
      "tokio-util",
-@@ -85,102 +82,21 @@
+@@ -85,102 +86,21 @@
      "dep:serde",
      "uuid/serde",
  ]
@@ -179,7 +185,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.async-trait]
  version = "0.1"
  
-@@ -212,10 +128,6 @@
+@@ -212,10 +132,6 @@
  [dependencies.enumflags2]
  version = "0.7"
  
@@ -190,7 +196,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.futures-timer]
  version = "3"
  
-@@ -229,18 +141,11 @@
+@@ -229,18 +145,11 @@
  
  [dependencies.num-traits]
  version = "0.2"
@@ -210,7 +216,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  [dependencies.pin-project-lite]
  version = "0.2"
  
-@@ -296,6 +201,12 @@
+@@ -296,6 +205,12 @@
  [dependencies.tokio-rustls]
  version = "0.26.4"
  optional = true
@@ -223,7 +229,7 @@ diff -ru a/Cargo.toml b/Cargo.toml
  
  [dependencies.tokio-util]
  version = "0.7"
-@@ -316,82 +227,10 @@
+@@ -316,82 +231,10 @@
  [dependencies.zeroize]
  version = "1.8.2"
  
@@ -375,3 +381,834 @@ diff -ru a/src/client/tls_stream/rustls_tls_stream.rs b/src/client/tls_stream/ru
          let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
              Arc::new(roots),
              provider,
+diff -ru a/src/from_sql.rs b/src/from_sql.rs
+--- a/src/from_sql.rs
++++ b/src/from_sql.rs
+@@ -14,13 +14,14 @@
+ /// |`i32`|`int`|
+ /// |`i64`|`bigint`|
+ /// |`f32`|`float(24)`|
+-/// |`f64`|`float(53)`|
++/// |`f64`|`float(53)`, and `money`/`smallmoney` without feature flag `exact-money`|
+ /// |`bool`|`bit`|
+ /// |`String`/`&str`|`nvarchar`/`varchar`/`nchar`/`char`/`ntext`/`text`|
+ /// |`Vec<u8>`/`&[u8]`|`binary`/`varbinary`/`image`|
+ /// |[`Uuid`]|`uniqueidentifier`|
+-/// |[`Numeric`]|`numeric`/`decimal`|
+-/// |[`Decimal`] (with feature flag `rust_decimal`)|`numeric`/`decimal`|
++/// |[`Numeric`]|`numeric`/`decimal`, and `money`/`smallmoney` with feature flag `exact-money`|
++/// |[`Decimal`] (with feature flag `rust_decimal`)|`numeric`/`decimal`, and `money`/`smallmoney` with feature flag `exact-money`|
++/// |[`BigDecimal`] (with feature flag `bigdecimal`)|`numeric`/`decimal`, and `money`/`smallmoney` with feature flag `exact-money`|
+ /// |[`XmlData`]|`xml`|
+ /// |[`NaiveDateTime`] (with feature flag `chrono`)|`datetime`/`datetime2`/`smalldatetime`|
+ /// |[`NaiveDate`] (with feature flag `chrono`)|`date`|
+@@ -36,6 +37,7 @@
+ /// [`Uuid`]: struct.Uuid.html
+ /// [`Numeric`]: numeric/struct.Numeric.html
+ /// [`Decimal`]: numeric/struct.Decimal.html
++/// [`BigDecimal`]: numeric/struct.BigDecimal.html
+ /// [`XmlData`]: xml/struct.XmlData.html
+ /// [`NaiveDateTime`]: time/chrono/struct.NaiveDateTime.html
+ /// [`NaiveDate`]: time/chrono/struct.NaiveDate.html
+diff -ru a/src/row.rs b/src/row.rs
+--- a/src/row.rs
++++ b/src/row.rs
+@@ -140,6 +140,10 @@
+                     8 => Self::Float8,
+                     _ => Self::Floatn,
+                 },
++                // A nullable smallmoney is `Money` with length 4. With
++                // `exact-money` it reports `Money4`, matching its NOT NULL form.
++                #[cfg(feature = "exact-money")]
++                VarLenType::Money if cx.len() == 4 => Self::Money4,
+                 VarLenType::Money => Self::Money,
+                 VarLenType::Datetimen => Self::Datetimen,
+                 #[cfg(feature = "tds73")]
+@@ -1291,6 +1295,10 @@
+             (VarLenType::Floatn, 8, ColumnType::Float8),
+             (VarLenType::Floatn, 2, ColumnType::Floatn),
+             (VarLenType::Money, 8, ColumnType::Money),
++            #[cfg(not(feature = "exact-money"))]
++            (VarLenType::Money, 4, ColumnType::Money),
++            #[cfg(feature = "exact-money")]
++            (VarLenType::Money, 4, ColumnType::Money4),
+             (VarLenType::Datetimen, 8, ColumnType::Datetimen),
+             (VarLenType::BigVarBin, 8000, ColumnType::BigVarBin),
+             (VarLenType::BigVarChar, 8000, ColumnType::BigVarChar),
+@@ -1411,6 +1419,149 @@
+                 scale: 7,
+             };
+             assert_eq!(ColumnType::from(&ti), expected, "{:?}", ty);
++        }
++    }
++
++    // The money accessor contract at the row level, through the real decoder
++    // and the metadata null placeholders that an NBCROW substitutes for
++    // omitted values. Index 0 is a decoded money value, 1 a decoded
++    // smallmoney value, 2 a decoded MONEYN null, 3 the nullable money
++    // placeholder and 4 the fixed-length smallmoney placeholder.
++    async fn money_contract_row() -> Row {
++        use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
++        use crate::tds::codec::{
++            BaseMetaDataColumn, FixedLenType, TypeInfo, VarLenContext, VarLenType,
++        };
++        use bytes::{BufMut, BytesMut};
++
++        fn placeholder(ty: TypeInfo) -> ColumnData<'static> {
++            BaseMetaDataColumn {
++                flags: Default::default(),
++                ty,
++                table_name: None,
++            }
++            .null_value()
++        }
++
++        async fn decode(bytes: BytesMut, ti: TypeInfo) -> ColumnData<'static> {
++            ColumnData::decode(&mut bytes.into_sql_read_bytes(), &ti)
++                .await
++                .unwrap()
++        }
++
++        let mut m = BytesMut::new();
++        m.put_i32_le(0);
++        m.put_u32_le(15_000); // 1.5
++        let mut sm = BytesMut::new();
++        sm.put_i32_le(-15_000); // -1.5
++        let mut null = BytesMut::new();
++        null.put_u8(0);
++
++        RowBuilder::default()
++            .column(
++                "m",
++                ColumnType::Money,
++                decode(m, TypeInfo::FixedLen(FixedLenType::Money)).await,
++            )
++            .column(
++                "sm",
++                ColumnType::Money4,
++                decode(sm, TypeInfo::FixedLen(FixedLenType::Money4)).await,
++            )
++            .column(
++                "mn",
++                ColumnType::Money,
++                decode(
++                    null,
++                    TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
++                )
++                .await,
++            )
++            .column(
++                "nbc_mn",
++                ColumnType::Money,
++                placeholder(TypeInfo::VarLenSized(VarLenContext::new(
++                    VarLenType::Money,
++                    8,
++                    None,
++                ))),
++            )
++            .column(
++                "nbc_sm",
++                ColumnType::Money4,
++                placeholder(TypeInfo::FixedLen(FixedLenType::Money4)),
++            )
++            .build()
++    }
++
++    // Without `exact-money` the 0.13.0 contract holds: values and MONEYN nulls
++    // read as `f64`, and the fixed-length smallmoney placeholder is `F32(None)`.
++    #[cfg(not(feature = "exact-money"))]
++    #[tokio::test]
++    async fn money_contract_without_exact_money() {
++        let row = money_contract_row().await;
++
++        assert_eq!(Some(1.5), row.get::<f64, _>(0));
++        assert_eq!(Some(-1.5), row.get::<f64, _>(1));
++        assert_eq!(None, row.get::<f64, _>(2));
++        assert_eq!(None, row.try_get::<f64, _>(3).unwrap());
++
++        assert!(matches!(
++            row.try_get::<f64, _>(4),
++            Err(crate::Error::Conversion(_))
++        ));
++        assert_eq!(None, row.try_get::<f32, _>(4).unwrap());
++
++        for idx in 0..5 {
++            assert!(matches!(
++                row.try_get::<crate::tds::Numeric, _>(idx),
++                Err(crate::Error::Conversion(_))
++            ));
++        }
++    }
++
++    // With `exact-money` every value and null is a scale-4 `Numeric`, and `f64`
++    // rejects them all: `try_get` errors and `get` panics.
++    #[cfg(feature = "exact-money")]
++    #[tokio::test]
++    async fn money_contract_with_exact_money() {
++        use crate::tds::Numeric;
++
++        let row = money_contract_row().await;
++
++        assert_eq!(Some(Numeric::new_with_scale(15_000, 4)), row.get(0));
++        assert_eq!(
++            Some(Numeric::new_with_scale(-15_000, 4)),
++            row.try_get(1).unwrap()
++        );
++        for idx in 2..5 {
++            assert_eq!(None, row.get::<Numeric, _>(idx));
++            assert_eq!(None, row.try_get::<Numeric, _>(idx).unwrap());
++        }
++
++        for idx in 0..5 {
++            assert!(matches!(
++                row.try_get::<f64, _>(idx),
++                Err(crate::Error::Conversion(_))
++            ));
++            let panicked =
++                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row.get::<f64, _>(idx)));
++            assert!(panicked.is_err(), "get::<f64>({idx}) must panic");
++        }
++
++        #[cfg(feature = "rust_decimal")]
++        {
++            use crate::tds::numeric::Decimal;
++            assert_eq!(Some(Decimal::new(15_000, 4)), row.get(0));
++            assert_eq!(None, row.try_get::<Decimal, _>(4).unwrap());
++        }
++
++        #[cfg(feature = "bigdecimal")]
++        {
++            use crate::tds::numeric::BigDecimal;
++            use std::str::FromStr;
++            assert_eq!(Some(BigDecimal::from_str("-1.5000").unwrap()), row.get(1));
++            assert_eq!(None, row.try_get::<BigDecimal, _>(4).unwrap());
+         }
+     }
+ }
+diff -ru a/src/tds/codec/column_data/money.rs b/src/tds/codec/column_data/money.rs
+--- a/src/tds/codec/column_data/money.rs
++++ b/src/tds/codec/column_data/money.rs
+@@ -213,6 +213,42 @@
+     put_scaled(dst, max_len, scaled, &num, length_prefixed)
+ }
+ 
++/// The null a nullable money column (`MONEYN`) decodes to.
++///
++/// With the `exact-money` feature this is `Numeric(None)`, matching the decoded
++/// values. Without it, it stays `F64(None)`.
++pub(crate) fn null_value() -> ColumnData<'static> {
++    #[cfg(feature = "exact-money")]
++    {
++        ColumnData::Numeric(None)
++    }
++    #[cfg(not(feature = "exact-money"))]
++    {
++        ColumnData::F64(None)
++    }
++}
++
++/// The null placeholder for fixed-length `smallmoney` metadata.
++///
++/// With the `exact-money` feature this is `Numeric(None)`. Without it, it stays
++/// `F32(None)`, as it was before the feature existed.
++pub(crate) fn fixed_smallmoney_null_value() -> ColumnData<'static> {
++    #[cfg(feature = "exact-money")]
++    {
++        ColumnData::Numeric(None)
++    }
++    #[cfg(not(feature = "exact-money"))]
++    {
++        ColumnData::F32(None)
++    }
++}
++
++/// Decode a money/smallmoney value.
++///
++/// With the `exact-money` feature the value decodes exactly, as a scale-4
++/// [`Numeric`](crate::tds::Numeric). Without it, the scaled integer is divided
++/// in `f64`, which loses digits past 2^53.
++#[cfg(not(feature = "exact-money"))]
+ pub(crate) async fn decode<R>(src: &mut R, len: u8) -> crate::Result<ColumnData<'static>>
+ where
+     R: SqlReadBytes + Unpin,
+@@ -236,37 +272,327 @@
+     Ok(res)
+ }
+ 
++/// Decode a money/smallmoney value.
++///
++/// With the `exact-money` feature the value decodes exactly, as a scale-4
++/// [`Numeric`](crate::tds::Numeric). Without it, the scaled integer is divided
++/// in `f64`, which loses digits past 2^53.
++#[cfg(feature = "exact-money")]
++pub(crate) async fn decode<R>(src: &mut R, len: u8) -> crate::Result<ColumnData<'static>>
++where
++    R: SqlReadBytes + Unpin,
++{
++    let scaled = match len {
++        0 => return Ok(ColumnData::Numeric(None)),
++        4 => src.read_i32_le().await? as i64,
++        8 => {
++            let high = src.read_i32_le().await? as i64;
++            let low = src.read_u32_le().await? as i64;
++            (high << 32) | low
++        }
++        _ => {
++            return Err(Error::Protocol(
++                format!("money: length of {} is invalid", len).into(),
++            ))
++        }
++    };
++
++    Ok(ColumnData::Numeric(Some(
++        crate::tds::Numeric::new_with_scale(scaled as i128, MONEY_SCALE as u8),
++    )))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+     use bytes::{BufMut, BytesMut};
+ 
+-    // `smallmoney` (len 4) is a single scaled `i32` divided by 1e4: 12345 -> 1.2345.
+-    #[tokio::test]
+-    async fn decode_smallmoney_arm() {
+-        let mut buf = BytesMut::new();
+-        buf.put_i32_le(12345);
++    // Without `exact-money`, decoding is unchanged from 0.13.0: the scaled
++    // integer is divided in `f64`, and a null is `F64(None)`.
++    #[cfg(not(feature = "exact-money"))]
++    mod float {
++        use super::*;
+ 
+-        let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
+-        match data {
+-            ColumnData::F64(Some(v)) => assert!((v - 1.2345).abs() < 1e-9, "v={}", v),
+-            other => panic!("expected F64, got {:?}", other),
++        // `smallmoney` (len 4) is a single scaled `i32` divided by 1e4: 12345 -> 1.2345.
++        #[tokio::test]
++        async fn decode_smallmoney_arm() {
++            let mut buf = BytesMut::new();
++            buf.put_i32_le(12345);
++
++            let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
++            match data {
++                ColumnData::F64(Some(v)) => assert!((v - 1.2345).abs() < 1e-9, "v={}", v),
++                other => panic!("expected F64, got {:?}", other),
++            }
+         }
++
++        // `money` (len 8) is two 32-bit words: `((high << 32) + low) / 1e4`.
++        // high = 1, low = 30000 gives ((1 << 32) + 30000) / 1e4 = 429499.7296.
++        #[tokio::test]
++        async fn decode_money_arm() {
++            let mut buf = BytesMut::new();
++            buf.put_i32_le(1); // high word
++            buf.put_u32_le(30000); // low word
++
++            let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
++            match data {
++                ColumnData::F64(Some(v)) => assert!((v - 429499.7296).abs() < 1e-6, "v={}", v),
++                other => panic!("expected F64, got {:?}", other),
++            }
++        }
++
++        #[tokio::test]
++        async fn decode_null_is_f64_none() {
++            let buf = BytesMut::new();
++            let data = decode(&mut buf.into_sql_read_bytes(), 0).await.unwrap();
++            assert_eq!(data, ColumnData::F64(None));
++        }
++
++        #[test]
++        fn null_placeholders_are_unchanged() {
++            assert_eq!(null_value(), ColumnData::F64(None));
++            assert_eq!(fixed_smallmoney_null_value(), ColumnData::F32(None));
++        }
+     }
+ 
+-    // `money` (len 8) is two 32-bit words: `((high << 32) + low) / 1e4`.
+-    // high = 1, low = 30000 gives ((1 << 32) + 30000) / 1e4 = 429499.7296.
+-    #[tokio::test]
+-    async fn decode_money_arm() {
+-        let mut buf = BytesMut::new();
+-        buf.put_i32_le(1); // high word
+-        buf.put_u32_le(30000); // low word
++    // With `exact-money`, money decodes exactly as a scale-4 `Numeric`.
++    #[cfg(feature = "exact-money")]
++    mod exact {
++        use super::*;
++        use crate::tds::codec::{FixedLenType, TypeInfo, VarLenContext, VarLenType};
++        use crate::tds::Numeric;
+ 
+-        let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
+-        match data {
+-            ColumnData::F64(Some(v)) => assert!((v - 429499.7296).abs() < 1e-6, "v={}", v),
+-            other => panic!("expected F64, got {:?}", other),
++        // Decode the raw (unprefixed) money bytes of a `len`-byte value, asserting
++        // the result is an exact scale-4 `Numeric` holding `scaled`.
++        async fn assert_decodes_exactly(len: u8, scaled: i64) {
++            let mut buf = BytesMut::new();
++            match len {
++                4 => buf.put_i32_le(scaled as i32),
++                8 => {
++                    buf.put_i32_le((scaled >> 32) as i32); // high word
++                    buf.put_u32_le(scaled as u32); // low word
++                }
++                _ => unreachable!(),
++            }
++
++            let data = decode(&mut buf.into_sql_read_bytes(), len).await.unwrap();
++            match data {
++                ColumnData::Numeric(Some(n)) => {
++                    assert_eq!(n.value(), scaled as i128, "len={len}");
++                    assert_eq!(n.scale(), 4, "len={len}");
++                }
++                other => panic!("expected Numeric, got {:?}", other),
++            }
++        }
++
++        // `smallmoney` (len 4) is a single scaled `i32`: 12345 -> 1.2345.
++        #[tokio::test]
++        async fn decode_smallmoney_arm() {
++            let mut buf = BytesMut::new();
++            buf.put_i32_le(12345);
++
++            let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
++            assert_eq!(
++                data,
++                ColumnData::Numeric(Some(Numeric::new_with_scale(12345, 4)))
++            );
++        }
++
++        // `money` (len 8) is two 32-bit words, high word first.
++        // high = 1, low = 30000 gives (1 << 32) + 30000 = 4294997296 -> 429499.7296.
++        #[tokio::test]
++        async fn decode_money_arm() {
++            let mut buf = BytesMut::new();
++            buf.put_i32_le(1); // high word
++            buf.put_u32_le(30000); // low word
++
++            let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
++            assert_eq!(
++                data,
++                ColumnData::Numeric(Some(Numeric::new_with_scale(4_294_997_296, 4)))
++            );
++        }
++
++        // The full `smallmoney` range, its neighbours and negatives decode exactly.
++        #[tokio::test]
++        async fn decode_smallmoney_extremes_and_neighbours_are_exact() {
++            for scaled in [
++                i32::MIN,
++                i32::MIN + 1,
++                -10_000,
++                -1,
++                0,
++                1,
++                10_000,
++                i32::MAX - 1,
++                i32::MAX,
++            ] {
++                assert_decodes_exactly(4, scaled as i64).await;
++            }
++        }
++
++        // The full `money` range, its neighbours and negatives decode exactly,
++        // including values whose scaled form is far past f64's 2^53 exact range.
++        #[tokio::test]
++        async fn decode_money_extremes_and_neighbours_are_exact() {
++            for scaled in [
++                i64::MIN,
++                i64::MIN + 1,
++                -9_007_199_254_740_990_001,
++                -(1 << 32),
++                -1,
++                0,
++                1,
++                (1 << 32) - 1,
++                1 << 32,
++                9_007_199_254_740_990_000,
++                9_007_199_254_740_990_001,
++                9_007_199_254_740_990_002,
++                i64::MAX - 1,
++                i64::MAX,
++            ] {
++                assert_decodes_exactly(8, scaled).await;
++            }
++        }
++
++        // 900719925474099.0001 and its neighbours collapse to one value through
++        // f64; the exact decode keeps them distinct and prints them verbatim.
++        #[tokio::test]
++        async fn decode_money_keeps_adjacent_values_distinct() {
++            let mut seen = Vec::new();
++            for scaled in [
++                9_007_199_254_740_990_000_i64,
++                9_007_199_254_740_990_001,
++                9_007_199_254_740_990_002,
++            ] {
++                let mut buf = BytesMut::new();
++                buf.put_i32_le((scaled >> 32) as i32);
++                buf.put_u32_le(scaled as u32);
++
++                match decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap() {
++                    ColumnData::Numeric(Some(n)) => seen.push(n.to_string()),
++                    other => panic!("expected Numeric, got {:?}", other),
++                }
++            }
++
++            assert_eq!(
++                seen,
++                [
++                    "900719925474099.0000",
++                    "900719925474099.0001",
++                    "900719925474099.0002"
++                ]
++            );
++        }
++
++        #[tokio::test]
++        async fn decode_money_extremes_display_exactly() {
++            for (scaled, expected) in [
++                (i64::MAX, "922337203685477.5807"),
++                (i64::MIN, "-922337203685477.5808"),
++                (-1, "-0.0001"),
++            ] {
++                let mut buf = BytesMut::new();
++                buf.put_i32_le((scaled >> 32) as i32);
++                buf.put_u32_le(scaled as u32);
++
++                let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
++                match data {
++                    ColumnData::Numeric(Some(n)) => assert_eq!(n.to_string(), expected),
++                    other => panic!("expected Numeric, got {:?}", other),
++                }
++            }
++
++            for (scaled, expected) in [
++                (i32::MAX, "214748.3647"),
++                (i32::MIN, "-214748.3648"),
++                (-1, "-0.0001"),
++            ] {
++                let mut buf = BytesMut::new();
++                buf.put_i32_le(scaled);
++
++                let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
++                match data {
++                    ColumnData::Numeric(Some(n)) => assert_eq!(n.to_string(), expected),
++                    other => panic!("expected Numeric, got {:?}", other),
++                }
++            }
++        }
++
++        // A zero length is a `MONEYN` null, for both money and smallmoney columns.
++        #[tokio::test]
++        async fn decode_null_is_numeric_none() {
++            let buf = BytesMut::new();
++            let data = decode(&mut buf.into_sql_read_bytes(), 0).await.unwrap();
++            assert_eq!(data, ColumnData::Numeric(None));
++        }
++
++        // Both wire forms, end to end through `ColumnData::decode`: a NOT-NULL
++        // column is `FixedLen(Money/Money4)` with raw bytes, a nullable one is
++        // `VarLenSized(Money)` with a length byte (0 for NULL).
++        #[tokio::test]
++        async fn decode_fixed_and_nullable_wire_forms() {
++            let money: i64 = 9_007_199_254_740_990_001; // 900719925474099.0001
++            let smallmoney: i32 = -2_147_483_648; // -214748.3648
++
++            let mut money_bytes = BytesMut::new();
++            money_bytes.put_i32_le((money >> 32) as i32);
++            money_bytes.put_u32_le(money as u32);
++            let mut smallmoney_bytes = BytesMut::new();
++            smallmoney_bytes.put_i32_le(smallmoney);
++
++            let money_num = Numeric::new_with_scale(money as i128, 4);
++            let smallmoney_num = Numeric::new_with_scale(smallmoney as i128, 4);
++
++            let cases = [
++                (
++                    TypeInfo::FixedLen(FixedLenType::Money),
++                    money_bytes.to_vec(),
++                    ColumnData::Numeric(Some(money_num)),
++                ),
++                (
++                    TypeInfo::FixedLen(FixedLenType::Money4),
++                    smallmoney_bytes.to_vec(),
++                    ColumnData::Numeric(Some(smallmoney_num)),
++                ),
++                (
++                    TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
++                    [&[8u8][..], &money_bytes[..]].concat(),
++                    ColumnData::Numeric(Some(money_num)),
++                ),
++                (
++                    TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 4, None)),
++                    [&[4u8][..], &smallmoney_bytes[..]].concat(),
++                    ColumnData::Numeric(Some(smallmoney_num)),
++                ),
++                (
++                    TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
++                    vec![0u8],
++                    ColumnData::Numeric(None),
++                ),
++                (
++                    TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 4, None)),
++                    vec![0u8],
++                    ColumnData::Numeric(None),
++                ),
++            ];
++
++            for (ti, bytes, expected) in cases {
++                let buf = BytesMut::from(&bytes[..]);
++                let reader = &mut buf.into_sql_read_bytes();
++                let data = ColumnData::decode(reader, &ti).await.unwrap();
++                assert_eq!(data, expected, "ti={ti:?}");
++                if let ColumnData::Numeric(Some(n)) = data {
++                    assert_eq!(n.scale(), 4, "ti={ti:?}");
++                }
++            }
++        }
++
++        #[test]
++        fn null_placeholders_are_numeric_none() {
++            assert_eq!(null_value(), ColumnData::Numeric(None));
++            assert_eq!(fixed_smallmoney_null_value(), ColumnData::Numeric(None));
+         }
+     }
+ 
+diff -ru a/src/tds/codec/column_data/var_len.rs b/src/tds/codec/column_data/var_len.rs
+--- a/src/tds/codec/column_data/var_len.rs
++++ b/src/tds/codec/column_data/var_len.rs
+@@ -110,6 +110,9 @@
+ 
+         let ctx = VarLenContext::new(VarLenType::Money, 8, None);
+         let data = decode(&mut buf.into_sql_read_bytes(), &ctx).await.unwrap();
++        #[cfg(feature = "exact-money")]
++        assert_eq!(data, ColumnData::Numeric(None));
++        #[cfg(not(feature = "exact-money"))]
+         assert_eq!(data, ColumnData::F64(None));
+     }
+ 
+diff -ru a/src/tds/codec/column_data.rs b/src/tds/codec/column_data.rs
+--- a/src/tds/codec/column_data.rs
++++ b/src/tds/codec/column_data.rs
+@@ -13,7 +13,7 @@
+ mod guid;
+ mod image;
+ mod int;
+-mod money;
++pub(crate) mod money;
+ mod plp;
+ mod sql_variant;
+ mod string;
+@@ -2065,20 +2065,68 @@
+         }
+     }
+ 
++    // Money decodes as an `F64` by default, and exactly as a scale-4 `Numeric`
++    // with the `exact-money` feature.
++    fn decoded_money(value: f64, scaled: i128) -> ColumnData<'static> {
++        #[cfg(feature = "exact-money")]
++        {
++            let _ = value;
++            ColumnData::Numeric(Some(Numeric::new_with_scale(scaled, 4)))
++        }
++        #[cfg(not(feature = "exact-money"))]
++        {
++            let _ = scaled;
++            ColumnData::F64(Some(value))
++        }
++    }
++
++    fn decoded_money_null() -> ColumnData<'static> {
++        #[cfg(feature = "exact-money")]
++        {
++            ColumnData::Numeric(None)
++        }
++        #[cfg(not(feature = "exact-money"))]
++        {
++            ColumnData::F64(None)
++        }
++    }
++
++    // Money is written from an `F64`; see `decoded_money` for what it reads as.
++    async fn test_money_round_trip(ti: TypeInfo, d: ColumnData<'_>, expected: ColumnData<'_>) {
++        let mut buf = BytesMut::new();
++        let mut buf_with_ti = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ti);
++
++        d.encode(&mut buf_with_ti).expect("encode must succeed");
++
++        let reader = &mut buf.into_sql_read_bytes();
++        let nd = ColumnData::decode(reader, &ti)
++            .await
++            .expect("decode must succeed");
++
++        assert_eq!(nd, expected);
++
++        reader
++            .read_u8()
++            .await
++            .expect_err("decode must consume entire buffer");
++    }
++
+     #[tokio::test]
+     async fn f64_with_fixedlen_money() {
+-        test_round_trip(
++        test_money_round_trip(
+             TypeInfo::FixedLen(FixedLenType::Money),
+             ColumnData::F64(Some(3.5)),
++            decoded_money(3.5, 35000),
+         )
+         .await;
+     }
+ 
+     #[tokio::test]
+     async fn f64_with_fixedlen_smallmoney() {
+-        test_round_trip(
++        test_money_round_trip(
+             TypeInfo::FixedLen(FixedLenType::Money4),
+             ColumnData::F64(Some(3.5)),
++            decoded_money(3.5, 35000),
+         )
+         .await;
+     }
+@@ -2219,18 +2267,20 @@
+ 
+     #[tokio::test]
+     async fn f64_with_varlen_money() {
+-        test_round_trip(
++        test_money_round_trip(
+             TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
+             ColumnData::F64(Some(3.5)),
++            decoded_money(3.5, 35000),
+         )
+         .await;
+     }
+ 
+     #[tokio::test]
+     async fn none_f64_with_varlen_money() {
+-        test_round_trip(
++        test_money_round_trip(
+             TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
+             ColumnData::F64(None),
++            decoded_money_null(),
+         )
+         .await;
+     }
+@@ -2410,7 +2460,7 @@
+ 
+         let reader = &mut buf.into_sql_read_bytes();
+         let nd = ColumnData::decode(reader, &ti).await.unwrap();
+-        assert_eq!(nd, ColumnData::F64(Some(3.5)));
++        assert_eq!(nd, decoded_money(3.5, 35000));
+     }
+ 
+     #[tokio::test]
+@@ -2420,7 +2470,7 @@
+ 
+         let reader = &mut buf.into_sql_read_bytes();
+         let nd = ColumnData::decode(reader, &ti).await.unwrap();
+-        assert_eq!(nd, ColumnData::F64(None));
++        assert_eq!(nd, decoded_money_null());
+     }
+ 
+     // ----- Numeric rescale on encode (lines 859-879) -----
+diff -ru a/src/tds/codec/token/token_col_metadata.rs b/src/tds/codec/token/token_col_metadata.rs
+--- a/src/tds/codec/token/token_col_metadata.rs
++++ b/src/tds/codec/token/token_col_metadata.rs
+@@ -1,7 +1,9 @@
+ use std::{borrow::Cow, fmt::Display};
+ 
+ use crate::{
+-    tds::codec::{encode_b_varchar, Encode, FixedLenType, TokenType, TypeInfo, VarLenType},
++    tds::codec::{
++        column_data::money, encode_b_varchar, Encode, FixedLenType, TokenType, TypeInfo, VarLenType,
++    },
+     Column, ColumnData, ColumnType, Error, SqlReadBytes,
+ };
+ use asynchronous_codec::BytesMut;
+@@ -207,10 +209,10 @@
+                 FixedLenType::Int4 => ColumnData::I32(None),
+                 FixedLenType::Datetime4 => ColumnData::SmallDateTime(None),
+                 FixedLenType::Float4 => ColumnData::F32(None),
+-                FixedLenType::Money => ColumnData::F64(None),
++                FixedLenType::Money => money::null_value(),
+                 FixedLenType::Datetime => ColumnData::DateTime(None),
+                 FixedLenType::Float8 => ColumnData::F64(None),
+-                FixedLenType::Money4 => ColumnData::F32(None),
++                FixedLenType::Money4 => money::fixed_smallmoney_null_value(),
+                 FixedLenType::Int8 => ColumnData::I64(None),
+             },
+             TypeInfo::VarLenSized(cx) => match cx.r#type() {
+@@ -228,7 +230,7 @@
+                     4 => ColumnData::F32(None),
+                     _ => ColumnData::F64(None),
+                 },
+-                VarLenType::Money => ColumnData::F64(None),
++                VarLenType::Money => money::null_value(),
+                 VarLenType::Datetimen => ColumnData::DateTime(None),
+                 #[cfg(feature = "tds73")]
+                 VarLenType::Daten => ColumnData::Date(None),
+@@ -263,7 +265,7 @@
+                 VarLenType::Decimaln => ColumnData::Numeric(None),
+                 VarLenType::Numericn => ColumnData::Numeric(None),
+                 VarLenType::Floatn => ColumnData::F32(None),
+-                VarLenType::Money => ColumnData::F64(None),
++                VarLenType::Money => money::null_value(),
+                 VarLenType::Datetimen => ColumnData::DateTime(None),
+                 #[cfg(feature = "tds73")]
+                 VarLenType::Daten => ColumnData::Date(None),
+@@ -1355,6 +1357,18 @@
+         }
+     }
+ 
++    // Every money null placeholder follows the `exact-money` feature together.
++    // Without it they are unchanged from 0.13.0, including `F32(None)` for
++    // fixed-length smallmoney.
++    #[cfg(feature = "exact-money")]
++    const MONEY_NULL: ColumnData<'static> = ColumnData::Numeric(None);
++    #[cfg(feature = "exact-money")]
++    const FIXED_SMALLMONEY_NULL: ColumnData<'static> = ColumnData::Numeric(None);
++    #[cfg(not(feature = "exact-money"))]
++    const MONEY_NULL: ColumnData<'static> = ColumnData::F64(None);
++    #[cfg(not(feature = "exact-money"))]
++    const FIXED_SMALLMONEY_NULL: ColumnData<'static> = ColumnData::F32(None);
++
+     #[test]
+     fn null_value_all_fixed_len() {
+         use FixedLenType::*;
+@@ -1366,10 +1380,10 @@
+             (Int4, ColumnData::I32(None)),
+             (Datetime4, ColumnData::SmallDateTime(None)),
+             (Float4, ColumnData::F32(None)),
+-            (Money, ColumnData::F64(None)),
++            (Money, MONEY_NULL),
+             (Datetime, ColumnData::DateTime(None)),
+             (Float8, ColumnData::F64(None)),
+-            (Money4, ColumnData::F32(None)),
++            (Money4, FIXED_SMALLMONEY_NULL),
+             (Int8, ColumnData::I64(None)),
+         ];
+ 
+@@ -1399,7 +1413,8 @@
+         assert_eq!(vsize_null(Bitn, 1), ColumnData::Bit(None));
+         assert_eq!(vsize_null(Decimaln, 17), ColumnData::Numeric(None));
+         assert_eq!(vsize_null(Numericn, 17), ColumnData::Numeric(None));
+-        assert_eq!(vsize_null(Money, 8), ColumnData::F64(None));
++        assert_eq!(vsize_null(Money, 8), MONEY_NULL);
++        assert_eq!(vsize_null(Money, 4), MONEY_NULL);
+         assert_eq!(vsize_null(Datetimen, 8), ColumnData::DateTime(None));
+         assert_eq!(vsize_null(BigVarBin, 100), ColumnData::Binary(None));
+         assert_eq!(vsize_null(BigVarChar, 100), ColumnData::String(None));
+@@ -1451,7 +1466,7 @@
+         assert_eq!(vprec_null(Decimaln), ColumnData::Numeric(None));
+         assert_eq!(vprec_null(Numericn), ColumnData::Numeric(None));
+         assert_eq!(vprec_null(Floatn), ColumnData::F32(None));
+-        assert_eq!(vprec_null(Money), ColumnData::F64(None));
++        assert_eq!(vprec_null(Money), MONEY_NULL);
+         assert_eq!(vprec_null(Datetimen), ColumnData::DateTime(None));
+         assert_eq!(vprec_null(BigVarBin), ColumnData::Binary(None));
+         assert_eq!(vprec_null(BigVarChar), ColumnData::String(None));

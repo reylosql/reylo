@@ -690,7 +690,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     // child's inherited checks), by name and definition: a table that joins or leaves another keeps
     // those the server carries across (`constraints_carried`).
     let mut constraint_lines: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let constraint_def = crate::catalog::constraint_def(db.is_dsql());
+    let dsql = db.is_dsql();
+    let constraint_def = crate::catalog::constraint_def(dsql);
     for r in db
         .rows(&format!(
             "select co.conrelid as reloid, format('%I', co.conname) as name, {constraint_def} as def,
@@ -769,6 +770,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         let partitioned = relations.get(&oid(&r, "reloid")).is_some_and(|(_, k)| k == "p");
         let (change, extra) = match r.get("index_name").filter(|_| !partitioned) {
             Some(index) => (Change::Alter { blocks: false }, vec![format!("{INDEX_OF}{index}"), format!("{INDEX_OPTIONS}{}", r.text("index_options"))]),
+            None if dsql && matches!(r.text("type"), "c" | "f") => {
+                let unvalidated = !r.flag("validated");
+                (Change::Alter { blocks: false }, unvalidated.then(|| NOT_VALID.to_string()).into_iter().collect())
+            }
             None => (Change::Replace, r.get("index_name").map(|i| format!("{INDEX_OF}{i}")).into_iter().collect()),
         };
         s.add(Object {
@@ -4030,6 +4035,7 @@ const CASCADE: &str = "cascade";
 /// The index a primary key or unique constraint keeps its rows in, and that index's storage
 /// parameters, which the key's definition writes after its columns (an exclusion constraint's
 /// definition has them already).
+const NOT_VALID: &str = "constraint not validated";
 const INDEX_OF: &str = "index of ";
 const INDEX_OPTIONS: &str = "index options ";
 
@@ -5933,6 +5939,17 @@ impl Alterer for PostgresAlterer {
                 Some(out)
             }
             Kind::Comment | Kind::ColumnSetting => Some(to.create.clone()),
+            // Dropping a check or foreign key to validate it would leave a DSQL commit with no
+            // constraint. Only the NOT VALID suffix may differ, not the columns' link metadata.
+            Kind::Constraint if self.dsql && from.extra.iter().any(|e| e == NOT_VALID) && !to.extra.iter().any(|e| e == NOT_VALID) => {
+                let (def, extra) = from.def.rsplit_once(" NOT VALID")?;
+                if !(extra.is_empty() || extra.starts_with("\n-- ")) || format!("{def}{extra}") != to.def {
+                    return None;
+                }
+                let table = to.owner.as_deref()?.strip_prefix("table ")?;
+                let name = super::last_written(&to.id);
+                Some(vec![format!("alter table {table} validate constraint {name}")])
+            }
             // A key whose index's storage parameters alone change sets them on the index.
             Kind::Constraint => {
                 let part = |o: &Object, what: &str| o.extra.iter().find_map(|l| l.strip_prefix(what)).map(String::from);
@@ -6311,6 +6328,27 @@ mod tests {
         assert_eq!(unmodified("interval day"), "interval");
         assert_eq!(unmodified("interval second(3)[]"), "interval[]");
         assert_eq!(unmodified("character varying(20)[]"), "character varying[]");
+    }
+
+    #[test]
+    fn dsql_validates_an_existing_constraint_without_dropping_it() {
+        let alterer = PostgresAlterer { version: 160000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), dsql: true };
+        let constraint = |def: &str| Object {
+            id: r#"constraint public.t."c.name""#.into(),
+            owner: Some("table public.t".into()),
+            kind: Some(Kind::Constraint),
+            def: def.into(),
+            ..Object::default()
+        };
+        for (def, extra) in [("CHECK ((n > 0))", ""), ("FOREIGN KEY (n) REFERENCES u(id)", "\n-- links integer to integer")] {
+            let mut old = constraint(&format!("{def} NOT VALID{extra}"));
+            old.extra.push(NOT_VALID.into());
+            let new = constraint(&format!("{def}{extra}"));
+            let sql = alterer.alter(&old, &new).unwrap();
+            assert_eq!(crate::dsql::plan(&sql), [r#"alter table async public.t validate constraint "c.name""#]);
+            assert_eq!(alterer.alter(&new, &old), None);
+            assert_eq!(alterer.alter(&old, &constraint("CHECK ((n > 1))")), None);
+        }
     }
 
     #[test]

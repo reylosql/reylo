@@ -64,12 +64,16 @@ if [ "${1:-}" = "--shadows" ]; then
   kept=/tmp/reylo-dsql-schema.sql
   sed -i.bak 's/  joined_at timestamptz not null default now()/  joined_at timestamptz not null default now(),\n  verified boolean default false/' reylo/schema.sql && rm -f reylo/schema.sql.bak
   printf '\ncreate table reviews (\n  id uuid primary key default gen_random_uuid(),\n  book_id uuid not null references books (id),\n  stars int not null check (stars between 1 and 5)\n);\n\ncreate index async reviews_book_idx on reviews (book_id);\n' >> reylo/schema.sql
+  sed -i.bak 's/  email text not null,/  email text not null,\n  constraint email_present check (length(email) > 0),/' reylo/schema.sql && rm -f reylo/schema.sql.bak
   "$reylo" migrate new reviews
+  grep -qi "add constraint email_present check .*not valid" reylo/migrations/*_reviews*.sql
+  grep -qi "alter table async .*authors validate constraint email_present" reylo/migrations/*_reviews*.sql
   grep -q "create index async reviews_book_idx" reylo/migrations/*_reviews*.sql
   grep -q "references books(id)" reylo/migrations/*_reviews*.sql
   echo "== migrate dev applies them"
   "$reylo" migrate dev
   "$reylo" migrate status | grep -q "Unchanged since its last migration"
+  [ "$(count "select count(*) from pg_constraint where conname = 'email_present' and convalidated")" = 1 ] || { echo "the new check was not validated" >&2; exit 1; }
   echo "== db introspect writes SQL DSQL runs"
   "$reylo" db introspect | grep -q "create index async reviews_book_idx"
   echo "== a grant to a role made outside the migrations replays on shadow clusters"
@@ -216,6 +220,17 @@ if [ "${1:-}" = "--shadows" ]; then
   if "$reylo" db push; then echo "db push dropped a column it wasn't told to" >&2; exit 1; fi
   "$reylo" run "select label from dup" >/dev/null
 fi
+
+echo "== failed validation keeps the check and permits a retry after the data is fixed"
+printf 'alter table counter add constraint counter_min check (n >= 2) not valid;\n' > reylo/migrations/20261129000800_counter_min.sql
+printf 'alter table async counter validate constraint counter_min;\n' > reylo/migrations/20261129000900_validate.sql
+if "$reylo" migrate deploy > validate.log 2>&1; then echo "validation accepted an existing violation" >&2; exit 1; fi
+grep -q "remains NOT VALID" validate.log || { cat validate.log >&2; exit 1; }
+[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and not convalidated")" = 1 ] || { echo "failed validation lost the check" >&2; exit 1; }
+[ "$(count "select count(*) from __reylo_migrations where name = '20261129000900_validate.sql'")" = 0 ] || { echo "failed validation left a history row" >&2; exit 1; }
+"$reylo" run "update counter set n = 2" >/dev/null
+"$reylo" migrate deploy
+[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and convalidated")" = 1 ] || { echo "validation did not finish" >&2; exit 1; }
 cd "$here"
 "$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" "drop table __reylo_migrations" "drop table if exists __reylo_migrations_lock" >/dev/null
 echo "ok"

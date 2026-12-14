@@ -20,9 +20,7 @@ use reylo_migrate::{diff, locks, sql::runs_alone, Dialect};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
-use tokio::sync::Semaphore;
-use tokio::task::{JoinSet, LocalSet};
+use std::sync::{LazyLock, Mutex};
 
 fn cases(dialect: &str) -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/diff").join(dialect);
@@ -296,32 +294,36 @@ async fn again(db: &mut Db, target: &diff::Schema, alterer: &diff::postgres::Pos
 /// side, and the time goes to the server rather than to waiting on it.
 const AT_ONCE: usize = 8;
 
-/// Runs `each` over the cases, `AT_ONCE` at a time, and gives what each gave, in the cases' order. They
-/// share this thread, since a plan's alterer keeps state as it plans, and the server does their work side
-/// by side. A case that panics panics the test with its own message.
-async fn side_by_side<T: 'static, F: Future<Output = T> + 'static>(cases: Vec<PathBuf>, each: impl Fn(usize, PathBuf) -> F) -> Vec<T> {
-    let limit = Arc::new(Semaphore::new(AT_ONCE));
-    let local = LocalSet::new();
-    local
-        .run_until(async {
-            let mut running = JoinSet::new();
-            for (n, case) in cases.into_iter().enumerate() {
-                let permit = limit.clone().acquire_owned().await.unwrap();
-                let case = each(n, case);
-                running.spawn_local(async move {
-                    let out = case.await;
-                    drop(permit);
-                    (n, out)
-                });
+/// Runs `each` over the cases, `AT_ONCE` at a time, and gives what each gave, in the cases' order. Each
+/// case runs on a thread of its own, on a runtime of its own: planning is work on the CPU, and a case
+/// planning on a thread the others share keeps theirs from reading the server's replies, so their
+/// connections run out of time on a server that is answering. A case that panics panics the test with
+/// its own message.
+fn side_by_side<T: Send, F: Future<Output = T>>(cases: Vec<PathBuf>, each: impl Fn(usize, PathBuf) -> F + Sync) -> Vec<T> {
+    let queue = Mutex::new(cases.into_iter().enumerate());
+    let done = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..AT_ONCE)
+            .map(|_| {
+                scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    loop {
+                        let Some((n, case)) = queue.lock().unwrap().next() else { break };
+                        let out = runtime.block_on(each(n, case));
+                        done.lock().unwrap().push((n, out));
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
             }
-            let mut out = Vec::new();
-            while let Some(done) = running.join_next().await {
-                out.push(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())));
-            }
-            out.sort_by_key(|(n, _)| *n);
-            out.into_iter().map(|(_, t)| t).collect()
-        })
-        .await
+        }
+    });
+    let mut out = done.into_inner().unwrap();
+    out.sort_by_key(|(n, _)| *n);
+    out.into_iter().map(|(_, t)| t).collect()
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -341,7 +343,7 @@ async fn postgres() {
         admin.exec(&read(&case.join("server.sql"))).await.unwrap_or_else(|e| panic!("{name}: server.sql: {e}"));
     }
     admin.close().await;
-    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), version, bless)).await.into_iter().flatten().collect();
+    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), version, bless)).into_iter().flatten().collect();
     assert!(failures.is_empty(), "{} cases failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
@@ -514,7 +516,7 @@ async fn postgres_oracle_schemas() {
         cases.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&only)));
     }
     let total = cases.len();
-    let mut outcomes = side_by_side(cases.clone(), |n, case| oracle_schema(n, case, base.clone(), version)).await;
+    let mut outcomes = side_by_side(cases.clone(), |n, case| oracle_schema(n, case, base.clone(), version));
     // A schema that could not be set up beside the others is set up again alone before it counts as one
     // that can't be set up here, which fails nothing: so that running side by side can't drop one.
     for (n, case) in cases.into_iter().enumerate() {

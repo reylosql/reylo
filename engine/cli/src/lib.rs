@@ -30,6 +30,7 @@ mod generators;
 mod lint;
 mod lsp;
 mod matched;
+mod run_output;
 mod scans;
 mod ts_drivers;
 mod ts_generate;
@@ -70,6 +71,7 @@ Commands:
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
     --url <url>            Use this database instead of the project's
+    --format <format>      table, json or jsonl
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -109,12 +111,19 @@ stdin carrying `schema` and analyzed `queries` (with exact-token `text` parts
 and `bind` order), writes its own files, and replies with one JSON-RPC response
 line on stdout. Exits with 1 when any statement or generator fails.";
 
-const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
+const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
 
 Runs SQL as written, inline and from each --file (-f), in order, without
-recording it in the migrations' history. A statement that returns rows prints
-the first 50 as a table, and how many more. It runs on the project's database;
---url names another.";
+recording it in the migrations' history. It runs on the project's database;
+--url names another.
+
+Formats, for the rows a statement returns:
+  table    The first 50 as a table, and how many more, the default
+  json     Every row, in an array of objects for each result
+  jsonl    Every row, as an object on a line of its own
+
+Outside the table, each value is the database's own text, and null is null.
+Only the rows go to standard output, and an error goes to standard error.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
@@ -254,7 +263,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             args.get(k).filter(|v| !v.starts_with("--")).cloned().ok_or_else(|| format!("{a} needs a value"))
         };
         match a {
-            "--url" => {
+            "--url" | "--format" => {
                 let v = value()?;
                 out.values.insert(a[2..].to_string(), v);
             }
@@ -445,6 +454,9 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     };
     let short = args[..words].join(" ");
     let refused = |flag: &str| Ok(usage_error(group, args, &format!("reylo {group} {short} doesn't take {flag} (reylo {group} --help)"), ""));
+    if parsed.values.contains_key("format") {
+        return refused("--format");
+    }
     // Every command takes --json, but for one that runs until it's stopped.
     if let Some(flag) = parsed.switches.iter().find(|s| *s != "json" && !takes.contains(&s.as_str())) {
         return refused(&format!("--{flag}"));
@@ -834,8 +846,18 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
-        return Err("takes only SQL, --file and --url".into());
+        return Err("takes only SQL, --file, --url and --format".into());
     }
+    let format = match parsed.values.get("format") {
+        Some(name) => match run_output::format_of(name) {
+            Some(format) => format,
+            None => {
+                eprintln!("reylo run: --format takes table, json or jsonl, not {name} (reylo run --help)");
+                return Ok(2);
+            }
+        },
+        None => run_output::Format::Table,
+    };
     let opts = settings(&parsed, SchemaRead::Never)?;
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
@@ -843,11 +865,48 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         items.push((f.clone(), analyze::unmarked(sql)));
     }
     if items.is_empty() {
-        println!("{RUN_USAGE}");
+        eprintln!("{RUN_USAGE}");
         return Ok(2);
     }
-    let mut log = print;
-    runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+    if format == run_output::Format::Table {
+        let mut log = print;
+        return runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message);
+    }
+    // Standard output holds the rows alone, so what went wrong goes to standard error. A result
+    // that can't be written as asked fails the command, and what runs is what the table's run runs.
+    let terminal = std::io::stdout().is_terminal();
+    let (mut shown, mut unwritten) = (false, false);
+    let mut cut: Option<std::io::Error> = None;
+    let mut write = |label: &str, tables: &[reylo_migrate::db::Table]| {
+        let failed = |why: &str| {
+            eprint(&reylo_migrate::commands::paint("bold red", &format!("✗ {label}")));
+            eprint(&format!("  It ran, but {why}"));
+        };
+        for table in tables {
+            match run_output::rendered(format, table, terminal) {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => {
+                    // Two arrays a person reads are a blank line apart.
+                    let text = if shown && terminal && format == run_output::Format::Json { format!("\n{text}") } else { text };
+                    shown = true;
+                    if cut.is_none() {
+                        cut = reylo_migrate::terminal::try_println(&text).err();
+                    }
+                }
+                Err(why) => {
+                    failed(&why);
+                    unwritten = true;
+                }
+            }
+        }
+    };
+    let mut log = eprint;
+    let code = runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql_rows(&opts, &items, Some(&mut write), &mut log))).map_err(|e| e.message)?;
+    // A reader that closed the pipe has what it asked for.
+    if let Some(e) = cut.filter(|e| e.kind() != std::io::ErrorKind::BrokenPipe) {
+        return Err(format!("can't write to standard output: {e}"));
+    }
+    Ok(if unwritten { 1 } else { code })
 }
 
 /// Runs a command in its project's scope: what `migrate.exclude` leaves out of every read, and, where

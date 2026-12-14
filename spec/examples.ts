@@ -94,7 +94,7 @@ export const unique_columns: Example = {
   },
 };
 
-/** Postgres: a column of each kind its catalog holds. The engine types a domain's column as the base type the server describes it by, `varchar(255)`, so `e`'s type does not carry the domain's name, `public.email`, and takes its LIKE CHECK as the I-Regexp `pattern` that matches the same values. An enum's labels are its `values`. Postgres lets `tags` hold arrays of any depth, and it is typed as the one-dimensional array a query reads. */
+/** Postgres: a column of each kind its catalog holds. The engine types a domain's column as the base type the server describes it by, `varchar(255)`, so `e`'s type does not carry the domain's name, `public.email`, and takes its LIKE CHECK as the ECMAScript `pattern` that matches the same values. An enum's labels are its `values`. Postgres lets `tags` hold arrays of any depth, and it is typed as the one-dimensional array a query reads. */
 export const postgres_columns: Example = {
   database: "postgres",
   setup: "create type mood as enum ('sad', 'ok', 'happy'); create domain email as varchar(255) check (value like '%@%'); create table t (price numeric(10,2), total numeric, at timestamptz, day date, span interval, m mood, e email, tags varchar(20)[], flags bit(7), body jsonb, during tstzrange, pos point, ring circle, addr inet, tod time)",
@@ -110,7 +110,7 @@ export const postgres_columns: Example = {
         { name: "day", nullable: true, type: { kind: "date", min: "-4713-11-24", max: "+5874897-12-31", infinity: true, label: "date" } },
         { name: "span", nullable: true, type: { kind: "duration", max: "P2147483648M2147483648DT2562047788H54.775808S", tick: "1/1000000", infinity: true, label: "interval" } },
         { name: "m", nullable: true, type: { kind: "enum", type: { kind: "string" }, values: [{ value: "sad" }, { value: "ok" }, { value: "happy" }], label: "public.mood" } },
-        { name: "e", nullable: true, type: { kind: "string", code_points: [[1, 1114111]], size: { max: 255 }, pattern: "(.|\\n|\\r)*@(.|\\n|\\r)*", label: "varchar" } },
+        { name: "e", nullable: true, type: { kind: "string", code_points: [[1, 1114111]], size: { max: 255 }, pattern: "@", label: "varchar" } },
         { name: "tags", nullable: true, type: { kind: "array", label: "_varchar", element: { nullable: true, type: { kind: "string", code_points: [[1, 1114111]], size: { max: 20 }, label: "varchar" } } } },
         { name: "flags", nullable: true, type: { kind: "array", size: { exact: 7 }, label: "bit", element: { type: { kind: "boolean" } } } },
         { name: "body", nullable: true, type: { kind: "json", label: "jsonb" } },

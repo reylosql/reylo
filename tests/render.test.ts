@@ -462,3 +462,33 @@ test("a tagged union is { tag, value } as a value", () => {
   const choice = { kind: "tagged_union", alternatives: [{ tag: "num", type: { kind: "integer", bits: 64 }, nullable: true }, { tag: "str", type: { kind: "string" }, nullable: true }], label: "union" } as unknown as EngineType;
   assert.equal(renderType(choice), `{ tag: "num"; value: bigint | null } | { tag: "str"; value: string | null }`);
 });
+
+test("never renders as never, alone and in arrays", () => {
+  const never: EngineType = { kind: "never" };
+  const row = record([field("xs", array(never, false))]);
+  for (const dialect of ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] as const) {
+    assert.equal(renderType(never, dialect), "never", dialect);
+    assert.equal(renderParamType(never, dialect), "never", dialect);
+    assert.equal(renderType(array(never, false), dialect), "never[]", dialect);
+    assert.equal(renderParamType(row, dialect, false, [{ written: "never[]" }]), "{ xs: never[] }", dialect);
+  }
+  // `{"not": {}}` admits neither numbers nor arrays, so a decimal beside it keeps decimal decoding.
+  const decimalOrNever = checked({ type: "array", items: { anyOf: [{ type: "number", format: "decimal" }, { not: {} }] } });
+  assert.equal(renderType(decimalOrNever, "postgres"), "string[]");
+  assert.deepEqual(jsonNumbers(decimalOrNever, "postgres"), { items: "decimal", flat: true });
+  // `allow_nested_arrays: true` never widens an empty array of `never` to `NestedArray<never>`.
+  const pgNeverArray: EngineType = { kind: "array", label: "_never", element: { type: never } };
+  const jsonEmpty = checked({ type: "array", items: { not: {} } });
+  const jsonFalse = checked({ type: "array", items: false });
+  const nested = analysisWithNestedArrays({
+    columns: [{ type: pgNeverArray }, { type: jsonEmpty }, { type: jsonFalse }],
+    params: [{ type: pgNeverArray }],
+  });
+  assert.equal(renderType(nested.columns[0]!.type, "postgres"), "never[]");
+  assert.equal(renderParamType(nested.params[0]!.type, "postgres"), "never[]");
+  assert.equal(renderType(nested.columns[1]!.type, "postgres"), "[]");
+  assert.equal(renderType(nested.columns[2]!.type, "postgres"), "[]");
+  // Optional `never` fields on ordinary Postgres composites render as optional (`b?: never`).
+  const optComposite = record([field("a", pg("int4")), field("b", never, false, true)], "public.box");
+  assert.equal(renderParamType(optComposite, "postgres"), "{ a: number; b?: never }");
+});

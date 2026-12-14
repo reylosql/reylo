@@ -8,7 +8,7 @@
 //! character against `tests/module-code.json`.
 
 use crate::typescript::{
-    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
+    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_false_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
     last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays,
 };
 use regex::Regex;
@@ -223,6 +223,9 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 // JSON numbers plan (src/render.ts, `jsonNumbers`).
 
 fn admits_number(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
@@ -398,6 +401,9 @@ fn holds_number(schema: &Value) -> bool {
             Value::Object(o) => o.values().any(literal),
             _ => false,
         }
+    }
+    if is_false_schema(schema) {
+        return false;
     }
     let Some(m) = schema.as_object() else { return schema != &Value::Bool(false) };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {

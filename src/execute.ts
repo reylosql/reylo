@@ -11,8 +11,8 @@
 
 import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
-import { given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
-import { schemaOf, type EngineType } from "./engine-type.ts";
+import { describe, given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
+import { namedFields, schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
@@ -927,6 +927,12 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
       if (structured) ({ text: bound.text, marks: bound.marks } = variant(bound.text, bound.marks, structured, rows.fields, prepared.present));
       return;
     }
+    // A parameter whose descriptor holds a `never` slot refuses any value in that slot before the
+    // driver sees it; an empty array of `never` still binds.
+    if (type !== undefined && containsNever(type)) {
+      const raw = bound.values[i] === null && !(fixed !== undefined && Object.hasOwn(fixed, name)) ? given(params, name) : bound.values[i];
+      rejectNever(type, raw, name);
+    }
     // A parameter the statement takes no null for, which its types rely on (a column it alone
     // fills, an expression of it typed non-null), refuses null and refuses to be left out, which
     // would bind NULL: exactly where its declared type takes no null (src/render.ts,
@@ -1068,6 +1074,130 @@ function refusesNull(query: QueryModule, type: EngineType | undefined): boolean 
 /** A parameter the statement takes no null for, given null or left out. */
 function refuseNull(name: string, v: unknown): never {
   throw new ParameterError(`Parameter "${name}" ${v === undefined ? "is missing" : "is null"}, and the statement takes no null for it: pass a value.`);
+}
+
+/** Whether a descriptor holds a `never` slot anywhere inside it, so ordinary binding checks only those parameters. */
+function containsNever(t: EngineType): boolean {
+  switch (t.kind) {
+    case "never":
+      return true;
+    case "array":
+      return containsNever(t.element.type);
+    case "struct":
+      return t.fields.some((f) => containsNever(f.type)) || (t.extra !== undefined && containsNever(t.extra.type));
+    case "tuple":
+      return t.elements.some((s) => containsNever(s.type)) || (t.optional_elements?.some((s) => containsNever(s.type)) ?? false) || (t.rest !== undefined && containsNever(t.rest.type));
+    case "map":
+      return containsNever(t.key.type) || containsNever(t.value.type);
+    case "tagged_union":
+      return t.alternatives.some((a) => containsNever(a.type));
+    default:
+      return false;
+  }
+}
+
+/** Refuses any value bound into a `never` slot before the driver sees it; an empty array of `never` still binds. */
+function rejectNever(t: EngineType, v: unknown, name: string, path = ""): void {
+  if (t.kind === "never") throw new ParameterError(`Parameter "${name}"${path} is never, which holds no value; got ${describe(v)}.`);
+  if (v == null) return;
+  switch (t.kind) {
+    case "array":
+      if (!Array.isArray(v)) {
+        if (t.element.type.kind === "never") throw new ParameterError(`Parameter "${name}"${path} is an empty array; got ${describe(v)}.`);
+        return;
+      }
+      for (let i = 0; i < v.length; i++) {
+        const e = v[i];
+        if (e == null && t.element.nullable) continue;
+        if (Array.isArray(e) && t.element.type.kind !== "array" && t.element.type.kind !== "never" && t.element.type.kind !== "tuple") {
+          rejectNever(t, e, name, `${path}[${i}]`);
+        } else {
+          rejectNever(t.element.type, e, name, `${path}[${i}]`);
+        }
+      }
+      return;
+    case "struct":
+      if (typeof v !== "object" || Array.isArray(v)) return;
+      {
+        const o = v as Record<string, unknown>;
+        const named = new Set<string>();
+        for (const f of namedFields(t)) {
+          named.add(f.name);
+          const field = given(o, f.name);
+          if (field === undefined) {
+            if (f.type.kind === "never" && !f.optional) rejectNever(f.type, field, name, `${path}.${f.name}`);
+            continue;
+          }
+          if (field === null && f.nullable) continue;
+          rejectNever(f.type, field, name, `${path}.${f.name}`);
+        }
+        const patternFields = t.fields.filter((f): f is Extract<typeof f, { pattern: string }> => "pattern" in f);
+        if (patternFields.length || t.extra !== undefined) {
+          const patterns = patternFields.map((pf) => [new RegExp(pf.pattern, "u"), pf] as const);
+          for (const key of Object.keys(o)) {
+            const field = o[key];
+            if (field === undefined) continue;
+            let matched = false;
+            for (const [re, pf] of patterns) {
+              if (!re.test(key)) continue;
+              matched = true;
+              if (!(field === null && pf.nullable)) rejectNever(pf.type, field, name, `${path}.${key}`);
+            }
+            if (!named.has(key) && !matched && t.extra !== undefined && !(field === null && t.extra.nullable)) rejectNever(t.extra.type, field, name, `${path}.${key}`);
+          }
+        }
+      }
+      return;
+    case "tuple":
+      if (!Array.isArray(v)) return;
+      for (let i = 0; i < t.elements.length; i++) {
+        const s = t.elements[i]!;
+        if (i >= v.length) {
+          if (s.type.kind === "never") rejectNever(s.type, undefined, name, `${path}[${i}]`);
+          continue;
+        }
+        if (!(v[i] == null && s.nullable)) rejectNever(s.type, v[i], name, `${path}[${i}]`);
+      }
+      if (t.optional_elements) {
+        const base = t.elements.length;
+        for (let j = 0; j < t.optional_elements.length && base + j < v.length; j++) {
+          const s = t.optional_elements[j]!;
+          const e = v[base + j];
+          if (e !== undefined && !(e === null && s.nullable)) rejectNever(s.type, e, name, `${path}[${base + j}]`);
+        }
+      }
+      if (t.rest !== undefined) {
+        const start = t.elements.length + (t.optional_elements?.length ?? 0);
+        for (let k = start; k < v.length; k++) {
+          if (!(v[k] == null && t.rest.nullable)) rejectNever(t.rest.type, v[k], name, `${path}[${k}]`);
+        }
+      }
+      return;
+    case "map":
+      if (v instanceof Map) {
+        for (const [k, val] of v) {
+          if (!(k == null && t.key.nullable)) rejectNever(t.key.type, k, name, `${path}[key]`);
+          if (val !== undefined && !(val === null && t.value.nullable)) rejectNever(t.value.type, val, name, `${path}[${String(k)}]`);
+        }
+      } else if (typeof v === "object" && !Array.isArray(v)) {
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          rejectNever(t.key.type, k, name, `${path}.${k}`);
+          if (val !== undefined && !(val === null && t.value.nullable)) rejectNever(t.value.type, val, name, `${path}.${k}`);
+        }
+      }
+      return;
+    case "tagged_union":
+      if (typeof v !== "object" || Array.isArray(v)) return;
+      {
+        const o = v as Record<string, unknown>;
+        const alt = t.alternatives.find((a) => a.tag === given(o, "tag"));
+        if (alt === undefined) return;
+        const val = given(o, "value");
+        if (val == null && alt.nullable) return;
+        rejectNever(alt.type, val, name, `${path}.value`);
+      }
+      return;
+  }
 }
 
 function value(params: Record<string, unknown>, name: string) {

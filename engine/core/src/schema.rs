@@ -79,7 +79,7 @@ pub fn nullable(schema: Value) -> Value {
 /// parameter's elements stay strict.
 fn member_schema(ty: &Type, opts: SchemaOptions) -> Value {
     match &ty.kind {
-        Kind::Array(a) if opts.input => json!({"type": "array", "items": nullable(member_schema(&a.element.ty, opts))}),
+        Kind::Array(a) if opts.input => json!({"type": "array", "items": if matches!(a.element.ty.kind, Kind::Never) { nothing() } else { nullable(member_schema(&a.element.ty, opts)) }}),
         _ => ty.json_schema(opts),
     }
 }
@@ -148,42 +148,6 @@ fn nothing() -> Value {
 /// to a schema's readers, and `description` holds the comment the database keeps on a column.
 fn text_of(ty: &Type) -> Value {
     json!({"type": "string", "$comment": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})
-}
-
-/// An I-Regexp (RFC 9485), which matches a whole value, as the ECMAScript expression JSON Schema's
-/// `pattern` reads: anchored at both ends, each `.` outside a class the `[^\n\r]` I-Regexp means by
-/// it (RFC 9485 §5.3), and a `^` or a `$`, which I-Regexp reads as itself, escaped.
-pub fn ecma_pattern(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + 8);
-    let (mut escaped, mut class) = (false, false);
-    for c in source.chars() {
-        match c {
-            _ if escaped => {
-                out.push(c);
-                escaped = false;
-            }
-            '\\' => {
-                out.push(c);
-                escaped = true;
-            }
-            '[' if !class => {
-                out.push(c);
-                class = true;
-            }
-            ']' if class => {
-                out.push(c);
-                class = false;
-            }
-            '.' if !class => out.push_str("[^\\n\\r]"),
-            // Plain characters in I-Regexp, which has no anchors, and anchors in ECMAScript.
-            '^' | '$' if !class => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    format!("^(?:{out})$")
 }
 
 /// A slot's schema: its type's, admitting null where the slot may hold it.
@@ -310,7 +274,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Written(json!({"type": "number"})),
             Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
-            Kind::Integer(_) | Kind::Boolean(_) | Kind::String(_) | Kind::Null | Kind::Unknown => Parts,
+            Kind::Integer(_) | Kind::Boolean(_) | Kind::String(_) | Kind::Null | Kind::Never | Kind::Unknown => Parts,
             Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
             _ => Written(json!({})),
         },
@@ -337,7 +301,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         // the engine does not set, and it types no document a statement builds: a value of any
         // type but a structure is any JSON there.
         Dialect::Clickhouse => match &ty.kind {
-            Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::Null => Parts,
+            Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::Null | Kind::Never => Parts,
             _ => Written(json!({})),
         },
     }
@@ -637,7 +601,7 @@ impl Type {
             Kind::Decimal(_) if opts.in_json.is_some() => json!({"type": "number", "format": "decimal"}),
             Kind::Decimal(_) => json!({"type": "string", "format": "decimal"}),
             Kind::String(t) => match &t.pattern {
-                Some(pattern) => json!({"type": "string", "pattern": ecma_pattern(pattern)}),
+                Some(pattern) => json!({"type": "string", "pattern": pattern}),
                 None => json!({"type": "string"}),
             },
             Kind::Uuid(UuidType { versions: None }) => json!({"type": "string", "format": "uuid"}),
@@ -683,11 +647,11 @@ impl Type {
                         (true, false) => nullable(schema),
                     }
                 });
-                // A pattern field's keys, whole, as an ECMAScript expression finds them; a key two
-                // fields of one pattern cover holds a value both allow.
+                // A pattern field's keys, as JSON Schema's `patternProperties` matches them; a key
+                // two fields of one pattern cover holds a value both allow.
                 let mut patterns: Map<String, Value> = Map::new();
                 for p in &r.patterns {
-                    let (key, slot) = (ecma_pattern(&p.pattern), slot_schema(&Slot::new(p.ty.clone(), p.nullable), opts));
+                    let (key, slot) = (p.pattern.clone(), slot_schema(&Slot::new(p.ty.clone(), p.nullable), opts));
                     let both = match patterns.remove(&key) {
                         Some(before) => json!({"allOf": [before, slot]}),
                         None => slot,
@@ -716,6 +680,7 @@ impl Type {
             // A named type is its descriptor's, which a type's schema cannot reach: it claims nothing.
             Kind::Ref(_) => json!({}),
             Kind::Null => json!({"type": "null"}),
+            Kind::Never => nothing(),
             Kind::Map(_) if bare_name(self) == "hstore" => text_of(self),
             // A map as its entries, each a key and its value, in order.
             Kind::Map(m) => {
@@ -866,6 +831,7 @@ mod tests {
             (Kind::Uuid(UuidType { versions: Some(vec![7]) }).into(), json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"})),
             (Kind::Uuid(UuidType { versions: Some(vec![4, 7]) }).into(), json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[47][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"})),
             (Type::null(), json!({"type": "null"})),
+            (Type::never(), json!({"not": {}})),
             (Type::bytes().named("bytea"), json!({"type": "string", "format": "byte", "contentEncoding": "base64"})),
             (Type::unknown(), json!({})),
             (Type::opaque("ltree"), json!({"type": "string", "$comment": "pg type ltree"})),
@@ -1013,8 +979,18 @@ mod tests {
         assert_eq!(tuple.json_schema(WIRE), json!({"type": "array", "prefixItems": [{"type": "string"}, {"anyOf": [{"type": "integer", "format": "int32"}, {"type": "null"}]}], "items": false, "minItems": 1, "maxItems": 2}));
         let open = Type::new(Kind::Struct(StructType { fields: vec![field("a", Type::integer(32), false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::string()))) }));
         assert_eq!(open.json_schema(WIRE)["additionalProperties"], json!({"type": "string"}));
-        assert_eq!(ecma_pattern("a.b[.]\\."), "^(?:a[^\\n\\r]b[.]\\.)$");
-        assert_eq!(ecma_pattern("$5[^a]"), "^(?:\\$5[^a])$");
+        // Patterns are ECMA-262 already and pass through to JSON Schema verbatim.
+        let patterned: Type = serde_json::from_value(json!({"kind": "string", "pattern": "^[^@]+@[^@]+$"})).unwrap();
+        assert_eq!(patterned.json_schema(WIRE), json!({"type": "string", "pattern": "^[^@]+@[^@]+$"}));
+        let prefixed: Type = serde_json::from_value(json!({"kind": "struct", "fields": [{"pattern": "^x-", "type": {"kind": "string"}}]})).unwrap();
+        assert_eq!(prefixed.json_schema(WIRE)["patternProperties"], json!({"^x-": {"type": "string"}}));
+        // `never` renders as `{"not": {}}` outside and inside JSON documents on every dialect,
+        // and an array of `never` in a structured parameter stays non-nullable (`items: {"not": {}}`).
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver, Dialect::Clickhouse] {
+            assert_eq!(Type::never().json_schema(SchemaOptions::in_json(dialect)), json!({"not": {}}), "{dialect:?}");
+        }
+        let empty_arr = Type::structure(vec![field("xs", Type::array(Slot::non_null(Type::never())), false)]);
+        assert_eq!(empty_arr.rows_schema(WIRE.as_input())["properties"]["xs"], json!({"type": "array", "items": {"not": {}}}));
     }
 
     /// Outside a document, OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64

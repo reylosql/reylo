@@ -598,7 +598,7 @@
               "size": {
                 "max": 255
               },
-              "pattern": "(.|\\n|\\r)*@(.|\\n|\\r)*",
+              "pattern": "@",
               "label": "varchar"
             }
           },

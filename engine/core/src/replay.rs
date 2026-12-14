@@ -253,12 +253,7 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
                 None => {}
             }
         }
-        let asking = asked.iter().map(|need| async move {
-            match need {
-                Need::Describe { sql, .. } => answer(answerer.describe(sql).await),
-                Need::Query { sql, params, .. } => rows(answerer.query(sql, params).await),
-            }
-        });
+        let asking = asked.iter().map(|need| ask(answerer, need));
         let fresh = join_to_first_error(asking, |error| matches!(error, ReplayError::Host(host) if answerer.ends_session(host))).await;
         for (need, fresh) in asked.iter().zip(fresh) {
             let fresh = fresh?;
@@ -269,8 +264,89 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
     Err(ReplayError::Unsettled)
 }
 
-/// The futures' outputs in their order, the futures polled together, up to and including the first error. An error `stops` says stops the rest returns at once, wherever it falls: a future before it that is still open may be queued behind the same wait on the session, so the outputs end with the first error before it where one has settled, else with it, after the outputs settled before the first open future. After any other error, the rest are polled to their end first.
-async fn join_to_first_error<T, E, F: Future<Output = Result<T, E>>>(futures: impl IntoIterator<Item = F>, stops: impl Fn(&E) -> bool) -> Vec<Result<T, E>> {
+async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<Answer<D>, ReplayError<A::Error>> {
+    match need {
+        Need::Describe { sql, .. } => answer(answerer.describe(sql).await),
+        Need::Query { sql, params, .. } => rows(answerer.query(sql, params).await),
+    }
+}
+
+/// A bounded slice from the native CLI. Each statement keeps its own replay, including its
+/// round limit and any refusals. Only the outstanding requests and successful cache are shared.
+/// A session-ending error belongs to the statement that asked, never to the first open slot:
+/// the caller runs unfinished statements individually. The same fallback keeps a shared failure
+/// from spending another statement's round budget on retries.
+#[doc(hidden)]
+pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
+    let mut answers = vec![Answers::new(); sql.len()];
+    let mut results: Vec<_> = sql.iter().map(|_| None).collect();
+    let stops = |error: &ReplayError<A::Error>| matches!(error, ReplayError::Host(host) if answerer.ends_session(host));
+    for _ in 0..ROUNDS {
+        let mut pending = Vec::new();
+        let mut owners = HashMap::<String, Vec<usize>>::new();
+        for (at, &statement) in sql.iter().enumerate() {
+            if results[at].is_some() {
+                continue;
+            }
+            match round::<Db>(statement, &mut answers[at]) {
+                Ok(Round::Done(analysis)) => results[at] = Some(Ok(*analysis)),
+                Err(message) => results[at] = Some(Err(ReplayError::Engine(message))),
+                Ok(Round::Needs(needs)) => {
+                    for need in needs {
+                        if let Some(known) = cache.get(&need) {
+                            answers[at].insert(id(&need).to_string(), known.clone());
+                        } else {
+                            let waiting = owners.entry(id(&need).to_string()).or_default();
+                            if waiting.is_empty() {
+                                pending.push(need);
+                            }
+                            waiting.push(at);
+                        }
+                    }
+                }
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            return results;
+        }
+        let fresh = together(pending.iter().map(|need| ask(answerer, need)), &stops).await;
+        let mut interrupted = false;
+        for (need, result) in pending.iter().zip(fresh) {
+            let waiting = &owners[id(need)];
+            match result {
+                Some(Ok(given)) => {
+                    // A refusal can be the answer a probe expects. Give it to everyone who
+                    // asked this round, but never to a later request (AnswerCache::put).
+                    cache.put(need, &given);
+                    for &at in waiting {
+                        answers[at].insert(id(need).to_string(), given.clone());
+                    }
+                }
+                Some(Err(error)) => {
+                    // A cancellation is only the first requester's. A lock ends the session
+                    // even if an earlier need of the same statement was cancelled.
+                    let slot = &mut results[waiting[0]];
+                    let ends = stops(&error);
+                    if ends || slot.is_none() {
+                        *slot = Some(Err(error));
+                    }
+                    interrupted |= ends || waiting.len() > 1;
+                }
+                None => interrupted = true,
+            }
+        }
+        if interrupted {
+            return results;
+        }
+    }
+    for slot in &mut results {
+        slot.get_or_insert(Err(ReplayError::Unsettled));
+    }
+    results
+}
+
+/// Poll together, leaving open requests in their own slots if an error ends the session.
+async fn together<T, E, F: Future<Output = Result<T, E>>>(futures: impl IntoIterator<Item = F>, stops: impl Fn(&E) -> bool) -> Vec<Option<Result<T, E>>> {
     let mut futures: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
     let mut outputs: Vec<Option<Result<T, E>>> = futures.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
@@ -290,6 +366,12 @@ async fn join_to_first_error<T, E, F: Future<Output = Result<T, E>>>(futures: im
         }
     })
     .await;
+    outputs
+}
+
+/// The futures' outputs in their order, the futures polled together, up to and including the first error. An error `stops` says stops the rest returns at once, wherever it falls: a future before it that is still open may be queued behind the same wait on the session, so the outputs end with the first error before it where one has settled, else with it, after the outputs settled before the first open future. After any other error, the rest are polled to their end first.
+async fn join_to_first_error<T, E, F: Future<Output = Result<T, E>>>(futures: impl IntoIterator<Item = F>, stops: impl Fn(&E) -> bool) -> Vec<Result<T, E>> {
+    let mut outputs = together(futures, &stops).await;
     let stopping = outputs.iter().position(|output| matches!(output, Some(Err(error)) if stops(error)));
     let mut settled = Vec::with_capacity(outputs.len());
     for i in 0..outputs.len() {
@@ -481,6 +563,8 @@ mod tests {
     struct Together {
         asked: std::sync::atomic::AtomicUsize,
         answered: std::sync::atomic::AtomicUsize,
+        probes: std::sync::atomic::AtomicUsize,
+        minimum: usize,
     }
 
     impl Together {
@@ -493,7 +577,7 @@ mod tests {
                     counted = true;
                     self.asked.fetch_add(1, SeqCst);
                 }
-                if self.asked.load(SeqCst) < 2 {
+                if self.asked.load(SeqCst) < self.minimum.max(2) {
                     return std::task::Poll::Pending;
                 }
                 self.answered.fetch_add(1, SeqCst);
@@ -504,8 +588,12 @@ mod tests {
 
     impl ConcurrentAnswerer<String> for Together {
         type Error = String;
-        fn describe(&self, sql: &str) -> impl Future<Output = Result<Result<String, DbError>, String>> + Send {
-            self.once_both_asked(Ok(Ok(format!("described {sql}"))))
+        async fn describe(&self, sql: &str) -> Result<Result<String, DbError>, String> {
+            if sql == "select n + 1" {
+                self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Err(DbError { message: "unknown column n".into(), code: Some("42703".into()), position: Some(8) }));
+            }
+            self.once_both_asked(Ok(Ok(format!("described {sql}")))).await
         }
         fn query(&self, _sql: &str, _params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, String>> + Send {
             self.once_both_asked(Ok(Ok(vec![vec![json!("18.0")]])))
@@ -535,6 +623,50 @@ mod tests {
         let mut counting = Counting::default();
         ready(run_async::<Toy, _>("select 1", &mut counting, &mut cache)).unwrap();
         assert_eq!((counting.describes, counting.queries), (0, 0));
+    }
+
+    #[test]
+    fn a_window_asks_distinct_needs_together_and_keeps_the_answers() {
+        let host = Together { minimum: 3, ..Together::default() };
+        let mut cache = AnswerCache::until_cleared();
+        let statements = ["select 2", "select 1", "select 2"];
+        let results = settled(run_window::<Toy, _>(&statements, &host, &mut cache));
+        assert_eq!(host.answered.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(results.len(), statements.len());
+        for (slot, sql) in results.into_iter().zip(statements) {
+            assert_eq!(said(&slot.unwrap().unwrap()), format!("described {sql} | \"18.0\""));
+        }
+        settled(run_window::<Toy, _>(&statements, &host, &mut cache));
+        assert_eq!(host.asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_shared_refusal_answers_this_round_without_serializing_the_next() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // As when Postgres distinguishes a function argument from a column in its body.
+        struct Probed;
+        impl Database for Probed {
+            const DIALECT: Dialect = Dialect::Postgres;
+            const FINGERPRINT: &'static str = "probed";
+            type Describe = String;
+
+            fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+                let refusal = host.describe("select n + 1")?.unwrap_err();
+                assert_eq!(refusal.code.as_deref(), Some("42703"));
+                Toy::analyze(sql, host)
+            }
+        }
+
+        // Neither describe nor the version query answers until all three are in flight.
+        let host = Together { minimum: 3, ..Together::default() };
+        let mut cache = AnswerCache::until_cleared();
+        for pass in 1..=2 {
+            let sql = ["select add_one(1)", "select add_one(2)"];
+            let results = settled(run_window::<Probed, _>(&sql, &host, &mut cache));
+            assert!(results.iter().all(|slot| matches!(slot, Some(Ok(_)))));
+            assert_eq!(host.probes.load(SeqCst), pass);
+            assert_eq!(host.asked.load(SeqCst), 3);
+        }
     }
 
     /// A host that loses the connection on one of Toy's two needs: on the describe with the query never answered, or on the query after the describe is answered.
@@ -623,6 +755,19 @@ mod tests {
         fn ends_session(&self, _error: &String) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn a_window_leaves_the_other_waiter_to_retry_a_failed_need() {
+        let host = Survives::default();
+        let mut cache = AnswerCache::until_cleared();
+        let results = settled(run_window::<Toy, _>(&["same", "same"], &host, &mut cache));
+        assert!(matches!(&results[0], Some(Err(ReplayError::Host(e))) if e == "permission denied"));
+        assert!(results[1].is_none());
+        assert!(host.finished.load(std::sync::atomic::Ordering::SeqCst));
+        let mut counting = Counting::default();
+        run::<Toy, _>("same", &mut counting, &mut cache).unwrap();
+        assert_eq!((counting.describes, counting.queries), (1, 0));
     }
 
     #[test]

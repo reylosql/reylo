@@ -1,5 +1,16 @@
+empty_group_constant.sql: one () -> { x: int4(1) }
+empty_group_nested.sql: at_most_one () -> { n: int8 }
 empty_grouping_set.sql: one () -> { n: int8 }
-empty_grouping_set_having.sql: many () -> { n: int8 }
+empty_grouping_set_having.sql: at_most_one () -> { n: int8 }
+having_count.sql: at_most_one () -> { n: int8 }
+having_false.sql: at_most_one () -> { x: int4(1) }
+having_inner.sql: many () -> { n: int8? }
+having_key.sql: many () -> { total: int4, n: int8 } key (total)
+having_series.sql: many () -> { x: int4 }
+having_sets.sql: many () -> { n: int8 }
+having_sort_series.sql: many () -> { n: int8 }
+having_sum.sql: at_most_one () -> { n: int8? }
+having_union.sql: many () -> { n: int8 }
 integer_product_wider_key.sql: at_most_one (c: int2) -> { title: text(¬NUL) }
 integer_sum.sql: at_most_one (id: int4) -> { title: text(¬NUL) }
 lower_param.sql: at_most_one (sku: text(¬NUL)) -> { title: text(¬NUL) }

@@ -19,7 +19,12 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. If that package has no `.reylo.yaml`, `.env.local`, `.env`, or migration files (`reylo/schema.sql`, `reylo/migrations/`, or `reylo/reylo.lock`), Reylo uses the nearest parent package that has any of them for its config, env files, and `reylo/` directory. A workspace package with any of those files stays its own project instead of merging with the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
+When `REYLO_CONFIG` is set, Reylo uses that project file. Otherwise it checks each `package.json`, `Cargo.toml`, or `go.mod` at or above the `.sql` file. It picks the nearest package holding `.reylo.yaml`, `.reylo.yml`, or existing migration files (`reylo/schema.sql`, `reylo/migrations/`, or `reylo/reylo.lock`). If none does, it uses the nearest package. Environment files don't establish project ownership. After choosing the root, Reylo reads its `env` files, defaulting to `.env.local` and `.env`; process environment variables win. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
+
+Upgrading a monorepo from env-based ownership:
+
+- **Root env files only:** Nested packages without their own project or migration files now use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
+- **Nested env files under a configured ancestor:** A nested package with only `.env` or `.env.local` now inherits the ancestor's Reylo config or migration files. CLI commands can then target the ancestor's database and migrations instead, along with its schema and cache. Add an empty `.reylo.yaml` beside each affected nested manifest before upgrading to keep it separate.
 
 ## `direct_url`
 
@@ -117,7 +122,7 @@ The `.env` files Reylo reads, relative to `.reylo.yaml`. The first file that set
 env: [.env.development, .env]
 ```
 
-Watch builds track creation, deletion, and recreation of `.env.local` and `.reylo.yaml` in a package or its workspace root.
+Watch builds track changes to the selected project's environment files and to project ownership markers.
 
 Reylo reads them as `dotenv` does. A `#` outside quotes starts a comment, so quote a value that holds one:
 
