@@ -21,6 +21,7 @@ type Migration = { name: string; sql: string };
 const USERS = { name: "20261105120000_users.sql", sql: "create table users (id integer primary key, name text not null);\n" };
 const BIO = { name: "20261106120000_bio.sql", sql: "alter table users add column bio text;\n" };
 const AGE = { name: "20261106130000_age.sql", sql: "alter table users add column age integer;\n" };
+const FTS = { name: "20261107120000_fts.sql", sql: "create index users_name_fts on users using fts (name);\n" };
 const POSTS = { name: "20261107120000_posts.sql", sql: "create table posts (id integer primary key, user_id integer references users (id) on delete cascade);\n" };
 // A table's rebuild: its drop cascades to `posts` where foreign keys are on as it runs.
 const REBUILD = { name: "20261108120000_rebuild.sql", sql: "create table users_new (id integer primary key, name text not null);\ninsert into users_new select id, name from users;\ndrop table users;\nalter table users_new rename to users;\n" };
@@ -130,6 +131,61 @@ test("SQLite refuses unbound parameters in the schema and pending migrations bef
   }
 });
 
+test("a file with a libSQL vector index refuses unbound parameters on the local libSQL engine", () => {
+  const root = project({ ...USERS, sql: "create table docs (id integer primary key, emb F32_BLOB(3), note text); create index docs_emb on docs (libsql_vector_idx(emb));" });
+  reylo(root, "run", "insert into docs (id, note) values (1, 'kept')");
+  const update = command(root, "run", "update docs set note = :note");
+  assert.equal(update.status, 1);
+  assert.match(update.stdout + update.stderr, /parameter ':note'/);
+  assert.match(command(root, "run", "select note from docs").stdout, /kept/);
+});
+
+test("Turso checks the whole plan before dev or reset changes a table", () => {
+  const root = project(USERS, FTS);
+  reylo(root, "run", "insert into users values (1, 'kept')");
+  rmSync(join(root, "reylo", "reylo.lock"));
+  const dir = join(root, "reylo", "migrations");
+  writeFileSync(join(dir, "20261212000000_clear.sql"), "delete from users;");
+  writeFileSync(join(dir, "20261213000000_array.sql"), "select ARRAY[?][1];");
+  for (const args of [["migrate", "dev"], ["db", "reset"]]) {
+    const r = command(root, ...args);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout + r.stderr, /array\.sql[\s\S]*Unbound SQLite parameter/);
+    assert.match(command(root, "run", "select name from users").stdout, /kept/);
+  }
+});
+
+test("migrate(db) on Turso checks expressions inside arrays and subscripts, not quoted names or strings", async () => {
+  const root = project(USERS);
+  const db = await driver("@tursodatabase/database").connect(join(root, "turso.db"), { experimental: ["custom_types"] });
+  try {
+    await inProject(root, () => migrate(db));
+    await db.exec("insert into users values (1, 'ada')");
+    rmSync(join(root, "reylo", "reylo.lock"));
+    const file = join(root, "reylo", "migrations", BIO.name);
+    for (const sql of [
+      "delete from users where ARRAY[?][1] is null",
+      "delete from users where ARRAY[1][:slot] is null",
+      "delete from users where ARRAY['a]b', ?][2] is null",
+      "delete from users where array_length(ARRAY[1][1::hi]) = 0",
+      "drop table if exists [old--copy]; delete from users where ? is null",
+    ]) {
+      writeFileSync(file, sql);
+      await assert.rejects(inProject(root, () => migrate(db)), /bio\.sql[\s\S]*Unbound SQLite parameter/);
+    }
+    writeFileSync(file, "-- a\0b\ndelete from users where ? is null");
+    await assert.rejects(inProject(root, () => migrate(db)), /bio\.sql[\s\S]*NUL character/);
+    assert.equal(await count(db, "select count(*) from users"), 1);
+    assert.deepEqual(await history(db), [USERS.name]);
+    const quoted = "\uFEFFdrop table if exists [@archive]; select ARRAY['?', ':x'][1:2] as [@a] order by [@a];";
+    writeFileSync(file, quoted);
+    assert.deepEqual(await inProject(root, () => migrate(db)), [BIO.name]);
+    assert.equal((await rows(db, "select sql from __reylo_migrations order by rowid desc limit 1"))[0]!.sql, quoted);
+  } finally {
+    await db.close();
+  }
+});
+
 test("a SQLite database that already ran a migration with a parameter can start a new history without running it again", () => {
   const root = project(USERS, BIO);
   const db = new DatabaseSync(join(root, "dev.db"));
@@ -148,6 +204,22 @@ test("a SQLite database that already ran a migration with a parameter can start 
     reylo(root, "migrate", "dev");
     assert.equal(db.prepare("select bio from users").get()!.bio, "restored");
     assert.deepEqual(db.prepare("select name from __reylo_migrations").all().map((r) => r.name), ["init.sql"]);
+  } finally {
+    db.close();
+  }
+});
+
+test("an empty SQLite schema needs history push even on the database that ran init", () => {
+  const root = project({ ...USERS, sql: "select 1;" });
+  const db = new DatabaseSync(join(root, "dev.db"));
+  try {
+    db.prepare("update __reylo_migrations set sql = ? where name = ?").run("select :id;", USERS.name);
+    renameSync(join(root, "reylo"), join(root, "reylo-old"));
+    reylo(root, "migrate", "init");
+    assert.equal(existsSync(join(root, "reylo", "migrations", "init.sql")), false);
+    reylo(root, "migrate", "history", "push");
+    reylo(root, "migrate", "dev");
+    assert.deepEqual(db.prepare("select name from __reylo_migrations").all(), []);
   } finally {
     db.close();
   }
@@ -335,7 +407,6 @@ test("migrate(db) on Turso's engine fails a migration that turned foreign keys o
 });
 
 test("migrate(db) on Turso's engine runs its own SQL, a full-text index included", async () => {
-  const FTS = { name: "20261107120000_fts.sql", sql: "create index users_name_fts on users using fts (name);\n" };
   const root = project(USERS, FTS);
   const db = await driver("@tursodatabase/database").connect(join(root, "turso.db"), { experimental: ["index_method"] });
   try {

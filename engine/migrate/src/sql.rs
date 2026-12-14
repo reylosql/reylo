@@ -52,33 +52,58 @@ pub fn is_blank(sql: &str, dialect: Dialect) -> bool {
     tokenize(sql, dialect).is_empty()
 }
 
-/// A script runs without bindings. SQLite substitutes NULL instead of failing. Check its tokens,
-/// not just the placeholders a typed query can bind: SQLite also takes `:1`, `:é`, `#name` and
-/// mixed prefixes. A `$` inside an identifier is part of the word, never a symbol.
-pub(crate) fn check_script(sql: &str, dialect: Dialect) -> Result<(), crate::Error> {
-    if dialect != Dialect::Sqlite || !sql.contains(['?', ':', '@', '$', '#']) {
+/// Scripts have no bindings. SQLite substitutes NULL instead of failing, even for a parameter
+/// a typed query can't bind, such as `:1`, `:é`, or two names with different prefixes.
+pub(crate) fn check_script(sql: &str, dialect: Dialect, turso: bool) -> Result<(), crate::Error> {
+    use syntax::sqlite::{generated::*, scan};
+    if dialect != Dialect::Sqlite {
         return Ok(());
     }
-    let rules = dialect.rules();
-    for t in tokenize(sql, dialect) {
-        if t.kind != TokenKind::Symbol {
-            continue;
+    // Both SQLite and its tokenizer stop at NUL, even if the WHERE clause follows it.
+    if sql.contains('\0') {
+        return Err(crate::Error::new("SQL can't contain a NUL character".into()));
+    }
+    if !sql.contains(['?', ':', '@', '$', '#']) {
+        return Ok(());
+    }
+    if turso {
+        return check_turso_script(sql);
+    }
+    let (tokens, _) = scan::lexemes(sql);
+    for statement in tokens.split(|t| t.sym == TK_SEMI) {
+        let Some(t) = statement.iter().find(|t| t.sym == TK_VARIABLE) else { continue };
+        // SQLite passes a virtual table's arguments as text to the module, e.g. fts5vocab($docs, row).
+        let head: Vec<_> = statement.iter().take(6).map(|t| t.sym).collect();
+        let command = head.strip_prefix(&[TK_EXPLAIN, TK_QUERY, TK_PLAN]).or_else(|| head.strip_prefix(&[TK_EXPLAIN])).unwrap_or(&head);
+        if !command.starts_with(&[TK_CREATE, TK_VIRTUAL, TK_TABLE]) {
+            return Err(unbound(&sql[t.start as usize..t.end as usize]));
         }
-        let rest = &sql[t.end..];
-        let end = match t.text.as_str() {
-            "?" => t.end + rest.bytes().take_while(u8::is_ascii_digit).count(),
-            ":" | "@" | "$" | "#" => {
-                // SQLite also accepts Tcl-style names, including a leading namespace separator.
-                let name = rest.trim_start_matches("::");
-                if !name.as_bytes().first().is_some_and(|&c| rules.name_part(c)) {
-                    continue;
-                }
-                rules.name_end(sql.as_bytes(), sql.len() - name.len())
+    }
+    Ok(())
+}
+
+fn unbound(param: &str) -> crate::Error {
+    crate::Error::new(format!("Unbound SQLite parameter '{param}': write a literal value or explicit NULL instead"))
+}
+
+/// Turso's parser decides which brackets quote a name and which enclose expressions. Only the
+/// latter can contain parameters: `AS [@name]` is a name but `ARRAY[?][1::hi]` has two bindings.
+fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
+    use turso_parser::ast::fmt::{BlankContext, ToTokens, TokenStream};
+    use turso_parser::token::TokenType;
+    struct Check;
+    impl TokenStream for Check {
+        type Error = crate::Error;
+
+        fn append(&mut self, kind: TokenType, value: Option<&str>) -> Result<(), Self::Error> {
+            if kind == TokenType::TK_VARIABLE {
+                return Err(unbound(value.unwrap_or("?")));
             }
-            _ => continue,
-        };
-        let param = &sql[t.start..end];
-        return Err(crate::Error::new(format!("Unbound SQLite parameter '{param}': write a literal value or explicit NULL instead")));
+            Ok(())
+        }
+    }
+    for cmd in turso_parser::parser::Parser::new(sql.as_bytes()) {
+        cmd.map_err(|e| crate::Error::new(e.to_string()))?.to_tokens(&mut Check, &BlankContext)?;
     }
     Ok(())
 }
@@ -1366,17 +1391,26 @@ mod tests {
     #[test]
     fn sqlite_scripts_refuse_the_parameters_sqlite_prepares() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        for param in [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x", "$p::x(suffix)", "$$", "\u{feff}$x"] {
+        for param in [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x", "$p::x(suffix)", ":::x", "$$", "\u{feff}$x"] {
             let sql = format!("select {param}");
             assert!(conn.prepare(&sql).unwrap().parameter_count() > 0, "{sql}");
-            assert!(check_script(&sql, Dialect::Sqlite).is_err(), "{sql}");
+            let first = param.split(',').next().unwrap().trim_start_matches('\u{feff}');
+            assert!(check_script(&sql, Dialect::Sqlite, false).unwrap_err().message.contains(&format!("'{first}'")), "{sql}");
         }
         for sql in ["select '?1' as [@a], ':x' as a$b /* $x */ -- ?", "select 'it''s :x' as `?`, 1 as \"@id\"", "select json_extract('{}', '$.x')"] {
             assert_eq!(conn.prepare(sql).unwrap().parameter_count(), 0, "{sql}");
-            check_script(sql, Dialect::Sqlite).unwrap();
+            check_script(sql, Dialect::Sqlite, false).unwrap();
         }
+        let vocab = "create virtual table vocab using fts5vocab($docs, row)";
+        conn.execute_batch("create virtual table \"$docs\" using fts5(body)").unwrap();
+        for prefix in ["", "explain ", "explain query plan "] {
+            let sql = format!("{prefix}{vocab}");
+            assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);
+            check_script(&sql, Dialect::Sqlite, false).unwrap();
+        }
+        assert!(check_script(&format!("{vocab}; select ?"), Dialect::Sqlite, false).is_err());
         for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlserver] {
-            check_script("select @x, $x, :x, ?", d).unwrap();
+            check_script("select @x, $x, :x, ?", d, false).unwrap();
         }
     }
 

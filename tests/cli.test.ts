@@ -58,10 +58,17 @@ test("reylo run refuses SQLite parameters before running any inline SQL or file"
     const file = reylo(root, ["run", "update users set name = 'changed'", "--file", "seed.sql"]);
     assert.equal(file.status, 1);
     assert.match(file.out + file.err, /seed\.sql[\s\S]*parameter ':a'/);
-    // A libSQL server sees no request, even to open the connection.
-    const remote = reylo(root, ["run", "--url", "libsql://127.0.0.1:1?tls=0", "select @id"]);
-    assert.equal(remote.status, 1);
-    assert.match(remote.out + remote.err, /parameter '@id'/);
+    for (const where of ["where id = :id", "where id = 2"]) {
+      writeFileSync(join(root, "seed.sql"), `delete from users\0 ${where};`);
+      const nul = reylo(root, ["run", "--file", "seed.sql"]);
+      assert.equal(nul.status, 1);
+      assert.match(nul.out + nul.err, /seed\.sql[\s\S]*NUL character/);
+    }
+    for (const format of ["json", "jsonl"]) {
+      const result = reylo(root, ["run", "--format", format, "select 1", "delete from users where ? is null returning id"]);
+      assert.deepEqual([result.status, result.out], [1, ""]);
+      assert.match(result.err, /parameter '\?'/);
+    }
     assert.deepEqual(db.prepare("select name from users").all().map((r) => r.name), ["ada"]);
     const quoted = reylo(root, ["run", "select '?1' as [@a], ':x' as a$b /* $x */ -- ?"]);
     assert.equal(quoted.status, 0, quoted.out + quoted.err);

@@ -751,7 +751,36 @@ fn unmarked(sql: &str) -> &str {
     sql.strip_prefix('\u{feff}').unwrap_or(sql)
 }
 
+/// A script must be checked with the same grammar before a replay or reset as when it runs.
+/// SQLite and Turso share a dialect, but don't read the same expressions inside brackets.
+#[derive(Clone, Copy)]
+pub(crate) struct Scripts {
+    pub dialect: Dialect,
+    turso: bool,
+}
+
+impl Scripts {
+    /// Also used by `migrate new`, which checks the files before opening a connection.
+    #[cfg(feature = "cli")]
+    pub fn for_project(opts: &crate::Options) -> Result<Self, Error> {
+        let dialect = Dialect::of_url(&opts.url)?;
+        let turso = dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url)
+            && (opts.turso_engine() || crate::turso::holds_own_sql(&sqlite_path(&opts.url, &opts.root)?));
+        Ok(Self { dialect, turso })
+    }
+
+    pub fn check(self, sql: &str) -> Result<&str, Error> {
+        let sql = unmarked(sql);
+        crate::sql::check_script(sql, self.dialect, self.turso)?;
+        Ok(sql)
+    }
+}
+
 impl Db {
+    pub(crate) fn scripts(&self) -> Scripts {
+        Scripts { dialect: self.dialect(), turso: self.is_turso() }
+    }
+
     #[cfg(feature = "cli")]
     pub async fn connect(url: &str, base: &Path) -> Result<Db, Error> {
         match Dialect::of_url(url)? {
@@ -787,11 +816,12 @@ impl Db {
     /// ([`crate::Options::libsql_engine`]).
     #[cfg(feature = "cli")]
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
-        if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
+        let scripts = Scripts::for_project(opts)?;
+        if scripts.dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root)?;
             // A project whose SQL holds Turso's own, or whose file does, reaches its file through
             // Turso's engine alone, whether the file holds such SQL yet or not.
-            if opts.turso_engine() || crate::turso::holds_own_sql(&path) {
+            if scripts.turso {
                 return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, &opts.root, None).await?)));
             }
             if opts.libsql_engine() || libsql_file(&path) {
@@ -947,8 +977,7 @@ impl Db {
 
     /// Runs `sql` as written: one statement or several.
     pub async fn exec(&mut self, sql: &str) -> Result<(), Error> {
-        let sql = unmarked(sql);
-        crate::sql::check_script(sql, self.dialect())?;
+        let sql = self.scripts().check(sql)?;
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
@@ -1056,8 +1085,7 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
-        let sql = unmarked(sql);
-        crate::sql::check_script(sql, self.dialect())?;
+        let sql = self.scripts().check(sql)?;
         if let Db::Host(session) = self {
             // Each statement in turn, where the host says what each returns, as Turso's engine does.
             let mut tables = Vec::new();
