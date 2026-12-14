@@ -367,6 +367,82 @@ test("a writer recovers an abandoned lock and trims older builds' excess URLs on
   assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
 });
 
+test("a joined older schema read cannot promote history over a newer disk entry", async () => {
+  const { root, env } = project();
+  const sql = "select * from users";
+  assert.ok((await analyze(root, env, sql)).ok);
+  let reads = 0, release!: () => void, started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+    const n = ++reads;
+    const result = await c.schema();
+    if (n === 1) { started(); await gate; }
+    return result;
+  } }), async () => {
+    const reader = await Session.open(root, env);
+    try {
+      const old = reader.schema();
+      await entered;
+      const db = new DatabaseSync(join(root, "app.db"));
+      db.exec("alter table users add column email text");
+      db.close();
+      const newer = await analyze(root, env, sql);
+      assert.ok(newer.ok);
+      const disk = readFileSync(newer.entry, "utf8");
+      const pending = reader.analyze(sql);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      await old;
+      const result = await pending;
+      assert.ok(result.ok);
+      assert.equal(result.analysis.columns.length, 3);
+      assert.equal(readFileSync(newer.entry, "utf8"), disk);
+    } finally {
+      await reader.close();
+    }
+  });
+});
+
+test("a caller joining verification rechecks a migration without a cache write", async () => {
+  const { root, env } = project();
+  const sql = "select * from users";
+  assert.ok((await analyze(root, env, sql)).ok);
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("alter table users add column email text");
+  assert.ok((await analyze(root, env, sql)).ok);
+  db.exec("alter table users drop column email");
+  let checks = 0, started!: () => void, release!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+      const result = await c.schema();
+      if (++checks === 2) { started(); await gate; }
+      return result;
+    } }), async () => {
+      const session = await Session.open(root, env);
+      try {
+        await session.schema();
+        const first = session.analyze(sql);
+        await entered;
+        db.exec("alter table users add column email text");
+        const second = session.analyze(sql);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        release();
+        await first;
+        const result = await second;
+        assert.ok(result.ok);
+        assert.equal(result.analysis.columns.length, 3);
+      } finally {
+        await session.close();
+      }
+    });
+  } finally {
+    db.close();
+  }
+});
+
 test("overlapping promotions share one live fingerprint check, a later promotion checks again", async () => {
   const { root, env } = project();
   const db = new DatabaseSync(join(root, "app.db"));
@@ -690,6 +766,65 @@ test("the fingerprint the engine read after an analysis stands for the session's
   assert.notEqual(labels[0], "another schema");
   assert.equal(labels[1], "another schema");
   assert.equal((JSON.parse(readFileSync(outcome.entry, "utf8")) as { schema: string }).schema, "another schema");
+});
+
+test("concurrent schema reads share a request, but a forced recheck reads after an earlier request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-schema-pending-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table t (a int)");
+  db.close();
+  let reads = 0;
+  let unblock!: () => void;
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+    reads++;
+    if (reads === 1) { started(); await gate; }
+    return c.schema();
+  } }), async () => {
+    const session = await Session.open(root, { DATABASE_URL: "file:./app.db" });
+    try {
+      const first = session.schema();
+      await entered;
+      const second = session.schema();
+      const forced = session.recheck();
+      unblock();
+      await Promise.all([first, second, forced]);
+      assert.equal(reads, 2);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+test("overlapping rechecks each report a schema change from their starting fingerprint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-schema-rechecks-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table t (a int)");
+  db.close();
+  let reads = 0, unblock!: () => void, started!: () => void;
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  await withConnections("sqlite", (c) => ({ ...c, schema: async () => {
+    reads++;
+    if (reads === 2) { started(); await gate; }
+    return { fingerprint: reads === 1 ? "before" : "after", stamp: null };
+  } }), async () => {
+    const session = await Session.open(root, { DATABASE_URL: "file:./app.db" });
+    try {
+      await session.schema();
+      const first = session.recheck();
+      await entered;
+      const second = session.recheck();
+      unblock();
+      assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    } finally {
+      await session.close();
+    }
+  });
 });
 
 test("the engine's answers from while the fingerprint query failed are dropped once it runs again", async () => {

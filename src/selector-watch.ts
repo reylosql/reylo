@@ -52,7 +52,8 @@ export class SelectorWatch {
 
   private stamp(path: string): string {
     try {
-      const stat = statSync(path);
+      const stat = statSync(path, { throwIfNoEntry: false });
+      if (!stat) return "missing";
       return stat.isDirectory() ? `directory:${stat.dev}:${stat.ino}` : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     } catch {
       return "missing";

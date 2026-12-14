@@ -32,6 +32,7 @@ type Project = {
   allowNestedArrays: boolean;
   /** The project file as its messages name it: from the tsconfig's directory. */
   projectFile: string;
+  resolved: ResolvedProject;
   session: Promise<Session>;
 };
 
@@ -53,6 +54,12 @@ type Opened = {
   record: string;
   /** Each project opened, by its key. */
   projects: Map<string, Promise<Project>>;
+  /** Sessions belong to this opening, not the mapper process or another tsconfig. */
+  sessions: Map<string, Promise<Session>>;
+  identities: Map<Promise<Session>, Promise<string>>;
+  active: Set<Promise<unknown>>;
+  ready: Promise<void>;
+  closing?: Promise<void>;
   /** Each directory's project, once resolved. */
   dirs: Map<string, Promise<Project>>;
   resolutions: Map<string, Promise<Project>>;
@@ -68,9 +75,23 @@ type Opened = {
   /** Whether `openProject` has answered, after which a project opened anew is recorded. */
   answered: boolean;
 };
-const opened = new Map<string, Opened>();
 const signals = new Set<string>();
 process.once("exit", () => { for (const signal of signals) try { rmSync(signal, { force: true }); } catch {} });
+function closeSessions(tsconfig: Opened): Promise<void> {
+  return tsconfig.closing ??= (async () => {
+    await Promise.allSettled(tsconfig.active);
+    await Promise.allSettled(tsconfig.dirs.values());
+    tsconfig.monitor.close();
+    if (tsconfig.signalTimer) clearTimeout(tsconfig.signalTimer);
+    let cleanupError: unknown;
+    try { if (tsconfig.signalTemp) rmSync(tsconfig.signalTemp, { recursive: true, force: true }); } catch (error) { cleanupError = error; }
+    if (tsconfig.pendingRecord) flushRecord(tsconfig);
+    const closed = await Promise.allSettled([...tsconfig.sessions.values()].map(async (session) => (await session).close()));
+    const failed = closed.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+    if (cleanupError) throw cleanupError;
+  })();
+}
 
 /** The directories a record names that still exist, or undefined where there is none to read. */
 function recorded(record: string): string[] | undefined {
@@ -147,7 +168,17 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
       const key = JSON.stringify(placeOf(resolved));
       let shared = tsconfig.projects.get(key);
       if (!shared) {
-        tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
+        const sessionKey = resolved.file && resolved.dialect !== "sqlite" && !resolved.error
+          ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.strictParams, resolved.allowNestedArrays, resolved.sqlcommenter, resolved.codecs, resolved.drivers])
+          : key;
+        let session = tsconfig.sessions.get(sessionKey);
+        const reused = session !== undefined;
+        if (!session) tsconfig.sessions.set(sessionKey, (session = Session.openResolved(resolved, from, process.env, Infinity, dir)));
+        const currentSession = session;
+        tsconfig.projects.set(key, (shared = (async () => {
+          if (reused && tsconfig.answered) await currentSession.then((s) => s.retryOffline());
+          return { key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
+        })()));
       }
       return shared;
     })();
@@ -250,7 +281,9 @@ export function serveMapper(): void {
 
 /** The content mapper's methods, for an entry point that serves them (src/mapper.ts). */
 export function mapperHandlers(): MapperHandlers {
-  return {
+  const opened = new Map<string, Opened>();
+  const operations = new Map<string, Promise<unknown>>();
+  const handlers: MapperHandlers = {
     initialize(params) {
       // Builds from 2026-09-18 on send `protocolVersion: 1` and refuse a mapper that does not
       // answer with the version it speaks; the npm nightly of the same day does not send it yet.
@@ -284,7 +317,8 @@ export function mapperHandlers(): MapperHandlers {
         signal = join(realpathSync(join(signalTemp, "watch", "input")), "signal");
         writeFileSync(signal, "0\n");
       }
-      const tsconfig: Opened = { dir, cache: own.cache, record, signal, generation: 0, projects: new Map(), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), packageDir: packageLocator(), boundaries: new Map(), monitor: undefined!, answered: false };
+      let ready!: () => void;
+      const tsconfig: Opened = { dir, cache: own.cache, record, signal, generation: 0, projects: new Map(), sessions: new Map(), identities: new Map(), active: new Set(), ready: new Promise<void>((resolve) => { ready = resolve; }), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), packageDir: packageLocator(), boundaries: new Map(), monitor: undefined!, answered: false };
       if (signalTemp) tsconfig.signalTemp = signalTemp;
       const notify = () => {
         if (tsconfig.signalTemp) {
@@ -306,6 +340,7 @@ export function mapperHandlers(): MapperHandlers {
         }
       });
       opened.set(p.projectHandle, tsconfig);
+      try {
       if (!before) writeCache(own.cache, record, "[]\n");
       const projects = await Promise.all([dir, ...(before ?? [])].map((from) => projectOf(tsconfig, from)));
       tsconfig.answered = true;
@@ -314,10 +349,22 @@ export function mapperHandlers(): MapperHandlers {
       // SQLite drivers). An incremental `tsc` keeps a file's type errors, and those of the files that
       // import it, while its text and this identity stay the same, so a migration that changes a
       // column's type is checked again.
-      const identities = await Promise.all([...new Set(projects)].map(async (project) => JSON.stringify([project.settings, await project.session.then((s) => s.identity()).catch((e: unknown) => `unopened ${(e as Error).message}`)])));
+      const identities = await Promise.all([...new Set(projects)].map(async (project) => {
+        let identity = tsconfig.identities.get(project.session);
+        if (!identity) tsconfig.identities.set(project.session, (identity = project.session.then((s) => s.identity()).catch((e: unknown) => `unopened ${(e as Error).message}`)));
+        return JSON.stringify([project.key, project.settings, await identity]);
+      }));
       const associations = before?.map((from, i) => [from, projects[i + 1]!.key]);
       const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, before && recordWritable ? [identities.sort(), associations] : `unrecorded ${process.pid} ${Date.now()} ${Math.random()}`])).digest("hex");
       return { configIdentity, watchedFiles: [...new Set([record, signal, ...projects.flatMap((project) => project.watched.filter((file) => !relative(real(dir), real(file)).startsWith("..")))])], optionDiagnostics };
+      } catch (error) {
+        if (opened.get(p.projectHandle) === tsconfig) opened.delete(p.projectHandle);
+        ready();
+        await closeSessions(tsconfig).catch(() => {});
+        throw error;
+      } finally {
+        ready();
+      }
     },
     async transform(params) {
       const p = params as { fileName: string; content: string; projectHandle: string };
@@ -341,7 +388,7 @@ export function mapperHandlers(): MapperHandlers {
       // The analysis first, and the dialect from the session after it: a session whose `direct_url`
       // command has just succeeded takes the project the command's URL resolves to (src/analyze.ts).
       const session = await project.session;
-      const outcome = await session.analyze(sql);
+      const outcome = await session.analyze(sql, { project: project.resolved });
       const { dialect } = session.project;
       // The engine's lexer names the parameters. A statement it cannot read (a placeholder form the
       // dialect would misread, named and positional mixed) comes back from the analysis as an error
@@ -402,14 +449,35 @@ export function mapperHandlers(): MapperHandlers {
       const tsconfig = opened.get(handle);
       opened.delete(handle);
       if (!tsconfig) return {};
-      tsconfig.monitor.close();
-      if (tsconfig.signalTimer) clearTimeout(tsconfig.signalTimer);
-      if (tsconfig.signalTemp) rmSync(tsconfig.signalTemp, { recursive: true, force: true });
-      // A project still being opened for a transform is closed too, once it is.
-      await Promise.allSettled(tsconfig.dirs.values());
-      if (tsconfig.pendingRecord) flushRecord(tsconfig);
-      await Promise.all([...tsconfig.projects.values()].map(async (project) => (await (await project).session).close()));
+      await tsconfig.ready;
+      await closeSessions(tsconfig);
       return {};
     },
   };
+  const open = handlers.openProject!;
+  const close = handlers.closeProject!;
+  const ordered = (params: unknown, run: () => unknown | Promise<unknown>) => {
+    const handle = (params as { projectHandle: string }).projectHandle;
+    const previous = operations.get(handle);
+    const result = (async () => {
+      if (previous) await previous.catch(() => {});
+      return run();
+    })();
+    operations.set(handle, result);
+    return result.finally(() => { if (operations.get(handle) === result) operations.delete(handle); });
+  };
+  handlers.openProject = (params) => ordered(params, async () => {
+    if (opened.has((params as { projectHandle: string }).projectHandle)) await close(params);
+    return open(params);
+  });
+  handlers.closeProject = (params) => ordered(params, () => close(params));
+  const transform = handlers.transform!;
+  handlers.transform = (params) => {
+    const tsconfig = opened.get((params as { projectHandle: string }).projectHandle);
+    const result = Promise.resolve(transform(params));
+    if (!tsconfig) return result;
+    tsconfig.active.add(result);
+    return result.finally(() => tsconfig.active.delete(result));
+  };
+  return handlers;
 }
