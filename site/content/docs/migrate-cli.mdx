@@ -361,7 +361,7 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
-With `--dry-run`, pending migrations still run on a shadow without comparing the database. Both apps need distinct object names, since the shadow never holds the other app's objects. Your schema must stand alone, and a database holding another Reylo project's history is refused. To settle an interrupted MySQL deploy, list the other app's objects under `migrate.exclude` and follow the recovery steps the refusal prints.
+With `--dry-run`, pending migrations still run on a shadow without comparing the database. Both apps need distinct object names, since the shadow never holds the other app's objects. Your schema must stand alone, and a database holding another Reylo project's history is refused. On MySQL, `--no-drift-check` refuses a multi-statement `init.sql` because DDL commits per statement; write the starting schema as one-statement migrations instead. To settle an interrupted MySQL deploy, list the other app's objects under `migrate.exclude` and follow the recovery steps the refusal prints.
 
 If the database ran every migration in your files plus newer ones after them, `deploy` warns and runs nothing:
 
