@@ -527,12 +527,13 @@ pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
 pub(crate) fn sqlite_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (at, _) in sql.match_indices(';') {
-        let Ok(text) = std::ffi::CString::new(&sql[start..=at]) else { continue };
+    for token in syntax::sqlite::scan::lexemes(sql).0.into_iter().filter(crate::sql::sqlite_separator()) {
+        let end = token.end as usize;
+        let Ok(text) = std::ffi::CString::new(&sql[start..end]) else { continue };
         // SAFETY: a NUL-terminated text that outlives the call, which only reads it.
         if unsafe { rusqlite::ffi::sqlite3_complete(text.as_ptr()) } != 0 {
-            out.push(sql[start..=at].to_string());
-            start = at + 1;
+            out.push(sql[start..end].to_string());
+            start = end;
         }
     }
     out.push(sql[start..].to_string());

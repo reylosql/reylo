@@ -22,6 +22,7 @@ export function withoutEmptyStatements(sql: string, migration?: string): string 
   let from = 0;
   let empty = true;
   const head: string[] = [];
+  let moduleDepth = 0;
   let k = 0;
   while (k < sql.length) {
     const c = sql[k]!;
@@ -34,7 +35,7 @@ export function withoutEmptyStatements(sql: string, migration?: string): string 
       k = end < 0 ? sql.length : end + 2;
     } else if (SPACING.test(c)) {
       k++;
-    } else if (c === ";") {
+    } else if (c === ";" && moduleDepth === 0) {
       if (!empty) out += sql.slice(from, k + 1);
       from = k + 1;
       empty = true;
@@ -55,12 +56,18 @@ export function withoutEmptyStatements(sql: string, migration?: string): string 
         k++;
         while (k < sql.length && /[A-Za-z0-9_$\x80-\uFFFF]/.test(sql[k]!)) k++;
         if (head.length < 6) head.push(sql.slice(start, k).toUpperCase());
+      } else if (migration !== undefined && c === "(" && (moduleDepth || /^(?:EXPLAIN (?:QUERY PLAN )?)?CREATE VIRTUAL TABLE(?: |$)/.test(head.join(" ")))) {
+        // SQLite gives the module raw arguments, which can include semicolons and variables.
+        moduleDepth++;
+        k++;
+      } else if (c === ")" && moduleDepth) {
+        moduleDepth--;
+        k++;
       } else if (migration !== undefined && /[?:@$#]/.test(c)) {
         // The synchronous Durable Object deploy has no WebAssembly. As in check_script in
         // engine/migrate/src/sql.rs, only migrations run without bindings, not app queries.
         const param = /^(?:\?\d*|[:@$#](?:::)*[A-Za-z0-9_$\x80-\uFFFF](?:[A-Za-z0-9_$\x80-\uFFFF]|::)*(?:\([^)\x09-\x0d ]*\))?)/.exec(sql.slice(k));
-        // A virtual table's arguments are text for its module, not expressions.
-        if (param && !/^(?:EXPLAIN (?:QUERY PLAN )?)?CREATE VIRTUAL TABLE(?: |$)/.test(head.join(" "))) throw new Error(`reylo: migration ${migration} has an unbound SQLite parameter '${param[0]}': write a literal value or explicit NULL instead`);
+        if (param && !moduleDepth) throw new Error(`reylo: migration ${migration} has an unbound SQLite parameter '${param[0]}': write a literal value or explicit NULL instead`);
         k += param?.[0].length ?? 1;
       } else {
         k++;

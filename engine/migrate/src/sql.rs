@@ -70,7 +70,7 @@ pub(crate) fn check_script(sql: &str, dialect: Dialect, turso: bool) -> Result<(
         return check_turso_script(sql);
     }
     let (tokens, _) = scan::lexemes(sql);
-    for statement in tokens.split(|t| t.sym == TK_SEMI) {
+    for statement in tokens.split(sqlite_separator()) {
         let Some(t) = statement.iter().find(|t| t.sym == TK_VARIABLE) else { continue };
         // SQLite passes a virtual table's arguments as text to the module, e.g. fts5vocab($docs, row).
         let head: Vec<_> = statement.iter().take(6).map(|t| t.sym).collect();
@@ -82,13 +82,63 @@ pub(crate) fn check_script(sql: &str, dialect: Dialect, turso: bool) -> Result<(
     Ok(())
 }
 
+/// A candidate statement end, not the synthetic semicolon at EOF or one inside raw module
+/// arguments such as fts5vocab($docs;@part, row). A trigger body still needs sqlite3_complete.
+pub(crate) fn sqlite_separator() -> impl FnMut(&syntax::lalr::Lexeme) -> bool {
+    use syntax::sqlite::generated::*;
+    let mut depth = 0usize;
+    move |t| {
+        match t.sym {
+            TK_LP => depth += 1,
+            TK_RP => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && t.sym == TK_SEMI && t.start != t.end
+    }
+}
+
 fn unbound(param: &str) -> crate::Error {
     crate::Error::new(format!("Unbound SQLite parameter '{param}': write a literal value or explicit NULL instead"))
 }
 
-/// Turso's parser decides which brackets quote a name and which enclose expressions. Only the
-/// latter can contain parameters: `AS [@name]` is a name but `ARRAY[?][1::hi]` has two bindings.
+/// Don't require the installed driver to use our parser's version of the grammar just to read
+/// a '?' literal. Only a bracket can make the lexer's reading ambiguous: `AS [@name]` is a name
+/// but `ARRAY[?][1::hi]` holds two bindings. Even a comment marker can be part of a bracketed name.
 fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
+    use turso_parser::token::TokenType::*;
+    let mut depth = 0usize;
+    let mut lexer = turso_parser::lexer::Lexer::new(sql.as_bytes());
+    let mut after_as = false;
+    while let Some(token) = lexer.next() {
+        let token = match token {
+            Ok(t) => t,
+            Err(_) if depth > 0 => return check_turso_brackets(sql),
+            Err(e) => return Err(crate::Error::new(e.to_string())),
+        };
+        // A quoted name ends at the first ']', even where the lexer swallowed it in a
+        // string or comment. Check before skipping trivia, including the rest of a line.
+        if depth > 0 && token.token_type != TK_RBRACKET && token.value.contains(&b']') {
+            return check_turso_brackets(sql);
+        }
+        match token.token_type {
+            TK_NONE => continue,
+            // After AS the bracket always opens a name. As in Turso's parse_bracket_quoted_name,
+            // read its bytes directly, not as SQL tokens.
+            TK_LBRACKET if depth == 0 && after_as => {
+                while lexer.eat().is_some_and(|b| b != b']') {}
+            }
+            TK_LBRACKET => depth += 1,
+            TK_RBRACKET => depth = depth.saturating_sub(1),
+            TK_VARIABLE if depth == 0 => return Err(unbound(&token.to_utf8())),
+            TK_VARIABLE => return check_turso_brackets(sql),
+            _ => {}
+        }
+        after_as = token.token_type == TK_AS;
+    }
+    Ok(())
+}
+
+fn check_turso_brackets(sql: &str) -> Result<(), crate::Error> {
     use turso_parser::ast::fmt::{BlankContext, ToTokens, TokenStream};
     use turso_parser::token::TokenType;
     struct Check;
@@ -1401,8 +1451,8 @@ mod tests {
             assert_eq!(conn.prepare(sql).unwrap().parameter_count(), 0, "{sql}");
             check_script(sql, Dialect::Sqlite, false).unwrap();
         }
-        let vocab = "create virtual table vocab using fts5vocab($docs, row)";
-        conn.execute_batch("create virtual table \"$docs\" using fts5(body)").unwrap();
+        let vocab = "create virtual table vocab using fts5vocab($docs;@part, row)";
+        conn.execute_batch("create virtual table \"$docs;@part\" using fts5(body)").unwrap();
         for prefix in ["", "explain ", "explain query plan "] {
             let sql = format!("{prefix}{vocab}");
             assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);
@@ -1412,6 +1462,17 @@ mod tests {
         for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlserver] {
             check_script("select @x, $x, :x, ?", d, false).unwrap();
         }
+    }
+
+    #[test]
+    fn turso_scripts_need_no_parse_for_unambiguous_tokens_in_newer_syntax() {
+        let lateral = "SELECT * FROM (SELECT 1 AS x) AS a, LATERAL (SELECT a.x || '?' AS label) AS b";
+        check_script(lateral, Dialect::Sqlite, true).unwrap();
+        check_script(&lateral.replace("label", "/*alias*/ [@label]"), Dialect::Sqlite, true).unwrap();
+        check_script(&format!("select 1 as [@label]; {lateral}"), Dialect::Sqlite, true).unwrap();
+        assert!(check_script("select 1 as [--], ?", Dialect::Sqlite, true).is_err());
+        assert!(check_script("select 1 as [@label]; select ARRAY[?][1]", Dialect::Sqlite, true).is_err());
+        assert!(check_script(&lateral.replace("'?'", ":id"), Dialect::Sqlite, true).unwrap_err().message.contains("':id'"));
     }
 
     #[test]

@@ -138,6 +138,7 @@ test("a file with a libSQL vector index refuses unbound parameters on the local 
   assert.equal(update.status, 1);
   assert.match(update.stdout + update.stderr, /parameter ':note'/);
   assert.match(command(root, "run", "select note from docs").stdout, /kept/);
+  reylo(root, "run", 'create virtual table "$docs;@part" using fts5(body); create virtual table vocab using fts5vocab($docs;@part, row); select * from vocab;');
 });
 
 test("Turso checks the whole plan before dev or reset changes a table", () => {
@@ -169,9 +170,10 @@ test("migrate(db) on Turso checks expressions inside arrays and subscripts, not 
       "delete from users where ARRAY['a]b', ?][2] is null",
       "delete from users where array_length(ARRAY[1][1::hi]) = 0",
       "drop table if exists [old--copy]; delete from users where ? is null",
+      "drop table if exists [old/*copy]; delete from users where ? is null",
     ]) {
       writeFileSync(file, sql);
-      await assert.rejects(inProject(root, () => migrate(db)), /bio\.sql[\s\S]*Unbound SQLite parameter/);
+      await assert.rejects(inProject(root, () => migrate(db)), /bio\.sql[\s\S]*Unbound SQLite parameter/, sql);
     }
     writeFileSync(file, "-- a\0b\ndelete from users where ? is null");
     await assert.rejects(inProject(root, () => migrate(db)), /bio\.sql[\s\S]*NUL character/);
