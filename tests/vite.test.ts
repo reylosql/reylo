@@ -27,6 +27,42 @@ test("a plugin instance refuses concurrent bounded builds", async () => {
   await plugin.buildEnd.handler.call(third);
 });
 
+test("a Rolldown watcher starts a fresh build after interrupted hooks", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-watch-restart-"));
+  const id = join(root, "q.sql");
+  writeFileSync(id, "select 1");
+  const builds: unknown[] = [];
+  t.mock.method(await tooling(), "bundledModule", async (...args: Parameters<typeof import("../src/loader.ts").bundledModule>) => {
+    builds.push(args[3]);
+    return { code: "", entry: id, watched: [], missing: [], directories: [] };
+  });
+  const plugin = reylo();
+  const context = { data: {}, meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile() {}, warn: assert.fail, getModuleIds: () => [id] };
+  try {
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    // A preceding hook failed, so neither buildEnd nor watchChange reached this plugin.
+    plugin.closeBundle.call(context);
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    assert.notEqual(builds[0], builds[1]);
+    plugin.closeWatcher.call(context);
+    const next = { ...context, data: {} };
+    plugin.buildStart.call(next);
+    await plugin.buildEnd.handler.call(next);
+  } finally {
+    plugin.closeWatcher.call(context);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a closed Rollup watcher cannot start a late graph", () => {
+  const plugin = reylo();
+  const context = { getModuleIds: () => [] };
+  plugin.closeWatcher.call(context);
+  assert.throws(() => plugin.buildStart.call(context), /already ended/);
+});
+
 test("Rolldown observes the first directory change but not ordinary files in the workspace", async t => {
   const root = mkdtempSync(join(tmpdir(), "reylo-members-"));
   const id = join(root, "q.sql");

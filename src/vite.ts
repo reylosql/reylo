@@ -442,7 +442,13 @@ export default function reylo() {
       for (const file of retired) rmSync(file, { force: true });
       retired.clear();
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
-      if (!dev) start(this);
+      if (!dev) {
+        const meta = (this as { meta?: { rolldownVersion?: string; watchMode?: boolean } }).meta;
+        if (meta?.rolldownVersion && meta.watchMode && owner === graph(this)) {
+          owner = undefined; build = undefined; buildUsed = false;
+        }
+        start(this);
+      }
     },
     // Vite's dev server bundles a dependency before any plugin's `load` runs, which would leave the
     // placeholder empty: reylo stays out of that, in every environment (the Cloudflare plugin's
@@ -484,7 +490,7 @@ export default function reylo() {
         if (!dev && this.meta) start(this);
         const compilation = dev ? undefined : build;
         const { bundledModule } = await tooling(dirname(id));
-        if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
+        if (!dev && (compilation !== build || closed.has(graph(this)))) throw new Error("reylo: this build has already ended.");
         buildUsed = true;
         if (build && !dev && this.meta?.watchMode) {
           signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -499,9 +505,9 @@ export default function reylo() {
           const changes = new Set<string>();
           if (dev && !disabled) loading.add(changes);
           try {
-            if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
+            if (!dev && (compilation !== build || closed.has(graph(this)))) throw new Error("reylo: this build has already ended.");
             result = await bundledModule(id, readSqlFile(id), root, compilation);
-            if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
+            if (!dev && (compilation !== build || closed.has(graph(this)))) throw new Error("reylo: this build has already ended.");
           } finally {
             loading.delete(changes);
           }
@@ -682,11 +688,17 @@ export default function reylo() {
     watchChange(id: string) {
       if (unobserved.size) observed(resolve(id));
     },
-    closeWatcher: closeWatches,
+    closeWatcher(this: object) {
+      const meta = (this as { meta?: { rolldownVersion?: string } }).meta;
+      if (!meta?.rolldownVersion) closed.add(graph(this));
+      else if (owner === graph(this)) { owner = undefined; build = undefined; buildUsed = false; }
+      closeWatches();
+    },
     closeBundle(this: object, error?: Error) {
       if (error && !(this as { meta?: { rolldownVersion?: string } }).meta?.rolldownVersion) closed.add(graph(this));
-      if (owner === graph(this)) {
-        owner = undefined; build = undefined;
+      const meta = (this as { meta?: { rolldownVersion?: string; watchMode?: boolean } }).meta;
+      if (!(meta?.rolldownVersion && meta.watchMode) && owner === graph(this)) {
+        owner = undefined; build = undefined; buildUsed = false;
       }
       if (dev) closeWatches();
     },
@@ -704,6 +716,7 @@ export default function reylo() {
         if (!dev && owner && !(this as { meta?: { rolldownVersion?: string } }).meta?.rolldownVersion) closed.add(owner);
         build = undefined;
         owner = undefined;
+        buildUsed = false;
         transforms.clear();
         // A query no longer imported will never reach load again. A failed graph is incomplete:
         // its inputs must survive so the next fix can rebuild it.

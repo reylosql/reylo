@@ -327,3 +327,49 @@ for (const host of ["rollup", "rolldown"]) test(`${host} can reuse a plugin afte
     await run([plugin]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a delayed Rolldown result close cannot disrupt the next watched build", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-late-close-"));
+  const input = join(root, "index.js");
+  const query = join(root, "q.sql");
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table users (id integer primary key)");
+  db.close();
+  writeFileSync(query, "select id from users");
+  writeFileSync(input, 'export { default } from "./q.sql";\n');
+  const { watch } = await import("rolldown");
+  const { default: reylo } = await import("reylo/rolldown");
+  const first = Promise.withResolvers();
+  const paused = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  let builds = 0;
+  const watcher = await watch({
+    input, external: /^reylo(\/|$)/,
+    output: { file: join(root, "out.js"), format: "es" },
+    plugins: [reylo(), { name: "pause-second", async buildEnd(error) {
+      if (!error && ++builds === 2) { paused.resolve(); await release.promise; }
+    } }],
+  });
+  watcher.on("event", event => {
+    if (event.code === "ERROR") { first.reject(event.error); second.reject(event.error); }
+    if (event.code === "BUNDLE_END") {
+      if (builds === 1) first.resolve(event.result);
+      else { event.result?.close(); second.resolve(); }
+    }
+  });
+  try {
+    const previous = await first.promise;
+    writeFileSync(input, 'export { default } from "./q.sql";\n// rebuild\n');
+    await paused.promise;
+    await previous.close();
+    release.resolve();
+    await second.promise;
+  } finally {
+    release.resolve();
+    await watcher.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
