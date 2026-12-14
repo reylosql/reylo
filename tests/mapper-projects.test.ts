@@ -225,10 +225,13 @@ test("reopening a handle waits for its previous session to close", async () => {
 test("a shared offline session reports each package's own project path", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-mapper-path-")));
   writeFileSync(join(root, "package.json"), '{"workspaces":["packages/*"]}');
-  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://127.0.0.1:1/no_database\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://test:test@127.0.0.1:1/no_database\n");
   const dir = join(root, "packages", "a");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "package.json"), '{}');
+  const previous = { PGUSER: process.env.PGUSER, PGPASSWORD: process.env.PGPASSWORD };
+  process.env.PGUSER = "ambient";
+  process.env.PGPASSWORD = "ambient";
   const mapper = mapperHandlers();
   try {
     await mapper.openProject!({ projectHandle: "offline", configFileName: join(root, "tsconfig.json") });
@@ -236,6 +239,9 @@ test("a shared offline session reports each package's own project path", async (
     assert.match(reportedDiagnostics(result as Parameters<typeof reportedDiagnostics>[0])[0]!.messageText, /\.\.\/\.\.\/\.reylo\.yaml/);
   } finally {
     await mapper.closeProject!({ projectHandle: "offline" });
+    for (const name of ["PGUSER", "PGPASSWORD"] as const) {
+      if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name];
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
