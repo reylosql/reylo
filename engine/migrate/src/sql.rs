@@ -105,9 +105,19 @@ fn unbound(param: &str) -> crate::Error {
 /// a '?' literal. Only a bracket can make the lexer's reading ambiguous: `AS [@name]` is a name
 /// but `ARRAY[?][1::hi]` holds two bindings. Even a comment marker can be part of a bracketed name.
 fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
+    let mut rest = sql.as_bytes();
+    while !rest.is_empty() {
+        rest = check_turso_statement(rest)?;
+    }
+    Ok(())
+}
+
+/// Resume at the next statement even when the parser had to read this one. An unrelated
+/// statement in the same migration may use syntax newer than the bundled parser.
+fn check_turso_statement(sql: &[u8]) -> Result<&[u8], crate::Error> {
     use turso_parser::token::TokenType::*;
     let mut depth = 0usize;
-    let mut lexer = turso_parser::lexer::Lexer::new(sql.as_bytes());
+    let mut lexer = turso_parser::lexer::Lexer::new(sql);
     let mut after_as = false;
     while let Some(token) = lexer.next() {
         let token = match token {
@@ -122,6 +132,7 @@ fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
         }
         match token.token_type {
             TK_NONE => continue,
+            TK_SEMI if depth == 0 => break,
             // After AS the bracket always opens a name. As in Turso's parse_bracket_quoted_name,
             // read its bytes directly, not as SQL tokens.
             TK_LBRACKET if depth == 0 && after_as => {
@@ -135,10 +146,10 @@ fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
         }
         after_as = token.token_type == TK_AS;
     }
-    Ok(())
+    Ok(lexer.remaining())
 }
 
-fn check_turso_brackets(sql: &str) -> Result<(), crate::Error> {
+fn check_turso_brackets(sql: &[u8]) -> Result<&[u8], crate::Error> {
     use turso_parser::ast::fmt::{BlankContext, ToTokens, TokenStream};
     use turso_parser::token::TokenType;
     struct Check;
@@ -152,10 +163,11 @@ fn check_turso_brackets(sql: &str) -> Result<(), crate::Error> {
             Ok(())
         }
     }
-    for cmd in turso_parser::parser::Parser::new(sql.as_bytes()) {
-        cmd.map_err(|e| crate::Error::new(e.to_string()))?.to_tokens(&mut Check, &BlankContext)?;
+    let mut parser = turso_parser::parser::Parser::new(sql);
+    if let Some(cmd) = parser.next_cmd().map_err(|e| crate::Error::new(e.to_string()))? {
+        cmd.to_tokens(&mut Check, &BlankContext)?;
     }
-    Ok(())
+    Ok(&sql[parser.offset()..])
 }
 
 /// The tokens of `sql`: words (keywords and bare names), quoted names, string literals, numbers and
@@ -1470,6 +1482,11 @@ mod tests {
         check_script(lateral, Dialect::Sqlite, true).unwrap();
         check_script(&lateral.replace("label", "/*alias*/ [@label]"), Dialect::Sqlite, true).unwrap();
         check_script(&format!("select 1 as [@label]; {lateral}"), Dialect::Sqlite, true).unwrap();
+        for name in ["[@archive]", "[a;@b]", "[old--copy]"] {
+            let sql = format!("{lateral}; drop table if exists {name}; -- next\n{lateral}");
+            check_script(&sql, Dialect::Sqlite, true).unwrap();
+            assert!(check_script(&format!("{sql}; select :tail"), Dialect::Sqlite, true).unwrap_err().message.contains("':tail'"));
+        }
         assert!(check_script("select 1 as [--], ?", Dialect::Sqlite, true).is_err());
         assert!(check_script("select 1 as [@label]; select ARRAY[?][1]", Dialect::Sqlite, true).is_err());
         assert!(check_script(&lateral.replace("'?'", ":id"), Dialect::Sqlite, true).unwrap_err().message.contains("':id'"));
