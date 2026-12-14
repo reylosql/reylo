@@ -43,8 +43,7 @@ function fallbackWritable(dir: string): boolean {
   for (let attempt = 0; attempt < SLOTS; attempt++) {
     try {
       closeSync(openSync(probe, "wx", 0o600));
-      remove();
-      return true;
+      return remove();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !remove()) return false;
     }

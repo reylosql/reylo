@@ -178,6 +178,26 @@ test("the fallback reclaims an abandoned empty probe", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("the fallback skips a bank when its probe cannot be removed", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-cleanup-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const dir = dirname(first.path);
+    first.close();
+    const unlink = fs.unlinkSync;
+    const mock = t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
+      if (String(path) === join(dir, ".probe")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return unlink(path);
+    }).mock;
+    syncBuiltinESMExports();
+    try {
+      const next = localMapperSignal("record", "handle", root);
+      try { assert.notEqual(dirname(next.path), dir); next.notify(); assert.ok(fs.existsSync(next.path)); }
+      finally { next.close(); }
+    } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("the fallback does not remove a nonempty probe", () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-signal-probe-data-"));
   try {
