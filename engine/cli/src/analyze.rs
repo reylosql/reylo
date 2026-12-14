@@ -410,6 +410,7 @@ fn format_of(name: &str) -> Option<Format> {
 
 async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i32 {
     let mut sessions = Sessions::default();
+    let mut window = Window::default();
     let mut flagged = false;
     // Whether a statement is printed yet, which the next one is set apart from.
     let mut shown = false;
@@ -426,7 +427,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Err(message) => return fail(&message),
         };
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-        let (descriptor, analysis) = match check(session, &input.sql, &version, dialect, project).await {
+        let (descriptor, analysis) = match window.check(session, target, at, &version).await {
             Ok(checked) => checked,
             Err(failure) => return fail(&failed(input, &failure)),
         };
@@ -516,7 +517,36 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
 /// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
 /// failure no later statement can be read past: the connection is gone, or never was the database's.
 pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
-    match session.analyze(sql).await {
+    checked(session.analyze(sql).await, sql, version, dialect, project)
+}
+
+/// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
+/// a watch never carries pending output across a save. Plans still run one at a time, in file order.
+#[derive(Default)]
+pub(crate) struct Window(std::vec::IntoIter<Option<Result<Analysis, Failure>>>);
+
+impl Window {
+    pub(crate) async fn check(&mut self, session: &mut Session, target: &Target, at: usize, version: &DialectVersion) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+        let input = &target.inputs[at];
+        let database = target.database(input);
+        if self.0.len() == 0 {
+            if let Session::Postgres(pg) = session {
+                let sql: Vec<_> = target.inputs[at..].iter().take(8).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+                if sql.len() > 1 {
+                    self.0 = pg.analyze_window(&sql).await.into_iter();
+                }
+            }
+        }
+        let result = match self.0.next().flatten() {
+            Some(result) => result,
+            None => session.analyze(&input.sql).await,
+        };
+        checked(result, &input.sql, version, database.dialect, &database.project)
+    }
+}
+
+fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+    match result {
         Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
         Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => Err(failure),
         Err(Failure::Locked(message) | Failure::Error(message)) => Ok((

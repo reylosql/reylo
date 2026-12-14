@@ -462,7 +462,8 @@ fn parse(url: &str) -> Result<Opts, String> {
                 tls = match value.trim() {
                     "" | "false" | "0" => None,
                     json if json.starts_with('{') => {
-                        let ssl: Value = serde_json::from_str(json).map_err(|e| format!("ssl={json} is not JSON: {e}"))?;
+                        // The ssl parameter can contain a private key.
+                        let ssl: Value = serde_json::from_str(json).map_err(|e| format!("ssl is not JSON: {e}"))?;
                         let reject = ssl["rejectUnauthorized"].as_bool().unwrap_or(true);
                         let pem = |key: &str| match &ssl[key] {
                             Value::String(text) => vec![text.clone()],
@@ -479,7 +480,7 @@ fn parse(url: &str) -> Result<Opts, String> {
                     }
                     "true" | "1" => Some((true, true)),
                     // mysql2's profiles carry their own certificates, which this engine does not.
-                    profile => return Err(format!("ssl={profile} names one of mysql2's certificate profiles, which this engine does not carry: write ssl={{\"rejectUnauthorized\":true}} and name the profile's certificates in NODE_EXTRA_CA_CERTS")),
+                    _ => return Err("This engine does not carry mysql2's certificate profiles: write ssl={\"rejectUnauthorized\":true} and name the profile's certificates in NODE_EXTRA_CA_CERTS".into()),
                 }
             }
             "ssl-mode" | "sslmode" | "ssl_mode" => {
@@ -569,6 +570,15 @@ mod tests {
         assert_eq!(tls("mysql://root@h/app?ssl=true"), Some((false, false)));
         assert!(parse("mysql://root@h/app?ssl-mode=sometimes").is_err());
         assert!(parse("mysql://root@h/app?charset=utf8mb4&ssl=Amazon%20RDS").unwrap_err().contains("NODE_EXTRA_CA_CERTS"));
+    }
+
+    #[test]
+    fn an_invalid_ssl_setting_is_not_quoted_in_an_error() {
+        for ssl in [r#"{"key":"private-marker""#, "private-marker"] {
+            let error = parse(&format!("mysql://root@h/app?ssl={ssl}")).unwrap_err();
+            assert!(error.contains("ssl"));
+            assert!(!error.contains("private-marker"));
+        }
     }
 
     #[test]

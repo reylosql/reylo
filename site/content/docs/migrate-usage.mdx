@@ -172,6 +172,12 @@ fn main() {
     println!("cargo:rerun-if-changed=reylo/migrations");
 }
 ```
+
+Switching `REYLO_CONFIG` or editing the project file doesn't automatically recompile `reylo::migrate!()`. After changing `dir` or `migrate.exclude`, clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
+
+```sh
+cargo clean -p my-app --release && cargo build -p my-app --release
+```
 </Rust>
 
 A [Cloudflare Durable Object](/docs/durable-objects#migrations) runs its migrations on itself, from its constructor.

@@ -91,8 +91,8 @@ fn method_index(s: &Statement) -> Option<String> {
 /// `@tursodatabase/database`, says it is ready (or why it can't be), and answers each request, a
 /// line of JSON on its input, with a line of JSON on its output that carries the request's number,
 /// after a mark no other output of the runtime's begins with. Every value comes back as text, as
-/// SQLite's are read: an integer exactly, through the statement's `safeIntegers`, and a blob as its
-/// bytes read as UTF-8.
+/// SQLite's are read: an integer exactly, through the statement's `safeIntegers`, and a blob's
+/// bytes in hexadecimal after `\x`.
 const SCRIPT: &str = r#"
 (async () => {
   const { createRequire } = require("node:module");
@@ -101,7 +101,7 @@ const SCRIPT: &str = r#"
   const { createInterface } = require("node:readline");
   const [root, file, wanted] = process.argv.slice(-3);
   const send = (m) => process.stdout.write("\u001ereylo " + JSON.stringify(m) + "\n");
-  const text = (v) => (v === null || v === undefined ? null : typeof v === "object" ? Buffer.from(v).toString("utf8") : String(v));
+  const text = (v) => (v === null || v === undefined ? null : typeof v === "object" ? "\\x" + Buffer.from(v).toString("hex") : String(v));
   let db;
   let connect;
   let experimental;
