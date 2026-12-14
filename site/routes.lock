@@ -44,6 +44,7 @@
 /docs/clickhouse
 /docs/compare
 /docs/configuration
+/docs/custom-lint-rules
 /docs/d1
 /docs/database-per-tenant
 /docs/deployment

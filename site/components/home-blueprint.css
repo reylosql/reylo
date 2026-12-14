@@ -315,7 +315,7 @@
   scroll-margin-top: 2.75rem;
 }
 
-/* Upper-left beat index (`01`–`12`): signature Reylo lightsaber yellow with warm glow. */
+/* Upper-left beat index (`01`–`13`): signature Reylo lightsaber yellow with warm glow. */
 .rh-bp-index {
   position: absolute;
   top: 1.25rem;
@@ -460,6 +460,180 @@
   border-top: 0;
 }
 
+/* Beat 01's longer literal overview sentence gets a wider measure and calmer scale so it sits on 3 balanced lines above the two cards. */
+#overview .rh-beat-head {
+  max-width: 50rem;
+}
+
+#overview .rh-beat-h {
+  font-size: clamp(1.375rem, 2.35vw, 1.9375rem);
+  line-height: 2.5rem;
+}
+
+/* ── Beat 01: Two framed cards (Reylo Engine + Reylo Migrate) ── */
+.rh-ov-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+  width: 100%;
+  text-align: left;
+}
+
+.rh-ov-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1.75rem 1.75rem 1.625rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.875rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 160ms, background-color 160ms, box-shadow 160ms;
+}
+
+.rh-ov-card:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 45%, var(--color-fd-border));
+  box-shadow: 0 14px 36px -20px rgb(0 0 0 / 0.45);
+}
+
+.dark .rh-ov-card:hover {
+  border-color: rgb(251 196 14 / 0.42);
+  box-shadow: 0 18px 44px -22px rgb(251 196 14 / 0.16);
+}
+
+.rh-ov-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+}
+
+/* Yellow product icon tile matching product-switcher.tsx, with generous breathing room around both marks. */
+.rh-prod-tile {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.375rem;
+  height: 2.375rem;
+  border-radius: 0.625rem;
+  border: 1px solid hsl(44 72% 80%);
+  background: hsl(44 100% 95%);
+  color: hsl(38 72% 28%);
+}
+
+.dark .rh-prod-tile {
+  border-color: color-mix(in oklab, #fbc40e 30%, var(--color-fd-border));
+  background: color-mix(in oklab, #fbc40e 12%, var(--color-fd-card));
+  color: #fbc40e;
+}
+
+.rh-prod-svg-reylo {
+  width: 1.375rem;
+  height: auto;
+}
+
+.rh-prod-svg-migrate {
+  width: 1.1875rem;
+  height: 1.1875rem;
+}
+
+.dark .rh-prod-tile svg {
+  filter: var(--saber-glow-soft);
+}
+
+.rh-ov-title {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.75rem;
+  letter-spacing: -0.025em;
+  color: var(--color-fd-headings);
+}
+
+.rh-ov-body {
+  margin: 1rem 0 0;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.rh-ov-body code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.1em 0.34em;
+  border-radius: 0.3125rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* Follows light/dark theme with Shiki's github-light / github-dark token palette. */
+.rh-ov-code {
+  margin: 1.375rem 0 0;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-background);
+  font: 400 0.75rem/1.375rem var(--font-code);
+  color: #24292e;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.rh-ov-code .rh-pk-kw { color: #d73a49; }
+.rh-ov-code .rh-pk-fn { color: #6f42c1; }
+.rh-ov-code .rh-pk-str { color: #032f62; }
+.rh-ov-code .rh-pk-ok { color: #22863a; }
+.rh-ov-code .rh-pk-mu { color: #6a737d; }
+
+.dark .rh-ov-code {
+  border-color: var(--ml-win-border);
+  background: var(--ml-win);
+  color: var(--ml-win-fg);
+}
+
+.dark .rh-ov-code .rh-pk-kw { color: #f97583; }
+.dark .rh-ov-code .rh-pk-fn { color: #79b8ff; }
+.dark .rh-ov-code .rh-pk-str { color: #9ecbff; }
+.dark .rh-ov-code .rh-pk-ok { color: #85e89d; }
+.dark .rh-ov-code .rh-pk-mu { color: #8b949e; }
+
+.rh-ov-line {
+  display: block;
+  white-space: pre;
+}
+
+.rh-ov-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  margin-top: auto;
+  padding-top: 1.375rem;
+  font: 500 0.875rem/1.25rem var(--font-text);
+  color: var(--color-fd-headings);
+}
+
+.dark .rh-ov-cta {
+  color: #ffd43b;
+}
+
+.rh-ov-arrow {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 150ms;
+}
+
+.rh-ov-card:hover .rh-ov-arrow {
+  transform: translateY(2.5px);
+}
+
 /* ── Unboxed visual adaptations inside single-column beats ── */
 .rh-bp-page .rh-examples {
   padding: 0;
@@ -529,11 +703,24 @@
   width: 86%;
 }
 
+/* Keep desktop code blocks horizontally level across both overview cards. */
+@media (min-width: 800px) {
+  .rh-ov-body {
+    min-height: 4.5rem;
+  }
+}
+
 /* ── Medium & narrow screens ── */
 @media (max-width: 1074px) {
   .rh-bp-page .ml-nav,
   .rh-bp-page .ml-foot {
     padding-inline: 1.5rem;
+  }
+}
+
+@media (max-width: 799px) {
+  .rh-ov-grid {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -572,6 +759,10 @@
     left: 1rem;
   }
 
+  .rh-ov-card {
+    padding: 1.375rem 1.25rem;
+  }
+
   .rh-hero-actions {
     width: 100%;
   }
@@ -595,6 +786,11 @@
   .rh-beat-h {
     font-size: 1.5rem;
     line-height: 2rem;
+  }
+
+  #overview .rh-beat-h {
+    font-size: 1.3125rem;
+    line-height: 1.875rem;
   }
 
   .rh-beat-note {
