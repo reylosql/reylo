@@ -399,59 +399,54 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
     read(text, Variables::default())
 }
 
-/// The file read with each `${VAR}` ([`crate::substitute`]) replaced inside the value it is written
-/// in, so that what a variable holds stays in that value and never reaches another key. A variable
-/// that is a whole plain value is read as YAML reads what it holds there: a boolean, a number, null
-/// or a list where YAML reads one, and text otherwise; one in quotes, beside other text or in a block
-/// of text is text. A variable in a key or a comment is left as written, and one in a command key's
-/// value is the host's ([`COMMAND_KEYS`]). A value that needs a variable nothing sets, with no
-/// fallback, keeps it as written and is named in [`Project::unset`], so that a host refuses it only
-/// where it reads the key; a value that isn't text can't keep it so, and the file is refused, naming
-/// the variable.
+/// The file read with each `${VAR}` ([`crate::substitute`]) replaced inside the value it is
+/// written in, once the file is parsed, so that what a variable holds stays in that value and never
+/// reaches another key. A variable that is a whole plain value reads as YAML reads what it holds: a
+/// boolean, null, or a list of texts, where YAML reads one, and text otherwise; one in quotes, beside
+/// other text or in a block of text is text. A variable in a key or a comment is left as written, and
+/// one in a command key's value is the host's ([`COMMAND_KEYS`]). A value that needs a variable
+/// nothing sets, with no fallback, keeps it as written and is named in [`Project::unset`], so that a
+/// host refuses it only where it reads the key; a value that isn't text can't keep it so, and the
+/// file is refused, naming the variable.
 pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     if blank(text) {
         return Ok(Project::default());
     }
     let vars = substitute::vars(text);
-    let Written { keys, places } = written(text, &vars)?;
+    if vars.is_empty() {
+        let project: Project = serde_yaml::from_str(text).map_err(|e| {
+            let at = e.location().map_or(0, |l| l.index());
+            error(text, at, &message(&e))
+        })?;
+        validate_generators(text, &project.generators)?;
+        return Ok(project);
+    }
+    let marked = Marked::new(text, &vars);
     let environment = |name: &str| variables.environment.and_then(|e| e.get(name).cloned());
     let everywhere = |name: &str| environment(name).or_else(|| variables.files.and_then(|f| f.get(name).cloned()));
-    // What each variable needs that nothing sets, where it needs anything.
-    let mut needs = vec![Vec::new(); vars.len()];
-    let values: Vec<Option<String>> = (0..vars.len())
-        .map(|k| {
-            if places[k] == Place::Nowhere || keys[k].iter().any(|key| COMMAND_KEYS.contains(&key.as_str())) {
-                return None;
-            }
-            let get: &dyn Fn(&str) -> Option<String> = if keys[k].iter().any(|key| key == "env") { &environment } else { &everywhere };
-            substitute::value(&vars[k], get).map(|(value, _)| value).map_err(|names| needs[k] = names).ok()
-        })
-        .collect();
-    let edited = Edited::of(text, &vars, &places, &values);
-    let mut project: Project = serde_yaml::from_str(&edited.text).map_err(|e| {
-        let at = e.location().map(|l| l.index());
-        let error = edited.error(text, e);
+    let value = |key: &str, k: usize| {
+        if COMMAND_KEYS.contains(&key) {
+            return None;
+        }
+        let get: &dyn Fn(&str) -> Option<String> = if key == "env" { &environment } else { &everywhere };
+        Some(substitute::value(&vars[k], get).map(|(value, _)| value))
+    };
+    let (tree, needs) = marked.read(text, &vars, &value)?;
+    let emitted = serde_yaml::to_string(&tree).expect("a YAML value serializes");
+    let mut project: Project = serde_yaml::from_str(&emitted).map_err(|e| {
+        let message = message(&e);
         // A value that isn't text, such as a boolean, can't keep a variable as written: the file
-        // can't be read until the variable is set. The error is in the variable's value, or, for one
-        // beside other text, the parse names its key and places it where the value starts.
-        let at_key = |key: &str| error.message.strip_prefix(key).is_some_and(|rest| rest.starts_with(": ") || rest.starts_with('['));
-        let after = |var: &Var| var.at >= error.start && !text[error.start..var.at].contains('\n');
-        let unset = at.and_then(|at| edited.variable_at(at)).filter(|&k| !needs[k].is_empty()).or_else(|| (0..vars.len()).find(|&k| !needs[k].is_empty() && places[k] == Place::Within && after(&vars[k]) && keys[k].iter().any(|key| at_key(key))));
-        match unset {
-            Some(k) => unset_error(keys[k].iter().find(|key| at_key(key)).unwrap_or(&keys[k][0]), &needs[k], &vars[k]),
-            None => error,
+        // can't be read until the variable is set.
+        match needs.iter().find(|need| message.strip_prefix(need.key.as_str()).is_some_and(|rest| rest.starts_with(": ") || rest.starts_with('['))) {
+            Some(need) => unset_error(&need.key, &need.names, &vars[need.var]),
+            None => error(text, marked.locate(text, &vars, &message).unwrap_or(0), &message),
         }
     })?;
-    if !vars.is_empty() {
-        project = restored(project, &|s| edited.restore(s));
-    }
-    for (needs, keys) in needs.iter().zip(&keys).filter(|(needs, _)| !needs.is_empty()) {
-        for key in keys {
-            let names = project.unset.entry(key.clone()).or_default();
-            for name in needs {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
+    for need in &needs {
+        let names = project.unset.entry(need.key.clone()).or_default();
+        for name in &need.names {
+            if !names.contains(name) {
+                names.push(name.clone());
             }
         }
     }
@@ -468,23 +463,14 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
         return Ok(None);
     }
     let vars = substitute::vars(text);
-    let Written { keys, places } = written(text, &vars)?;
+    let marked = Marked::new(text, &vars);
     let get = |name: &str| environment.get(name).cloned();
-    let mut values = Vec::with_capacity(vars.len());
-    for (k, var) in vars.iter().enumerate() {
-        if places[k] == Place::Nowhere || !keys[k].iter().any(|key| key == "env") {
-            values.push(None);
-            continue;
-        }
-        match substitute::value(var, &get) {
-            Ok((value, _)) => values.push(Some(value)),
-            Err(names) => return Err(unset_error("env", &names, var)),
-        }
+    let value = |key: &str, k: usize| (key == "env").then(|| substitute::value(&vars[k], &get).map(|(value, _)| value));
+    let (tree, needs) = marked.read(text, &vars, &value)?;
+    if let Some(need) = needs.first() {
+        return Err(unset_error("env", &need.names, &vars[need.var]));
     }
-    let edited = Edited::of(text, &vars, &places, &values);
-    let value: serde_yaml::Value = serde_yaml::from_str(&edited.text).map_err(|e| edited.error(text, e))?;
-    let files = value.get("env").and_then(|env| serde_yaml::from_value::<Option<Vec<String>>>(env.clone()).ok()).flatten();
-    Ok(files.map(|files| files.iter().map(|f| edited.restore(f)).collect()))
+    Ok(tree.get("env").and_then(|env| serde_yaml::from_value::<Option<Vec<String>>>(env.clone()).ok()).flatten())
 }
 
 /// The error for a value the file can't be read without, which needs the variables `names`.
@@ -498,159 +484,82 @@ fn unset_error(key: &str, names: &[String], var: &Var) -> ConfigError {
     }
 }
 
-/// Where a variable is written, as the parse of the file reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// In a key or a comment: left as written.
-    Nowhere,
-    /// The whole of a plain value: read as YAML reads what it holds there.
-    Plain,
-    /// The whole of a quoted value: text.
-    Quoted,
-    /// Beside other text in a value, or in a block of text: text.
-    Within,
-}
-
-/// The file as it writes itself, each variable standing for itself.
-struct Written {
-    /// The keys each variable's value is in, by the variable's place in the file: none for one in a
-    /// key or a comment. A mapping's entries are in its keys, joined with `.`
-    /// (`migrate.exclude.tables`), and a sequence's items in the sequence's key.
-    keys: Vec<Vec<String>>,
-    places: Vec<Place>,
-}
-
-fn written(text: &str, vars: &[Var]) -> Result<Written, ConfigError> {
-    let mut written = Written { keys: vec![Vec::new(); vars.len()], places: vec![Place::Nowhere; vars.len()] };
-    if vars.is_empty() {
-        return Ok(written);
-    }
-    let edited = Edited::of(text, vars, &written.places, &vec![None; vars.len()]);
-    let value: serde_yaml::Value = serde_yaml::from_str(&edited.text).map_err(|e| edited.error(text, e))?;
-    strings(&value, "", &|s| edited.restore(s), &mut |key, s| {
-        let found = edited.markers(s);
-        let whole = matches!(found.as_slice(), [k] if s == edited.marker(*k));
-        for k in found {
-            if !written.keys[k].iter().any(|have| have == key) {
-                written.keys[k].push(key.to_string());
-            }
-            if written.places[k] == Place::Nowhere {
-                written.places[k] = if whole { place(text, &vars[k]) } else { Place::Within };
-            }
-        }
-    });
-    Ok(written)
-}
-
-/// Where a variable that is a whole value is written: in quotes, in a block of text, or plain.
-fn place(text: &str, var: &Var) -> Place {
-    let before = text[..var.at].chars().next_back();
-    let after = text[var.at + var.written.len()..].chars().next();
-    if matches!(before, Some('"' | '\'')) && after == before {
-        return Place::Quoted;
-    }
-    // A block of text holding the variable alone starts on its own line, below `key: |` or `key: >-`.
-    let line = text[..var.at].rfind('\n').map_or(0, |n| n + 1);
-    let header = text[..line].lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.split(" #").next().unwrap_or(l).trim_end());
-    let indicator = header.and_then(|h| h.rsplit([' ', '\t']).next()).unwrap_or("");
-    let block = text[line..var.at].chars().all(|c| c == ' ' || c == '\t') && indicator.starts_with(['|', '>']) && indicator[1..].chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+');
-    if block { Place::Within } else { Place::Plain }
-}
-
-/// What a whole plain value holding `value` is, as YAML reads it there, written as one value that
-/// can't reach past itself: a boolean, a number (in its own spelling), null, or a list of those, and
-/// otherwise its text, as JSON, so that what a variable holds is never a mapping.
-fn plain(value: &str) -> String {
-    use serde_yaml::Value;
-    fn scalars(value: &Value) -> bool {
-        match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
-            Value::Sequence(items) => items.iter().all(scalars),
-            _ => false,
-        }
-    }
-    let token = value.trim();
-    match serde_yaml::from_str::<Value>(value) {
-        Ok(Value::Null) => "null".to_string(),
-        Ok(Value::Bool(b)) => b.to_string(),
-        Ok(Value::Number(_)) if token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_')) => token.to_string(),
-        Ok(Value::Number(n)) => n.to_string(),
-        Ok(list @ Value::Sequence(_)) if scalars(&list) => serde_json::to_string(&list).unwrap_or_else(|_| as_text(value)),
-        _ => as_text(value),
+/// A parse's message, without the " at line L column C" it carries: the host places the error itself.
+fn message(e: &serde_yaml::Error) -> String {
+    let message = e.to_string();
+    match message.rfind(" at line ") {
+        Some(i) if message[i..].contains(" column ") => message[..i].trim_end().to_string(),
+        _ => message,
     }
 }
 
-/// `value` as one JSON string, which YAML reads as that text wherever it stands.
-fn as_text(value: &str) -> String {
-    serde_json::to_string(value).expect("a string serializes")
+/// The error `message` at the byte offset `start` of the file's text.
+fn error(text: &str, start: usize, message: &str) -> ConfigError {
+    let start = start.min(text.len());
+    let end = text[start..].find(['\n', ':']).map_or(text.len(), |n| start + n);
+    // `strict` was renamed `strict_params` on 2026-10-20, and that became `allow_untyped_params`,
+    // reading the other way round, in 0.8.0: an old key is unknown like any other, and its error
+    // says what to write instead.
+    // The `cli` section said which files `reylo generate` analyzed, and went with it in 0.8.0.
+    let renamed = |key: &str| format!("unknown field `{key}`: the key is `allow_untyped_params` since 0.8.0, and reads the other way round: write `allow_untyped_params: true` for `{key}: false`, and delete `{key}: true`, the default");
+    let message = if message.starts_with("unknown field `strict`,") {
+        renamed("strict")
+    } else if message.starts_with("unknown field `strict_params`,") {
+        renamed("strict_params")
+    } else if message.starts_with("unknown field `cli`,") {
+        "unknown field `cli`: the section said which files reylo generate analyzed, and went with it in 0.8.0; delete it".to_string()
+    } else {
+        message.to_string()
+    };
+    ConfigError { message, start, end, unset: None }
 }
 
-/// Each string value of `value` with the key it is in (see [`Written::keys`]), keys' text written
-/// by `name`.
-fn strings(value: &serde_yaml::Value, key: &str, name: &dyn Fn(&str) -> String, found: &mut dyn FnMut(&str, &str)) {
-    use serde_yaml::Value;
-    match value {
-        Value::String(s) => found(key, s),
-        Value::Sequence(items) => items.iter().for_each(|item| strings(item, key, name, found)),
-        Value::Mapping(map) => {
-            for (k, v) in map {
-                let written = match k {
-                    Value::String(s) => name(s),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    _ => String::new(),
-                };
-                let child = if key.is_empty() { written } else { format!("{key}.{written}") };
-                strings(v, &child, name, found);
-            }
-        }
-        Value::Tagged(tagged) => strings(&tagged.value, key, name, found),
-        _ => {}
-    }
+/// The tag a variable is written with where it starts a plain value, in the text the file is parsed
+/// as first, so that the parse itself says which variables are whole plain values: there, and only
+/// there, YAML reads it as a tag.
+const TAG: &str = "!reylo-variable";
+/// [`TAG`] as the marked text writes it before a marker.
+const TAGGED: &str = "!reylo-variable ";
+
+/// A variable that needs variables nothing sets, and the key whose value it is in.
+struct Need {
+    key: String,
+    var: usize,
+    names: Vec<String>,
 }
 
-/// The text the parse reads: the file's, with each variable written over its place in it. A
-/// variable that is a whole value is written as what it is (see [`read`]), as one JSON value, and
-/// any other as a marker the parse keeps whole wherever it stands (a flow mapping's `{` would
-/// otherwise open in `${VAR}`), which [`Edited::restore`] turns into the variable's text: its value,
-/// else itself as written. A marker is a character nothing written here holds, the variable's place
-/// in the file, and that character again.
-struct Edited {
+/// The file's text with each variable written as [`TAG`] and a marker, which the parse reads as text
+/// wherever it stands (a flow mapping's `{` would otherwise open in `${VAR}`): a character the text
+/// doesn't hold, the variable's place in the file, and that character again.
+struct Marked {
     text: String,
     sentinel: char,
     /// Each variable's place in `text` and in the file's: `(at, length)` in each.
     edits: Vec<((usize, usize), (usize, usize))>,
-    /// What each variable's marker stands for.
-    texts: Vec<String>,
 }
 
-impl Edited {
-    fn of(text: &str, vars: &[Var], places: &[Place], values: &[Option<String>]) -> Edited {
-        let mut over = Vec::with_capacity(vars.len());
-        for (k, var) in vars.iter().enumerate() {
-            let (at, end) = (var.at, var.at + var.written.len());
-            over.push(match places[k] {
-                Place::Plain => ((at, end), Some(values[k].as_deref().map_or_else(|| as_text(var.written), plain))),
-                Place::Quoted => ((at - 1, end + 1), Some(as_text(values[k].as_deref().unwrap_or(var.written)))),
-                Place::Within | Place::Nowhere => ((at, end), None),
-            });
-        }
-        let texts: Vec<String> = vars.iter().zip(values).map(|(var, value)| value.clone().unwrap_or_else(|| var.written.to_string())).collect();
-        let held = |c: char| text.contains(c) || over.iter().any(|(_, with)| with.as_deref().is_some_and(|w| w.contains(c)));
+/// A piece of a string the marked text parses to: text, or a variable by its place in the file.
+enum Piece<'a> {
+    Text(&'a str),
+    Var(usize),
+}
+
+impl Marked {
+    fn new(text: &str, vars: &[Var]) -> Marked {
         // The Private Use Area holds 6,400 characters; a text holding every one would be no project file.
-        let sentinel = ('\u{E000}'..='\u{F8FF}').find(|c| !held(*c)).unwrap_or('\u{F8FF}');
+        let sentinel = ('\u{E000}'..='\u{F8FF}').find(|c| !text.contains(*c)).unwrap_or('\u{F8FF}');
         let mut out = String::with_capacity(text.len());
         let mut edits = Vec::with_capacity(vars.len());
         let mut from = 0;
-        for (k, ((at, end), with)) in over.into_iter().enumerate() {
-            out.push_str(&text[from..at]);
-            let start = out.len();
-            out.push_str(&with.unwrap_or_else(|| format!("{sentinel}{k}{sentinel}")));
-            edits.push(((start, out.len() - start), (at, end - at)));
-            from = end;
+        for (k, var) in vars.iter().enumerate() {
+            out.push_str(&text[from..var.at]);
+            let at = out.len();
+            out.push_str(&format!("{TAGGED}{sentinel}{k}{sentinel}"));
+            edits.push(((at, out.len() - at), (var.at, var.written.len())));
+            from = var.at + var.written.len();
         }
         out.push_str(&text[from..]);
-        Edited { text: out, sentinel, edits, texts }
+        Marked { text: out, sentinel, edits }
     }
 
     /// The offset in the file's text of `at` in this one: a variable's own, anywhere in what is
@@ -669,53 +578,285 @@ impl Edited {
         file + (at - out)
     }
 
-    /// The variable written over the offset `at` in this text, if any.
-    fn variable_at(&self, at: usize) -> Option<usize> {
-        self.edits.iter().position(|&((edit, len), _)| at >= edit && at < edit + len)
-    }
-
-    fn marker(&self, k: usize) -> String {
-        format!("{0}{k}{0}", self.sentinel)
-    }
-
-    /// The variables whose markers `s` holds, by their places.
-    fn markers(&self, s: &str) -> Vec<usize> {
-        s.split(self.sentinel).skip(1).step_by(2).filter_map(|k| k.parse().ok()).collect()
-    }
-
-    /// `s` with each marker written as the text it stands for.
-    fn restore(&self, s: &str) -> String {
-        if !s.contains(self.sentinel) {
-            return s.to_string();
+    /// `s` cut into its text and its variables, the tag written before each left out.
+    fn pieces<'s>(&self, s: &'s str) -> Vec<Piece<'s>> {
+        let parts: Vec<&str> = s.split(self.sentinel).collect();
+        let mut pieces = Vec::with_capacity(parts.len());
+        for (i, &part) in parts.iter().enumerate() {
+            if i % 2 == 1 {
+                // Between two sentinels: a marker, where it holds a variable's place.
+                pieces.push(part.parse().map_or(Piece::Text(part), Piece::Var));
+                continue;
+            }
+            let part = if i + 1 < parts.len() { part.strip_suffix(TAGGED).unwrap_or(part) } else { part };
+            if !part.is_empty() {
+                pieces.push(Piece::Text(part));
+            }
         }
-        s.split(self.sentinel).enumerate().map(|(i, part)| if i % 2 == 1 { part.parse::<usize>().ok().and_then(|k| self.texts.get(k)).map_or(part, String::as_str) } else { part }).collect()
+        pieces
     }
 
-    /// Why this text does not parse, placed in the file's.
-    fn error(&self, text: &str, e: serde_yaml::Error) -> ConfigError {
-        let start = self.original(e.location().map(|l| l.index()).unwrap_or(0));
-        // The message carries its own " at line L column C"; the host places the error itself.
-        let message = e.to_string();
-        let message = match message.rfind(" at line ") {
-            Some(i) if message[i..].contains(" column ") => message[..i].to_string(),
-            _ => message,
+    /// `s` with each variable written as the file writes it.
+    fn written(&self, s: &str, vars: &[Var]) -> String {
+        self.pieces(s).into_iter().map(|piece| match piece {
+            Piece::Text(text) => text,
+            Piece::Var(k) => vars.get(k).map_or("", |v| v.written),
+        }).collect()
+    }
+
+    /// The file parsed, each variable replaced inside its value by what `value` gives for it in the
+    /// key it is in: its value, the variables it needs that nothing sets, or `None` for one the host
+    /// substitutes, kept as written. Keys keep their variables as written.
+    fn read(&self, text: &str, vars: &[Var], value: &dyn Fn(&str, usize) -> Option<Result<String, Vec<String>>>) -> Result<(serde_yaml::Value, Vec<Need>), ConfigError> {
+        let mut tree: serde_yaml::Value = serde_yaml::from_str(&self.text).map_err(|e| error(text, e.location().map_or(0, |l| self.original(l.index())), &self.written(&message(&e), vars)))?;
+        let mut reading = Reading { marked: self, vars, value, needs: Vec::new(), twice: None };
+        reading.node(&mut tree, "");
+        if let Some((key, k)) = reading.twice {
+            return Err(error(text, vars.get(k).map_or(0, |v| v.at), &format!("duplicate entry with key \"{key}\"")));
+        }
+        Ok((tree, reading.needs))
+    }
+
+    /// Where in the file's text the parse's `message` is about: the node at the path it names, or the
+    /// key it says is unknown, found by a walk of this text that stops there.
+    fn locate(&self, text: &str, vars: &[Var], message: &str) -> Option<usize> {
+        let (path, rest) = match message.split_once(": ") {
+            Some((path, rest)) if !path.contains(' ') || find(&self.text, path, false, &|s| self.written(s, vars)).is_some() => (path, rest),
+            _ => ("", message),
         };
-        let end = text[start.min(text.len())..].find(['\n', ':']).map_or(text.len(), |n| start + n);
-        // `strict` was renamed `strict_params` on 2026-10-20, and that became `allow_untyped_params`,
-        // reading the other way round, in 0.8.0: an old key is unknown like any other, and its
-        // error says what to write instead.
-        // The `cli` section said which files `reylo generate` analyzed, and went with it in 0.8.0.
-        let renamed = |key: &str| format!("unknown field `{key}`: the key is `allow_untyped_params` since 0.8.0, and reads the other way round: write `allow_untyped_params: true` for `{key}: false`, and delete `{key}: true`, the default");
-        let message = if message.starts_with("unknown field `strict`,") {
-            renamed("strict")
-        } else if message.starts_with("unknown field `strict_params`,") {
-            renamed("strict_params")
-        } else if message.starts_with("unknown field `cli`,") {
-            "unknown field `cli`: the section said which files reylo generate analyzed, and went with it in 0.8.0; delete it".to_string()
-        } else {
-            message
+        let unknown = rest.strip_prefix("unknown field `").and_then(|r| r.split('`').next());
+        let at = match unknown {
+            Some(field) => find(&self.text, &join(path, field), true, &|s| self.written(s, vars)),
+            None => find(&self.text, path, false, &|s| self.written(s, vars)),
+        }?;
+        Some(self.original(at)).filter(|at| *at <= text.len())
+    }
+}
+
+/// The path of the key `name` in the mapping at `path`, as the parse's messages write it.
+fn join(path: &str, name: &str) -> String {
+    if path.is_empty() || path == "." { name.to_string() } else { format!("{path}.{name}") }
+}
+
+/// The text of a mapping's key, `written` turning its variables back as the file writes them, and
+/// any tag on it left out, as a key reads.
+fn key_text(key: &serde_yaml::Value, written: &dyn Fn(&str) -> String) -> String {
+    match key {
+        serde_yaml::Value::String(s) => written(s),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Tagged(tagged) => key_text(&tagged.value, written),
+        _ => String::new(),
+    }
+}
+
+/// A walk over the parsed file that replaces each variable inside its value.
+struct Reading<'a> {
+    marked: &'a Marked,
+    vars: &'a [Var<'a>],
+    value: &'a dyn Fn(&str, usize) -> Option<Result<String, Vec<String>>>,
+    needs: Vec<Need>,
+    /// A key two variables in keys make the same, and the second of them.
+    twice: Option<(String, usize)>,
+}
+
+impl Reading<'_> {
+    fn node(&mut self, node: &mut serde_yaml::Value, key: &str) {
+        use serde_yaml::Value;
+        match node {
+            Value::Tagged(tagged) if tagged.tag == TAG => {
+                let content = match &tagged.value {
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                *node = match self.marked.pieces(&content).as_slice() {
+                    [Piece::Var(k)] => self.whole(key, *k),
+                    _ => Value::String(self.text(key, &content)),
+                };
+            }
+            Value::Tagged(tagged) => self.node(&mut tagged.value, key),
+            Value::String(s) => *s = self.text(key, s),
+            Value::Sequence(items) => items.iter_mut().for_each(|item| self.node(item, key)),
+            Value::Mapping(map) => {
+                let (marked, vars) = (self.marked, self.vars);
+                let written = |s: &str| marked.written(s, vars);
+                let entries: Vec<(Value, Value)> = std::mem::take(map).into_iter().collect();
+                for (k, mut v) in entries {
+                    let name = key_text(&k, &written);
+                    // The key's first variable, which names it in a message.
+                    let raw = key_text(&k, &|s: &str| s.to_string());
+                    let first = marked.pieces(&raw).into_iter().find_map(|piece| if let Piece::Var(k) = piece { Some(k) } else { None });
+                    let k = match k {
+                        Value::String(_) | Value::Tagged(_) => Value::String(name.clone()),
+                        other => other,
+                    };
+                    self.node(&mut v, &join(key, &name));
+                    if map.contains_key(&k) && self.twice.is_none() {
+                        self.twice = Some((name.clone(), first.unwrap_or(0)));
+                    }
+                    map.insert(k, v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What a variable that is a whole plain value is: what YAML reads it holds, where that is a
+    /// boolean, null or a list of texts, and its text otherwise.
+    fn whole(&mut self, key: &str, k: usize) -> serde_yaml::Value {
+        use serde_yaml::Value;
+        let held = match self.resolve(key, k) {
+            Ok(held) => held,
+            Err(written) => return Value::String(written),
         };
-        ConfigError { message: self.restore(message.trim_end()), start, end, unset: None }
+        match serde_yaml::from_str::<Value>(&held) {
+            Ok(Value::Bool(b)) => Value::Bool(b),
+            Ok(Value::Null) => Value::Null,
+            Ok(Value::Sequence(_)) => serde_yaml::from_str::<Vec<String>>(&held).map_or(Value::String(held), |items| Value::Sequence(items.into_iter().map(Value::String).collect())),
+            _ => Value::String(held),
+        }
+    }
+
+    /// `s` with each variable replaced by its text.
+    fn text(&mut self, key: &str, s: &str) -> String {
+        let pieces: Vec<Piece> = self.marked.pieces(s);
+        let mut out = String::with_capacity(s.len());
+        for piece in pieces {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Var(k) => out.push_str(&self.resolve(key, k).unwrap_or_else(|written| written)),
+            }
+        }
+        out
+    }
+
+    /// A variable's value in the key `key`, or, where it has none here, the variable as written.
+    fn resolve(&mut self, key: &str, k: usize) -> Result<String, String> {
+        let Some(var) = self.vars.get(k) else { return Err(String::new()) };
+        match (self.value)(key, k) {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(names)) => {
+                self.needs.push(Need { key: key.to_string(), var: k, names });
+                Err(var.written.to_string())
+            }
+            None => Err(var.written.to_string()),
+        }
+    }
+}
+
+/// The parser's offset in `text` of the node at `path` (`migrate.exclude`, `env[1]`), or of its key
+/// where `key`: a walk of the parse that stops there with an error the parse places where it stands.
+/// A key's text is `written` as [`key_text`] reads it.
+fn find(text: &str, path: &str, key: bool, written: &dyn Fn(&str) -> String) -> Option<usize> {
+    use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+    use std::fmt;
+    const HERE: &str = "\u{0}the node a message is about";
+    #[derive(Clone, Copy)]
+    struct Walk<'a> {
+        path: &'a str,
+        target: &'a str,
+        key: bool,
+        written: &'a dyn Fn(&str) -> String,
+    }
+    impl Walk<'_> {
+        fn here<E: de::Error>(&self) -> Result<(), E> {
+            if !self.key && self.path == self.target { Err(E::custom(HERE)) } else { Ok(()) }
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Walk<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Walk<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any node")
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            self.here()
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            self.here()?;
+            let mut i = 0;
+            loop {
+                let path = format!("{}[{i}]", self.path);
+                if seq.next_element_seed(Walk { path: &path, ..self })?.is_none() {
+                    return Ok(());
+                }
+                i += 1;
+            }
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            self.here()?;
+            while let Some(name) = map.next_key_seed(Key(self))? {
+                let path = join(self.path, &name);
+                map.next_value_seed(Walk { path: &path, ..self })?;
+            }
+            Ok(())
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+            self.here()?;
+            let (_, variant) = data.variant::<de::IgnoredAny>()?;
+            variant.newtype_variant_seed(self)
+        }
+    }
+    /// A mapping's key, its text as [`key_text`] reads it.
+    struct Key<'a>(Walk<'a>);
+    impl<'de> DeserializeSeed<'de> for Key<'_> {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Key<'_> {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a key")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+            let name = (self.0.written)(v);
+            if self.0.key && join(self.0.path, &name) == self.0.target { Err(E::custom(HERE)) } else { Ok(name) }
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
+            self.visit_str(&v.to_string())
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
+            self.visit_str(&v.to_string())
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
+            self.visit_str(&v.to_string())
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
+            self.visit_str(&v.to_string())
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<String, A::Error> {
+            let (_, variant) = data.variant::<de::IgnoredAny>()?;
+            variant.newtype_variant_seed(self)
+        }
+    }
+    match (Walk { path: "", target: path, key, written }).deserialize(serde_yaml::Deserializer::from_str(text)) {
+        Err(e) if e.to_string().contains(HERE) => e.location().map(|l| l.index()),
+        _ => None,
     }
 }
 
@@ -743,43 +884,6 @@ fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -
         }
     }
     Ok(())
-}
-
-/// The project with every string `restore` has rewritten, through their serialized form for the
-/// library's own keys, so that a key added later is restored too, and as parsed for the sections
-/// only other hosts read.
-fn restored(project: Project, restore: &dyn Fn(&str) -> String) -> Project {
-    fn walk(value: &mut serde_yaml::Value, restore: &dyn Fn(&str) -> String) {
-        match value {
-            serde_yaml::Value::String(s) => *s = restore(s),
-            serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(|item| walk(item, restore)),
-            serde_yaml::Value::Mapping(map) => {
-                let entries: Vec<(serde_yaml::Value, serde_yaml::Value)> = std::mem::take(map)
-                    .into_iter()
-                    .map(|(mut k, mut v)| {
-                        walk(&mut k, restore);
-                        walk(&mut v, restore);
-                        (k, v)
-                    })
-                    .collect();
-                for (k, v) in entries {
-                    map.insert(k, v);
-                }
-            }
-            serde_yaml::Value::Tagged(tagged) => walk(&mut tagged.value, restore),
-            _ => {}
-        }
-    }
-    let [mut schema, mut rest, mut api] = [project.schema.clone(), project.rest.clone(), project.api.clone()];
-    for value in [&mut schema, &mut rest, &mut api].into_iter().flatten() {
-        walk(value, restore);
-    }
-    let Ok(mut value) = serde_yaml::to_value(&project) else { return project };
-    walk(&mut value, restore);
-    match serde_yaml::from_value::<Project>(value) {
-        Ok(own) => Project { schema, rest, api, ..own },
-        Err(_) => project,
-    }
 }
 
 #[cfg(test)]
@@ -1074,9 +1178,22 @@ mod tests {
         let p = at("dir: ${REYLO_DIR:-db\nurl: postgres://localhost/dev\n", &[("REYLO_DIR", "x")]).unwrap();
         assert_eq!((p.dir.as_deref(), p.url.as_deref()), (Some("${REYLO_DIR:-db"), Some("postgres://localhost/dev")));
         // A variable nothing sets is named, quoted or after other text.
-        for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  drivers: '${DRIVERS}'\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n"] {
+        for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  drivers: '${DRIVERS}'\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n", "migrate:\n  strict_checks: &a ${S}\n"] {
             assert!(parse(text).unwrap_err().unset.is_some(), "{text}");
         }
+        // A tag on a key leaves it the key it is, so a command key keeps its variables for its host.
+        let p = at("! direct_url: ${DATABASE_URL}\nmigrate:\n  !k schema: ${SCHEMA}\n", &[("DATABASE_URL", "$(touch pwned)"), ("SCHEMA", "x")]).unwrap();
+        assert_eq!((p.direct_url.as_deref(), p.migrate.schema.as_deref()), (Some("${DATABASE_URL}"), Some("${SCHEMA}")));
+        // An alias is read where it stands, as its own key reads it.
+        let p = at("dir: &d ${D}\ndirect_url: *d\n", &[("D", "db")]).unwrap();
+        assert_eq!((p.dir.as_deref(), p.direct_url.as_deref()), (Some("db"), Some("${D}")));
+        // Two keys that hold variables, written alike, are one key twice.
+        let e = at("generators: { \"${G}\": [a], \"${G}\": [b] }\n", &[("G", "x")]).unwrap_err();
+        assert!(e.message.starts_with("duplicate entry with key \"${G}\""), "{}", e.message);
+        // An error is placed in the file as written, multi-byte text before it included.
+        let text = "url: \u{1F600}${X}\ndialect: x\n";
+        let e = at(text, &[]).unwrap_err();
+        assert_eq!(&text[e.start..e.end], "dialect");
     }
 
     #[test]

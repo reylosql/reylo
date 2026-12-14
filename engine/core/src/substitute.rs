@@ -45,22 +45,23 @@ pub fn vars(text: &str) -> Vec<Var<'_>> {
 }
 
 /// Where the `}` that closes a `${NAME:-` falls in what follows it, past any `${…}` inside, and
-/// before the line ends.
+/// before the line ends at any character YAML ends a line at.
 fn fallback_end(body: &str) -> Option<usize> {
-    let bytes = body.as_bytes();
     let mut depth = 1;
-    let mut at = 0;
-    while at < bytes.len() && bytes[at] != b'\n' && bytes[at] != b'\r' {
-        if bytes[at] == b'$' && bytes.get(at + 1) == Some(&b'{') {
-            depth += 1;
-            at += 1;
-        } else if bytes[at] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(at);
+    let mut opened = false;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => return None,
+            '{' if opened => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
             }
+            _ => {}
         }
-        at += 1;
+        opened = c == '$';
     }
     None
 }

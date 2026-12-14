@@ -406,10 +406,10 @@ export function interpolate(text: string, get: (name: string) => string | undefi
     out.value += rest.slice(0, at);
     const after = rest.slice(at + 2);
     const opened = /^([A-Za-z_][A-Za-z0-9_]*)(\}|:-)/.exec(after);
-    // Where a fallback's own `}` falls, past any `${…}` inside it and before the line ends; -1 where it never closes.
+    // Where a fallback's own `}` falls, past any `${…}` inside it and before the line ends at any character YAML ends a line at; -1 where it never closes.
     let end = -1;
     if (opened?.[2] === ":-") {
-      for (let depth = 1, i = opened[0].length; i < after.length && after[i] !== "\n" && after[i] !== "\r"; i++) {
+      for (let depth = 1, i = opened[0].length; i < after.length && !"\n\r\u0085\u2028\u2029".includes(after[i]!); i++) {
         if (after.startsWith("${", i)) {
           depth++;
           i++;
