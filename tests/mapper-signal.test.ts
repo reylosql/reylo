@@ -147,7 +147,7 @@ test("the fallback skips an unwritable bank", (t) => {
     first.close();
     const open = fs.openSync;
     const mock = t.mock.method(fs, "openSync", (path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
-      if (String(path).startsWith(join(dir, "signal.")) && String(path).endsWith(".probe")) {
+      if (String(path) === join(dir, ".probe")) {
         throw Object.assign(new Error("read only"), { code: "EACCES" });
       }
       return open(path, flags, mode);
@@ -158,6 +158,37 @@ test("the fallback skips an unwritable bank", (t) => {
       try { second.notify(); assert.notEqual(dirname(second.path), dir); assert.ok(fs.existsSync(second.path)); }
       finally { second.close(); }
     } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the fallback reclaims an abandoned empty probe", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-abandoned-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const dir = dirname(first.path);
+    first.close();
+    writeFileSync(join(dir, ".probe"), "");
+    const second = localMapperSignal("record", "handle", root);
+    try {
+      assert.equal(dirname(second.path), dir);
+      assert.equal(fs.existsSync(join(dir, ".probe")), false);
+      second.notify();
+      assert.ok(fs.existsSync(second.path));
+    } finally { second.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the fallback does not remove a nonempty probe", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-probe-data-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const dir = dirname(first.path);
+    first.close();
+    const probe = join(dir, ".probe");
+    writeFileSync(probe, "keep");
+    const second = localMapperSignal("record", "handle", root);
+    try { assert.notEqual(dirname(second.path), dir); assert.equal(readFileSync(probe, "utf8"), "keep"); }
+    finally { second.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

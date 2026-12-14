@@ -27,6 +27,31 @@ export function recordWritable(record: string): boolean {
   return false;
 }
 
+/** A fallback probe carries no lease: an empty abandoned probe is safe to remove. */
+function fallbackWritable(dir: string): boolean {
+  const probe = join(dir, ".probe");
+  const remove = () => {
+    try {
+      const stat = lstatSync(probe);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size !== 0) return false;
+      unlinkSync(probe);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  };
+  for (let attempt = 0; attempt < SLOTS; attempt++) {
+    try {
+      closeSync(openSync(probe, "wx", 0o600));
+      remove();
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !remove()) return false;
+    }
+  }
+  return false;
+}
+
 function openRegular(path: string, create: boolean): number {
   if (create) {
     try {
@@ -118,7 +143,7 @@ export function localMapperSignal(record: string, key: string, temp = tmpdir()) 
       };
       prepare();
       const prefix = join(dir, "signal");
-      if (!recordWritable(prefix)) throw new Error(`mapper signal directory is not writable: ${dir}`);
+      if (!fallbackWritable(dir)) throw new Error(`mapper signal directory is not writable: ${dir}`);
       return mapperSignal(prefix, `${record}\0${key}`, prepare);
     } catch {
       // A damaged or inaccessible bank must not disable every other project.
