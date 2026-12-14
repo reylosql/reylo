@@ -739,6 +739,17 @@ pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, E
     Ok(client)
 }
 
+/// Verify where the session landed before a shadow can run any of the project's SQL.
+#[cfg(feature = "cli")]
+pub(crate) async fn open_pg_shadow(url: &str, name: &str) -> Result<tokio_postgres::Client, Error> {
+    let client = open_postgres(&with_database(url, name)).await?;
+    let opened = pg_rows(&client, "select pg_catalog.current_database() as d").await?;
+    if !opened.first().is_some_and(|r| r.text("d") == name) {
+        return Err(Error::new(format!("The connection didn't open the shadow database {name}. Check the database URL.")));
+    }
+    Ok(client)
+}
+
 /// A connection to the MySQL database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_mysql(url: &str) -> Result<mysql_async::Conn, Error> {
@@ -2672,6 +2683,7 @@ impl Server {
         };
         let name = random_name();
         admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 0))")).await.map_err(pg_error)?;
+        let mut created = false;
         let made = async {
             let made = match template {
                 Some(t) => admin.batch_execute(&format!("create database \"{name}\" template \"{t}\"")).await,
@@ -2688,6 +2700,7 @@ impl Server {
                 let may = pg_rows(admin, "select (rolcreatedb or rolsuper)::text as may from pg_roles where rolname = current_user").await?;
                 return Err(cannot_create(pg_error(e), may.first().is_some_and(|r| r.text("may") == "true")));
             }
+            created = true;
             for s in settings.iter() {
                 let Some((key, value)) = s.split_once('=') else { continue };
                 let value = if PG_LISTS.contains(&key) {
@@ -2703,17 +2716,19 @@ impl Server {
                     }
                 }
             }
-            crate::db::open_postgres(&with_database(url, &name)).await
+            open_pg_shadow(url, &name).await
         }
         .await;
         let client = match made {
             Ok(client) => client,
-            Err(e) if template.is_some() => {
-                let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
-                let _ = admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await;
+            Err(e) => {
+                if created {
+                    drop_pg_shadow(admin, &name).await;
+                } else {
+                    let _ = admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await;
+                }
                 return Err(e);
             }
-            Err(e) => return Err(e),
         };
         let mut db = Db::Postgres(client, false);
         // For the session too, where the database may not take the setting from the role connected.
@@ -2843,8 +2858,7 @@ impl Server {
         match self {
             Server::Postgres { admin, .. } => {
                 pg_close(admin, db, &name).await;
-                let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
-                let _ = admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await;
+                drop_pg_shadow(admin, &name).await;
             }
             Server::Mysql { admin, .. } => {
                 db.close().await;
@@ -3225,9 +3239,16 @@ async fn pg_move(admin: &tokio_postgres::Client, url: &str, settings: &[String],
         }
     }
     let at = if moved.is_ok() { to } else { from };
-    let mut db = Db::Postgres(open_postgres(&with_database(url, at)).await?, false);
+    let mut db = Db::Postgres(open_pg_shadow(url, at).await?, false);
     mark_platform_names(&mut db, settings).await;
     Ok((db, moved))
+}
+
+/// A shadow this run created but no longer has an open session on.
+#[cfg(feature = "cli")]
+pub(crate) async fn drop_pg_shadow(admin: &tokio_postgres::Client, name: &str) {
+    let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
+    let _ = admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await;
 }
 
 /// Ends a Postgres shadow's session, and waits up to a second for its server process to go: a

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { TableType } from "../spec/index.ts";
-import { pgLive, postgresDatabase } from "./helpers.ts";
+import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
@@ -133,6 +133,88 @@ test("analyze follows the lock before drafts, even when a draft sorts first", (t
   assert.equal(invalid.status, 2);
   assert.match(invalid.err, /reylo migrate history pull --url <url>/);
   assert.doesNotMatch(invalid.err, /other\.db/);
+});
+
+test("analyze refuses unsuitable migration sessions before opening a database", (t) => {
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pooler = "postgres://ep-example-pooler.us-east-1.aws.neon.tech/app";
+  const compare = (url: string) => reylo(root, ["analyze", "--sql", "select 1", "--migration", "init", "--url", url]);
+  for (const [url, shadow, why] of [
+    [pooler, "", /pooler/i],
+    ["postgres://localhost:1/app", pooler, /pooler/i],
+    ["postgres://localhost:1/app", "dbname=app", /shadow_url must be a database URL/],
+    ["postgres://abc123.dsql.us-east-1.on.aws/postgres", "", /Aurora DSQL/],
+  ] as const) {
+    writeFileSync(join(root, ".reylo.yaml"), shadow ? `shadow_url: ${shadow}\n` : "{}\n");
+    const run = compare(url);
+    assert.equal(run.status, 2);
+    assert.match(run.err, why);
+    assert.equal(run.out, "");
+  }
+});
+
+for (const [dialect, open, skip] of [["MySQL", mysqlDatabase, mysqlLive], ["SQL Server", sqlserverDatabase, sqlserverLive]] as const) {
+  test(`analyze leaves a query naming the ${dialect} target unchecked`, { skip }, async (t) => {
+    const { url, drop } = await open("reylo_compare", "create table items (id int primary key, code int)");
+    t.after(drop);
+    const root = project();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, "reylo", "migrations");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "init.sql"), "create table items (id int primary key, code int)");
+    writeFileSync(join(dir, "20261212000000_drop_code.sql"), "alter table items drop column code");
+    const db = new URL(url).pathname.slice(1);
+    const table = dialect === "MySQL" ? `${db}.items` : `[${db}].dbo.items`;
+    writeFileSync(join(root, "direct.sql"), `select code from ${table}`);
+    writeFileSync(join(root, "other.sql"), dialect === "MySQL" ? `select i.code from (select 1 as n) x, ${table} i` : `select code from [${db}]..items`);
+    writeFileSync(join(root, "local.sql"), dialect === "MySQL" ? "select i.code from items i" : "select dbo.items.code from dbo.items");
+    const files = ["direct.sql", "other.sql", "local.sql"];
+    if (dialect === "MySQL") {
+      writeFileSync(join(root, "join.sql"), `select i.code from (select :n as n) x straight_join ${table} i on true`);
+      files.push("join.sql");
+    }
+    const run = reylo(root, ["analyze", ...files, "--url", url, "--migration", "20261212000000_drop_code"]);
+    assert.equal(run.status, 1, run.err);
+    const { checked, unchecked } = JSON.parse(run.out);
+    assert.equal(checked, 0);
+    assert.equal(unchecked.length, files.length);
+    for (const { file, before, after } of unchecked) {
+      if (file === "local.sql") {
+        assert.deepEqual(before, []);
+        assert.ok(after.length);
+      } else {
+        assert.match(before[0].message, /names the database/);
+        assert.deepEqual(before, after);
+      }
+    }
+  });
+}
+
+test("analyze ignores comments inside Postgres rows and JSON but keeps properties named comment and description", { skip: pgLive }, async (t) => {
+  const { url, drop } = await postgresDatabase("reylo_compare_docs");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table people (id int primary key, description text not null)");
+  writeFileSync(join(dir, "20261212000000_doc.sql"), "comment on column people.description is 'Profile'");
+  writeFileSync(join(dir, "20261213000000_rename.sql"), "alter table people rename column description to comment");
+  writeFileSync(join(root, "row.sql"), "select p from people p");
+  writeFileSync(join(root, "json.sql"), "select jsonb_agg(p) as people from people p");
+  const compare = (name: string) => {
+    const run = reylo(root, ["analyze", "row.sql", "json.sql", "--url", url, "--migration", name]);
+    assert.equal(run.status, 0, run.err);
+    return JSON.parse(run.out);
+  };
+  assert.deepEqual(compare("20261212000000_doc"), { checked: 2, changes: [], unchecked: [] });
+  const { changes } = compare("20261213000000_rename");
+  assert.equal(changes.length, 2);
+  for (const { columns } of changes) {
+    assert.match(JSON.stringify(columns[0].before), /"description"/);
+    assert.match(JSON.stringify(columns[0].after), /"comment"/);
+  }
 });
 
 test("analyze reports nullability changes and a lost column without changing the Postgres target", { skip: pgLive }, async (t) => {

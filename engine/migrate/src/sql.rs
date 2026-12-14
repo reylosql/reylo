@@ -1100,11 +1100,12 @@ pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<(String
             if TSQL_SERVER.is_match(&h) {
                 return Some(("it changes the server, a login or a database, which a shadow shares with the target".into(), None));
             }
-            // A three-part name, `db.schema.table`, reaches another database.
+            // A three-part name, `db.schema.table` or `db..table`, reaches another database.
             let t = &statement.tokens;
             let name = |x: &Token| matches!(x.kind, TokenKind::Word | TokenKind::Quoted);
-            for k in 0..t.len().saturating_sub(4) {
-                if name(&t[k]) && t[k + 1].text == "." && name(&t[k + 2]) && t[k + 3].text == "." && name(&t[k + 4]) && (k == 0 || t[k - 1].text != ".") {
+            for k in 0..t.len().saturating_sub(3) {
+                let dot = k + 2 + usize::from(name(&t[k + 2]));
+                if name(&t[k]) && t[k + 1].text == "." && t[dot].text == "." && t.get(dot + 1).is_some_and(name) && (k == 0 || t[k - 1].text != ".") {
                     return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names at two parts, schema.table", t[k].text), None));
                 }
             }
@@ -1804,6 +1805,8 @@ mod tests {
         assert_eq!(grant.instead, Some(PG_ROLE_INSTEAD));
         assert_eq!(unreplayable("create database app", Dialect::Postgres).unwrap().instead, Some(SERVER_INSTEAD));
         assert_eq!(unreplayable("create table app.t (id int)", Dialect::Mysql).unwrap().instead, None);
+        assert!(shadow_problem("select * from app..items", Dialect::Sqlserver).is_some());
+        assert!(shadow_problem("select i.id from dbo.items i", Dialect::Sqlserver).is_none());
         // Never a string, which may hold a password, and never past a long statement's first 16 tokens.
         assert_eq!(shadow_problem("create role app login password 'secret'", Dialect::Postgres).unwrap(), "create role app login password …: it changes a role, which belongs to the server");
         assert_eq!(unreplayable("alter subscription s connection 'host=db password=secret'", Dialect::Postgres).unwrap().statement, "alter subscription s connection …");

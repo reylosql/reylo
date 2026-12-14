@@ -638,7 +638,7 @@ struct Span {
 /// `ANSI_QUOTES`, a string a backslash ends under `NO_BACKSLASH_ESCAPES` and `COUNT (*)` under
 /// `IGNORE_SPACE` are errors of the default mode alone. One mode reads the whole document, as one
 /// session runs it, so a statement another mode reads differently can't excuse an error of its own.
-fn mysql_reading<'s>(tree: syntax::Tree<'s>, written: &'s str) -> syntax::Tree<'s> {
+pub(crate) fn mysql_reading<'s>(tree: syntax::Tree<'s>, written: &'s str) -> syntax::Tree<'s> {
     use syntax::mysql::{parse_tree_with, Options};
     // How much of the text sits in a statement with an error, then how many errors.
     let wrong = |tree: &syntax::Tree<'_>| {

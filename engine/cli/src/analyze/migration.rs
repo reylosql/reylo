@@ -1,6 +1,7 @@
 //! Compare contracts, not the SQL text, documentation, or a database's execution plans.
 
-use super::{fail, failed, Dialect, DialectVersion, Session, StatementDescriptor, Target, Window};
+use super::{checked, fail, failed, Dialect, DialectVersion, Failure, Session, StatementDescriptor, Target, Window};
+use crate::lsp::reading;
 use reylo_migrate::{commands::compare_migrations, Error};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -23,6 +24,17 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         Ok(opts) => opts,
         Err(why) => return fail(&why),
     };
+    if let Err(why) = crate::check_sessions(&opts) {
+        return fail(&why);
+    }
+    if opts.shadow_url.as_ref().is_some_and(|url| !url.contains("://") || super::project::dialect_of(url) != Some(dialect)) {
+        return fail("shadow_url must be a database URL for the same dialect as the project");
+    }
+    // A DSQL shadow would provision a cluster whose sessions can't take the read settings below.
+    if dialect == Dialect::Postgres && reylo_migrate::db::names_dsql(&opts.url) {
+        return fail("--migration doesn't support Aurora DSQL");
+    }
+    let outside: Vec<_> = target.inputs.iter().map(|input| outside_shadow(dialect, &input.sql)).collect();
     // Open a fresh session at each endpoint. No prepared statement or schema
     // fact from before the migration should answer for the schema after it.
     let read = async |url: String| {
@@ -34,7 +46,11 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         let mut descriptors = Vec::with_capacity(target.inputs.len());
         let mut window = Window::default();
         for (at, input) in target.inputs.iter().enumerate() {
-            let (descriptor, _) = window.check(&mut session, target, at, &version).await.map_err(|e| Error::new(failed(input, &e)))?;
+            let result = match &outside[at] {
+                Some(why) => checked(Err(Failure::Error(format!("Cannot compare this statement: {why}"))), &input.sql, &version, dialect, project),
+                None => window.check(&mut session, target, at, &version).await,
+            };
+            let (descriptor, _) = result.map_err(|e| Error::new(failed(input, &e)))?;
             descriptors.push(descriptor);
         }
         Ok(descriptors)
@@ -64,6 +80,63 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
     i32::from(!unchecked.is_empty())
 }
 
+/// A database-qualified table can resolve to the same live table at both ends.
+/// Read the query's sources: a comma can introduce a table, and on SQL Server
+/// `schema.table.column` has as many parts as `database.schema.table`.
+fn outside_shadow(dialect: Dialect, sql: &str) -> Option<String> {
+    let d = match dialect {
+        Dialect::Mysql => syntax::Dialect::Mysql,
+        Dialect::Sqlserver => syntax::Dialect::SqlServer,
+        _ => return None,
+    };
+    let mut tree = syntax::parse(d, sql);
+    if dialect == Dialect::Mysql && !tree.errors.is_empty() {
+        tree = crate::lsp::mysql_reading(tree, sql);
+    }
+    if dialect == Dialect::Mysql && tree.errors.is_empty() {
+        // Every join spelling and every write target goes through TableName.
+        for (i, node) in tree.nodes.iter().enumerate() {
+            match syntax::mysql::kind_name(node.kind) {
+                "UseStmt" => return Some("USE changes the database.".into()),
+                "TableName" | "TableNameOptWild" => {
+                    let parts = tree.children(i as syntax::NodeId);
+                    if parts.get(1).is_some_and(|&dot| tree.slice(dot) == ".") {
+                        return Some(format!("it names the database {} instead of the shadow. Leave table names unqualified.", tree.slice(parts[0])));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    // SQL Server has a token tree, as does MySQL syntax outside the grammar.
+    let tokens = reading::tokens(d, &tree, sql);
+    if !tokens.iter().any(|t| t.is_punct(".") || t.is("USE")) {
+        return None;
+    }
+    let scopes = reading::scopes(d, &tokens);
+    let sources = || scopes.queries.iter().flat_map(|q| &q.sources);
+    if dialect == Dialect::Mysql {
+        if let Some(db) = sources().find_map(|s| s.schema.as_ref()) {
+            return Some(format!("it names the database {db} instead of the shadow. Leave table names unqualified."));
+        }
+        // INSERT and REPLACE needn't write INTO before their target.
+        return reylo_migrate::sql::unreplayable(sql, reylo_migrate::Dialect::Mysql).map(|issue| issue.why);
+    }
+    for t in tokens.windows(5) {
+        if t[0].is_name() && t[1].is_punct(".") && t[2].is_name() && t[3].is_punct(".") && t[4].is_name() {
+            let (schema, table) = (reading::key(d, &t[0]), reading::key(d, &t[2]));
+            if scopes.source_at(t[4].at()).is_some() || !sources().any(|s| s.key == table && s.schema.as_ref().is_none_or(|name| name == &schema)) {
+                return Some(format!("it names the database {} instead of the shadow. Use schema.table.", t[0].text));
+            }
+        }
+    }
+    if tokens.iter().any(|t| t.is("USE")) || tokens.windows(2).any(|t| t[0].is_punct(".") && t[1].is_punct(".")) {
+        return reylo_migrate::sql::unreplayable(sql, reylo_migrate::Dialect::Sqlserver).map(|issue| issue.why);
+    }
+    None
+}
+
 fn difference(old: &StatementDescriptor, new: &StatementDescriptor) -> Map<String, Value> {
     let (a, b) = (old.result.table(), new.result.table());
     let mut change = Map::new();
@@ -85,9 +158,41 @@ fn difference(old: &StatementDescriptor, new: &StatementDescriptor) -> Map<Strin
         change.insert("order".into(), json!({"before": a.order, "after": b.order}));
     }
     if old.types != new.types {
-        change.insert("types".into(), json!({"before": old.types, "after": new.types}));
+        let (before, after) = (contract(&old.types), contract(&new.types));
+        if before != after {
+            change.insert("types".into(), json!({"before": before, "after": after}));
+        }
     }
     change
+}
+
+/// A column comment can also appear inside a composite or as the description
+/// of a JSON property. Neither changes what values a caller can receive.
+fn contract(value: impl Serialize) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            Value::Object(object) => object.retain(|key, child| {
+                match key.as_str() {
+                    "comment" | "description" | "title" | "$comment" if child.is_string() => return false,
+                    // A literal value, not a type or schema.
+                    "const" | "enum" | "default" | "examples" | "ext" => {}
+                    // The keys here are names, never annotations.
+                    "properties" | "patternProperties" | "definitions" | "$defs" | "dependentSchemas" | "dependencies" => {
+                        if let Value::Object(fields) = child {
+                            fields.values_mut().for_each(strip);
+                        }
+                    }
+                    _ => strip(child),
+                }
+                true
+            }),
+            _ => {}
+        }
+    }
+    let mut value = json!(value);
+    strip(&mut value);
+    value
 }
 
 /// Compare by position: a rename or a reorder matters to a positional reader.
@@ -98,13 +203,7 @@ fn slots<T: Serialize + PartialEq>(old: &[T], new: &[T]) -> Vec<Value> {
         if a == b {
             continue;
         }
-        let mut before = json!(a);
-        let mut after = json!(b);
-        for slot in [&mut before, &mut after] {
-            if let Some(object) = slot.as_object_mut() {
-                object.remove("comment");
-            }
-        }
+        let (before, after) = (contract(a), contract(b));
         if before != after {
             changes.push(json!({"index": index, "before": before, "after": after}));
         }

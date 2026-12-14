@@ -95,7 +95,6 @@ reylo analyze queries
 reylo analyze 'queries/**/*.sql'
 reylo analyze - < queries/get_user.sql
 reylo analyze --sql 'select count(*) as n from users'
-reylo analyze queries --migration 20261212000000_unique_code
 reylo analyze queries --migration 20261212000000_unique_code..20261213000000_remove_key
 ```
 
@@ -144,6 +143,15 @@ q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves it
   select id from users where name = :name
                  ^^^^^
 ```
+
+Pass `--migration` to compare queries before and after a migration on a shadow database:
+
+```terminal
+$ reylo analyze queries --migration 20261212000000_unique_code
+{"checked":2,"changes":[{"file":"queries/lookup.sql","cardinality":{"before":"many","after":"at_most_one"}}],"unchecked":[]}
+```
+
+Use `first..last` for an inclusive range, with full migration names or `init`. Only run trusted migrations, as [replaying them](/docs/protocol#migration) executes their SQL on a shadow database.
 
 ### CLI piping
 

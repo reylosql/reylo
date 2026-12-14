@@ -6718,7 +6718,7 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
         return Err(Error::new(format!("Missing locked migration {}", entry.name)));
     }
     let prefix = &files[..=end];
-    let issues = file_problems(&opts, prefix, &strays, None, Dialect::of_url(&opts.url)?);
+    let issues = file_problems(&opts, prefix, &strays, None, Scripts::for_project(&opts)?);
     if !issues.is_empty() {
         return Err(problems(&issues));
     }
@@ -6726,12 +6726,12 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     if missing_file(&opts)?.is_some() {
         opts.url = "sqlite::memory:".into();
     }
-    let mut messages = Vec::new();
-    let Ok((mut db, mut server, _)) = open(&opts, &mut |line| messages.push(line.to_string())).await? else {
-        return Err(Error::new(messages.join("\n")));
-    };
+    // Analysis owns its shadow alone. Don't sweep the server for other runs'
+    // databases or require ownership of the target's tables.
+    let mut db = Db::open(&opts).await?;
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
+        let mut server = shadow_server(&mut db, &opts).await?;
         let texts: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
         let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
         let lane = shadows.lane();
@@ -6752,10 +6752,10 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
         let (before, after) = prefix.split_at(start);
         let pair = async { Ok((endpoint(before).await?, endpoint(after).await?)) }.await;
         shadows.finish().await;
+        server.close().await;
         pair
     }.await;
     db.close().await;
-    server.close().await;
     result
 }
 

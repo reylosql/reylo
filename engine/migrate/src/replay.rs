@@ -310,7 +310,16 @@ impl<'s> Shadows<'s> {
             return Ok(());
         }
         let shadow = lane.shadow.take().expect("a shadow");
-        let mut shadow = cache.save_copy(self.server, shadow, &key).await?;
+        let name = shadow.name.clone();
+        let mut shadow = match cache.save_copy(self.server, shadow, &key).await {
+            Ok(shadow) => shadow,
+            Err(e) => {
+                if let Server::Postgres { admin, .. } = self.server {
+                    crate::db::drop_pg_shadow(admin, &name).await;
+                }
+                return Err(e);
+            }
+        };
         lane.baseline = Some(snapshot(&mut shadow.db).await.unwrap_or_default());
         lane.shadow = Some(shadow);
         Ok(())

@@ -34,11 +34,11 @@ Reylo, and - reads one statement from standard input.
 
 With --migration, replay the project's migrations on a shadow database and
 compare the statements just before the first migration and just after the last.
-Use full migration names, with or without .sql. Both ends are included.
-Only run trusted migrations. The JSON report counts statements analyzed on
-both sides (checked), lists their differences (changes) and reports diagnostics
-by side (unchecked). Changes alone exit with 0, diagnostics with 1, and a
-failed replay with 2.
+Use full migration names (timestamp and slug, or init), with or without .sql.
+Both ends are included. Only run trusted migrations. Output is one JSON report
+counting statements analyzed on both sides (checked), their inferred
+differences (changes), and diagnostics by side (unchecked). Changes alone exit
+with 0, diagnostics with 1, and invalid usage or replay failures with 2.
 
 Formats:
   json                      The type descriptor, the default
