@@ -741,9 +741,12 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
 
           <section className="rh-bp-band rh-bp-end ml-end rh-end">
             <Crosshairs bottom />
-            <span className="rh-bp-blade" aria-hidden="true" />
-            <h2>Ship faster with Reylo</h2>
-            <Install centered />
+            <span className="rh-bp-cta-sep" aria-hidden="true" />
+            <span className="rh-bp-end-glow" aria-hidden="true" />
+            <div className="rh-bp-end-inner">
+              <h2>Ship faster with Reylo</h2>
+              <Install centered />
+            </div>
           </section>
         </div>
 

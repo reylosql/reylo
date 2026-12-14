@@ -41,6 +41,37 @@ const USERS = { name: "20261105120000_users.sql", sql: "create table users (id i
 const BIO = { name: "20261106120000_bio.sql", sql: "alter table users add column bio text;" };
 const columns = (s: { db: DatabaseSync }) => (s.db.prepare("select name from pragma_table_info('users')").all() as { name: string }[]).map((r) => r.name);
 
+test("a Durable Object checks all pending migrations for SQLite parameters before it runs any", () => {
+  const s = storage();
+  for (const param of [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x", "$p::x(suffix)", ":::x"]) {
+    assert.throws(() => runMigrations(s, [USERS, { ...BIO, sql: `select ${param};` }]), /bio\.sql has an unbound SQLite parameter/);
+  }
+  assert.throws(() => runMigrations(s, [USERS, { ...BIO, sql: "delete from users\0 where id = :id" }]), /bio\.sql[\s\S]*NUL character/);
+  assert.deepEqual(columns(s), []);
+  const vocab = 'create virtual table "$docs" using fts5(body); explain create virtual table vocab using fts5vocab($docs, row); create virtual table vocab using fts5vocab($docs, row);';
+  assert.throws(() => runMigrations(s, [{ ...USERS, sql: vocab + "select :id" }]), /parameter ':id'/);
+  assert.deepEqual(runMigrations(s, [{ ...USERS, sql: vocab + "select '?1' as [@a], ':x' as a$b /* $x */ -- ?" }]), [USERS.name]);
+});
+
+test("a Durable Object skips a matching legacy migration and never replays it to reconcile history", () => {
+  const s = storage();
+  const old = { ...BIO, sql: "update users set name = coalesce(:name, 'unknown');" };
+  const corrected = { ...BIO, sql: "update users set name = coalesce(NULL, 'unknown');" };
+  runMigrations(s, [USERS]);
+  s.db.prepare("insert into __reylo_migrations (name, sql, applied_at) values (?, ?, '2099-01-01')").run(old.name, old.sql);
+  s.db.exec("insert into users values (2, 'restored')");
+  assert.deepEqual(runMigrations(s, [USERS, old]), []);
+  assert.throws(() => runMigrations(s, [USERS, corrected]), /isn't the text/);
+  s.transactionSync(() => {
+    if (s.sql.exec("select 1 from sqlite_schema where name = '__reylo_migrations'").toArray().length) {
+      s.sql.exec("update __reylo_migrations set sql = ? where name = ? and sql = ?", corrected.sql, old.name, old.sql);
+    }
+  });
+  assert.deepEqual(runMigrations(s, [USERS, corrected]), []);
+  assert.equal(s.db.prepare("select name from users").get()!.name, "restored");
+  assert.deepEqual(runMigrations(storage(), [USERS, corrected]), [USERS.name, corrected.name]);
+});
+
 test("migrate runs each migration once, in order, and records it as reylo migrate does", () => {
   const s = storage();
   assert.deepEqual(runMigrations(s, [USERS]), [USERS.name]);

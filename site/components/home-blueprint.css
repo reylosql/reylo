@@ -393,16 +393,67 @@
   max-width: 100%;
 }
 
-.rh-bp-end.ml-end {
+.rh-bp-page .rh-bp-end.ml-end {
   max-width: none;
   margin: 0;
-  padding: 6rem 2.5rem 6.5rem;
+  padding: 5.5rem 2.5rem 6.5rem;
   border-top: 0;
 }
 
-.rh-bp-end .rh-bp-blade {
-  margin-inline: auto;
-  margin-bottom: 2.5rem;
+/* Luminous accent seam along the CTA band's top border, meeting both blueprint rails cleanly,
+   paired with a downward ambient bloom clipped inside `.rh-bp-end-glow` so `<Crosshairs />` stay
+   unclipped at the rail intersections. */
+.rh-bp-cta-sep {
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, hsl(41 96% 48%) 82%, var(--color-fd-border)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.dark .rh-bp-cta-sep {
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, var(--dk-accent) 70%, hsl(0 0% 25%)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.rh-bp-end-glow {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .rh-bp-end-glow::before {
+  content: '';
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(44rem, 90%);
+  height: 14rem;
+  background: radial-gradient(ellipse at 50% 0%, rgb(251 196 14 / 0.18), transparent 72%);
+}
+
+.rh-bp-end-inner {
+  position: relative;
+  z-index: 1;
 }
 
 .rh-bp-page .ml-foot {
@@ -510,6 +561,10 @@
 
   .rh-bp-beat {
     padding: 3.5rem 1.125rem 3.25rem;
+  }
+
+  .rh-bp-page .rh-bp-end.ml-end {
+    padding: 4.5rem 1.25rem 5rem;
   }
 
   .rh-bp-index {
