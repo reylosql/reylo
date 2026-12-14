@@ -2372,25 +2372,43 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 #[cfg(feature = "cli")]
 const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
-/// A separate shadow role would resolve `"$user"` to its own schema. Keep
-/// schemas not yet created by the migrations, which current_schemas omits.
+/// The shadow owner can use schemas the target role cannot. Omit those
+/// names, but keep ones the migrations have yet to create: current_schemas
+/// alone would lose both. A different role also changes what `"$user"` means.
 #[cfg(feature = "cli")]
-fn pg_shadow_path(path: &str, role: &str) -> String {
-    let role = ident(role);
+async fn pg_shadow_path(target: &mut Db, path: &str, role: &str, other_role: bool) -> Result<String, Error> {
+    let Db::Postgres(client, _) = target else { return Err(Error::new("a Postgres shadow needs a direct connection".into())) };
     let mut quoted = false;
-    let names = path.split(|c| {
+    let entries = path.split(|c| {
         if c == '"' {
             quoted = !quoted;
         }
         c == ',' && !quoted
     });
-    names
-        .map(|s| {
-            let name = s.trim_ascii();
-            if name == r#""$user""# || name.eq_ignore_ascii_case("$user") { role.as_str() } else { s }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for entry in entries {
+        let name = entry.trim_ascii();
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(n) => n.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        };
+        let user = name == "$user";
+        names.push(if user { role.to_string() } else { name });
+        values.push(if user && other_role { ident(role) } else { entry.to_string() });
+    }
+    let hidden = client
+        .query(
+            "select p.schema_name from pg_catalog.unnest($1::text[]) as p(schema_name)
+             join pg_catalog.pg_namespace n on n.nspname = p.schema_name::pg_catalog.name
+             where not pg_catalog.has_schema_privilege(n.oid, 'USAGE')",
+            &[&names],
+        )
+        .await
+        .map_err(pg_error)?;
+    let hidden: std::collections::HashSet<&str> = hidden.iter().map(|r| r.get(0)).collect();
+    let visible: Vec<_> = names.into_iter().zip(values).filter_map(|(n, v)| (!hidden.contains(n.as_str())).then_some(v)).collect();
+    Ok(visible.join(","))
 }
 
 #[cfg(feature = "cli")]
@@ -2497,11 +2515,8 @@ impl Server {
                 let paths = target.rows("select reset_val as path, source, current_user as actor from pg_catalog.pg_settings where name = 'search_path'").await?;
                 let path = paths.first().ok_or_else(|| Error::new("couldn't read the target's search_path".into()))?;
                 if shadow_url.is_some() || path.text("source") == "database user" {
-                    let value = if shadow_url.is_some() && maintenance.text("actor") != path.text("actor") {
-                        pg_shadow_path(path.text("path"), path.text("actor"))
-                    } else {
-                        path.text("path").to_string()
-                    };
+                    let other_role = shadow_url.is_some() && maintenance.text("actor") != path.text("actor");
+                    let value = pg_shadow_path(target, path.text("path"), path.text("actor"), other_role).await?;
                     settings.push(format!("role:search_path={value}"));
                 }
                 // Whether the target is a platform's, which every shadow takes from it.

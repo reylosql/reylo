@@ -340,8 +340,13 @@ test("analyze resolves Postgres names through a separate shadow login", { skip: 
     const { columns } = JSON.parse(run.out).changes[0];
     assert.deepEqual(columns.map((c: { after: { name: string } }) => c.after.name), ["price", schema]);
   };
+  // A schema absent from the target may still appear during replay.
   check("via_login");
+  await sql.unsafe(`create schema "tenant,one"; create schema ${login}`);
+  check("via_shadow");
   await sql.unsafe(`alter role ${login} reset search_path`);
+  check("via_shadow");
+  await sql.unsafe(`grant usage on schema ${login} to public`);
   check("via_user");
   target.searchParams.set("options", "-csearch_path=other,public");
   check("via_url");
