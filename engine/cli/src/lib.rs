@@ -71,7 +71,7 @@ Commands:
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
     --url <url>            Use this database instead of the project's
-    --format <format>      table, json, jsonl or csv
+    --format <format>      table, json or jsonl
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -121,11 +121,9 @@ Formats, for the rows a statement returns:
   table    The first 50 as a table, and how many more, the default
   json     Every row, in an array of objects for each result
   jsonl    Every row, as an object on a line of its own
-  csv      Every row of one result, under a line of the columns' names
 
-Outside the table, each value is the database's own text, and null is null in
-JSON and an empty field in CSV, written \"\" where it is a line's only one. Only
-the rows go to standard output, and an error goes to standard error.";
+Outside the table, each value is the database's own text, and null is null.
+Only the rows go to standard output, and an error goes to standard error.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
@@ -854,7 +852,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         Some(name) => match run_output::format_of(name) {
             Some(format) => format,
             None => {
-                eprintln!("reylo run: --format takes table, json, jsonl or csv, not {name} (reylo run --help)");
+                eprintln!("reylo run: --format takes table, json or jsonl, not {name} (reylo run --help)");
                 return Ok(2);
             }
         },
@@ -885,12 +883,6 @@ fn run_command(args: &[String]) -> Result<i32, String> {
             eprint(&format!("  It ran, but {why}"));
         };
         for table in tables {
-            // A CSV reader takes a second result's header for a row of the first.
-            if format == run_output::Format::Csv && shown {
-                failed("CSV holds one result, and another is written already. Pass --format json for several.");
-                unwritten = true;
-                break;
-            }
             match run_output::rendered(format, table, terminal) {
                 Ok(text) if text.is_empty() => {}
                 Ok(text) => {
