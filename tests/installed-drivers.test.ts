@@ -268,6 +268,52 @@ test("a selector retry after analysis failure refreshes a prewarmed workspace", 
   }
 });
 
+test("overlapping selector retries each read the current workspace member manifests", async (t) => {
+  const root = pkg({ workspaces: ["packages/*"] }, { ".reylo.yaml": "{}\n" });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "web"));
+  const member = pkg({ name: "other", dependencies: { postgres: "*" } }, {}, join(root, "packages", "lib"));
+  const dirs = [join(app, "q0"), join(app, "q1")];
+  for (const dir of dirs) mkdirSync(dir);
+  const gate = Promise.withResolvers<void>();
+  let emitted = 0, armed = false, changed = false;
+  t.mock.method(Session, "for", async () => ({
+    project: { watched: [], dialect: "postgres" },
+    analyze: async () => ({ ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } }),
+    lex: () => ({ params: [] }),
+    emit: async ({ drivers }: { drivers: string[] }) => {
+      if (++emitted <= 2) {
+        if (emitted === 2) { writeFileSync(join(root, ".reylo.yaml"), "# changed\n"); armed = true; gate.resolve(); }
+        await gate.promise;
+      }
+      return { libraries: [], code: drivers.join(",") };
+    },
+  }));
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof fs.readFileSync>) => {
+    const contents = read(...args);
+    if (armed && !changed && String(args[0]) === join(member, "package.json")) {
+      changed = true;
+      pkg({ name: "db", dependencies: { postgres: "*" } }, {}, member);
+    }
+    return contents;
+  }) as typeof fs.readFileSync).mock;
+  syncBuiltinESMExports();
+  try {
+    const results = await Promise.all(dirs.map((dir) => bundledModule(join(dir, "query.sql"), "select 1", app)));
+    const codes = results.map((result) => {
+      if ("error" in result) throw result.error;
+      return result.code;
+    });
+    assert.ok(changed);
+    assert.deepEqual(codes.sort(), ["pgDriver", "pgDriver,postgresJsDriver"]);
+  } finally {
+    gate.resolve();
+    mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a project manifest created during analysis or emission refreshes the session", async (t) => {
   for (const name of ["package.json", "go.mod", "Cargo.toml"]) for (const during of ["analysis", "emission"]) await t.test(`${name} during ${during}`, async (t) => {
     const root = pkg({}, { ".reylo.yaml": "{}\n" });
