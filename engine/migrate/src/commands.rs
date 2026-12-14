@@ -4111,7 +4111,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // whose change is in place, and the schema can't always say: a truncate, or a swap of two names,
     // leaves it as it was. Nothing runs until someone says which: a deploy refuses here, and the dry
     // run says so beside whatever else it finds.
-    let cut_off = history.iter().find(|r| !r.applied).filter(|_| commits_each_statement(db)).map(|r| cut_off_problem(r, &files, &dir, running, db));
+    let cut_off = history.iter().find(|r| !r.applied).filter(|_| commits_each_statement(db)).map(|r| cut_off_problem(r, &files, &dir, running, db, opts));
     if let (Some(problem), None) = (&cut_off, &server) {
         return Ok(Plan { problems: with_stamp(vec![problem.clone()]), ..Plan::default() });
     }
@@ -6496,7 +6496,7 @@ fn started_file<'a>(row: &HistoryRow, files: &'a [Migration], d: Dialect) -> Opt
 /// is run by hand first, while the row still holds every deploy back, so nothing the migrations run
 /// after it runs before it. Then history push settles it: it records the migration where its change
 /// is in place, or the schema can't show it, and takes it out to run again where it never ran.
-fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db) -> Problem {
+fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db, opts: &Options) -> Problem {
     let d = db.dialect();
     if running {
         return Problem::new("migrate-running", "Another reylo migrate run is using this database").note(format!("It may be applying {} now: try again once it finishes.", row.name));
@@ -6508,10 +6508,16 @@ fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bo
     if file.is_none() {
         problem = problem.note(format!("Its file changed or is missing. Restore this SQL to {path} first:")).sql(&row.sql);
     }
-    problem
+    let problem = problem
         .fix("If it's a data change, such as a truncate, and it didn't run, run it first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
         .fix("Then record it from the schema without running it", &["reylo migrate history push --url <url>"])
-        .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.")
+        .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.");
+    // History push compares the whole database, which a deploy that doesn't check for drift was
+    // told another app shares.
+    match opts.drift_check {
+        true => problem,
+        false => problem.note("History push compares the whole database: on one another app shares, list that app's tables under migrate.exclude first."),
+    }
 }
 
 /// Whether the database commits each DDL statement on its own: MySQL, and Aurora DSQL, which runs
@@ -9141,7 +9147,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         if let Some(r) = before_rows.iter().find(|r| !r.applied && !started_file(r, &files, d).is_some_and(listed)) {
             let problem = match started_file(r, &files, d) {
                 Some(f) => Problem::new("cut-off-unlocked", format!("An interrupted deploy started {}, which the lock doesn't list", f.name)).note("History push records only what the lock lists, so it leaves this run's row until the lock lists that file."),
-                None => cut_off_problem(r, &files, &shown(&opts.dir), false, db),
+                None => cut_off_problem(r, &files, &shown(&opts.dir), false, db, opts),
             };
             return Ok(refuse(&[problem], log));
         }
@@ -9830,7 +9836,7 @@ async fn lock_from_history_locked(db: &mut Db, server: &mut Server, opts: &Optio
     if let Some(r) = history.iter().find(|r| !r.applied) {
         // On MySQL and Aurora DSQL, dev would run it again whether or not its change is in place.
         problems.push(if commits_each_statement(db) {
-            cut_off_problem(r, &files, &shown(&opts.dir), false, db)
+            cut_off_problem(r, &files, &shown(&opts.dir), false, db, opts)
         } else {
             Problem::new("run-cut-off", "A migration run on this database was interrupted").fix("Finish it first", &["reylo migrate dev"])
         });

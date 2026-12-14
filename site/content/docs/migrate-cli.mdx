@@ -361,7 +361,7 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
-With `--dry-run`, pending migrations still run on a shadow without comparing the database. Your schema must stand alone, and a database holding another Reylo project's history is refused.
+With `--dry-run`, pending migrations still run on a shadow without comparing the database. Both apps need distinct object names, since the shadow never holds the other app's objects. Your schema must stand alone, and a database holding another Reylo project's history is refused. Settle an interrupted MySQL deploy by listing the other app's tables in `migrate.exclude` and running `reylo migrate history push`.
 
 If the database ran every migration in your files plus newer ones after them, `deploy` warns and runs nothing:
 

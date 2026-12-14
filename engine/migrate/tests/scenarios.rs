@@ -3906,6 +3906,17 @@ async fn a_deploy_with_no_drift_check_runs_beside_another_apps_tables(mut p: P) 
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), "Couldn't check whether this database still matches its migrations");
+    // A MySQL deploy cut off mid-migration is settled by history push, which compares the whole
+    // database: the refusal says to leave the other app's tables out first.
+    if p.d == Dialect::Mysql {
+        p.file("20261027120000_v.sql", &format!("create table v (id {int});"));
+        p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027120000_v.sql', 'create table v (id int);', null)").await;
+        p.output();
+        assert_eq!(p.migrate_unchecked().await, 1);
+        assert_has!(p.output(), r"list that app's tables under migrate\.exclude first");
+        p.exec("delete from __reylo_migrations where applied_at is null").await;
+        std::fs::remove_file(p.dir.join("migrations").join("20261027120000_v.sql")).unwrap();
+    }
     p.file("20261027110000_u.sql", &format!("create table u (id {int}, x {int});"));
     assert_eq!(p.migrate_unchecked().await, 1);
     assert_has!(p.output(), r"Migration 20261027110000_u\.sql changed after this database applied it");
