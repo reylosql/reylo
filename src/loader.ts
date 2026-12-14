@@ -79,7 +79,7 @@ export async function bundledModule(path: string, sql: string, app: string | nul
       return { error: new Error(`${path}: project config or package files changed repeatedly during the build; try again.`), ...inputs, watched: [...watched], missing: [...missing] };
     }
     // Do not reuse this build's driver-discovery snapshot after a selector changes.
-    build = undefined;
+    build = {};
   }
 }
 
