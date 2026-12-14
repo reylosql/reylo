@@ -256,7 +256,8 @@ test("a shared offline session reports each package's own project path", async (
   const dir = join(root, "packages", "a");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "package.json"), '{}');
-  const previous = { PGUSER: process.env.PGUSER, PGPASSWORD: process.env.PGPASSWORD };
+  const previous = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("PG")));
+  for (const name of Object.keys(previous)) delete process.env[name];
   process.env.PGUSER = "ambient";
   process.env.PGPASSWORD = "ambient";
   const mapper = mapperHandlers();
@@ -266,9 +267,8 @@ test("a shared offline session reports each package's own project path", async (
     assert.match(reportedDiagnostics(result as Parameters<typeof reportedDiagnostics>[0])[0]!.messageText, /\.\.\/\.\.\/\.reylo\.yaml/);
   } finally {
     await mapper.closeProject!({ projectHandle: "offline" });
-    for (const name of ["PGUSER", "PGPASSWORD"] as const) {
-      if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name];
-    }
+    for (const name of Object.keys(process.env)) if (name.startsWith("PG")) delete process.env[name];
+    Object.assign(process.env, previous);
     rmSync(root, { recursive: true, force: true });
   }
 });
