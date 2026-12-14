@@ -162,6 +162,14 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     create table shared(id integer primary key references authors);
     create table activity(n int, author integer references authors, post integer references posts);
     create view names as select id from authors;
+    create table events(id integer primary key) partition by range(id);
+    create table recent partition of events default;
+    create table follows(id smallint not null references authors);
+    create table attendees(id integer not null references events);
+    create table inherited(id integer primary key);
+    create table child() inherits (inherited);
+    create schema archive;
+    create table archive.posts(id integer primary key);
   `);
   try {
     const root = project(own.url, "postgres");
@@ -179,6 +187,25 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "same.sql": "select id from authors where id=:x or id=:x",
       "derived.sql": "select id from (select id::int from authors) t where id=:x",
       "expand.sql": "insert into activity select t.*, :post from (values (1, 2)) t",
+      "qualified.sql": "select public.posts.id from public.posts where public.posts.id = :id",
+      "star.sql": "select public.authors.* from authors where public.authors.id = :id",
+      "after.sql": "select *, p.id as post_id from posts p join authors a using (id) where p.id = :id",
+      "with.sql": "with unused as (select 1) select id from posts where id = :id",
+      "beside.sql": "select p.id from posts p cross join (select 1 as id) q where p.id = :id",
+      "using.sql": "select p.id from posts p join authors a using (id) where p.id = :id",
+      "on.sql": "select p.id from posts p join authors a on p.writer = a.id and :id = p.id",
+      "nested.sql": "select p.id from authors a, posts p join (select 1 as n) q on id = :id",
+      "schemas.sql": "select public.posts.id from public.posts, archive.posts where public.posts.id = :id",
+      "conflict.sql": "select 1 as n from posts p join authors a on p.id = :id where a.id = :id",
+      "shadow.sql": "with posts as (select id::int from public.posts) select id from posts where id = :id",
+      "merged.sql": "select id from posts p join authors a using (id) where id = :id",
+      "hidden.sql": "select p.id from (posts join (select 1 as n) q on true) p where p.id = :id",
+      "shift.sql": "with added as (insert into activity select t.*, :post from (values (1, 2)) t) select 1 as n",
+      "events.sql": "select id from events where id = :id",
+      "recent.sql": "select id from recent where id = :id",
+      "inherited.sql": "select id from inherited where id = :id",
+      "attendees.sql": "select id from attendees where id = :id",
+      "follows.sql": "select id from follows where id = :id",
     });
     const author = 'Id<number, "public.authors.id">';
     const post = 'Id<number, "public.posts.id">';
@@ -189,7 +216,18 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     assert.ok(files["members.sql"]!.includes(`export type Params = { a: ${author}; p: ${post} };`), files["members.sql"]!);
     assert.ok(files["update.sql"]!.includes(`export type Params = { a?: ${author} | null; p: ${post} };`), files["update.sql"]!);
     assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
-    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand"]) assert.doesNotMatch(files[file + ".sql"]!, /Id</);
+    assert.ok(files["after.sql"]!.includes(`post_id: ${post}`), files["after.sql"]!);
+    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited"]) {
+      assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
+    }
+    const event = 'Id<number, "public.events.id">';
+    for (const [file, id] of Object.entries({
+      qualified: post, with: post, beside: post, using: post, on: post, nested: post, schemas: post,
+      events: event, attendees: event, follows: author, star: author,
+    })) {
+      const text = files[file + ".sql"]!;
+      for (const type of ["Params", "Row"]) assert.ok(text.includes(`export type ${type} = { id: ${id} };`), file + ": " + text);
+    }
     const { tsc } = tscProject(undefined, {
       "author.sql": "select id from authors where id = :id",
       "post.sql": "select id from posts where id = :id",

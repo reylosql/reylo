@@ -197,14 +197,19 @@ pub struct Level {
 
 impl Level {
     pub fn of(from: &[Node], withs: &Withs, columns: &Columns) -> Level {
+        Level::with_joins(from, withs, columns, &mut |_, _| {})
+    }
+
+    /// Each ON clause sees just its join's two sides, before the join's alias hides them.
+    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, on: &mut dyn FnMut(&Level, &Node)) -> Level {
         let mut level = Level::default();
         for item in from {
-            level.read(item, withs, columns);
+            level.read(item, withs, columns, on);
         }
         level
     }
 
-    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns) {
+    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns, on: &mut dyn FnMut(&Level, &Node)) {
         match item.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
                 let with = withs.get(&rv.relname).filter(|_| rv.schemaname.is_empty());
@@ -249,7 +254,10 @@ impl Level {
             Some(NodeEnum::JoinExpr(j)) => {
                 let mut inner = Level::default();
                 for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
-                    inner.read(side, withs, columns);
+                    inner.read(side, withs, columns, on);
+                }
+                if let Some(quals) = j.quals.as_deref() {
+                    on(&inner, quals);
                 }
                 inner.merged |= j.is_natural || !j.using_clause.is_empty();
                 match &j.alias {
@@ -268,7 +276,7 @@ impl Level {
             }
             Some(NodeEnum::RangeTableSample(t)) => {
                 if let Some(relation) = t.relation.as_deref() {
-                    self.read(relation, withs, columns);
+                    self.read(relation, withs, columns, on);
                 }
             }
             // XMLTABLE, JSON_TABLE and whatever else a FROM takes: an item of unknown columns.
@@ -307,27 +315,39 @@ impl Level {
             Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
             _ => None,
         }).collect::<Option<_>>()?;
-        let (item, column) = match fields.as_slice() {
-            [qualifier, column] => {
-                let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(*qualifier));
+        let (column, qualifier) = fields.split_last()?;
+        if qualifier.len() > 1 {
+            return None;
+        }
+        columns.type_of(self.relation_of(qualifier, column)?, column)
+    }
+
+    /// The base relation a column reads, never a WITH query, a derived table or an
+    /// item whose alias renames its columns.
+    pub(crate) fn relation_of(&self, qualifier: &[&str], column: &str) -> Option<&str> {
+        let item = if qualifier.is_empty() { self.reader(column)? } else { self.qualified(qualifier)? };
+        item.relation.as_deref()
+    }
+
+    fn qualified(&self, qualifier: &[&str]) -> Option<&Item> {
+        let (name, prefix) = qualifier.split_last()?;
+        let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(*name));
+        match prefix {
+            [] => {
                 let item = named.next()?;
-                if named.next().is_some() {
-                    return None;
-                }
-                (item, *column)
+                named.next().is_none().then_some(item)
             }
-            [column] => {
-                let mut showing = self.items.iter().enumerate().filter(|(_, i)| i.shown.has(column));
-                let (at, item) = showing.next()?;
-                let alone = self.items.iter().enumerate().all(|(i, other)| i == at || other.shown.names.iter().all(|n| n.as_deref().is_some_and(|n| n != *column)));
-                if showing.next().is_some() || !alone {
-                    return None;
-                }
-                (item, *column)
+            [schema] | [_, schema] => {
+                // After a successful describe, schema.table.col can name a table
+                // written as just table in FROM, but not an alias of another table.
+                let full = crate::analyze::relation_name(schema, name);
+                let short = crate::analyze::relation_name("", name);
+                let mut matching = named.filter(|i| i.relation.as_ref().is_some_and(|r| *r == full || *r == short));
+                let item = matching.next()?;
+                matching.next().is_none().then_some(item)
             }
-            _ => return None,
-        };
-        columns.type_of(item.relation.as_deref()?, column)
+            _ => None,
+        }
     }
 
     /// Whether an item of this FROM shows a column of this name, for certain.
@@ -355,26 +375,29 @@ impl Level {
     /// a name and shows its columns' names exactly, and no USING or NATURAL join merges any, which
     /// would put the merged ones first; one item goes by the name of a `name.*`.
     pub fn star(&self, qualifier: Option<&str>) -> Option<Vec<(String, String)>> {
-        let items: Vec<&Item> = match qualifier {
-            None if self.merged => return None,
-            None => self.items.iter().collect(),
-            Some(name) => {
-                let mut named = self.items.iter().filter(|i| i.name.as_deref() == Some(name));
-                let item = named.next()?;
-                if named.next().is_some() {
-                    return None;
-                }
-                vec![item]
-            }
+        self.star_fields(qualifier.as_slice())?.into_iter().map(|(item, column)| {
+            Some((item.name.clone()?, column.to_string()))
+        }).collect()
+    }
+
+    /// The same expansion by base relation, keeping a place for every derived column.
+    pub(crate) fn star_sources(&self, qualifier: &[&str]) -> Option<Vec<(Option<&str>, &str)>> {
+        Some(self.star_fields(qualifier)?.into_iter().map(|(item, column)| (item.relation.as_deref(), column)).collect())
+    }
+
+    fn star_fields(&self, qualifier: &[&str]) -> Option<Vec<(&Item, &str)>> {
+        let items = match qualifier {
+            [] if self.merged => return None,
+            [] => self.items.as_slice(),
+            _ => std::slice::from_ref(self.qualified(qualifier)?),
         };
         let mut out = Vec::new();
         for item in items {
-            let name = item.name.as_ref()?;
             if !item.shown.exact {
                 return None;
             }
             for column in &item.shown.names {
-                out.push((name.clone(), column.clone()?));
+                out.push((item, column.as_deref()?));
             }
         }
         Some(out)
@@ -383,13 +406,17 @@ impl Level {
     /// The name of the one item a bare column name reads, for certain: the one that shows a
     /// column of the name where every other one's columns are known and none is it.
     pub fn reader_of(&self, column: &str) -> Option<String> {
+        self.reader(column)?.name.clone()
+    }
+
+    fn reader(&self, column: &str) -> Option<&Item> {
         let mut showing = self.items.iter().enumerate().filter(|(_, i)| i.shown.has(column));
         let (at, item) = showing.next()?;
         let alone = self.items.iter().enumerate().all(|(i, other)| i == at || other.shown.names.iter().all(|n| n.as_deref().is_some_and(|n| n != column)));
         if showing.next().is_some() || !alone {
             return None;
         }
-        item.name.clone()
+        Some(item)
     }
 
     /// Every column of the FROM, as `*` shows them.
