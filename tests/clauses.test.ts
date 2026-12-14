@@ -167,6 +167,14 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.close();
 });
 
+test("a Postgres query takes clauses over the columns it was defined with, whatever readers it passes, and its count reads a number", () => {
+  // A query defined by hand may pass readers that leave its columns' kinds out, to read their text.
+  const raw = defineQuery<{}, { at: string }, "many", "postgres">({ dialect: "postgres", sql: "select at from events", params: [], columns: [["at", "timestamptz"]], readers: {}, outer: {}, cardinality: "many" });
+  assert.equal(raw.extend(where`${raw.$at} is not null`, limit(1)).sql, raw.extend(where`${raw.$at} is not null`).extend(limit(1)).sql);
+  const counted = raw.extend(where`${raw.$at} is not null`, count());
+  assert.deepEqual(counted["~standard"].query.decode([["3"]]), 3);
+});
+
 test("an older assembler that copies readOnly keeps it only for the SQL that adds no fragments", () => {
   const q = posts("sqlite");
   const older = <Out extends "rows" | "count">(clause: Clause<unknown, Out>): Clause<unknown, Out> => ({
