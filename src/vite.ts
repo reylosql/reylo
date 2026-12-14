@@ -14,8 +14,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
-import type { WorkspaceListing } from "./installed-drivers.ts";
+import type { WorkspaceListing, workspaceWatch } from "./installed-drivers.ts";
 import { stamp, type FileStamp } from "./file-stamp.ts";
+
+type WorkspaceWatch = ReturnType<typeof workspaceWatch>;
 
 /** What Vitest hands a plugin's `configureVitest`, as far as it is used here. */
 type VitestContext = {
@@ -139,7 +141,7 @@ export default function reylo() {
   // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
   // entry added to or removed from it changes them.
   const listers = new Map<string, Set<string>>();
-  const selectors = new Map<string, { files: Set<string>; dirs: Set<string> }>();
+  const selectors = new Map<string, { files: Set<string>; dirs: Set<string>; workspace: WorkspaceWatch | undefined }>();
   const loading = new Set<Set<string>>();
   // Each workspace snapshot has its own directory list. Resolve just those directories
   // once, not the other paths each query watches.
@@ -155,7 +157,6 @@ export default function reylo() {
     options?: { cwd?: string; awaitWriteFinish?: { stabilityThreshold: number } };
   } | undefined;
   let activeMembers: ReadonlyMap<string, FileStamp> = new Map();
-  let currentListings: (() => ReadonlyMap<string, WorkspaceListing>) | undefined;
   // Vite and the registration sample can report the same edit in either order.
   const reported = new Map<string, string | undefined>();
   function firstReport(path: string) {
@@ -204,6 +205,7 @@ export default function reylo() {
   const pending = new Map<string, {
     signal: string | undefined; ids: Set<string>; notify: () => void; stop: () => void; rebind: (identity: string | undefined) => void;
     refresh: () => void;
+    workspace: WorkspaceWatch | undefined;
     directory: WorkspaceListing | undefined; listing: string | undefined; bound: string | undefined; native: boolean;
   }>();
   // A native subscription follows its inode, not the path. Repair subscriptions
@@ -249,7 +251,12 @@ export default function reylo() {
       // A directory can acquire a new package mid-window. Sample discovery's
       // current members, not just the files Vite already knows about.
       const versions: [string, string][] = [];
-      for (const listing of currentListings?.().values() ?? []) {
+      let workspace: WorkspaceWatch | undefined;
+      for (const path of waiting.values()) {
+        workspace = pending.get(path)?.workspace;
+        if (workspace) break;
+      }
+      for (const listing of workspace?.listings().values() ?? []) {
         for (const [dir, value] of listing.members ?? []) {
           if (!activeMembers.has(join(dir, "package.json")) || subscribed(dir, watched)) versions.push([dir, value.version]);
         }
@@ -272,7 +279,7 @@ export default function reylo() {
     settling = setTimeout(check, delay).unref();
   }
   const inputs = new Map<string, Set<string>>();
-  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>) {
+  function watchChanges(id: string, missing: string[], listings?: ReadonlyMap<string, WorkspaceListing>, workspace?: WorkspaceWatch) {
     const next = new Set(listings?.keys());
     for (const file of missing) {
       // In a recursive workspace nearly every directory lacks a package.json.
@@ -344,6 +351,7 @@ export default function reylo() {
             if (subscribed(dir, watched) && (!reported.has(path) || reported.get(path) !== next)) afterWrites(file, path);
           }
           if (current.listing === after && present === found) return;
+          if (directory) current.workspace?.invalidate();
           present = found;
           current.listing = after;
           afterWrites(file);
@@ -361,7 +369,7 @@ export default function reylo() {
           subscription.sample();
         };
         const stop = () => { subscription.stop(); link?.stop(); };
-        pending.set(file, (watch = { signal, ids, notify, stop, rebind, refresh, directory, listing, bound: directory?.identity, native }));
+        pending.set(file, (watch = { signal, ids, notify, stop, rebind, refresh, directory, listing, bound: directory?.identity, native, workspace }));
       } else if (watch.directory !== directory || watch.listing !== listing) {
         // Reconcile the previous baseline before replacing it: another SQL load
         // can finish before the event that would refresh the earlier queries.
@@ -372,6 +380,7 @@ export default function reylo() {
         }
         watch.directory = directory;
       }
+      watch.workspace = workspace;
       watch.ids.add(id);
       if (watch.signal) files.push(watch.signal);
     }
@@ -389,7 +398,6 @@ export default function reylo() {
     inputs.clear();
     selectors.clear();
     activeMembers = new Map();
-    currentListings = undefined;
     reported.clear();
     if (signals) rmSync(signals, { recursive: true, force: true });
     signals = undefined;
@@ -503,7 +511,10 @@ export default function reylo() {
           }
           // Vite may already have delivered a matching event while emission was in flight.
           // Recompute before returning the module, since Vite has nothing to invalidate yet.
-          if ([...changes].some((path) => files.has(path) || paths.dirs.has(path) || paths.outside.has(path) || outside.includes(path))) continue;
+          if ([...changes].some((path) => files.has(path) || paths.dirs.has(path) || paths.outside.has(path) || outside.includes(path))) {
+            result.workspace?.invalidate();
+            continue;
+          }
           // Vite can still be watching the old inode after a directory swap. Rebind
           // only replaced external manifests, keeping Vite's ignore and write rules.
           let stale = false;
@@ -520,13 +531,11 @@ export default function reylo() {
               for (const pending of loading) pending.add(paths.file(file));
             }
           }
-          if (result.currentListings || !("error" in result)) {
-            activeMembers = paths.members;
-            currentListings = result.currentListings;
-          }
+          // A dialect without driver discovery has no snapshot to replace another query's.
+          if (result.workspace) activeMembers = paths.members;
           if (stale) continue;
-          selectors.set(id, { files, dirs: paths.dirs });
-          watchChanges(id, outside, paths.outside);
+          selectors.set(id, { files, dirs: paths.dirs, workspace: result.workspace });
+          watchChanges(id, outside, paths.outside, result.workspace);
           break;
         }
         const { watched, missing } = result;
@@ -541,7 +550,7 @@ export default function reylo() {
             for (const file of missing) this.addWatchFile(file);
             transforms.set(id, missing.sort());
           }
-          for (const file of watchChanges(id, signals ? missing : [], result.listings)) this.addWatchFile(file);
+          for (const file of watchChanges(id, signals ? missing : [], result.listings, result.workspace)) this.addWatchFile(file);
         } else if (!dev) for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
@@ -596,15 +605,18 @@ export default function reylo() {
       const changed = (path: string, directory = false) => {
         if (notifying || (!selectors.size && !loading.size)) return;
         const key = selector(path);
-        if (basename(key) === "package.json" && pending.get(dirname(dirname(key)))?.directory?.members && !firstReport(key)) return;
+        const manifest = basename(key) === "package.json";
+        if (manifest && pending.get(dirname(dirname(key)))?.directory?.members && !firstReport(key)) return;
         for (const changes of loading) {
           changes.add(key);
           if (directory) changes.add(dirname(key));
         }
         notifying = true;
         try {
-          for (const [id, { files, dirs }] of selectors) {
-            if (files.has(key) || (directory && dirs.has(dirname(key)))) server.watcher.emit("change", id);
+          for (const [id, { files, dirs, workspace }] of selectors) {
+            if (!files.has(key) && !(directory && dirs.has(dirname(key)))) continue;
+            if (directory || manifest) workspace?.invalidate();
+            server.watcher.emit("change", id);
           }
         } finally {
           notifying = false;

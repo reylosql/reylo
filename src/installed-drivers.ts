@@ -274,16 +274,21 @@ function workspaceAt(root: string, build?: object) {
   return entry;
 }
 
-/** A watch timer needs membership, never the app's driver selection. */
-export function workspaceListings(root: string) {
-  return workspaceAt(root).packages.paths.listings;
+/** A watch can observe two different listings with the same directory stamp.
+ * Retire the shared snapshot, even if a timer already refreshed it since the SQL load. */
+export function workspaceWatch(root: string) {
+  return {
+    invalidate: () => workspaces.delete(root),
+    listings: () => workspaceAt(root).packages.paths.listings,
+  };
 }
 
 /** One decision per pair of packages. Decisions in the same workspace share its membership and inputs. */
 function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean, build?: object) {
   const key = `${appDir}\0${sqlDir ?? appDir}\0${workspace}`;
   const hit = cache.get(key);
-  if (hit && hit.inputs.every((input) => input.current(build))) return hit;
+  const current = !hit?.paths?.root || workspaces.get(hit.paths.root)?.packages.paths === hit.paths;
+  if (hit && current && hit.inputs.every((input) => input.current(build))) return hit;
   const files = new Inputs(build);
   const inputs = [files];
   const found = workspaceRoot(appDir, files);

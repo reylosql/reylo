@@ -27,6 +27,18 @@ function pkg(manifest: object, files: Record<string, string> = {}, dir = mkdtemp
   return dir;
 }
 
+/** A watch can see more than one change in a single filesystem clock tick. */
+function freezeDirectoryStamp(t: TestContext, dir: string) {
+  const stat = fs.statSync;
+  const unchanged = stat(dir, { bigint: true });
+  const mock = t.mock.method(fs, "statSync", (path: string, options: fs.StatSyncOptions) => path === dir ? unchanged : stat(path, options)).mock;
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
 /** The drivers of an app that declares `dependencies` (and `devDependencies`). */
 const of = (dialect: "postgres" | "mysql" | "sqlite", dependencies: string[], devDependencies: string[] = [], files?: Record<string, string>) =>
   installedDrivers(dialect, pkg({ dependencies: Object.fromEntries(dependencies.map((d) => [d, "*"])), devDependencies: Object.fromEntries(devDependencies.map((d) => [d, "*"])) }, files))!.drivers;
@@ -173,17 +185,19 @@ test("a build validates a recursive workspace once across apps and queries, and 
 });
 
 function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown) {
+  const project = { watched: [], dialect: "postgres" };
   t.mock.method(Session, "for", async () => ({
-    project: { watched: [], dialect: "postgres" },
+    project,
     analyze: () => ({ ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } }),
     lex: () => ({ params: [] }),
-    emit: async ({ drivers }: { drivers: string[] }) => {
+    emit: async ({ drivers }: { drivers?: string[] }) => {
       const run = duringEmit;
       duringEmit = undefined;
       await run?.();
-      return { libraries: [], code: entry ? `export default ${JSON.stringify(drivers)}` : drivers.join(",") };
+      return { libraries: [], code: entry ? `export default ${JSON.stringify(drivers)}` : drivers?.join(",") ?? project.dialect };
     },
   }));
+  return project;
 }
 
 test("without a build, concurrent SQL loads share validation but the very next load checks again", async (t) => {
@@ -269,6 +283,7 @@ test("Vite dev resolves shared workspace directories once and watches new member
 test("an in-root workspace event during SQL emission reaches the first Vite load", async (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "web"));
+  freezeDirectoryStamp(t, web);
   const plugin = vite();
   const watcher = new EventEmitter();
   plugin.configResolved({ root: web });
@@ -281,6 +296,36 @@ test("an in-root workspace event during SQL emission reaches the first Vite load
   try {
     const result = await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(web, "q.sql"));
     assert.equal(result?.code, "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+  }
+});
+
+test("a workspace watch invalidates all apps even when a directory stamp repeats", async (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const app = { dependencies: { pg: "*", db: "*" } };
+  const web = pkg(app, { "q.sql": "select 1", "analytics.sql": "select 2" }, join(root, "packages", "web"));
+  const worker = pkg(app, {}, join(root, "packages", "worker"));
+  const db = join(web, "db");
+  mkdirSync(db);
+  freezeDirectoryStamp(t, db);
+  const project = mockAnalysis(t);
+  const plugin = vite();
+  const watcher = new EventEmitter();
+  plugin.configResolved({ root: web });
+  plugin.configureServer({ watcher });
+  const load = (name = "q.sql") => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(web, name));
+  try {
+    assert.equal((await load())?.code, "pgDriver");
+    await check(worker, ["pgDriver"]);
+    // Loading a dialect without a driver list must not retire another query's watch.
+    project.dialect = "clickhouse";
+    assert.equal((await load("analytics.sql"))?.code, "clickhouse");
+    project.dialect = "postgres";
+    pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+    watcher.emit("add", join(db, "package.json"));
+    assert.equal((await load())?.code, "pgDriver,postgresJsDriver");
+    await check(worker, ["pgDriver", "postgresJsDriver"]);
   } finally {
     plugin.closeBundle();
   }
@@ -644,7 +689,7 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
 
 test("only manifest writes extend Vite's stability window across a directory swap", async (t) => {
   const root = pkg({ workspaces: ["packages/**"] });
-  const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1", "analytics.sql": "select 2" }, join(root, "packages", "app"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   const other = pkg({ name: "other" }, {}, join(root, "packages", "other"));
   const manifest = join(db, "package.json");
@@ -664,10 +709,13 @@ test("only manifest writes extend Vite's stability window across a directory swa
   watcher.on("change", (path) => changed.push(path));
   plugin.configResolved({ root: app });
   plugin.configureServer({ watcher });
-  mockAnalysis(t);
+  const project = mockAnalysis(t);
   const id = join(app, "q.sql");
   try {
     await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+    // The window belongs to the workspace watch, not the most recent SQL load.
+    project.dialect = "clickhouse";
+    await plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, join(app, "analytics.sql"));
     t.mock.timers.tick(250);
     renameSync(db, join(root, "previous"));
     renameSync(join(root, "next"), db);
@@ -692,6 +740,7 @@ test("only manifest writes extend Vite's stability window across a directory swa
     mkdirSync(join(other, "cache"));
     listeners.get(other)!();
     t.mock.timers.tick(550);
+    freezeDirectoryStamp(t, other);
     const added = join(other, "added");
     mkdirSync(added);
     writeFileSync(join(added, "package.json"), "{");
