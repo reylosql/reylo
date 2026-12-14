@@ -20,13 +20,13 @@ pub struct Described {
     pub code_page: i64,
 }
 
-/// The length in a bounded text or binary parameter's declaration. Even when the collation's
-/// encoding is unknown and the descriptor leaves the size out, the declaration has a length.
-pub fn bind_length(d: &Described) -> Option<u32> {
+/// The declared length and widest binding, even if the descriptor cannot name the code page.
+pub fn binding(d: &Described) -> Option<(u32, &'static str)> {
     let bytes = u32::try_from(d.max_length).ok().filter(|n| *n > 0)?;
     match base_name(&d.name).as_str() {
-        "nchar" | "nvarchar" | "sysname" => Some(bytes / 2),
-        "char" | "varchar" | "binary" | "varbinary" => Some(bytes),
+        "nchar" | "nvarchar" | "sysname" => Some((bytes / 2, "nvarchar(max)")),
+        "char" | "varchar" => Some((bytes, "varchar(max)")),
+        "binary" | "varbinary" => Some((bytes, "varbinary(max)")),
         _ => None,
     }
 }

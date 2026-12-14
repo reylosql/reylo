@@ -7,7 +7,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
+use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -108,20 +108,24 @@ pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Column
 }
 
 /// A wider declaration can change a result's type, as DATALENGTH of a MAX value returns bigint,
-/// not int. Only widen when every occurrence goes straight into a comparison or a destination
-/// with its own type (a cast, column, variable or procedure parameter). An unparsed use counts too.
+/// not int. A predicate can change which rows match but never the types of the projected columns.
+/// Other uses must go straight into a cast, column, variable or procedure parameter.
 pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     use sqlparser::ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
 
     #[derive(Default)]
-    struct Fixed(HashSet<Location>);
+    struct Fixed {
+        locations: HashSet<Location>,
+        aliases: HashSet<Location>,
+        predicate_depth: usize,
+    }
     impl Fixed {
         fn mark(&mut self, mut e: &Expr) {
             while let Expr::Nested(inner) = e {
                 e = inner;
             }
             if let Expr::Identifier(i) = e {
-                self.0.insert(i.span.start);
+                self.locations.insert(i.span.start);
             }
         }
     }
@@ -147,26 +151,43 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
             ControlFlow::Continue(())
         }
 
-        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            match e {
-                Expr::Cast { expr, .. } | Expr::Convert { expr, data_type: Some(_), .. } => self.mark(expr),
-                Expr::BinaryOp { left, op: Eq | NotEq | Gt | GtEq | Lt | LtEq, right } | Expr::Like { expr: left, pattern: right, .. } => {
-                    self.mark(left);
-                    self.mark(right);
-                }
-                Expr::InList { expr, list, .. } => {
-                    self.mark(expr);
-                    for item in list {
-                        self.mark(item);
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            // sqlparser reads SELECT 'name' = expr as equality, not an alias assignment.
+            for item in &select.projection {
+                if let SelectItem::UnnamedExpr(Expr::BinaryOp { op: Eq, left, .. }) = item {
+                    if let Expr::Value(v) = left.as_ref() {
+                        self.aliases.insert(v.span.start);
                     }
                 }
-                Expr::Between { expr, low, high, .. } => {
-                    self.mark(expr);
-                    self.mark(low);
-                    self.mark(high);
-                }
-                _ => {}
             }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::BinaryOp { op: Eq, left, .. } = e {
+                if matches!(left.as_ref(), Expr::Value(v) if self.aliases.contains(&v.span.start)) && self.predicate_depth == 0 {
+                    return ControlFlow::Continue(());
+                }
+            }
+            // Include the whole predicate, for example the concatenation in LIKE '%' + :term + '%'.
+            if self.predicate_depth > 0 || matches!(e,
+                Expr::BinaryOp { op: Eq | NotEq | Gt | GtEq | Lt | LtEq, .. }
+                | Expr::Like { .. } | Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. }
+                | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsDistinctFrom(..) | Expr::IsNotDistinctFrom(..)
+                | Expr::Exists { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. }
+            ) {
+                self.predicate_depth += 1;
+                if let Expr::Identifier(i) = e {
+                    self.locations.insert(i.span.start);
+                }
+            } else if let Expr::Cast { expr, .. } | Expr::Convert { expr, data_type: Some(_), .. } = e {
+                self.mark(expr);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+            self.predicate_depth = self.predicate_depth.saturating_sub(1);
             ControlFlow::Continue(())
         }
     }
@@ -189,7 +210,7 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
                 at.column += 1;
             }
         }
-        if !fixed.0.contains(&at) {
+        if !fixed.locations.contains(&at) {
             safe.remove(&token.name);
         }
         last = token.start;
@@ -240,6 +261,15 @@ mod tests {
         let statements = crate::batch::parse(&rewritten.sql).unwrap();
         assert_eq!(widenable(&statements, &rewritten), ["b".to_string(), "c".to_string(), "d".to_string()].into_iter().collect());
         assert!(widenable(&[], &rewritten).is_empty());
+    }
+
+    #[test]
+    fn a_predicate_does_not_hide_a_use_in_the_result() {
+        use crate::lex::{lex, rewrite, Target};
+        let sql = "select bytes = datalength(:x + N'x'), 'other' = datalength(:y + N'y') from t where title like N'%' + :term + N'%' and len(:x) > 1 and lower(:name) = title and N'x' = :r";
+        let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+        let statements = crate::batch::parse(&rewritten.sql).unwrap();
+        assert_eq!(widenable(&statements, &rewritten), ["term".to_string(), "name".to_string(), "r".to_string()].into_iter().collect());
     }
 
     #[test]

@@ -134,12 +134,19 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             }
         }
     };
-    let declarations = declarations(&deduced);
-    let declared = declarations.clone().map_or(Value::Null, Value::from);
+    let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
     // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
     // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let described = host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), declared.clone()], Scope::Statement);
+    // Without a tree there is no predicate analysis or nested shape inference. Ask in this
+    // same round whether the server reports identical metadata with the widest bindings.
+    let mut wider = Vec::new();
+    if statements.is_none() {
+        for declaration in wider_declarations(&deduced) {
+            wider.push(host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), json!(declaration)], Scope::Statement));
+        }
+    }
     let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
@@ -185,6 +192,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         };
         return refuse(vec![whole(sql, message, 6, code)]);
     }
+    let mut unchanged = !wider.is_empty();
+    for result in wider {
+        unchanged &= result?.is_ok_and(|other| other == rows);
+    }
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
@@ -214,7 +225,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .map(|name| {
             let declared = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i)?.as_ref());
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
-            let bind_length = declared.and_then(crate::types::bind_length).filter(|_| !columns.is_empty() && !widenable.contains(name));
+            let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
         })
         .collect();
@@ -355,6 +366,27 @@ fn deduced(rows: &[Vec<Value>], count: usize, code_page: i64) -> Deduced {
 /// parameter the server named no type for is declared as `sql_variant`, which takes any value.
 fn declarations(deduced: &Deduced) -> Option<String> {
     (!deduced.is_empty()).then(|| deduced.iter().enumerate().map(|(i, d)| format!("@p_{} {}", i + 1, d.as_ref().map_or("sql_variant", |d| d.name.as_str()))).collect::<Vec<_>>().join(", "))
+}
+
+/// Only compare a single varying declaration. Two widened together can yield the original
+/// metadata even if widening either alone changes a decimal expression's precision or scale.
+fn wider_declarations(deduced: &Deduced) -> Vec<String> {
+    let mut varying = deduced.iter().enumerate().filter_map(|(i, d)| Some((i, crate::types::binding(d.as_ref()?)?.1)));
+    let Some((i, ty)) = varying.next() else { return Vec::new() };
+    if varying.next().is_some() {
+        return Vec::new();
+    }
+    let mut wide = deduced.clone();
+    let mut with = |name: &str| {
+        wide[i].as_mut()?.name = name.into();
+        declarations(&wide)
+    };
+    let mut out = Vec::from_iter(with(ty));
+    // A raw string can also bind as Unicode.
+    if ty == "varchar(max)" {
+        out.extend(with("nvarchar(max)"));
+    }
+    out
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -618,6 +650,14 @@ mod tests {
 
     fn column(name: &str, nullable: bool, ty: &str, max_length: i64, precision: u32, scale: u32) -> Vec<Value> {
         vec![json!(false), json!(1), json!(name), json!(nullable), json!(ty), json!(max_length), json!(precision), json!(scale), Value::Null, Value::Null, Value::Null, Value::Null, json!(false), Value::Null, Value::Null]
+    }
+
+    #[test]
+    fn comparing_all_max_cannot_clear_two_independent_bindings() {
+        let text = Some(Described { name: "varchar(30)".into(), max_length: 30, precision: 0, scale: 0, code_page: 1252 });
+        let id = Some(Described { name: "int".into(), max_length: 4, precision: 10, scale: 0, code_page: 0 });
+        assert_eq!(wider_declarations(&vec![id, text.clone()]), ["@p_1 int, @p_2 varchar(max)", "@p_1 int, @p_2 nvarchar(max)"]);
+        assert!(wider_declarations(&vec![text.clone(), text]).is_empty());
     }
 
     #[test]

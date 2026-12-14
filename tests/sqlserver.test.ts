@@ -250,6 +250,24 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     assert.deepEqual(await binary.run(db.pool, { x: custom }), { bytes: 3 });
     const lookup = await built(root, "lookup", "select id from t where title = :x");
     assert.deepEqual(await lookup.run(db.pool, { x: x + "y" }), []);
+    const alias = await built(root, "alias", "select q.bytes from (select 'bytes' = datalength(:x + N'x')) q");
+    await assert.rejects(alias.run(db.pool, { x: x + "y" }), /nvarchar\(4000\)/);
+    const pattern = " from t where title like N'%' + :term + N'%'";
+    const search = await built(root, "search", "select id" + pattern);
+    assert.deepEqual(search["~standard"].query.encode({ term: "llo" }), ["llo"]);
+    assert.deepEqual(plain(await search.run(db.pool, { term: "llo" })), [{ id: 1 }]);
+    const projected = await built(root, "projected", "select datalength(:term + N'x') as bytes" + pattern);
+    assert.throws(() => projected["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    await assert.rejects(projected.run(db.pool, { term: x + "y" }), /nvarchar\(4000\)/);
+    // The server accepts a variable path even where the batch parser cannot follow it.
+    const start = "declare @path nvarchar(20) = N'$.items'; select ";
+    const from = " from t cross apply openjson(N'{\"items\":[1]}', @path) j ";
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term");
+    assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from);
+    assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
+    await assert.rejects(mixed.run(db.pool, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);
   } finally {
     await db.drop();
   }
