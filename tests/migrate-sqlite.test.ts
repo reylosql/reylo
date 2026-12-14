@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,11 +25,15 @@ const POSTS = { name: "20261107120000_posts.sql", sql: "create table posts (id i
 // A table's rebuild: its drop cascades to `posts` where foreign keys are on as it runs.
 const REBUILD = { name: "20261108120000_rebuild.sql", sql: "create table users_new (id integer primary key, name text not null);\ninsert into users_new select id, name from users;\ndrop table users;\nalter table users_new rename to users;\n" };
 
-/** Runs the command line in `root`, and fails the test where it fails. */
-function reylo(root: string, ...args: string[]) {
+function command(root: string, ...args: string[]) {
   const env = { ...process.env };
   delete env.CI;
-  const r = spawnSync(nativeBinary(), args, { cwd: root, encoding: "utf8", env });
+  return spawnSync(nativeBinary(), args, { cwd: root, encoding: "utf8", env });
+}
+
+/** Runs the command line in `root`, and fails the test where it fails. */
+function reylo(root: string, ...args: string[]) {
+  const r = command(root, ...args);
   assert.equal(r.status, 0, `reylo ${args.join(" ")}: ${r.stdout}${r.stderr}`);
 }
 
@@ -97,6 +101,57 @@ async function rows(db: any, sql: string): Promise<Record<string, unknown>[]> {
 
 const count = async (db: any, sql: string) => Number(Object.values((await rows(db, sql))[0]!)[0]);
 const history = async (db: any) => (await rows(db, "select name from __reylo_migrations order by rowid")).map((r) => r.name);
+
+test("SQLite refuses unbound parameters in the schema and pending migrations before dev, deploy or a client runs them", async () => {
+  const root = project(USERS, BIO);
+  const dir = join(root, "reylo");
+  rmSync(join(dir, "reylo.lock"));
+  const db = new DatabaseSync(join(root, "dev.db"));
+  try {
+    db.exec("insert into users values (1, 'ada', 'kept')");
+    const schema = join(dir, "schema.sql");
+    writeFileSync(schema, "create table t as select ?2 as x;");
+    const check = command(root, "migrate", "dev");
+    assert.equal(check.status, 1);
+    assert.match(check.stdout + check.stderr, /schema\.sql[\s\S]*parameter '\?2'/);
+    rmSync(schema);
+    writeFileSync(join(dir, "migrations", AGE.name), AGE.sql);
+    writeFileSync(join(dir, "migrations", "20261213000000_update.sql"), "update users set bio = :bio;");
+    for (const action of ["dev", "deploy"]) {
+      const r = command(root, "migrate", action);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout + r.stderr, /update\.sql[\s\S]*parameter ':bio'/);
+    }
+    await assert.rejects(inProject(root, () => migrate(db)), /deploy refused:[\s\S]*update\.sql[\s\S]*parameter ':bio'/);
+    assert.deepEqual(await history(db), [USERS.name, BIO.name]);
+    assert.equal(db.prepare("select bio from users").get()!.bio, "kept");
+  } finally {
+    db.close();
+  }
+});
+
+test("a SQLite database that already ran a migration with a parameter can start a new history without running it again", () => {
+  const root = project(USERS, BIO);
+  const db = new DatabaseSync(join(root, "dev.db"));
+  try {
+    // What an earlier deploy left, with the affected row since repaired.
+    const name = "20261213000000_update.sql";
+    const sql = "update users set bio = :bio;";
+    db.exec("insert into users values (1, 'ada', 'restored')");
+    db.prepare("insert into __reylo_migrations (name, sql, applied_at) values (?, ?, '2099-01-01')").run(name, sql);
+    writeFileSync(join(root, "reylo", "migrations", name), sql);
+    const dev = command(root, "migrate", "dev");
+    assert.equal(dev.status, 1);
+    assert.match(dev.stdout + dev.stderr, /parameter ':bio'/);
+    renameSync(join(root, "reylo"), join(root, "reylo-old"));
+    reylo(root, "migrate", "init");
+    reylo(root, "migrate", "dev");
+    assert.equal(db.prepare("select bio from users").get()!.bio, "restored");
+    assert.deepEqual(db.prepare("select name from __reylo_migrations").all().map((r) => r.name), ["init.sql"]);
+  } finally {
+    db.close();
+  }
+});
 
 test("migrate(db) runs the locked migrations on every SQLite client, each once, as reylo migrate status reads them", async () => {
   const root = project(USERS, BIO);

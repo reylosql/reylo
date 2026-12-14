@@ -885,6 +885,7 @@ impl Db {
     /// Runs `sql` as written: one statement or several.
     pub async fn exec(&mut self, sql: &str) -> Result<(), Error> {
         let sql = unmarked(sql);
+        crate::sql::check_script(sql, self.dialect())?;
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
@@ -993,6 +994,7 @@ impl Db {
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
         let sql = unmarked(sql);
+        crate::sql::check_script(sql, self.dialect())?;
         if let Db::Host(session) = self {
             // Each statement in turn, where the host says what each returns, as Turso's engine does.
             let mut tables = Vec::new();

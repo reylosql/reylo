@@ -46,6 +46,30 @@ test("the reylo command runs the binary with its arguments, standard input and e
   assert.match(unknown.err, /^reylo: unknown command frobnicate\n\nUsage: reylo <command>/);
 });
 
+test("reylo run refuses SQLite parameters before running any inline SQL or file", () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  try {
+    db.exec("insert into users values (1, 'ada')");
+    const inline = reylo(root, ["run", "delete from users where id = :id or :id is null"]);
+    assert.equal(inline.status, 1);
+    assert.match(inline.out + inline.err, /parameter ':id'/);
+    writeFileSync(join(root, "seed.sql"), "delete from users; select :a, $b;");
+    const file = reylo(root, ["run", "update users set name = 'changed'", "--file", "seed.sql"]);
+    assert.equal(file.status, 1);
+    assert.match(file.out + file.err, /seed\.sql[\s\S]*parameter ':a'/);
+    // A libSQL server sees no request, even to open the connection.
+    const remote = reylo(root, ["run", "--url", "libsql://127.0.0.1:1?tls=0", "select @id"]);
+    assert.equal(remote.status, 1);
+    assert.match(remote.out + remote.err, /parameter '@id'/);
+    assert.deepEqual(db.prepare("select name from users").all().map((r) => r.name), ["ada"]);
+    const quoted = reylo(root, ["run", "select '?1' as [@a], ':x' as a$b /* $x */ -- ?"]);
+    assert.equal(quoted.status, 0, quoted.out + quoted.err);
+  } finally {
+    db.close();
+  }
+});
+
 test("the migration commands and reylo run are the binary's, with their output and exit codes", () => {
   const root = project();
   const help = reylo(root, ["--help"]);

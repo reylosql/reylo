@@ -41,6 +41,15 @@ const USERS = { name: "20261105120000_users.sql", sql: "create table users (id i
 const BIO = { name: "20261106120000_bio.sql", sql: "alter table users add column bio text;" };
 const columns = (s: { db: DatabaseSync }) => (s.db.prepare("select name from pragma_table_info('users')").all() as { name: string }[]).map((r) => r.name);
 
+test("a Durable Object checks all pending migrations for SQLite parameters before it runs any", () => {
+  const s = storage();
+  for (const param of [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x"]) {
+    assert.throws(() => runMigrations(s, [USERS, { ...BIO, sql: `select ${param};` }]), /bio\.sql has an unbound SQLite parameter/);
+  }
+  assert.deepEqual(columns(s), []);
+  assert.deepEqual(runMigrations(s, [{ ...USERS, sql: "select '?1' as [@a], ':x' as a$b /* $x */ -- ?" }]), [USERS.name]);
+});
+
 test("migrate runs each migration once, in order, and records it as reylo migrate does", () => {
   const s = storage();
   assert.deepEqual(runMigrations(s, [USERS]), [USERS.name]);

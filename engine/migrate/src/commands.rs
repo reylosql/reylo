@@ -13727,6 +13727,9 @@ fn history_replay_problems(history: &[HistoryRow], files: &[Migration], d: Diale
 /// The refusal of a file with a statement a shadow can't replay: the statement, why, and what to
 /// do instead. `file` is how the title names it, as "Migration <name>".
 fn replay_problem(file: &str, sql: &str, d: Dialect) -> Option<Problem> {
+    if let Err(e) = crate::sql::check_script(sql, d) {
+        return Some(Problem::new("unbound-parameter", format!("{file} has an unbound parameter")).note(e.message));
+    }
     let u = unreplayable(sql, d)?;
     let mut why = u.why;
     if let Some(first) = why.get_mut(..1) {
@@ -14874,6 +14877,13 @@ pub async fn run_sql(opts: &Options, items: &[(String, String)], log: Log<'_>) -
     // one: refused, as the migrations' commands refuse it.
     if let Some((path, which)) = missing_at(url, root)? {
         return Ok(refuse(&[Problem::new("no-database", format!("There's no {which} database at {}", path.display()))], log));
+    }
+    // Check all inputs first: an earlier statement or file may commit on its own.
+    let d = Dialect::of_url(url)?;
+    for (label, sql) in items {
+        if let Err(e) = crate::sql::check_script(sql, d) {
+            return Ok(refuse(&[Problem::new("unbound-parameter", label).note(e.message)], log));
+        }
     }
     let mut db = Db::open(opts).await?;
     let mut code = 0;

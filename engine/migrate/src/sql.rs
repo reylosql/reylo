@@ -52,6 +52,37 @@ pub fn is_blank(sql: &str, dialect: Dialect) -> bool {
     tokenize(sql, dialect).is_empty()
 }
 
+/// A script runs without bindings. SQLite substitutes NULL instead of failing. Check its tokens,
+/// not just the placeholders a typed query can bind: SQLite also takes `:1`, `:é`, `#name` and
+/// mixed prefixes. A `$` inside an identifier is part of the word, never a symbol.
+pub(crate) fn check_script(sql: &str, dialect: Dialect) -> Result<(), crate::Error> {
+    if dialect != Dialect::Sqlite || !sql.contains(['?', ':', '@', '$', '#']) {
+        return Ok(());
+    }
+    let rules = dialect.rules();
+    for t in tokenize(sql, dialect) {
+        if t.kind != TokenKind::Symbol {
+            continue;
+        }
+        let rest = &sql[t.end..];
+        let end = match t.text.as_str() {
+            "?" => t.end + rest.bytes().take_while(u8::is_ascii_digit).count(),
+            ":" | "@" | "$" | "#" => {
+                // SQLite also accepts Tcl-style names, including a leading namespace separator.
+                let name = rest.trim_start_matches("::");
+                if !name.as_bytes().first().is_some_and(|&c| rules.name_part(c)) {
+                    continue;
+                }
+                rules.name_end(sql.as_bytes(), sql.len() - name.len())
+            }
+            _ => continue,
+        };
+        let param = &sql[t.start..end];
+        return Err(crate::Error::new(format!("Unbound SQLite parameter '{param}': write a literal value or explicit NULL instead")));
+    }
+    Ok(())
+}
+
 /// The tokens of `sql`: words (keywords and bare names), quoted names, string literals, numbers and
 /// symbols, with comments and whitespace dropped. A `;` is a symbol. The lexing follows each
 /// dialect's default reading, by its rules (`reylo_engine_core::lexical`): its whitespace, MySQL's
@@ -1330,6 +1361,24 @@ pub fn last_written(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sqlite_scripts_refuse_the_parameters_sqlite_prepares() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for param in [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x", "$p::x(suffix)", "$$", "\u{feff}$x"] {
+            let sql = format!("select {param}");
+            assert!(conn.prepare(&sql).unwrap().parameter_count() > 0, "{sql}");
+            assert!(check_script(&sql, Dialect::Sqlite).is_err(), "{sql}");
+        }
+        for sql in ["select '?1' as [@a], ':x' as a$b /* $x */ -- ?", "select 'it''s :x' as `?`, 1 as \"@id\"", "select json_extract('{}', '$.x')"] {
+            assert_eq!(conn.prepare(sql).unwrap().parameter_count(), 0, "{sql}");
+            check_script(sql, Dialect::Sqlite).unwrap();
+        }
+        for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlserver] {
+            check_script("select @x, $x, :x, ?", d).unwrap();
+        }
+    }
 
     #[test]
     fn whitespace_and_comments_are_the_dialects() {

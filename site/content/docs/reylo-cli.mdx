@@ -408,7 +408,7 @@ $ reylo run 'select id, email, bio from users'
   Returned 2 rows
 ```
 
-On a SQLite file that isn't there, it refuses rather than make an empty database.
+On a SQLite file that isn't there, it refuses rather than make an empty database. It also refuses SQLite statements with unbound parameters before running any inline SQL or `--file` in the invocation. Write literal values or explicit `NULL` instead.
 
 ## `reylo play`
 
