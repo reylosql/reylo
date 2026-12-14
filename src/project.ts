@@ -1,10 +1,11 @@
 // The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names. The file sits
 // beside the nearest manifest with a project file or migration markers, else the nearest manifest;
-// `REYLO_CONFIG` names another file. It is parsed by the engine so that every reylo tool reads the same YAML, and is
-// resolved here against the environment: the process environment first, then the `.env` files the
-// project file names under `env` (by default `.env.local`, then `.env`, beside it), and a `${VAR}`
-// in a URL is replaced from that. A `$(command)` in `direct_url` is replaced by what the command
-// prints, so that a secret can come from a password manager or a cloud's token command instead of
+// `REYLO_CONFIG` names another file. It is read by the engine so that every reylo tool reads the
+// same YAML the same way, with the variables of the environment: the process environment first,
+// then the `.env` files the project file names under `env` (by default `.env.local`, then `.env`,
+// beside it), each `${VAR}` substituted in its text before it is parsed (engine/core/src/config.rs),
+// and a key that needs one nothing sets refused where it is read. A `$(command)` in `direct_url` is
+// replaced by what the command prints, so that a secret can come from a password manager or a cloud's token command instead of
 // a file. The URL's scheme names the dialect. The connection is the shadow database of
 // `reylo migrate deploy --dry-run -- <command>` inside that command, else
 // `direct_url`, else `${DATABASE_URL}`, and never `url`, which the file keeps for another use
@@ -18,6 +19,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
+import type { Response } from "./engine-core.ts";
 import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 import { driverNames } from "./installed-drivers.ts";
@@ -40,6 +42,8 @@ export type ProjectFile = {
   migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
   /** Third-party code generators run by `reylo generate`. */
   generators?: Record<string, string[]>;
+  /** Each key whose value names a variable nothing sets, with no fallback, and those variables, by name: the value keeps it as written, and is refused where it is read. */
+  unset?: Record<string, string[]>;
 };
 
 export type ResolvedProject = {
@@ -376,51 +380,87 @@ const FAILED_COMMAND_TTL = 60_000;
 /** A part of `direct_url`: text as written, or a `$(command)` whose output takes its place. */
 type UrlPart = { text: string } | { command: string };
 
+/** A text with each variable replaced by its value: the text, each variable whose value it took, in order, and each it needs that nothing sets. */
+export type Interpolated = { value: string; read: string[]; unset: string[] };
+
 /**
- * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
- * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
+ * `text` with each `${VAR}` replaced by its value, which `get` gives where something sets it, and
+ * each `${VAR:-fallback}` by its variable's, or where that is unset or empty by its fallback, read
+ * the same way, as a shell reads one; a variable that needs one nothing sets is kept as written. A
+ * name is a letter or `_`, then letters, digits and `_`, and a `${` that opens neither stays as
+ * written. A value is never read for variables again. The engine reads the project file the same
+ * way (`substitute` in engine/core/src/substitute.rs), and both are held to
+ * engine/core/src/variable-cases.json.
  */
-/**
- * `text` with each `${VAR}` replaced by `required(VAR)`, and each `${VAR:-fallback}` by `set(VAR)`,
- * or where that is unset or empty by its fallback, read the same way, as a shell reads one. A
- * `${` that opens neither stays as written.
- */
-function interpolate(text: string, set: (name: string) => string | undefined, required: (name: string) => string): string {
-  let out = "";
+export function interpolate(text: string, get: (name: string) => string | undefined): Interpolated {
+  const out: Interpolated = { value: "", read: [], unset: [] };
   let rest = text;
   for (;;) {
     const at = rest.indexOf("${");
-    if (at < 0) return out + rest;
-    out += rest.slice(0, at);
+    if (at < 0) {
+      out.value += rest;
+      return out;
+    }
+    out.value += rest.slice(0, at);
     const after = rest.slice(at + 2);
     const opened = /^([A-Za-z_][A-Za-z0-9_]*)(\}|:-)/.exec(after);
-    if (!opened) {
-      out += "${";
-      rest = after;
-    } else if (opened[2] === "}") {
-      out += required(opened[1]!);
-      rest = after.slice(opened[0].length);
-    } else {
-      const body = after.slice(opened[0].length);
-      let depth = 1;
-      let end = 0;
-      for (; end < body.length; end++) {
-        if (body.startsWith("${", end)) {
+    // Where a fallback's own `}` falls, past any `${…}` inside it; -1 where it never closes.
+    let end = -1;
+    if (opened?.[2] === ":-") {
+      for (let depth = 1, i = opened[0].length; i < after.length; i++) {
+        if (after.startsWith("${", i)) {
           depth++;
-          end++;
-        } else if (body[end] === "}" && --depth === 0) break;
+          i++;
+        } else if (after[i] === "}" && --depth === 0) {
+          end = i;
+          break;
+        }
       }
-      if (depth !== 0) {
-        out += "${";
-        rest = after;
-      } else {
-        out += set(opened[1]!) || interpolate(body.slice(0, end), set, required);
-        rest = body.slice(end + 1);
-      }
+    }
+    if (!opened || (opened[2] === ":-" && end < 0)) {
+      out.value += "${";
+      rest = after;
+      continue;
+    }
+    const name = opened[1]!;
+    const value = get(name);
+    const close = opened[2] === "}" ? opened[0].length : end + 1;
+    const fallback = opened[2] === "}" ? undefined : after.slice(opened[0].length, end);
+    rest = after.slice(close);
+    if (fallback === undefined ? value !== undefined : value) {
+      out.read.push(name);
+      out.value += value;
+      continue;
+    }
+    const read = fallback === undefined ? { value: "", read: [], unset: [name] } : interpolate(fallback, get);
+    if (read.unset.length) {
+      out.unset.push(...read.unset);
+      out.value += `\${${after.slice(0, close)}`;
+    } else {
+      out.read.push(...read.read);
+      out.value += read.value;
     }
   }
 }
 
+/** The message for a key of the project file `file` that names variables nothing sets, which names the env files read: none for `env`, which reads the environment alone (`unset_message` in engine/native/src/project.rs). */
+function unsetMessage(file: string, key: string, names: string[], envFiles: string[]): string {
+  const named = names.map((n) => `\${${n}}`).join(", ");
+  if (key === "env") return `${file}: "env" names ${named}, which the environment does not set.`;
+  return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.`;
+}
+
+/** The variables the env files set, the first file to set one winning. */
+function fileVariables(files: string[]): Record<string, string> {
+  const variables: Record<string, string> = {};
+  for (const path of [...files].reverse()) Object.assign(variables, readEnvFile(path));
+  return variables;
+}
+
+/**
+ * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
+ * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
+ */
 function urlParts(written: string): UrlPart[] | { open: number } {
   const parts: UrlPart[] = [];
   let text = "";
@@ -537,6 +577,9 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   let config: ProjectFile = {};
   let error: string | undefined;
   let text: string | undefined;
+  let envFiles = DEFAULT_ENV_FILES.map((f) => resolve(root, f));
+  const environment: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) if (value !== undefined) environment[name] = value;
   if (file) {
     try {
       text = readFileSync(file, "utf8");
@@ -549,10 +592,19 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     } else if (text !== undefined) {
       if (engine instanceof MissingEngine) error = `${shown(file)}: ${engine.message}`;
       else {
-        const r = engine.call({ op: "config", text });
-        if (r.status === "config") config = r.config as ProjectFile;
-        else if (r.status === "configError") error = `${shown(file)}:${place(text, r.error.start)}: ${r.error.message}`;
-        else error = `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
+        const refused = (r: Response, read: string[]) => {
+          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
+          return `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
+        };
+        // The files its variables are read from first, which the `env` key names from the environment alone.
+        const listed = engine.call({ op: "envFiles", text, environment }) as Response;
+        if (listed.status !== "envFiles") error = refused(listed, []);
+        else {
+          envFiles = (listed.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
+          const r = engine.call({ op: "config", text, environment, files: fileVariables(envFiles) }) as Response;
+          if (r.status === "config") config = r.config as ProjectFile;
+          else error = refused(r, envFiles);
+        }
       }
     }
   }
@@ -563,7 +615,14 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
-  const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
+  // A key whose value names a variable nothing sets is refused where it is read, and reads as absent.
+  const unset = config.unset ?? {};
+  const within = (inner: string, outer: string) => inner === outer || inner.startsWith(`${outer}.`);
+  const need = (key: string): boolean => {
+    const held = Object.keys(unset).find((k) => within(k, key) || within(key, k));
+    if (held !== undefined) error ??= unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown));
+    return held === undefined;
+  };
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
     if (env[name] !== undefined) return { value: env[name]!, source: `${name} in the environment` };
@@ -601,23 +660,16 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       // The text's ${VAR}s are Reylo's; a command's are its shell's, so that no value is read as
       // shell syntax, and its shell sees the variables the text would: the environment's, then
       // the `.env` files'.
-      const texts = parts.map((part) =>
-        "text" in part
-          ? interpolate(part.text, (name) => {
-              const hit = lookup(name);
-              if (hit?.value) sources.push(hit.source);
-              return hit?.value;
-            }, (name) => {
-              const hit = lookup(name);
-              if (!hit) missing.push(name);
-              else sources.push(hit.source);
-              return hit?.value ?? "";
-            })
-          : undefined,
-      );
+      const texts = parts.map((part) => {
+        if (!("text" in part)) return undefined;
+        const read = interpolate(part.text, (name) => lookup(name)?.value);
+        missing.push(...read.unset);
+        for (const name of read.read) sources.push(lookup(name)!.source);
+        return read.value;
+      });
       urlSource += sources.length ? `, ${sources.join(", ")}` : "";
       if (missing.length) {
-        error ??= `${shown(file!)}: "direct_url" names ${missing.map((m) => `\${${m}}`).join(", ")}, which neither the environment nor ${envFiles.map(shown).join(" nor ")} sets.`;
+        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown));
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
         for (const path of [...envFiles].reverse()) Object.assign(shellEnv, readEnvFile(path));
@@ -679,13 +731,13 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...markers]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
-  const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
+  const cache = join(resolve(root, (need("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
   // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
   // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
   const known = url ? dialect !== undefined : cached.length === 1;
-  const drivers = known ? config.js?.drivers : undefined;
+  const drivers = known && need("js.drivers") ? config.js?.drivers : undefined;
   if (drivers !== undefined) {
     // The place of a name in the key's list, or of the key.
     const at = (name?: string) => {
@@ -696,7 +748,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  const exclude = config.migrate?.exclude !== undefined && need("migrate.exclude") ? config.migrate.exclude : undefined;
+  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(exclude !== undefined && { exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */

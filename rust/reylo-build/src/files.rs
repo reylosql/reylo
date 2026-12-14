@@ -44,7 +44,7 @@ impl Homes {
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
         let Some(key) = find(parent, parent, &self.env).or_else(|| project_package(parent, &self.env)) else { return false };
         let mut of = self.of.borrow_mut();
-        let home = of.entry(key).or_insert_with(|| Project::resolve(parent, self.env.clone()).ok().map(|project| normal(&crate::analysis::home_of(&project))));
+        let home = of.entry(key).or_insert_with(|| Project::resolve(parent, self.env.clone()).ok().and_then(|project| project.home().ok()).map(|home| normal(&home)));
         home.as_deref() == Some(dir)
     }
 }

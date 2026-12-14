@@ -3,16 +3,18 @@
 //! reads the file too: the top-level `env`, `url`, its connection, which the importer never reads,
 //! and its own settings, the `api` section, which it parses itself.
 //!
-//! A host finds the file (beside the project's `package.json`), reads it and hands the text over;
-//! what the file names outside itself (the environment, `.env` files, the database) is the host's
-//! to resolve, and a `${VAR}` in a URL stays as written. There is no dialect key: the URL's scheme
-//! names the dialect. A key the library does not know is an error, so a typo does not pass for a
-//! default; the `api` and `rest` sections, which the importer does not read, are accepted as they
-//! are, and a top-level `$schema` (the JSON Schema an editor validates the file
-//! against, which `reylo schema --config` prints) is ignored.
+//! A host finds the file (beside the project's `package.json`), reads it and hands over its text
+//! with the variables of the environment and of the `.env` files it names ([`read`]); what else the
+//! file names outside itself (the database, a `$(command)`) is the host's to resolve. Each `${VAR}`
+//! is substituted in the text before it is parsed, so that a value read from the environment can be
+//! a boolean or a list as well as text. There is no dialect key: the URL's scheme names the dialect.
+//! A key the library does not know is an error, so a typo does not pass for a default; the `api`
+//! and `rest` sections, which the importer does not read, are accepted as they are, and a top-level
+//! `$schema` (the JSON Schema an editor validates the file against) is ignored.
 
+use crate::substitute::{self, Var};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Built-in generator names handled by `reylo generate <name>`, which a custom generator under
 /// `generators:` may not shadow.
@@ -75,6 +77,25 @@ pub struct Project {
     /// The settings of a host that serves the queries, which that host parses.
     #[serde(default, skip_serializing)]
     pub api: Option<serde_yaml::Value>,
+    /// Each key whose value names a variable nothing sets, with no fallback, and those variables, by
+    /// name. The value keeps the variable as written, and a host refuses the key where it reads it,
+    /// so that a key a command never reads needs nothing set. Never read from the file.
+    #[serde(default, skip_deserializing, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unset: BTreeMap<String, Vec<String>>,
+}
+
+/// The keys whose `$(command)`s a host runs (`direct_url` and `migrate.schema`). Their variables
+/// are the host's to substitute, in the text around each command once it is cut out, so that no
+/// value is read as a command, and a command's own `${VAR}`s are its shell's.
+pub const COMMAND_KEYS: &[&str] = &["direct_url", "migrate.schema"];
+
+/// The variables a project file reads: the process environment, which wins, then the env files, the
+/// first file to set a variable winning. The `env` key, which names those files, reads the
+/// environment alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Variables<'a> {
+    pub environment: Option<&'a HashMap<String, String>>,
+    pub files: Option<&'a HashMap<String, String>>,
 }
 
 /// The importer's JavaScript settings.
@@ -355,16 +376,234 @@ pub struct ConfigError {
     pub message: String,
     pub start: usize,
     pub end: usize,
+    /// Where the file can't be read without a variable nothing sets, the key that needs it and the
+    /// variables, which a host words as it words a key it reads ([`Project::unset`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unset: Option<Unset>,
 }
 
+/// A key whose value names variables nothing sets, and those variables, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unset {
+    pub key: String,
+    pub names: Vec<String>,
+}
+
+/// Whether the file holds nothing but blank lines and comments, which is a project with every default.
+fn blank(text: &str) -> bool {
+    text.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+}
+
+/// The file read with no variable set.
 pub fn parse(text: &str) -> Result<Project, ConfigError> {
-    // An empty file, or one holding only comments, is a project with every default.
-    if text.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')) {
+    read(text, Variables::default())
+}
+
+/// The file read with each `${VAR}` ([`crate::substitute`]) substituted in its text before it is
+/// parsed, its value taken as the file's own text, so that it can be a boolean or a list as well as
+/// text. A variable in a comment is left alone, and one in a command key's value is the host's
+/// ([`COMMAND_KEYS`]). A value that needs a variable nothing sets, with no fallback, keeps it as
+/// written and is named in [`Project::unset`], so that a host refuses it only where it reads the
+/// key; a value that isn't text can't keep it so, and the file is refused, naming the variable.
+pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
+    if blank(text) {
         return Ok(Project::default());
     }
-    let masked = mask_placeholders(text);
-    let mut project: Project = serde_yaml::from_str(&masked).map_err(|e| {
-        let start = e.location().map(|l| l.index()).unwrap_or(0);
+    let vars = substitute::vars(text);
+    let keys = keys_of(text, &vars)?;
+    let environment = |name: &str| variables.environment.and_then(|e| e.get(name).cloned());
+    let everywhere = |name: &str| environment(name).or_else(|| variables.files.and_then(|f| f.get(name).cloned()));
+    // What each variable needs that nothing sets, where it needs anything.
+    let mut needs = vec![Vec::new(); vars.len()];
+    let values: Vec<Option<String>> = vars
+        .iter()
+        .zip(&keys)
+        .zip(needs.iter_mut())
+        .map(|((var, keys), needs)| {
+            if keys.is_empty() || keys.iter().any(|key| COMMAND_KEYS.contains(&key.as_str())) {
+                return None;
+            }
+            let get: &dyn Fn(&str) -> Option<String> = if keys.iter().any(|key| key == "env") { &environment } else { &everywhere };
+            substitute::value(var, get).map(|(value, _)| value).map_err(|names| *needs = names).ok()
+        })
+        .collect();
+    let edited = Edited::new(text, &vars, values);
+    let mut project: Project = serde_yaml::from_str(&edited.text).map_err(|e| {
+        let error = edited.error(text, &vars, e);
+        // A value that isn't text, such as a boolean, can't keep a variable as written: the file
+        // can't be read until the variable is set.
+        match vars.iter().zip(&needs).zip(&keys).find(|((var, needs), _)| var.at == error.start && !needs.is_empty()) {
+            Some(((var, needs), keys)) => unset_error(&keys[0], needs, var),
+            None => error,
+        }
+    })?;
+    if !vars.is_empty() {
+        project = restored(project, &|s| edited.restore(s, &vars));
+    }
+    for (needs, keys) in needs.iter().zip(&keys).filter(|(needs, _)| !needs.is_empty()) {
+        for key in keys {
+            let names = project.unset.entry(key.clone()).or_default();
+            for name in needs {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    validate_generators(text, &project.generators)?;
+    Ok(project)
+}
+
+/// The `.env` files the file names under `env`, each `${VAR}` in them read from the environment
+/// alone, since the files are what the rest of the file reads its variables from; `None` where it
+/// names none. Only `env` is read, so that a variable only a file sets refuses nothing here, and
+/// [`read`] says what else is wrong with the file.
+pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Option<Vec<String>>, ConfigError> {
+    if blank(text) {
+        return Ok(None);
+    }
+    let vars = substitute::vars(text);
+    let keys = keys_of(text, &vars)?;
+    let get = |name: &str| environment.get(name).cloned();
+    let mut values = Vec::with_capacity(vars.len());
+    for (var, keys) in vars.iter().zip(&keys) {
+        if !keys.iter().any(|key| key == "env") {
+            values.push(None);
+            continue;
+        }
+        match substitute::value(var, &get) {
+            Ok((value, _)) => values.push(Some(value)),
+            Err(names) => return Err(unset_error("env", &names, var)),
+        }
+    }
+    let edited = Edited::new(text, &vars, values);
+    let value: serde_yaml::Value = serde_yaml::from_str(&edited.text).map_err(|e| edited.error(text, &vars, e))?;
+    let files = value.get("env").and_then(|env| serde_yaml::from_value::<Option<Vec<String>>>(env.clone()).ok()).flatten();
+    Ok(files.map(|files| files.iter().map(|f| edited.restore(f, &vars)).collect()))
+}
+
+/// The error for a value the file can't be read without, which needs the variables `names`.
+fn unset_error(key: &str, names: &[String], var: &Var) -> ConfigError {
+    let named = names.iter().map(|n| format!("${{{n}}}")).collect::<Vec<_>>().join(", ");
+    ConfigError {
+        message: format!("\"{key}\" names {named}, which nothing sets"),
+        start: var.at,
+        end: var.at + var.written.len(),
+        unset: Some(Unset { key: key.to_string(), names: names.to_vec() }),
+    }
+}
+
+/// The keys each variable's value is in, by the variable's place in `vars`: none for one in a
+/// comment. A mapping's entries are in its keys, joined with `.` (`migrate.exclude.tables`), a
+/// sequence's items in the sequence's key, and a key's own text in the mapping it keys.
+fn keys_of(text: &str, vars: &[Var]) -> Result<Vec<Vec<String>>, ConfigError> {
+    let mut keys = vec![Vec::new(); vars.len()];
+    if vars.is_empty() {
+        return Ok(keys);
+    }
+    let written = Edited::new(text, vars, vec![None; vars.len()]);
+    let value: serde_yaml::Value = serde_yaml::from_str(&written.text).map_err(|e| written.error(text, vars, e))?;
+    strings(&value, "", &|s| written.restore(s, vars), &mut |key, s| {
+        for k in written.markers(s) {
+            if !keys[k].iter().any(|have| have == key) {
+                keys[k].push(key.to_string());
+            }
+        }
+    });
+    Ok(keys)
+}
+
+/// Each string of `value`, its mappings' keys included, with the key it is in (see [`keys_of`]),
+/// a key's text written by `name`.
+fn strings(value: &serde_yaml::Value, key: &str, name: &dyn Fn(&str) -> String, found: &mut dyn FnMut(&str, &str)) {
+    use serde_yaml::Value;
+    match value {
+        Value::String(s) => found(key, s),
+        Value::Sequence(items) => items.iter().for_each(|item| strings(item, key, name, found)),
+        Value::Mapping(map) => {
+            for (k, v) in map {
+                let written = match k {
+                    Value::String(s) => {
+                        found(key, s);
+                        name(s)
+                    }
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => String::new(),
+                };
+                let child = if key.is_empty() { written } else { format!("{key}.{written}") };
+                strings(v, &child, name, found);
+            }
+        }
+        Value::Tagged(tagged) => strings(&tagged.value, key, name, found),
+        _ => {}
+    }
+}
+
+/// The file's text with each variable written as its value, or, where it has none here, as a
+/// marker the parse keeps whole wherever it stands (a flow mapping's `{` would otherwise open in
+/// `${VAR}`), which [`Edited::restore`] turns back into the variable as written. A marker is a
+/// character no text or value holds, the variable's place in the list, and that character again.
+struct Edited {
+    text: String,
+    sentinel: char,
+    /// Each variable's place in `text` and in the file's: `(at, length)` in each.
+    edits: Vec<((usize, usize), (usize, usize))>,
+}
+
+impl Edited {
+    fn new(text: &str, vars: &[Var], values: Vec<Option<String>>) -> Edited {
+        let held = |c: char| text.contains(c) || values.iter().flatten().any(|v| v.contains(c));
+        // The Private Use Area holds 6,400 characters; a text holding every one would be no project file.
+        let sentinel = ('\u{E000}'..='\u{F8FF}').find(|c| !held(*c)).unwrap_or('\u{F8FF}');
+        let mut out = String::with_capacity(text.len());
+        let mut edits = Vec::with_capacity(vars.len());
+        let mut from = 0;
+        for (k, (var, value)) in vars.iter().zip(values).enumerate() {
+            out.push_str(&text[from..var.at]);
+            let at = out.len();
+            match value {
+                Some(value) => out.push_str(&value),
+                None => out.push_str(&format!("{sentinel}{k}{sentinel}")),
+            }
+            edits.push(((at, out.len() - at), (var.at, var.written.len())));
+            from = var.at + var.written.len();
+        }
+        out.push_str(&text[from..]);
+        Edited { text: out, sentinel, edits }
+    }
+
+    /// The offset in the file's text of `at` in this one: a variable's own, anywhere in its value.
+    fn original(&self, at: usize) -> usize {
+        let (mut out, mut file) = (0, 0);
+        for &((edit, len), (written, written_len)) in &self.edits {
+            if at < edit {
+                break;
+            }
+            if at < edit + len {
+                return written;
+            }
+            (out, file) = (edit + len, written + written_len);
+        }
+        file + (at - out)
+    }
+
+    /// The variables whose markers `s` holds, by their places.
+    fn markers(&self, s: &str) -> Vec<usize> {
+        s.split(self.sentinel).skip(1).step_by(2).filter_map(|k| k.parse().ok()).collect()
+    }
+
+    /// `s` with each marker written as the variable it stands for.
+    fn restore(&self, s: &str, vars: &[Var]) -> String {
+        if !s.contains(self.sentinel) {
+            return s.to_string();
+        }
+        s.split(self.sentinel).enumerate().map(|(i, part)| if i % 2 == 1 { part.parse::<usize>().ok().and_then(|k| vars.get(k)).map_or(part, |v| v.written) } else { part }).collect()
+    }
+
+    /// Why this text does not parse, placed in the file's.
+    fn error(&self, text: &str, vars: &[Var], e: serde_yaml::Error) -> ConfigError {
+        let start = self.original(e.location().map(|l| l.index()).unwrap_or(0));
         // The message carries its own " at line L column C"; the host places the error itself.
         let message = e.to_string();
         let message = match message.rfind(" at line ") {
@@ -386,13 +625,8 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
         } else {
             message
         };
-        ConfigError { message: unmask_placeholders(message.trim_end()), start, end }
-    })?;
-    if masked != text {
-        project = unmasked(project);
+        ConfigError { message: self.restore(message.trim_end(), vars), start, end, unset: None }
     }
-    validate_generators(text, &project.generators)?;
-    Ok(project)
 }
 
 /// Checks each entry under `generators:`: non-empty name, not shadowing a built-in generator, and
@@ -407,34 +641,34 @@ fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -
     for (name, cmd) in generators {
         if name.trim().is_empty() || name.starts_with('-') {
             let (start, end) = (section, (section + "generators:".len()).min(text.len()));
-            return Err(ConfigError { message: format!("invalid generator name `{name}`: a generator name must be non-empty and cannot start with `-`"), start, end });
+            return Err(ConfigError { message: format!("invalid generator name `{name}`: a generator name must be non-empty and cannot start with `-`"), start, end, unset: None });
         }
         if BUILTIN_GENERATORS.contains(&name.as_str()) {
             let (start, end) = locate(name);
-            return Err(ConfigError { message: format!("generator `{name}` is a built-in generator; choose another name"), start, end });
+            return Err(ConfigError { message: format!("generator `{name}` is a built-in generator; choose another name"), start, end, unset: None });
         }
         if cmd.is_empty() || cmd[0].trim().is_empty() {
             let (start, end) = locate(name);
-            return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end });
+            return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end, unset: None });
         }
     }
     Ok(())
 }
 
-/// The project with each `$<VAR>` in a value of the library's own keys spelled `${VAR}` again:
-/// every string of them, through their serialized form, so that a key added later is read as
-/// written too. The sections other hosts read (`api`, `rest`) are theirs, and stay as parsed.
-fn unmasked(project: Project) -> Project {
-    fn walk(value: &mut serde_yaml::Value) {
+/// The project with every string `restore` has rewritten, through their serialized form for the
+/// library's own keys, so that a key added later is restored too, and as parsed for the sections
+/// only other hosts read.
+fn restored(project: Project, restore: &dyn Fn(&str) -> String) -> Project {
+    fn walk(value: &mut serde_yaml::Value, restore: &dyn Fn(&str) -> String) {
         match value {
-            serde_yaml::Value::String(s) => *s = unmask_placeholders(s),
-            serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(walk),
+            serde_yaml::Value::String(s) => *s = restore(s),
+            serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(|item| walk(item, restore)),
             serde_yaml::Value::Mapping(map) => {
                 let entries: Vec<(serde_yaml::Value, serde_yaml::Value)> = std::mem::take(map)
                     .into_iter()
                     .map(|(mut k, mut v)| {
-                        walk(&mut k);
-                        walk(&mut v);
+                        walk(&mut k, restore);
+                        walk(&mut v, restore);
                         (k, v)
                     })
                     .collect();
@@ -442,54 +676,20 @@ fn unmasked(project: Project) -> Project {
                     map.insert(k, v);
                 }
             }
+            serde_yaml::Value::Tagged(tagged) => walk(&mut tagged.value, restore),
             _ => {}
         }
     }
+    let [mut schema, mut rest, mut api] = [project.schema.clone(), project.rest.clone(), project.api.clone()];
+    for value in [&mut schema, &mut rest, &mut api].into_iter().flatten() {
+        walk(value, restore);
+    }
     let Ok(mut value) = serde_yaml::to_value(&project) else { return project };
-    walk(&mut value);
+    walk(&mut value, restore);
     match serde_yaml::from_value::<Project>(value) {
-        Ok(own) => Project { schema: project.schema, rest: project.rest, api: project.api, ..own },
+        Ok(own) => Project { schema, rest, api, ..own },
         Err(_) => project,
     }
-}
-
-/// The text with each `${VAR}` spelled `$<VAR>`. A bare `${VAR}` inside a flow mapping or
-/// sequence is not YAML (its `{` opens a nested mapping), and the `api` section is often
-/// written so (`jwt: { jwks: ${JWKS_URL} }`): the host that reads it interpolates before it parses,
-/// but the importer keeps a URL's `${VAR}` as written. The spelling has the same length, so an
-/// error's offsets still point into the text, and `unmask_placeholders` turns it back in what
-/// the parse returns. A text that already holds `$<` is parsed as written.
-fn mask_placeholders(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("$<") || !text.contains("${") {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    std::borrow::Cow::Owned(respell(text, "${", '}', "$<", '>'))
-}
-
-fn unmask_placeholders(text: &str) -> String {
-    respell(text, "$<", '>', "${", '}')
-}
-
-/// Each `<open>NAME<close>` with a variable name between, spelled with the other delimiters.
-fn respell(text: &str, open: &str, close: char, to_open: &str, to_close: char) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(open) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + open.len()..];
-        let name_len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
-        if name_len > 0 && after[name_len..].starts_with(close) {
-            out.push_str(to_open);
-            out.push_str(&after[..name_len]);
-            out.push(to_close);
-            rest = &after[name_len + close.len_utf8()..];
-        } else {
-            out.push_str(open);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -507,7 +707,8 @@ mod tests {
         assert_eq!(p.sqlcommenter, Some(false));
         assert!(p.api.is_some() && p.rest.is_some());
         // What a host reads back: the later sections are not its business.
-        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "url": "${DATABASE_URL}", "direct_url": "${DIRECT_URL}", "env": [".env"], "allow_untyped_params": true, "allow_nested_arrays": true, "sqlcommenter": false }));
+        // `url` names a variable nothing sets here, and a host that reads it says so; `direct_url`'s are its host's.
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "url": "${DATABASE_URL}", "direct_url": "${DIRECT_URL}", "env": [".env"], "allow_untyped_params": true, "allow_nested_arrays": true, "sqlcommenter": false, "unset": { "url": ["DATABASE_URL"] } }));
         assert_eq!(parse("").unwrap(), Project::default());
         assert_eq!(parse("# nothing yet\n").unwrap(), Project::default());
     }
@@ -515,7 +716,7 @@ mod tests {
     #[test]
     fn reads_the_migrations_keys() {
         let p = parse("dir: db\nshadow_url: ${SHADOW_URL}\n").unwrap();
-        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "dir": "db", "shadow_url": "${SHADOW_URL}" }));
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "dir": "db", "shadow_url": "${SHADOW_URL}", "unset": { "shadow_url": ["SHADOW_URL"] } }));
         assert_eq!(p.migrate.strict_checks, None);
         let off = parse("migrate:\n  strict_checks: false\n").unwrap();
         assert_eq!(off.migrate.strict_checks, Some(false));
@@ -630,7 +831,7 @@ mod tests {
         assert_eq!(p.url.as_deref(), Some("${DATABASE_URL}"));
         assert!(p.schema.is_some() && p.api.is_some());
         // Neither `$schema` nor `api` is the host's to read back.
-        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "url": "${DATABASE_URL}", "env": [".env.local", ".env"] }));
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "url": "${DATABASE_URL}", "env": [".env.local", ".env"], "unset": { "url": ["DATABASE_URL"], "api.authenticators.clerk.jwt.jwks": ["JWKS_URL"] } }));
     }
 
     #[test]
@@ -640,13 +841,13 @@ mod tests {
         assert_eq!(p.url.as_deref(), Some("${DATABASE_URL}"));
         assert_eq!(p.direct_url.as_deref(), Some("${DIRECT_URL}"));
         assert_eq!(p.env, Some(vec!["${ENV_FILE}".to_string(), ".env".to_string()]));
-        assert_eq!(p.api.unwrap()["authenticators"]["clerk"]["jwt"]["jwks"].as_str(), Some("$<JWKS_URL>"), "the api section is its own host's to read");
+        assert_eq!(p.api.unwrap()["authenticators"]["clerk"]["jwt"]["jwks"].as_str(), Some("${JWKS_URL}"));
         // The offsets of an error still point into the text as written.
         let text = "url: ${DATABASE_URL}\napi: { a: ${X} }\ndialect: x\n";
         let e = parse(text).unwrap_err();
         assert_eq!(&text[e.start..e.end], "dialect");
-        // A text that writes `$<` itself is read as written.
-        assert!(parse("url: $<x>\napi: { a: ${X} }\n").is_err());
+        // Text that looks like a marker is text.
+        assert_eq!(parse("url: $<x>\napi: { a: ${X} }\n").unwrap().url.as_deref(), Some("$<x>"));
     }
 
     #[test]
@@ -671,5 +872,91 @@ mod tests {
         let e = parse(text).unwrap_err();
         assert!(e.start > text.find("generators:").unwrap(), "span {}..{} should be inside generators", e.start, e.end);
         assert_eq!(&text[e.start..e.end], "typescript");
+    }
+
+    fn set(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn substitutes_every_key_in_the_text_before_it_parses() {
+        let environment = set(&[("STRICT", "false"), ("DIR", "db"), ("DECIMAL", "number"), ("TABLES", "[a, b]"), ("SHADOW", "postgres://s/x"), ("TOKEN", "t0k")]);
+        let text = "dir: ${DIR}\nshadow_url: ${SHADOW}\nallow_untyped_params: ${LOOSE:-true}\njs:\n  codecs:\n    decimal: ${DECIMAL}\nmigrate:\n  strict_checks: ${STRICT}\n  exclude:\n    tables: ${TABLES}\n    schemas: [${SCHEMA:-audit}]\ngenerators:\n  py: [uvx, gen, --token, \"${TOKEN}\"]\n";
+        let p = read(text, Variables { environment: Some(&environment), files: None }).unwrap();
+        assert_eq!((p.dir.as_deref(), p.shadow_url.as_deref()), (Some("db"), Some("postgres://s/x")));
+        assert_eq!((p.allow_untyped_params, p.migrate.strict_checks, p.js.codecs.decimal), (Some(true), Some(false), Some(DecimalCodec::Number)));
+        assert_eq!(p.migrate.exclude.tables, ["a", "b"]);
+        assert_eq!(p.migrate.exclude.schemas, ["audit"]);
+        assert_eq!(p.generators["py"], ["uvx", "gen", "--token", "t0k"]);
+        assert!(p.unset.is_empty());
+        // The environment wins over the files, which set what it doesn't.
+        let files = set(&[("STRICT", "true"), ("LOOSE", "false")]);
+        let p = read(text, Variables { environment: Some(&environment), files: Some(&files) }).unwrap();
+        assert_eq!((p.migrate.strict_checks, p.allow_untyped_params), (Some(false), Some(false)));
+    }
+
+    #[test]
+    fn a_value_that_needs_a_variable_nothing_sets_is_kept_and_named_for_the_host_that_reads_it() {
+        let text = "shadow_url: ${SHADOW_URL}\ndir: db-${STAGE}\nmigrate:\n  exclude:\n    tables: [kept, ${EXTRA}]\ngenerators:\n  py: [uvx, gen, \"${TOKEN:-${API_TOKEN}}\"]\n# direct_url: ${OLD_URL}\n";
+        let p = parse(text).unwrap();
+        assert_eq!((p.shadow_url.as_deref(), p.dir.as_deref()), (Some("${SHADOW_URL}"), Some("db-${STAGE}")));
+        assert_eq!(p.migrate.exclude.tables, ["kept", "${EXTRA}"]);
+        assert_eq!(p.generators["py"], ["uvx", "gen", "${TOKEN:-${API_TOKEN}}"]);
+        // A variable in a comment is no key's.
+        assert_eq!(serde_json::to_value(&p.unset).unwrap(), serde_json::json!({ "shadow_url": ["SHADOW_URL"], "dir": ["STAGE"], "migrate.exclude.tables": ["EXTRA"], "generators.py": ["API_TOKEN"] }));
+    }
+
+    #[test]
+    fn a_value_that_is_not_text_is_refused_naming_the_variable_it_needs() {
+        for (text, key) in [("migrate:\n  strict_checks: ${STRICT}\n", "migrate.strict_checks"), ("js:\n  codecs:\n    decimal: ${DECIMAL}\n", "js.codecs.decimal"), ("migrate:\n  exclude: { tables: ${TABLES} }\n", "migrate.exclude.tables"), ("allow_untyped_params: ${A:-${B}}\n", "allow_untyped_params")] {
+            let e = parse(text).unwrap_err();
+            assert!(text[e.start..e.end].starts_with("${"), "{text}: {}", &text[e.start..e.end]);
+            assert_eq!(e.unset.map(|u| u.key), Some(key.to_string()), "{text}");
+        }
+        let e = parse("allow_untyped_params: ${A:-${B}}\n").unwrap_err();
+        assert_eq!((e.message.as_str(), e.unset.unwrap().names), ("\"allow_untyped_params\" names ${B}, which nothing sets", vec!["B".to_string()]));
+        // A value that is set and still isn't a boolean is the parse's own error, at the variable.
+        let environment = set(&[("STRICT", "sometimes")]);
+        let text = "dir: ${DIR:-db}\nmigrate: { strict_checks: ${STRICT} }\n";
+        let e = read(text, Variables { environment: Some(&environment), files: None }).unwrap_err();
+        assert!(e.unset.is_none() && e.message.contains("invalid type: string \"sometimes\", expected a boolean"), "{}", e.message);
+        assert!(text[e.start..].starts_with("${STRICT}"));
+    }
+
+    #[test]
+    fn a_command_keys_variables_are_its_hosts() {
+        // Its host cuts out each command first, so that a value is never read as one.
+        let environment = set(&[("PASS", "a$(touch x)b"), ("HOST", "h")]);
+        let text = "direct_url: postgres://u:${PASS}@${HOST}/$(pass show ${ITEM})\nmigrate:\n  schema: $(cat ${FILE})\nshadow_url: postgres://${HOST}/x\n";
+        let p = read(text, Variables { environment: Some(&environment), files: None }).unwrap();
+        assert_eq!(p.direct_url.as_deref(), Some("postgres://u:${PASS}@${HOST}/$(pass show ${ITEM})"));
+        assert_eq!(p.migrate.schema.as_deref(), Some("$(cat ${FILE})"));
+        assert_eq!(p.shadow_url.as_deref(), Some("postgres://h/x"));
+        assert!(p.unset.is_empty());
+    }
+
+    #[test]
+    fn a_value_is_text_where_it_stands_and_never_read_for_variables_again() {
+        let environment = set(&[("D", "${OTHER} \u{E000}0\u{E000}"), ("LONG", "a-value-longer-than-its-variable")]);
+        let at = |text| read(text, Variables { environment: Some(&environment), files: None });
+        assert_eq!(at("dir: ${D}\n").unwrap().dir.as_deref(), Some("${OTHER} \u{E000}0\u{E000}"));
+        // An error is placed in the file as written.
+        let text = "dir: ${LONG}\nurl: ${LONG}\ndialect: x\n";
+        let e = at(text).unwrap_err();
+        assert_eq!(&text[e.start..e.end], "dialect");
+    }
+
+    #[test]
+    fn the_env_files_read_the_environment_alone() {
+        let environment = set(&[("STAGE", "test")]);
+        let text = "env: [.env.${STAGE}, .env]\ndir: ${FROM_A_FILE}\nmigrate: { strict_checks: ${ALSO_FROM_A_FILE} }\n";
+        assert_eq!(env_files(text, &environment).unwrap(), Some(vec![".env.test".to_string(), ".env".to_string()]));
+        assert_eq!(env_files("dir: db\n", &environment).unwrap(), None);
+        assert_eq!(env_files("env: [.env.${STAGE:-local}]\n", &HashMap::new()).unwrap(), Some(vec![".env.local".to_string()]));
+        let e = env_files("env: [.env.${MODE}]\n", &HashMap::new()).unwrap_err();
+        assert_eq!(e.unset, Some(Unset { key: "env".into(), names: vec!["MODE".into()] }));
+        // A file's variable never moves the files it is read from.
+        let files = set(&[("STAGE", "prod")]);
+        assert_eq!(read("env: [.env.${STAGE:-local}]\n", Variables { environment: Some(&HashMap::new()), files: Some(&files) }).unwrap().env, Some(vec![".env.local".to_string()]));
     }
 }

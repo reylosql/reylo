@@ -348,10 +348,11 @@ impl Locator {
         }
         let refused = || format!("{}: direct_url runs a command, which reylo lsp runs only with --allow-url-command, so its files get no database", key.display());
         let read = project.map(|p| if p.url_runs_command() && !self.allow_commands { Err(refused()) } else { p.analysis_url() });
-        let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned()));
+        let home = project.map(Project::home);
+        let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned())).or_else(|| home.as_ref().and_then(|h| h.as_ref().err().cloned()));
         let url = read.and_then(|r| r.ok().flatten()).map(|(url, _)| url).filter(|u| !u.is_empty());
         let named = url.as_deref().and_then(project::dialect_of);
-        let home = project.map_or_else(|| dir.join("reylo"), |p| p.root.join(p.config.dir.as_deref().unwrap_or("reylo")));
+        let home = home.and_then(Result::ok).unwrap_or_else(|| dir.join("reylo"));
         // The project's database decides; `--dialect` is for the file that has none.
         // A URL whose command wasn't run still says its dialect, where it opens with a scheme, and that's enough for syntax errors.
         let unrun = project.filter(|p| p.url_runs_command() && !self.allow_commands).and_then(|p| p.config.direct_url.as_deref()).and_then(project::dialect_of);
