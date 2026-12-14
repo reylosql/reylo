@@ -2247,8 +2247,8 @@ pub enum Server {
         /// Why a shadow's `create database` may refuse the target's locale: a name the shadow server
         /// knows by no spelling, as the refusal says.
         locale: Option<String>,
-        /// The target database's settings, including a search path set on
-        /// the connecting role for this database alone (`role:search_path`).
+        /// The target database's settings, including a search path to apply
+        /// to the shadow login in this database alone (`role:search_path`).
         settings: Vec<String>,
         /// The target's default privileges (`alter default privileges`), which grant on what a
         /// migration creates, as a platform's do (Supabase's grant every new table to its API's
@@ -2372,6 +2372,27 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 #[cfg(feature = "cli")]
 const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
+/// A separate shadow role would resolve `"$user"` to its own schema. Keep
+/// schemas not yet created by the migrations, which current_schemas omits.
+#[cfg(feature = "cli")]
+fn pg_shadow_path(path: &str, role: &str) -> String {
+    let role = ident(role);
+    let mut quoted = false;
+    let names = path.split(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == ',' && !quoted
+    });
+    names
+        .map(|s| {
+            let name = s.trim_ascii();
+            if name == r#""$user""# || name.eq_ignore_ascii_case("$user") { role.as_str() } else { s }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(feature = "cli")]
 impl Server {
     /// The server shadows are made on: `shadow_url`'s, else the target's. A shadow is made like the
@@ -2417,7 +2438,8 @@ impl Server {
                 };
                 let mine = target.rows(&props("datname = current_database()")).await?.into_iter().next();
                 // The maintenance database's, which the refusal of an unknown locale names.
-                let own = pg_rows(&admin, "select datcollate as collate from pg_database where datname = current_database()").await?.first().map(|r| r.text("collate").to_string()).unwrap_or_default();
+                let maintenance = pg_rows(&admin, "select current_user as actor, datcollate as collate from pg_database where datname = current_database()").await?.into_iter().next().unwrap_or_default();
+                let own = maintenance.text("collate");
                 // A libc locale is named as the shadow server's system names it, which another
                 // system may spell otherwise (Linux's `en_US.utf8` is macOS's `en_US.UTF-8`).
                 let known: Vec<String> = pg_rows(
@@ -2463,16 +2485,25 @@ impl Server {
                     None => " template template0".to_string(),
                 };
                 let mut settings: Vec<String> = target
-                    .rows("select case when setrole = 0 then value else 'role:' || value end as s
-                           from pg_catalog.pg_db_role_setting, unnest(setconfig) as value
-                           where setdatabase = (select oid from pg_catalog.pg_database where datname = current_database())
-                             and (setrole = 0 or (setrole = (select oid from pg_catalog.pg_roles where rolname = session_user)
-                                  and split_part(value, '=', 1) = 'search_path'))
-                           order by setrole")
+                    .rows("select unnest(setconfig) as s from pg_catalog.pg_db_role_setting
+                           where setrole = 0 and setdatabase = (select oid from pg_catalog.pg_database where datname = current_database())")
                     .await?
                     .iter()
                     .filter_map(|r| r.get("s").map(String::from))
                     .collect();
+                // The same URL loses only the login's per-database setting.
+                // A separate URL can also lose role defaults and client options.
+                // Give its login the target's startup path; URL options still win.
+                let paths = target.rows("select reset_val as path, source, current_user as actor from pg_catalog.pg_settings where name = 'search_path'").await?;
+                let path = paths.first().ok_or_else(|| Error::new("couldn't read the target's search_path".into()))?;
+                if shadow_url.is_some() || path.text("source") == "database user" {
+                    let value = if shadow_url.is_some() && maintenance.text("actor") != path.text("actor") {
+                        pg_shadow_path(path.text("path"), path.text("actor"))
+                    } else {
+                        path.text("path").to_string()
+                    };
+                    settings.push(format!("role:search_path={value}"));
+                }
                 // Whether the target is a platform's, which every shadow takes from it.
                 let setting = crate::catalog::PLATFORM_SCHEMAS_SETTING;
                 let names = target.rows(&format!("select ({})::text as on", crate::catalog::platform_names())).await?.first().is_some_and(|r| r.text("on") == "true");

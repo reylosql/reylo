@@ -296,6 +296,59 @@ test("analyze resolves Postgres names on the login's path when the URL sets anot
   assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
 });
 
+test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_shadow_path");
+  const login = `reylo_reader_${process.pid}`;
+  const builder = `reylo_builder_${process.pid}`;
+  t.after(async () => {
+    try {
+      await sql.unsafe(`drop role if exists ${login}, ${builder}`);
+    } finally {
+      await drop();
+    }
+  });
+  await sql.unsafe(`
+    create role ${login} login;
+    create role ${builder} login createdb;
+    alter role ${login} set search_path = "tenant,one", public;
+    alter role ${builder} set search_path = public;
+  `);
+  const target = new URL(url);
+  target.username = login;
+  const shadow = new URL(url);
+  shadow.username = builder;
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
+  writeFileSync(join(dir, "init.sql"), `
+    create schema "tenant,one"; create schema other; create schema ${login};
+    create table "tenant,one".items (id int); create table other.items (id int);
+    create table ${login}.items (id int); create table public.items (id int);
+  `);
+  writeFileSync(join(dir, "20261212000000_price.sql"), `
+    alter table items add price int;
+    alter table "tenant,one".items add via_login int;
+    alter table other.items add via_url int;
+    alter table ${login}.items add via_user int;
+    alter table public.items add via_shadow int;
+  `);
+  const check = (schema: string) => {
+    const run = reylo(root, ["analyze", "--sql", "select * from items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err || run.out);
+    const { columns } = JSON.parse(run.out).changes[0];
+    assert.deepEqual(columns.map((c: { after: { name: string } }) => c.after.name), ["price", schema]);
+  };
+  check("via_login");
+  await sql.unsafe(`alter role ${login} reset search_path`);
+  check("via_user");
+  target.searchParams.set("options", "-csearch_path=other,public");
+  check("via_url");
+  shadow.searchParams.set("options", "-csearch_path=public");
+  check("via_shadow");
+});
+
 test("analyze ignores comments inside Postgres rows and JSON but keeps properties named comment and description", { skip: pgLive }, async (t) => {
   const { url, drop } = await postgresDatabase("reylo_compare_docs");
   t.after(drop);
