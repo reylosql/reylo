@@ -202,12 +202,15 @@ const a = await author.run(db, { id: 1 });
 const p = await post.run(db, { id: Number("1") });
 if (a && p) {
   add.bindParams({ post: p.id, author: a.id });
+  // @ts-expect-error the two rows' ID types disagree even outside a query call
+  const wrong: typeof a.id = p.id;
+  const widened: number = p.id;
+  const accepted: typeof a.id = widened;
   // @ts-expect-error an author is not a post
   await post.run(db, { id: a.id });
   // @ts-expect-error the two inputs are swapped
   add.bindParams({ post: a.id, author: p.id });
-  const raw: number = a.id;
-  post.bindParams({ id: raw });
+  author.bindParams({ id: accepted });
 }`,
     }, own.url);
     assert.deepEqual(tsc(), []);
