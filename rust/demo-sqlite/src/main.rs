@@ -97,7 +97,7 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((inserted[0].id, inserted[0].score, inserted[0].active, inserted[0].avatar.as_deref()), (10, 0.0, true, Some(&[0x00, 0xff][..])));
     assert_eq!((inserted[1].id, inserted[1].nickname.as_deref(), inserted[1].score, inserted[1].active, inserted[1].avatar.as_deref()), (11, Some("torvalds"), f64::INFINITY, false, None));
 
-    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?;
+    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
     assert_eq!((single.id, single.name.as_str()), (7, "ada"));
     println!("10. ::rows      {} inserted, {single:?}", inserted.len());
     Ok(())

@@ -54,7 +54,7 @@ pub mod __private {
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
     pub use futures_core::stream::BoxStream;
-    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_wire, sqlite_wire, JsonText, MysqlWire, PgWire, SqliteWire, Wire};
+    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
     #[cfg(feature = "pgvector")]
     pub use crate::structured::pg_f16_vector;
     #[cfg(all(feature = "postgres", feature = "pgvector"))]

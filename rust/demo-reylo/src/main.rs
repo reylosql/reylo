@@ -325,7 +325,7 @@ async fn main() -> Result<(), sqlx::Error> {
         posts: vec![
             insert_posts::Post { author_id: 10, title: "defaulted".into(), tags: None, status: None },
             insert_posts::Post { author_id: 10, title: "explicit".into(), tags: Some(vec![]), status: Some("published".into()) },
-            insert_posts::Post { author_id: 11, title: "tagged".into(), tags: Some(vec!["rust".into()]), status: None },
+            insert_posts::Post { author_id: 11, title: "tagged".into(), tags: Some(vec![Some("rust".into()), None]), status: None },
         ],
     }
     .run(&mut *tx)
@@ -335,7 +335,7 @@ async fn main() -> Result<(), sqlx::Error> {
         vec![
             ("defaulted", vec![], insert_posts::Status::Draft),
             ("explicit", vec![], insert_posts::Status::Published),
-            ("tagged", vec![Some("rust".into())], insert_posts::Status::Draft),
+            ("tagged", vec![Some("rust".into()), None], insert_posts::Status::Draft),
         ]
     );
     let custom = insert_custom_users::Query {
@@ -372,7 +372,7 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((echoed[0].id, echoed[0].raw.as_slice(), echoed[0].score, echoed[0].pin, echoed[0].when_at, echoed[0].meta["tag"].as_str()), (1, &[0x00, 0x01, 0xff][..], f64::INFINITY, PgPoint { x: 1.5, y: -2.0 }, ts, Some("a")));
     assert!(echoed[1].raw.is_empty() && echoed[1].score.is_nan() && echoed[1].meta["tag"] == "b");
 
-    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?;
+    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
     assert_eq!((single.id, single.name.as_str()), (7, "ada"));
 
     let vec_rows = read_vec_rows::Query {

@@ -116,6 +116,52 @@ pub fn sqlite_wire<T: Wire<SqliteWire>, S: Serializer>(value: &T, serializer: S)
     value.serialize_wire(serializer)
 }
 
+/// Serializes a Postgres `json[]` / `jsonb[]` field inside a `::row(…)` / `::rows(…)` struct,
+/// refusing any element whose serialized JSON is an array (Postgres's `json_to_recordset` reads a
+/// JSON array inside an array member as another dimension of the SQL array).
+#[doc(hidden)]
+pub trait PgJsonArray {
+    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+}
+
+struct PgJsonArrayElem<'a, T: Serialize>(&'a T);
+
+impl<T: Serialize> Serialize for PgJsonArrayElem<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let text = serde_json::to_string(self.0).map_err(serde::ser::Error::custom)?;
+        if text.starts_with('[') {
+            return Err(serde::ser::Error::custom(
+                "a JSON array cannot be an element of a Postgres json[]/jsonb[] structured parameter member: Postgres reads it as another array dimension; wrap it in an object or pass a jsonb column",
+            ));
+        }
+        serialize_raw(&text, serializer)
+    }
+}
+
+impl<T: Serialize> PgJsonArray for Vec<T> {
+    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for item in self {
+            seq.serialize_element(&PgJsonArrayElem(item))?;
+        }
+        seq.end()
+    }
+}
+
+impl<T: PgJsonArray> PgJsonArray for Option<T> {
+    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Some(v) => v.serialize_pg_json_array(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn pg_json_array_wire<T: PgJsonArray, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    value.serialize_pg_json_array(serializer)
+}
+
 fn hex_bytes(bytes: &[u8], prefix: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(prefix.len() + bytes.len() * 2);
@@ -382,16 +428,19 @@ mod pg_types {
     impl Wire<PgWire> for PgInterval {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let abs = self.microseconds.unsigned_abs();
-            let sign = if self.microseconds < 0 { "-" } else { "" };
+            // Explicit signs on every component ensure Postgres parses each part with its own sign
+            // under every IntervalStyle (including `sql_standard`).
+            let sign = if self.microseconds < 0 { "-" } else { "+" };
             let secs = abs / 1_000_000;
             let us = abs % 1_000_000;
             let hours = secs / 3600;
             let mins = (secs / 60) % 60;
             let sec = secs % 60;
-            serializer.serialize_str(&format!("{} mons {} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
+            serializer.serialize_str(&format!("{:+} mons {:+} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
         }
     }
 
+    // Postgres's cash_in parses this text using the session's lc_monetary (matches lc_monetary = 'C').
     impl Wire<PgWire> for PgMoney {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let abs = self.0.unsigned_abs();
@@ -530,6 +579,12 @@ mod pg_types {
 }
 
 // --- MySQL wire impls ----------------------------------------------------------------------------
+
+impl Wire<MysqlWire> for bool {
+    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(u8::from(*self))
+    }
+}
 
 impl Wire<MysqlWire> for Vec<u8> {
     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -731,13 +786,31 @@ mod tests {
         bytes: Vec<u8>,
         #[serde(serialize_with = "mysql_wire")]
         x: f64,
+        #[serde(serialize_with = "mysql_wire")]
+        flag: bool,
     }
 
     #[test]
     fn mysql_wire_formats_bare_hex_and_rejects_non_finite_floats() {
-        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0 }).unwrap(), r#"{"bytes":"dead","x":-0e0}"#);
-        assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::NAN }).is_err());
-        assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::INFINITY }).is_err());
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0, flag: true }).unwrap(), r#"{"bytes":"dead","x":-0e0,"flag":1}"#);
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":1.5,"flag":0}"#);
+        assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::NAN, flag: false }).is_err());
+        assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::INFINITY, flag: false }).is_err());
+    }
+
+    #[test]
+    fn pg_json_array_wire_refuses_nested_json_arrays() {
+        #[derive(Serialize)]
+        struct Docs {
+            #[serde(serialize_with = "pg_json_array_wire")]
+            items: Option<Vec<Option<serde_json::Value>>>,
+        }
+        assert_eq!(
+            serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!({"a": 1})), None, Some(serde_json::json!("x"))]) }).unwrap(),
+            r#"{"items":[{"a":1},null,"x"]}"#
+        );
+        assert_eq!(serde_json::to_string(&Docs { items: None }).unwrap(), r#"{"items":null}"#);
+        assert!(serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!([1, 2]))]) }).is_err());
     }
 
     #[test]
@@ -801,7 +874,7 @@ mod tests {
             circle: PgCircle { x: 1.0, y: 2.0, radius: 3.0 },
         };
         let got: serde_json::Value = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
-        assert_eq!(got["interval"], "14 mons -2 days 0:00:00.000500");
+        assert_eq!(got["interval"], "+14 mons -2 days +0:00:00.000500");
         assert_eq!(got["money"], "123.45");
         assert_eq!(got["neg_money"], "-0.05");
         assert_eq!(got["oid"], 42);
