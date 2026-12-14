@@ -8,7 +8,7 @@
 //
 // Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.ts";
-import { ParameterError, type Kind } from "./values.ts";
+import { ParameterError, readNumber, type Kind } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
 
@@ -340,8 +340,9 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // A statement with no parameters needs no marks of its own for the clauses' to hold.
   const composed: QueryModule<D> = { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, composed: { base: query, clauses } };
   if (!counting) return composed;
-  // A count is one row of one number: none of the statement's columns, or what reads them.
-  return { ...composed, columns: [["count", dialect === "sqlite" ? "int" : "float"]], row: undefined, codecs: undefined, nonFinite: undefined, key: undefined, value: true, cardinality: "one" };
+  // A count is one row of one number: none of the statement's columns, or what reads them, but the
+  // reader of its own, which on Postgres reads the float's text as a number.
+  return { ...composed, columns: [["count", dialect === "sqlite" ? "int" : "float"]], readers: dialect === "postgres" ? { float: readNumber } : undefined, row: undefined, codecs: undefined, nonFinite: undefined, key: undefined, value: true, cardinality: "one" };
 }
 
 /** The text before the semicolons and whitespace that end it, read back from its end once; the text itself where none of them is a semicolon. */

@@ -459,6 +459,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     jsonWriter: def.jsonWriter,
     valueChecks: def.valueChecks,
     dimensions: def.dimensions,
+    readers: def.readers,
   };
   return queryOf<Params, Row, C, D>(module);
 }
@@ -528,7 +529,10 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      return queryOf(extendModule(module, clauses));
+      // A query with clauses may return columns of its own, a count's, whose readers are checked and installed as a module's are.
+      const extended = extendModule(module, clauses);
+      if (extended.dialect === "postgres") checkReaders(extended.columns, extended.readers, extended.source);
+      return queryOf(extended);
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
