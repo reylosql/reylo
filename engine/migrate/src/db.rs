@@ -3399,8 +3399,8 @@ mod url_tests {
     fn what_a_new_shadow_holds_is_not_left_out() {
         let row = |k: &str, a: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into()), v.map(String::from)]);
         let owned = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f example_ext.label(text)")),
             row("s", "platform", None, Some("r jobs")),
             row("x", "timescaledb", Some("public"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("1.9")),
@@ -3408,8 +3408,8 @@ mod url_tests {
             row("f", "create function public.f() …", None, None),
         ];
         let fresh = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f example_ext.label(text)")),
             row("s", "platform", None, Some("")),
             row("s", "public", None, None),
             row("x", "timescaledb", Some("other"), Some("2.18")),
@@ -3430,10 +3430,10 @@ mod url_tests {
         assert_eq!(shown_url("libsql://app-acme.turso.io?authToken=secret"), "libsql://app-acme.turso.io");
         assert_eq!(shown_url("sqlserver://sa:secret@h:1433/app?trustServerCertificate=true"), "sqlserver://sa@h:1433/app");
         // Two targets on one host and database, told apart by what the query routes by, are shown apart.
-        let main = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require");
-        let preview = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require&options=branch:preview/note,data:true");
-        assert_eq!(main, "postgres://app@34.24.111.16/kirby");
-        assert_eq!(preview, "postgres://app@34.24.111.16/kirby?options=branch:preview/note,data:true");
+        let main = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require");
+        let preview = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require&options=branch:preview/note,data:true");
+        assert_eq!(main, "postgres://u@192.0.2.42/app");
+        assert_eq!(preview, "postgres://u@192.0.2.42/app?options=branch:preview/note,data:true");
         assert_eq!(shown_url("postgres://h/app?dbname=other&application_name=x"), "postgres://h/app?dbname=other");
         // A setting the options hand the server shows by its name alone; what routes shows whole.
         assert_eq!(shown_url("postgres://h/app?options=-c%20app.key%3Ds3cret%20--search_path%3Dx%20-cwork_mem%3D1MB"), "postgres://h/app?options=-c app.key=… --search_path=… -cwork_mem=…");
