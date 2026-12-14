@@ -26,7 +26,7 @@ Upgrading a monorepo from env-based ownership:
 - **Root env files only:** Nested packages without their own project or migration files now use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
 - **Nested env files under a configured ancestor:** A nested package with only `.env` or `.env.local` now inherits the ancestor's Reylo config or migration files. CLI commands can then target the ancestor's database and migrations instead, along with its schema and cache. Add an empty `.reylo.yaml` beside each affected nested manifest before upgrading to keep it separate.
 
-Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files. An unquoted variable standing alone as a value can supply a boolean or list; inside quotes or beside other text, it stays text:
+Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files after YAML parsing. Each expanded value takes its key's type (text, boolean, list, or codec name), with empty leaving a non-text key unset:
 
 ```yaml title=".reylo.yaml"
 allow_untyped_params: ${LOOSE:-false}
@@ -34,7 +34,7 @@ migrate:
   strict_checks: ${STRICT_CHECKS:-true}
 ```
 
-An unset variable with no fallback fails only when a command reads that key. Non-text values such as booleans, lists, or codec names fail on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
+An unset variable with no fallback fails only when a command reads that key. Non-text keys such as booleans, lists, or codec names fail on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
 
 ## `direct_url`
 

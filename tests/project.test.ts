@@ -368,8 +368,8 @@ function readsEveryKey(reader: Parameters<typeof resolveProject>[0]) {
   assert.equal(exclude.error, undefined);
   assert.equal(exclude.need("migrate.exclude"), '.reylo.yaml: "migrate.exclude.tables" names ${EXTRA_TABLE}, which neither the environment nor .env.local nor .env sets.');
   assert.equal(exclude.need("dir"), undefined);
-  // What a variable holds stays in its own value, so it can't write a key, one that runs a command least of all.
-  assert.equal(resolveProject(reader, project("migrate: { strict_checks: ${S:-true} }\n"), { S: 'true, schema: "$(touch pwned)"' }).error, '.reylo.yaml:2:27: migrate.strict_checks: invalid type: string "true, schema: \\"$(touch pwned)\\"", expected a boolean');
+  // What a variable holds is a value of its own key, read as that key's type, so it can't write a key, one that runs a command least of all.
+  assert.equal(resolveProject(reader, project("migrate: { strict_checks: ${S:-true} }\n"), { S: 'true, schema: "$(touch pwned)"' }).error, ".reylo.yaml:2:27: migrate.strict_checks: invalid type: map, expected a boolean");
   // A quoted variable nothing sets is named as a bare one is.
   assert.equal(resolveProject(reader, project('js:\n  codecs:\n    decimal: "${DECIMAL}"\n'), {}).error, '.reylo.yaml: "js.codecs.decimal" names ${DECIMAL}, which neither the environment nor .env.local nor .env sets.');
   // The env files are named from the environment alone.
