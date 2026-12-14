@@ -309,6 +309,7 @@ struct HostState {
 tokio::task_local! {
     static HOST_RUN: std::cell::RefCell<HostState>;
     static NAMED_URL: NamedUrl;
+    static DRIFT_CHECK: bool;
 }
 
 /// Which database `--url` named, for the commands a run suggests.
@@ -328,6 +329,14 @@ pub async fn named_url<F: std::future::Future>(named: NamedUrl, f: F) -> F::Outp
     NAMED_URL.scope(named, f).await
 }
 
+/// Runs `f` as a deploy that checks for drift where `opts` say so ([`Options::drift_check`]), so
+/// that each deploy it suggests skips the check where this one did: run as printed, it takes the
+/// road this run found, where a checked deploy would refuse the other app's objects. Boxed, so that
+/// the stack of what awaits it holds none of the run.
+fn checking_drift<F: std::future::Future>(opts: &Options, f: F) -> impl std::future::Future<Output = F::Output> {
+    DRIFT_CHECK.scope(opts.drift_check, Box::pin(f))
+}
+
 /// The commands that read or change the database the command suggesting them ran on.
 const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo run"];
 
@@ -338,8 +347,14 @@ const IN_DEVELOPMENT: [&str; 5] = ["reylo migrate dev", "reylo migrate new", "re
 /// `command` as a fix prints it: with `--url <url>` where `--url` named the database it runs on,
 /// after the command's name for `reylo run`, whose SQL comes last. After a development command, that
 /// is every command; after any other, each of [`ON_ITS_DATABASE`] but where the fix is for a
-/// development database (`development`), and never one of [`IN_DEVELOPMENT`].
+/// development database (`development`), and never one of [`IN_DEVELOPMENT`]. A deploy it suggests
+/// for the database a deploy with `--no-drift-check` ran on skips the check too ([`checking_drift`]).
 fn on_its_database(command: &str, development: bool) -> String {
+    let unchecked = !development && DRIFT_CHECK.try_with(|c| !*c).unwrap_or(false);
+    let command = &match command.strip_prefix("reylo migrate deploy") {
+        Some(rest) if unchecked && (rest.is_empty() || rest.starts_with(' ')) && !rest.split_whitespace().any(|w| w == "--no-drift-check") => format!("reylo migrate deploy --no-drift-check{rest}"),
+        _ => command.to_string(),
+    };
     let named = |names: &[&'static str]| -> Option<&'static str> { names.iter().copied().find(|n| command == *n || command.strip_prefix(*n).is_some_and(|rest| rest.starts_with(' '))) };
     let carries = match NAMED_URL.try_with(|n| *n) {
         Ok(NamedUrl::Development) => named(&ON_ITS_DATABASE).or_else(|| named(&IN_DEVELOPMENT)),
@@ -5665,7 +5680,7 @@ enum Attempt {
 }
 
 async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
-    with_lock!(db, opts, log, |held| deploy_locked(db, opts, log, &held))
+    checking_drift(opts, async { with_lock!(db, opts, log, |held| deploy_locked(db, opts, log, &held)) }).await
 }
 
 async fn deploy_locked(db: &mut Db, opts: &Options, log: Log<'_>, held: &Held) -> Result<i32, Error> {
@@ -6576,7 +6591,7 @@ pub async fn dry_run_then(opts: &Options, command: Option<&[String]>, log: Log<'
         Some((path, _)) => ["", "-wal", "-shm", "-journal"].iter().map(|x| PathBuf::from(format!("{}{x}", path.display()))).filter(|p| !p.exists()).collect(),
         None => vec![],
     };
-    let result = dry_run_on(opts, command, &mut made, log).await;
+    let result = checking_drift(opts, dry_run_on(opts, command, &mut made, log)).await;
     for path in &made {
         let _ = std::fs::remove_file(path);
     }
@@ -15416,6 +15431,28 @@ mod tests {
                 assert_eq!(on_its_database(command, true), format!("{command} --url <url>"), "the development database is the one named");
             }
             assert_eq!(on_its_database("reylo migrate new <name>", false), "reylo migrate new <name> --url <url>", "new reads the development database too");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deploy_with_no_drift_check_suggests_deploys_with_it() {
+        let (mut opts, _root) = temporary_project(&[]);
+        assert_eq!(checking_drift(&opts, async { on_its_database("reylo migrate deploy", false) }).await, "reylo migrate deploy", "a checked deploy");
+        opts.drift_check = false;
+        checking_drift(&opts, async {
+            assert_eq!(on_its_database("reylo migrate deploy", false), "reylo migrate deploy --no-drift-check");
+            assert_eq!(on_its_database("reylo migrate deploy --dry-run", false), "reylo migrate deploy --no-drift-check --dry-run");
+            assert_eq!(on_its_database("reylo migrate deploy --no-drift-check", false), "reylo migrate deploy --no-drift-check", "named once");
+            for command in ["reylo migrate status", "reylo migrate history push", "reylo migrate deployed"] {
+                assert_eq!(on_its_database(command, false), command, "only a deploy takes the flag");
+            }
+            assert_eq!(on_its_database("reylo migrate deploy", true), "reylo migrate deploy", "a fix for a development database");
+            named_url(NamedUrl::Other, async {
+                assert_eq!(on_its_database("reylo migrate deploy --url <url>", false), "reylo migrate deploy --no-drift-check --url <url>");
+                assert_eq!(on_its_database("reylo migrate deploy", false), "reylo migrate deploy --no-drift-check --url <url>");
+            })
+            .await;
         })
         .await;
     }

@@ -3926,6 +3926,13 @@ async fn a_deploy_with_no_drift_check_runs_beside_another_apps_tables(mut p: P) 
         p.exec("delete from __reylo_migrations where applied_at is null").await;
         std::fs::remove_file(p.dir.join("migrations").join("20261027120000_v.sql")).unwrap();
     }
+    // A deploy it suggests skips the check too: a checked one would refuse the other app's tables.
+    p.file("20261027130000_w.sql", "insert into missing (id) values (1);");
+    p.output();
+    assert_eq!(p.migrate_unchecked().await, 1);
+    assert_has!(p.output(), r"reylo migrate deploy --no-drift-check");
+    p.exec("delete from __reylo_migrations where applied_at is null").await;
+    std::fs::remove_file(p.dir.join("migrations").join("20261027130000_w.sql")).unwrap();
     p.file("20261027110000_u.sql", &format!("create table u (id {int}, x {int});"));
     assert_eq!(p.migrate_unchecked().await, 1);
     assert_has!(p.output(), r"Migration 20261027110000_u\.sql changed after this database applied it");
