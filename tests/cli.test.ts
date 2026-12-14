@@ -90,6 +90,29 @@ test("the migration commands and reylo run are the binary's, with their output a
   const elsewhere = new DatabaseSync(other);
   assert.deepEqual({ ...elsewhere.prepare("select count(*) as n from sqlite_schema where name = 'here'").get() }, { n: 1 });
   elsewhere.close();
+  // With --format json or jsonl, standard output holds every row and nothing else, each value
+  // the database's own text.
+  assert.equal(reylo(root, ["run", "delete from users", "insert into users (name) values ('a,b'), ('say \"hi\"')"]).status, 0);
+  const query = "select id, name, null as bio from users order by id";
+  assert.deepEqual(reylo(root, ["run", "--format", "json", query]), { status: 0, out: '[{"id":"1","name":"a,b","bio":null},{"id":"2","name":"say \\"hi\\"","bio":null}]\n', err: "" });
+  assert.equal(reylo(root, ["run", "--format=jsonl", query]).out, '{"id":"1","name":"a,b","bio":null}\n{"id":"2","name":"say \\"hi\\"","bio":null}\n');
+  assert.equal(reylo(root, ["run", "--format", "json", "select x'00ff' as b"]).out, '[{"b":"\\\\x00ff"}]\n');
+  // Each statement's rows are one JSON value, a statement that returns none prints nothing, and no row is left out.
+  assert.equal(reylo(root, ["run", "--format", "json", "select 1 as a", "update users set name = name", "select id from users where false"]).out, '[{"a":"1"}]\n[]\n');
+  const many = reylo(root, ["run", "--format", "jsonl", "with recursive n(x) as (select 1 union all select x + 1 from n where x < 60) select x from n"]);
+  assert.equal(many.out, Array.from({ length: 60 }, (_, k) => `{"x":"${k + 1}"}\n`).join(""));
+  // What goes wrong is said on standard error.
+  const failed = reylo(root, ["run", "--format", "json", "select nope from users"]);
+  assert.deepEqual([failed.status, failed.out], [1, ""]);
+  assert.match(failed.err, /^✗ select nope from users\n  no such column: nope/);
+  // Two columns of one name are no JSON object; the SQL runs as it does for a table, to its end.
+  const twice = reylo(root, ["run", "--format", "json", "select 1 as id, 2 as id", "insert into users (name) values ('grace')"]);
+  assert.deepEqual([twice.status, twice.out], [1, ""]);
+  assert.equal(twice.err, "✗ select 1 as id, 2 as id\n  It ran, but two columns are named id, and a JSON object holds one. Give one an alias.\n");
+  assert.equal(reylo(root, ["run", "--format", "jsonl", "select count(*) as n from users"]).out, '{"n":"3"}\n');
+  const format = reylo(root, ["run", "--format", "xml", "select 1"]);
+  assert.deepEqual([format.status, format.err], [2, "reylo run: --format takes table, json or jsonl, not xml (reylo run --help)\n"]);
+  assert.match(reylo(root, ["migrate", "status", "--format", "json"]).err, /^reylo migrate status doesn't take --format/);
   const missing = reylo(root, ["run", "--file", "nope.sql"]);
   assert.equal(missing.status, 1);
   assert.match(missing.err, /^reylo run: no file nope\.sql\n/);

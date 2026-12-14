@@ -632,6 +632,7 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
     case "table":
     case "intersection":
     case "null":
+    case "never":
       return "unknown";
     default:
       return "text";
@@ -1254,6 +1255,7 @@ const quoted = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
  * `v` is not such a value, after "is".
  */
 export function postgresLiteral(t: EngineType, v: unknown, fail: (message: string) => never): string {
+  if (t.kind === "never") return fail(`never, which holds no value; got ${describe(v)}.`);
   const shape = geometric(t);
   if (shape !== undefined) return geometricText(shape, v) ?? fail(`a ${shape}, ${TS_TYPE[shape]}; got ${describe(v)}.`);
   const kind = columnKind(t, "postgres");
@@ -1264,10 +1266,12 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
     const names = new Set(fields.map((f) => f.name));
     const extra = Object.keys(v).find((key) => !names.has(key));
     if (extra !== undefined) fail(`${name}, which has no field ${JSON.stringify(extra)}; its fields are ${fields.map((f) => f.name).join(", ")}.`);
-    // A field left out, or undefined, is NULL, as an empty field is in the text.
+    // A field left out, or undefined, is NULL, as an empty field is in the text; a `never` field
+    // admits neither null nor any value, and may be omitted only when optional.
     return `(${fields.map((f) => {
       const field = Object.prototype.hasOwnProperty.call(v, f.name) ? v[f.name] : undefined;
-      return field === null || field === undefined ? "" : quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
+      if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return "";
+      return quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
     }).join(",")})`;
   }
   if (t.kind === "range") return rangeText(t, v, fail);
@@ -1278,9 +1282,10 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
   if (t.kind === "array" && kind.endsWith("[]")) {
     const element = t.element.type;
     const delim = delimiterOf(element) ?? ",";
+    const never = element.kind === "never";
     const write = (a: unknown): string => {
       if (!Array.isArray(a)) return fail(`an array; got ${describe(a)}.`);
-      return `{${a.map((e) => (e === null || e === undefined ? "NULL" : Array.isArray(e) && !holdsWholeArrays(t) && isLevel(columnKind(element, "postgres"), e) ? write(e) : quoted(postgresLiteral(element, e, fail)))).join(delim)}}`;
+      return `{${a.map((e) => (!never && (e === null || e === undefined) ? "NULL" : !never && Array.isArray(e) && !holdsWholeArrays(t) && isLevel(columnKind(element, "postgres"), e) ? write(e) : quoted(postgresLiteral(element, e, fail)))).join(delim)}}`;
     };
     return write(v);
   }

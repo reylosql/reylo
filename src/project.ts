@@ -1,7 +1,6 @@
 // The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names. The file sits
-// beside the project's `package.json` (the nearest one at or above the tsconfig's directory, or,
-// where that package has no project file or env file of its own, the nearest one above it that has;
-// `REYLO_CONFIG` names another file), is parsed by the engine so that every reylo tool reads the same YAML, and is
+// beside the nearest manifest with a project file or migration markers, else the nearest manifest;
+// `REYLO_CONFIG` names another file. It is parsed by the engine so that every reylo tool reads the same YAML, and is
 // resolved here against the environment: the process environment first, then the `.env` files the
 // project file names under `env` (by default `.env.local`, then `.env`, beside it), and a `${VAR}`
 // in a URL is replaced from that. A `$(command)` in `direct_url` is replaced by what the command
@@ -127,8 +126,40 @@ export function packageDir(from: string, env: Record<string, string | undefined>
   return manifestDir(from, env) ?? resolve(from);
 }
 
-/** The files that give a package configuration of its own: a project file, an env file a project reads by default, or what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project file names another): its schema, its migrations and its lock. Its cache alone is not one, since a type check writes it wherever it ran. The engine (`OWN_CONFIG` in engine/native/src/project.rs) and the Go module's search (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to engine/native/src/project-cases.json. */
-export const OWN_CONFIG = [...PROJECT_FILES, ...DEFAULT_ENV_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+/** A manifest lookup shared by a batch of directories, with the same boundaries as packageDir. */
+export function packageLocator(env: Record<string, string | undefined> = process.env): (from: string) => string {
+  const found = new Map<string, string | null>();
+  return (from) => {
+    const visited: string[] = [];
+    let result: string | null = null;
+    for (const dir of ancestors(from, env)) {
+      if (found.has(dir)) { result = found.get(dir)!; break; }
+      visited.push(dir);
+      if (isPackage(dir)) { result = dir; break; }
+    }
+    for (const dir of visited) found.set(dir, result);
+    return result ?? resolve(from);
+  };
+}
+
+/** The files that give a package configuration of its own: a project file or what Reylo Migrate keeps in its default Reylo directory. A cache or environment file alone does not establish ownership. The engine and Go module keep the same list, held to engine/native/src/project-cases.json. */
+export const OWN_CONFIG = [...PROJECT_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
+
+/** Missing manifests and misplaced project files that can change a directory's project. */
+export function ownershipCandidates(from: string, env: Record<string, string | undefined> = process.env, includeMarkers = false): string[] {
+  const own = manifestDir(from, env);
+  const owner = own ? projectPackage(own, env) : undefined;
+  const candidates: string[] = [];
+  for (const dir of ancestors(from, env)) {
+    if (basename(dir) === "node_modules") break;
+    candidates.push(...MANIFESTS.map((name) => join(dir, name)));
+    if (!env.REYLO_CONFIG && (!own || dir !== own)) candidates.push(...PROJECT_FILES.map((name) => join(dir, name)));
+    if (includeMarkers && !env.REYLO_CONFIG && isPackage(dir)) candidates.push(...OWN_CONFIG.map((name) => join(dir, name)));
+    if (dir === own && env.REYLO_CONFIG) break;
+    if (dir === owner && configured(dir)) break;
+  }
+  return candidates;
+}
 
 /** Whether the package `dir` holds configuration of its own (`OWN_CONFIG`). */
 function configured(dir: string): boolean {

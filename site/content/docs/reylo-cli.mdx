@@ -408,6 +408,24 @@ $ reylo run 'select id, email, bio from users'
   Returned 2 rows
 ```
 
+Pass `--format json` or `jsonl` to print every row, and nothing else, to stdout:
+
+```terminal tab="json"
+$ reylo run --format json 'select id, email, bio from users'
+[
+  { "id": "1", "email": "ada@example.com", "bio": "Wrote the first program" },
+  { "id": "2", "email": "grace@example.com", "bio": null }
+]
+```
+
+```terminal tab="jsonl"
+$ reylo run --format jsonl 'select id, email, bio from users'
+{"id":"1","email":"ada@example.com","bio":"Wrote the first program"}
+{"id":"2","email":"grace@example.com","bio":null}
+```
+
+Each value is the database's own text, so numbers are strings and binary data is hex after `\x`, as Postgres writes it by default. A `NULL` is `null`.
+
 On a SQLite file that isn't there, it refuses rather than make an empty database.
 
 ## `reylo play`

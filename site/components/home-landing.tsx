@@ -1,31 +1,47 @@
 import { createContext, useContext, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import data from 'virtual:home-examples';
-import { DATABASES, HOSTS } from './host-logos';
+import { CompareTable } from './compare-table';
 import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
 import { Foot, Install, Nav } from './home-chrome';
-import { CompareTable } from './compare-table';
+import { DATABASES, HOSTS } from './host-logos';
 import { HowItWorksDiagram } from './how-it-works-diagram';
-import { FileIcon, MigrateRows, Row } from './migrate-landing';
+import {
+  DialectMigrations,
+  FileIcon,
+  HAND_CHANGE,
+  INIT,
+  INTROSPECT,
+  LockFile,
+  PUSH,
+  RENAMES,
+  SchemaKinds,
+  SchemaToMigration,
+  TermWindow,
+  finished,
+} from './migrate-landing';
+import { wordmark } from './wordmark';
 import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
 import type { HomeExample, HomeVariant, Line } from '@/lib/home-examples';
 import './home-landing.css';
+import './home-blueprint.css';
 
 /*
- * The homepage, at / (app/routes/home.tsx), for Reylo and Reylo Migrate together, in the Migrate
- * landing's language (components/migrate-landing.tsx, the `.ml` styles): a nav whose GitHub pill
- * carries a handwritten "Leave a star!"; a hero split in half, the words on the left and on the right
- * a query over the main.ts that imports it; the databases and hosts both work with; then one part per
- * tool, each opening on a centred head with wide room around it, a chip naming what the tool is over
- * its own headline, and going on in rows whose sides alternate. Reylo's head holds the Inference
- * section's examples, each in the docs' inference card (components/inference-card.tsx), each table's
- * name showing its declaration on hover; its rows are its features, each beside what it does. Reylo
- * Migrate's rows are its landing's, then its comparison. Every statement, type and error is the
- * docs' own, captured (lib/home-examples.ts), but for the agent row's edit (see there). Nothing reads
- * the scroll position.
+ * The homepage, at / (app/routes/home.tsx), for Reylo and Reylo Migrate together: a sticky top
+ * announcement bar above the nav, continuous 1024px (16 × 64px) vertical blueprint rails with `+`
+ * drafting crosshairs and glowing yellow beat indices, a centered open-mark hero over a 64px grid,
+ * twelve unboxed sentence-and-visual beats flowing straight from typed SQL queries into Reylo
+ * Migrate, and the closing install call to action. Every statement, type, and error is captured
+ * from the docs (lib/home-examples.ts), except the agent beat's edit. Nothing reads the scroll
+ * position; no tab or dialect turns by itself.
  */
 
 type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'sqlserver';
+
+/** The blog post (content/blog) the announcement banner links: the latest launch, which a patch release never replaces. */
+export const NEWS = { href: '/blog/reylo-0-11-0', title: 'Reylo v0.11 — Codecs, generators, and preview support for SQL Server' };
+
+const HERO_TAGLINE = 'A SQL-first toolkit for inference, codegen, and migrations';
 
 /** The examples the homepage shows, by the Inference section's anchors, in its order. Named parameters are left out: `:name` is Reylo's addition to SQL, not what Reylo infers. */
 const SHOWN = [
@@ -51,6 +67,7 @@ const SHOWN = [
   'nested-fetching',
   'typed-json:2',
 ];
+
 /** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
 const OWN: Record<string, { title?: string; lede?: string }> = {
   'left-joins:2': { title: 'Narrowing in where' },
@@ -58,52 +75,102 @@ const OWN: Record<string, { title?: string; lede?: string }> = {
   'returning-inserts:2': { title: 'Upserts', lede: 'An upsert returns one row, whether it inserts the row or updates it.' },
   'returning-inserts:4': { title: 'Old and new' },
 };
+
 const EXAMPLES = SHOWN.map((id) => data.examples.find((e) => e.id === id))
   .filter((e): e is HomeExample => !!e)
   .map((e) => ({ ...e, ...OWN[e.id] }));
 
-
 const DIALECT_NAMES: Record<Dialect, DialectName> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', sqlserver: 'SQL Server' };
 
-export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPrompt?: string }) {
+type Beat = {
+  id: string;
+  divider?: boolean;
+  heading: ReactNode;
+  note?: ReactNode;
+  width?: 'code' | 'medium' | 'wide';
+  visual: ReactNode;
+};
+
+/* ── Blueprint chrome ───────────────────────────────────────────────────── */
+
+/** Sticky full-width release banner sitting at the very top of the page, above the main navigation bar. */
+function StickyAnnouncementBar() {
   return (
-    <TableHover>
-      <div className="ml rh rh-home">
-        <Nav stars={stars} />
-        <Hero agentPrompt={agentPrompt} />
-        <Logos />
-        <Pillars />
-        <section id="reylo" className="rh-part">
-          <PartHead chip="Inference engine" title="Import SQL into TypeScript, fully typed">
-            Reylo infers type information from SQL queries, against a live database.
-          </PartHead>
-          <Examples />
-          <ReyloRows />
-        </section>
-        <section id="migrate" className="rh-part">
-          <PartHead chip="Migration engine" title="SQL-first schema and migrations">
-            Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).
-          </PartHead>
-          <MigrateRows hosts={false} />
-          <section className="ml-table">
-            <h2>Compared with other migration tools</h2>
-            <p>Hover a cross to see why.</p>
-            <CompareTable set="migrate" />
-          </section>
-        </section>
-        <span className="rh-blade" aria-hidden="true" />
-        <End />
-        <Foot />
-      </div>
-    </TableHover>
+    <div className="rh-top-banner" role="region" aria-label="Latest release">
+      <a className="rh-top-banner-link" href={NEWS.href}>
+        <span className="rh-new-chip">
+          <span>New</span>
+        </span>
+        <span className="rh-top-banner-title">{NEWS.title}</span>
+        <span className="rh-top-banner-arrow" aria-hidden="true">
+          →
+        </span>
+      </a>
+    </div>
   );
 }
 
-/* ── The nav ─────────────────────────────────────────────────────────────── */
+/** Precision `+` drafting crosshairs placed on the exact left and right vertical rail intersections. */
+function Crosshairs({ bottom = false }: { bottom?: boolean }) {
+  return (
+    <>
+      <span className="rh-xhair rh-xhair-tl" aria-hidden="true" />
+      <span className="rh-xhair rh-xhair-tr" aria-hidden="true" />
+      {bottom && (
+        <>
+          <span className="rh-xhair rh-xhair-bl" aria-hidden="true" />
+          <span className="rh-xhair rh-xhair-br" aria-hidden="true" />
+        </>
+      )}
+    </>
+  );
+}
 
-/* ── The install ────────────────────────────────────────────────────────── */
+/** Glowing Reylo emblem with near gold and far amber bloom. */
+function GlowingMark() {
+  return (
+    <svg viewBox="0 0 400 235.47" fill="currentColor" aria-hidden="true" className="rh-bp-mark">
+      <defs>
+        <filter id="rh-hero-bloom" x="-45%" y="-65%" width="190%" height="230%" colorInterpolationFilters="sRGB">
+          <feGaussianBlur in="SourceAlpha" stdDeviation="9" result="near" />
+          <feFlood className="hero-bloom-near" />
+          <feComposite in2="near" operator="in" result="nearLight" />
+          <feGaussianBlur in="SourceAlpha" stdDeviation="24" result="far" />
+          <feFlood className="hero-bloom-far" />
+          <feComposite in2="far" operator="in" result="farLight" />
+          <feMerge>
+            <feMergeNode in="farLight" />
+            <feMergeNode in="nearLight" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs>
+      <path d={wordmark.mark} filter="url(#rh-hero-bloom)" />
+    </svg>
+  );
+}
 
-/* ── Code ───────────────────────────────────────────────────────────────── */
+function Hero({ agentPrompt }: { agentPrompt?: string }) {
+  return (
+    <header className="rh-bp-band rh-bp-hero">
+      <Crosshairs />
+      <div className="rh-bp-bg" aria-hidden="true">
+        <div className="rh-bp-grid" />
+        <div className="rh-bp-aura" />
+      </div>
+      <div className="rh-bp-hero-inner">
+        <GlowingMark />
+        <h1 className="rh-bp-word">Reylo</h1>
+        <p className="rh-bp-tagline">{HERO_TAGLINE}</p>
+        <div className="rh-hero-actions">
+          <Install centered agentPrompt={agentPrompt} />
+        </div>
+      </div>
+    </header>
+  );
+}
+
+/* ── Code & table hover popover ─────────────────────────────────────────── */
 
 /**
  * Highlighted lines, as lib/home-examples.ts tokenized them, each token in its colour by day and by
@@ -145,7 +212,14 @@ function Code({ lines, tables }: { lines: Line[]; tables?: Record<string, Line[]
   ));
 }
 
-/* ── A table's declaration, on hover ────────────────────────────────────── */
+/** One run of tokens, as `Code` draws a line, without the line's break. */
+function Tokens({ line }: { line: Line }) {
+  return line.map(([text, light, dark], j) => (
+    <span key={j} className="rh-tok" style={{ '--l': light, '--d': dark } as CSSProperties}>
+      {text}
+    </span>
+  ));
+}
 
 const HoverContext = createContext<{ show: (at: HTMLElement, lines: Line[]) => void; hide: () => void }>({ show: () => {}, hide: () => {} });
 
@@ -185,7 +259,40 @@ function TableHover({ children }: { children: ReactNode }) {
   );
 }
 
-/* ── The inference card ─────────────────────────────────────────────────── */
+/* ── Beat visuals ───────────────────────────────────────────────────────── */
+
+/** The intro's get_author.sql over the main.ts that imports it, with the inferred hover type on `author`. */
+function ImportVisual() {
+  return (
+    <div className="rh-import">
+      <div className="ml-pair">
+        <div className="ml-win ml-editor">
+          <div className="ml-bar">
+            <FileIcon />
+            get_author.sql
+          </div>
+          <pre className="rh-code">
+            <Code lines={data.intro.sql} tables={data.intro.tables} />
+          </pre>
+        </div>
+        <div className="ml-win ml-under rh-import-ts" aria-hidden="true">
+          <div className="ml-bar">
+            <FileIcon />
+            main.ts
+          </div>
+          <pre className="rh-code">
+            <Code lines={data.intro.ts} />
+          </pre>
+          <div className="rh-hover">
+            <pre className="rh-code">
+              <Code lines={data.intro.type} />
+            </pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /**
  * The docs' inference card (components/inference-card.tsx, `.reylo-inference-card` in
@@ -259,15 +366,13 @@ function Switch({ dialects, dialect, onDialect }: { dialects: Dialect[]; dialect
   );
 }
 
-/* ── The examples ───────────────────────────────────────────────────────── */
-
 /** A line of prose with its inline code, as the docs write it in backticks. */
 function Prose({ text }: { text: string }) {
   return text.split(/(`[^`]+`)/).map((part, i) => (part.startsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part));
 }
 
 /**
- * The Inference section's examples, under Reylo's part's head, in one inference card: their names as tabs across its top, the
+ * The Inference section's examples in one inference card: their names as tabs across its top, the
  * rows balanced so no name sits alone on one, and the picked example's lede as a caption under it.
  * The card is as tall as its example needs. The reader picks one; none turns by itself.
  */
@@ -294,236 +399,6 @@ function Examples() {
         </p>
       </div>
     </section>
-  );
-}
-
-/* ── The hero ───────────────────────────────────────────────────────────── */
-
-/** The blog post (content/blog) the pill above the headline links: the latest launch, which a patch release never replaces. */
-const NEWS = { href: '/blog/reylo-0-11-0', title: 'Reylo v0.11 — Codecs, generators, and preview support for SQL Server' };
-
-/** Above the headline, a pill to the latest launch's post: a "New" badge, its title, which a narrow window ellipsizes, and an arrow. */
-function NewsPill() {
-  return (
-    <a className="rh-news" href={NEWS.href}>
-      <span className="rh-news-badge">New</span>
-      <span className="rh-news-title">{NEWS.title}</span>
-      <span className="rh-news-arrow" aria-hidden="true">
-        →
-      </span>
-    </a>
-  );
-}
-
-/**
- * The words on the left; on the right the intro's statement and, under it, indented, the main.ts
- * that imports it, with the type of `author` in a hover, as the Migrate landing lays its editor over
- * its terminal.
- */
-function Hero({ agentPrompt }: { agentPrompt?: string }) {
-  return (
-    <header className="ml-hero rh-hero-split">
-      <div className="ml-hero-words">
-        <NewsPill />
-        <h1 className="ml-h1 rh-h1 rh-h1-both">
-          <span>Type-safe SQL tooling</span> <em>for the modern era</em>
-        </h1>
-        <p className="ml-lede">Typed queries, schema modeling and migrations, all in plain SQL.</p>
-        <Install agentPrompt={agentPrompt} />
-      </div>
-      <div className="ml-hero-visual rh-import">
-        <div className="ml-pair">
-          <div className="ml-win ml-editor">
-            <div className="ml-bar">
-              <FileIcon />
-              get_author.sql
-            </div>
-            <pre className="rh-code">
-              <Code lines={data.intro.sql} tables={data.intro.tables} />
-            </pre>
-          </div>
-          <div className="ml-win ml-under rh-import-ts" aria-hidden="true">
-            <div className="ml-bar">
-              <FileIcon />
-              main.ts
-            </div>
-            <pre className="rh-code">
-              <Code lines={data.intro.ts} />
-            </pre>
-            <div className="rh-hover">
-              <pre className="rh-code">
-                <Code lines={data.intro.type} />
-              </pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </header>
-  );
-}
-
-/**
- * Two half-width pillar cards directly under the hero so visitors see both parts of the toolkit
- * immediately: Reylo (scrolls down to `#reylo`) and Reylo Migrate (opens `/migrate`).
- */
-function Pillars() {
-  return (
-    <section className="rh-pillars" aria-label="Reylo tools">
-      <a className="rh-pillar" href="#reylo">
-        <span className="rh-pillar-chip">Inference engine</span>
-        <h2 className="rh-pillar-title">Reylo</h2>
-        <p className="rh-pillar-body">
-          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview).
-        </p>
-        <pre className="rh-pillar-code" aria-hidden="true">
-          <span className="rh-pillar-line">
-            <span className="rh-pk-kw">import</span> getAuthor <span className="rh-pk-kw">from</span> <span className="rh-pk-str">&quot;./get_author.sql&quot;</span>;
-          </span>
-          <span className="rh-pillar-line">
-            <span className="rh-pk-kw">const</span> author = <span className="rh-pk-kw">await</span> getAuthor.<span className="rh-pk-fn">run</span>(db, {'{'} id: 1 {'}'});
-          </span>
-          <span className="rh-pillar-line rh-pk-mu">
-            {'// ^? { id: number; name: string; post_count: number } | null'}
-          </span>
-        </pre>
-        <span className="rh-pillar-cta">
-          Explore query typing
-          <svg className="rh-pillar-arrow rh-pillar-arrow-down" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
-          </svg>
-        </span>
-      </a>
-
-      <a className="rh-pillar" href="/migrate">
-        <span className="rh-pillar-chip">Migration engine</span>
-        <h2 className="rh-pillar-title">Reylo Migrate</h2>
-        <p className="rh-pillar-body">
-          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, SQLite, and SQL Server (preview).
-        </p>
-        <pre className="rh-pillar-code" aria-hidden="true">
-          <span className="rh-pillar-line">
-            <span className="rh-pk-mu">$</span> reylo migrate new add_bio
-          </span>
-          <span className="rh-pillar-line">
-            <span className="rh-pk-ok">✓</span> Wrote reylo/migrations/20261104_add_bio.sql
-          </span>
-          <span className="rh-pillar-line">
-            <span className="rh-pk-ok">✓</span> Applied 1 migration · reylo.lock updated
-          </span>
-        </pre>
-        <span className="rh-pillar-cta">
-          Explore Reylo Migrate
-          <svg className="rh-pillar-arrow" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
-          </svg>
-        </span>
-      </a>
-    </section>
-  );
-}
-
-/**
- * The head of a tool's part of the page, centred, with room above and below it to mark a new part:
- * a chip naming what the tool is, its headline and a sentence.
- */
-function PartHead({ chip, title, children }: { chip: string; title: string; children: ReactNode }) {
-  return (
-    <header className="rh-part-head">
-      <div className="rh-section-head">
-        <span className="rh-chip">{chip}</span>
-        <h2>{title}</h2>
-        <p>{children}</p>
-      </div>
-    </header>
-  );
-}
-
-/* ── Reylo's rows ───────────────────────────────────────────────────────── */
-
-/** One run of tokens, as `Code` draws a line, without the line's break. */
-function Tokens({ line }: { line: Line }) {
-  return line.map(([text, light, dark], j) => (
-    <span key={j} className="rh-tok" style={{ '--l': light, '--d': dark } as CSSProperties}>
-      {text}
-    </span>
-  ));
-}
-
-/** Reylo's features, each a row beside what it does, the sides alternating as Reylo Migrate's do. */
-function ReyloRows() {
-  const rows: { title: string; visual: ReactNode; body: ReactNode }[] = [
-    {
-      title: 'SQL-first',
-      visual: <SqlFirst />,
-      body: <p>No lossy DSL and no CRUD-limited ORM. Reylo gives you (and your agents) back the freedom to write complex queries without sacrificing DRY.</p>,
-    },
-    {
-      title: 'No hand-written types',
-      visual: <HowItWorksDiagram stacked />,
-      body: (
-        <p>
-          Parameters (including <a href="/docs/typescript#nullable-parameters">nullable and optional parameters</a>), columns, nullability and cardinality come from the database's own analysis of each query.
-        </p>
-      ),
-    },
-    {
-      title: 'Checked against your database',
-      visual: <ErrorWindow />,
-      body: (
-        <p>
-          A misspelled column is a type error at its line and column, and so is a wrong argument to <code>.run()</code>.
-        </p>
-      ),
-    },
-    {
-      title: 'Agent-friendly',
-      visual: <AgentEdit />,
-      body: <p>A query and its types are one file. An agent edits the SQL, and the types follow, with nothing else to update.</p>,
-    },
-    {
-      title: 'Postgres, MySQL, SQLite, and more',
-      visual: <Dialects />,
-      body: <p>Each in its own dialect, plus ClickHouse and SQL Server in preview, on Neon, Supabase, PlanetScale, Cloudflare D1, Turso, and more.</p>,
-    },
-    {
-      title: 'Your own driver',
-      visual: <Drivers />,
-      body: (
-        <p>
-          Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1, <code>@clickhouse/client</code>, <code>mssql</code>, and more, or through Drizzle and Knex.
-        </p>
-      ),
-    },
-  ];
-  return rows.map((r, i) => (
-    <Row key={r.title} n={i + 1} title={r.title} visual={r.visual} flip={i % 2 === 1}>
-      {r.body}
-    </Row>
-  ));
-}
-
-/** The Subqueries section's first query, a column computed from related rows, over the type it returns. */
-function SqlFirst() {
-  const variant = EXAMPLES.find((e) => e.id === 'subqueries')?.variants.postgres;
-  if (!variant) return null;
-  return (
-    <div className="ml-pair rh-import rh-sqlfirst" aria-hidden="true">
-      <div className="ml-win ml-editor">
-        <div className="ml-bar">
-          <FileIcon />
-          {variant.file}
-        </div>
-        <pre className="rh-code">
-          <Code lines={variant.sql} tables={variant.tables} />
-        </pre>
-      </div>
-      <div className="ml-win ml-under rh-returns">
-        <div className="ml-bar">Returns</div>
-        <pre className="rh-code">
-          <Code lines={variant.returns} />
-        </pre>
-      </div>
-    </div>
   );
 }
 
@@ -628,13 +503,6 @@ function AgentEdit() {
   );
 }
 
-/** One example across dialects, behind the docs' database switch: JSON aggregation, which each writes its own way. */
-function Dialects() {
-  const example = EXAMPLES.find((e) => e.id === 'json' && Object.keys(e.variants).length >= 3) ?? EXAMPLES.find((e) => Object.keys(e.variants).length >= 3)!;
-  const [dialect, setDialect] = useState<Dialect>('postgres');
-  return <Card variant={example.variants[dialect]!} dialects={Object.keys(example.variants) as Dialect[]} dialect={dialect} onDialect={setDialect} />;
-}
-
 /** The Usage section's main.ts for each driver, as tabs over an editor; none turns by itself. */
 function Drivers() {
   const [at, setAt] = useState(0);
@@ -662,8 +530,6 @@ function Drivers() {
   );
 }
 
-/* ── The parts between sections, the call to action and the foot ────────── */
-
 /** The databases and hosts in two even desktop rows (6 + 5); on phones, CSS collapses them into a 3-up database row over a 2×4 host grid. */
 const LOGOS = [
   ...DATABASES.map((logo) => ({ logo, kind: 'db' as const })),
@@ -671,13 +537,9 @@ const LOGOS = [
 ];
 const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
 
-/** Under the hero, the databases and hosts Reylo works with, under a small title that says so. */
 function Logos() {
   return (
-    <section className="rh-logos" aria-labelledby="rh-works-with">
-      <h2 id="rh-works-with" className="rh-logos-title">
-        Works with
-      </h2>
+    <section className="rh-logos" aria-label="Supported databases and hosts">
       <div className="rh-logos-rows">
         {LOGO_ROWS.map((row, i) => (
           <div key={i} className="rh-logos-row">
@@ -698,12 +560,195 @@ function Logos() {
   );
 }
 
-function End() {
+/** Tabbed Migrate workflow stage over real captured CLI runs and reylo.lock; never turns by itself. */
+const WORKFLOW_TABS: { id: string; label: string; render: () => ReactNode }[] = [
+  { id: 'push', label: 'Push on save', render: () => <TermWindow lines={finished(PUSH)} script={PUSH} /> },
+  { id: 'renames', label: 'Rename prompts', render: () => <TermWindow lines={finished(RENAMES)} script={RENAMES} /> },
+  { id: 'lock', label: 'Linear lockfile', render: () => <LockFile /> },
+  { id: 'drift', label: 'Drift check', render: () => <TermWindow lines={finished(HAND_CHANGE)} script={HAND_CHANGE} /> },
+  { id: 'introspect', label: 'Introspect', render: () => <TermWindow lines={finished(INTROSPECT)} script={INTROSPECT} sql /> },
+  { id: 'init', label: 'Switch easily', render: () => <TermWindow lines={finished(INIT)} script={INIT} /> },
+];
+
+function MigrateWorkflowTabs() {
+  const [at, setAt] = useState(0);
+  const current = WORKFLOW_TABS[at]!;
   return (
-    <section className="ml-end rh-end">
-      <h2>Ship faster with Reylo</h2>
-      <Install centered />
-    </section>
+    <div className="rh-workflow">
+      <div className="rh-workflow-tabs" role="tablist" aria-label="Migration workflow">
+        {WORKFLOW_TABS.map((t, i) => (
+          <button key={t.id} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="rh-workflow-panel">{current.render()}</div>
+    </div>
   );
 }
 
+/* ── Top-to-bottom sentence-and-visual sequence ─────────────────────────── */
+
+const BEATS: Beat[] = [
+  {
+    id: 'import',
+    heading: (
+      <>
+        Import <code>.sql</code> files directly into TypeScript with full type inference.
+      </>
+    ),
+    note: (
+      <>
+        Write standard SQL and call <code>.run()</code>. No ORM, no query builder, and no codegen step.
+      </>
+    ),
+    width: 'code',
+    visual: <ImportVisual />,
+  },
+  {
+    id: 'how-it-works',
+    heading: "Reylo asks your real database for every query's types.",
+    note: 'Powered by TypeScript 7.1 content mappers, Reylo prepares each statement against your dev database without running it. It combines that analysis with your schema catalog so every type matches your server.',
+    width: 'medium',
+    visual: (
+      <div className="rh-diagram-plain">
+        <HowItWorksDiagram />
+      </div>
+    ),
+  },
+  {
+    id: 'inference',
+    heading: 'Real SQL comes back typed, from left joins to nested JSON.',
+    note: 'Hover any table name to inspect its declaration, or switch dialects to see how each database types real queries.',
+    width: 'medium',
+    visual: <Examples />,
+  },
+  {
+    id: 'diagnostics',
+    heading: 'Broken SQL fails in your editor at the exact line and column.',
+    width: 'code',
+    visual: <ErrorWindow />,
+  },
+  {
+    id: 'agents',
+    heading: (
+      <>
+        Edit one <code>.sql</code> file and every TypeScript caller updates at once.
+      </>
+    ),
+    note: 'There are no generated files to keep in sync and no duplicate schema types to drift. That keeps diffs small for humans and coding agents alike.',
+    width: 'code',
+    visual: <AgentEdit />,
+  },
+  {
+    id: 'drivers',
+    heading: 'Pass the database client you already use.',
+    note: (
+      <>
+        Pass your existing pool, client, or transaction straight to <code>.run()</code>. Reylo works with native drivers alongside Drizzle and Knex.
+      </>
+    ),
+    width: 'code',
+    visual: <Drivers />,
+  },
+  {
+    id: 'databases',
+    heading: 'Connect to Postgres, MySQL, SQLite, and SQL Server on any host.',
+    note: 'Query inference also supports ClickHouse in preview. SQL Server is in preview across queries and migrations.',
+    width: 'wide',
+    visual: <Logos />,
+  },
+  {
+    id: 'migrate',
+    divider: true,
+    heading: 'It does schema and migrations, too.',
+    note: (
+      <>
+        Edit <code>schema.sql</code>, and Reylo Migrate generates the SQL migration and locks its order.
+      </>
+    ),
+    width: 'code',
+    visual: <SchemaToMigration />,
+  },
+  {
+    id: 'schema',
+    heading: 'Your entire schema lives in plain SQL.',
+    note: 'No TypeScript DSL, no schema split across tools. Use every feature your database ships with.',
+    width: 'code',
+    visual: <SchemaKinds />,
+  },
+  {
+    id: 'migrations',
+    heading: 'Generate dialect-native migrations that stay safe in production.',
+    note: (
+      <>
+        Reylo Migrate diffs <code>schema.sql</code> against a shadow database and writes plain SQL for your dialect. Postgres constraints split into non-blocking files, dependent views rebuild in order, and SQLite tables rebuild automatically.
+      </>
+    ),
+    width: 'code',
+    visual: <DialectMigrations />,
+  },
+  {
+    id: 'workflow',
+    heading: 'Push changes on save in dev, and deploy linearly with drift checks.',
+    note: (
+      <>
+        Iterate directly against your dev database, or commit migration files ordered in <code>reylo.lock</code>. Ambiguous changes prompt for confirmation, and production deploys catch out-of-band drift before running.
+      </>
+    ),
+    width: 'code',
+    visual: <MigrateWorkflowTabs />,
+  },
+  {
+    id: 'compare',
+    heading: 'See how Reylo Migrate compares across SQL features and safety checks.',
+    note: 'Hover any cross to see the exact limitation.',
+    width: 'wide',
+    visual: <CompareTable set="migrate" />,
+  },
+];
+
+export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPrompt?: string }) {
+  return (
+    <TableHover>
+      <div className="ml rh rh-home rh-bp-page">
+        <StickyAnnouncementBar />
+
+        <div className="rh-bp-nav-wrap">
+          <Nav stars={stars} />
+        </div>
+
+        {/* Continuous full-page architectural rails (1024px = 16 × 64px exact). */}
+        <div className="rh-bp-rails">
+          <Hero agentPrompt={agentPrompt} />
+
+          <main className="rh-bp-flow">
+            {BEATS.map((beat, idx) => (
+              <section key={beat.id} id={beat.id} className={`rh-bp-band rh-bp-beat rh-beat-${beat.width ?? 'code'}${beat.divider ? ' rh-bp-migrate-start' : ''}`}>
+                <Crosshairs />
+                <span className="rh-bp-index" aria-hidden="true">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                {beat.divider && <span className="rh-bp-blade" aria-hidden="true" />}
+                <div className="rh-beat-head">
+                  <h2 className="rh-beat-h">{beat.heading}</h2>
+                  {beat.note && <p className="rh-beat-note">{beat.note}</p>}
+                </div>
+                <div className="rh-visual">{beat.visual}</div>
+              </section>
+            ))}
+          </main>
+
+          <section className="rh-bp-band rh-bp-end ml-end rh-end">
+            <Crosshairs bottom />
+            <span className="rh-bp-blade" aria-hidden="true" />
+            <h2>Ship faster with Reylo</h2>
+            <Install centered />
+          </section>
+        </div>
+
+        <Foot />
+      </div>
+    </TableHover>
+  );
+}

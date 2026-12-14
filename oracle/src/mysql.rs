@@ -1485,6 +1485,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
             Kind::Bytes(_) => vec!["bytea"],
             Kind::String(_) => vec!["text"],
             Kind::Array(a) if a.distinct => vec!["text"],
+            Kind::Never => Vec::new(),
             _ => return None,
         });
     }
@@ -1512,7 +1513,8 @@ fn type_contradiction(ty: &Value, code: u8, charset: u16) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
     let typed = classes(&ty)?;
     let returned = class(returned_type(code, charset)?);
-    (!typed.contains(&returned)).then(|| format!("typed {} came back as {returned} (protocol type {code})", typed.join(" or ")))
+    let expected = if typed.is_empty() { "never".to_string() } else { typed.join(" or ") };
+    (!typed.contains(&returned)).then(|| format!("typed {expected} came back as {returned} (protocol type {code})"))
 }
 
 /// Why a value a run returned contradicts the engine's type for its column, if it does: a value
@@ -1524,6 +1526,9 @@ fn type_contradiction(ty: &Value, code: u8, charset: u16) -> Option<String> {
 /// value as its text, and the binary one a number as itself, a DATETIME, a TIMESTAMP or a TIME as
 /// its parts and anything else as bytes.
 fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
+    if matches!(ty.base().kind, Kind::Never) {
+        return Some(format!("typed as never holds {value:?}"));
+    }
     let text = || match value {
         My::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
         _ => None,

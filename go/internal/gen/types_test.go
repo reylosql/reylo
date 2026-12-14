@@ -90,6 +90,9 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "sqlserver", &Type{Kind: "uuid"}, true, "uuid.UUID"},
 		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, false, "column \"c\" is integer, which has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "unknown"}, true, "json.RawMessage"},
+		{sqlLib, "mysql", &Type{Kind: "never"}, false, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
@@ -118,6 +121,7 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
 		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},

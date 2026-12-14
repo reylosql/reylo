@@ -112,6 +112,9 @@ pub enum HostErrorKind {
     /// The host could not do what the engine asked of it, as a describe asked of an engine that
     /// prepares statements itself, or a catalog query's value it cannot bind.
     Host,
+    /// What was asked went unanswered past its deadline, and its answer may still come: the
+    /// connection serves nothing more, and another is opened for what follows.
+    Unanswered,
 }
 
 impl HostError {

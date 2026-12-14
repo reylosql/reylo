@@ -140,26 +140,22 @@ fn migrations() -> syn::Result<TokenStream2> {
     } else {
         included(home.join("schema.sql"))
     };
-    // What the project file leaves out of every read, as the command line reads it. The file is
-    // included, so that cargo compiles the crate again when it changes.
-    let (exclude, file) = reylo_build::analysis::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
-    let file = file.filter(|f| f.is_file()).map(|f| f.to_string_lossy().into_owned()).into_iter();
+    // Compile in the exclusions alone: the project file can hold a database password.
+    let (exclude, _) = reylo_build::analysis::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
     Ok(quote!({
-        #(const _: &str = ::core::include_str!(#file);)*
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
 }
 
-/// The files a statement's types depend on beside it: the project's `schema.sql` and lock, and its
-/// project file. Each is included in the expansion, which has cargo compile the crate again when
-/// one changes, so a statement is typed against the schema a `reylo db push` or `reylo migrate dev`
-/// just made rather than read from the last build. A `.env` file is left out, since an expansion
-/// shown in an editor would show what it holds.
+/// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
+/// puts their contents in the expansion, and both the project file and any of the env files it
+/// names can hold credentials.
 fn tracked() -> Vec<LitStr> {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else { return Vec::new() };
-    reylo_build::analysis::watched(std::path::Path::new(&manifest), std::path::Path::new(&manifest))
+    let Ok((_, home)) = reylo_build::analysis::home(std::path::Path::new(&manifest)) else { return Vec::new() };
+    [home.join("schema.sql"), home.join("reylo.lock")]
         .into_iter()
-        .filter(|path| path.is_file() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".env")))
+        .filter(|path| path.is_file())
         .map(|path| LitStr::new(&path.to_string_lossy(), proc_macro2::Span::call_site()))
         .collect()
 }

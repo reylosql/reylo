@@ -416,6 +416,7 @@ impl Renderer {
             Kind::Geometry(_) => pick("geometry", "geometry", "geometry", "Geometry"),
             Kind::Xml(_) => "xml".into(),
             Kind::Null => pick("null", "null", "NULL", "Nothing"),
+            Kind::Never => pick("never", "never", "never", "Nothing"),
             Kind::Unknown => pick("unknown", "unknown", "ANY", "unknown"),
             other => other.name().into(),
         }

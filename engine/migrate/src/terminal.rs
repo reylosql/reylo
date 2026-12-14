@@ -110,11 +110,17 @@ fn clear(l: &mut Line) {
 /// Writes one line of a command's output on stdout, the spinner first cleared off the terminal so
 /// that the two never share a line; the spinner is drawn again under it at its next frame.
 pub fn println(text: &str) {
+    let _ = try_println(text);
+}
+
+/// [`println`], saying where the line couldn't be written: what a program reads must not be cut
+/// short in silence.
+pub fn try_println(text: &str) -> std::io::Result<()> {
     let mut l = line();
     clear(&mut l);
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{text}");
-    let _ = out.flush();
+    writeln!(out, "{text}")?;
+    out.flush()
 }
 
 /// `println` on stderr: for a command whose stdout is its result alone (`db introspect`'s SQL).

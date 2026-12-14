@@ -90,6 +90,8 @@ pub enum Kind {
     Unknown,
     /// A named type, by a JSON Pointer into the document's `types`.
     Ref(RefType),
+    /// The empty type, which holds no value, in a non-nullable slot.
+    Never,
 }
 
 /// A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`.
@@ -191,6 +193,8 @@ pub struct FloatType {
     pub infinity: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub nan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple_of: Option<String>,
 }
 
 /// An exact decimal: a coefficient of at most `precision` digits times 10^-scale, the scale from
@@ -241,7 +245,7 @@ pub struct StringType {
     pub code_points: Option<Vec<[u32; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
-    /// An I-Regexp (RFC 9485) every value matches whole.
+    /// An ECMAScript (ECMA-262) regular expression in Unicode mode (`/u`) that matches somewhere in every value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -999,12 +1003,15 @@ fn is_type_name(name: &str) -> bool {
 impl StatementDescriptor {
     /// Rule 7's checks over the whole descriptor: each parameter as the slot it is, the result as
     /// the table it is, its capabilities, and its named types, each by a name a ref can write and
-    /// never the `null` kind, every ref naming one of them, and none standing for itself through
-    /// refs, unions and intersections alone, with no value between.
+    /// never the `null` or `never` kind, every ref naming one of them, and none standing for itself
+    /// through refs, unions and intersections alone, with no value between.
     pub fn check(&self) -> Result<(), String> {
         for p in &self.params {
             if matches!(p.ty.kind, Kind::Null) && !p.nullable {
                 return Err(format!("parameter {}: the null kind stands only in a nullable slot", p.name));
+            }
+            if matches!(p.ty.kind, Kind::Never) && p.nullable {
+                return Err(format!("parameter {}: the never kind stands only in a non-nullable slot; a slot that holds only null is the null kind", p.name));
             }
             p.ty.check().map_err(|why| format!("parameter {}: {why}", p.name))?;
         }
@@ -1018,6 +1025,9 @@ impl StatementDescriptor {
             }
             if matches!(ty.kind, Kind::Null) {
                 return Err(format!("type {name}: a named type is never the null kind, which stands only in a nullable slot"));
+            }
+            if matches!(ty.kind, Kind::Never) {
+                return Err(format!("type {name}: a named type is never the never kind, which stands only in a non-nullable slot"));
             }
             ty.check().map_err(|why| format!("type {name}: {why}"))?;
         }
@@ -1172,6 +1182,7 @@ impl Kind {
             Kind::Opaque => 29,
             Kind::Unknown => 30,
             Kind::Ref(_) => 31,
+            Kind::Never => 32,
         }
     }
 
@@ -1210,6 +1221,7 @@ impl Kind {
             Kind::Opaque => "opaque",
             Kind::Unknown => "unknown",
             Kind::Ref(_) => "ref",
+            Kind::Never => "never",
         }
     }
 
@@ -1405,6 +1417,11 @@ impl Type {
         Kind::Null.into()
     }
 
+    /// The empty type, which holds no value; its slot is non-nullable.
+    pub fn never() -> Type {
+        Kind::Never.into()
+    }
+
     pub fn is_unknown(&self) -> bool {
         matches!(self.kind, Kind::Unknown)
     }
@@ -1573,8 +1590,12 @@ impl Type {
                 facts.extend(i.multiple_of.as_ref().map(|m| format!("×{m}")));
                 if facts.is_empty() { label } else { format!("{label}({})", facts.join(", ")) }
             }
-            Kind::Float(f) if self.label.is_none() => format!("float({},{})", f.exponent_bits, f.mantissa_bits),
-            Kind::Float(f) => with(short_bounds(&f.bounds).into_iter().collect()),
+            Kind::Float(f) => {
+                let mut facts: Vec<String> = if self.label.is_none() { vec![format!("{},{}", f.exponent_bits, f.mantissa_bits)] } else { Vec::new() };
+                facts.extend(short_bounds(&f.bounds));
+                facts.extend(f.multiple_of.as_ref().map(|m| format!("×{m}")));
+                with(facts)
+            }
             Kind::Decimal(d) => {
                 let mut facts = match (d.precision, d.min_scale, d.max_scale) {
                     (Some(p), Some(min), Some(max)) if min == max => vec![format!("{p},{min}")],
@@ -1852,11 +1873,17 @@ impl Type {
             if matches!(s.ty.kind, Kind::Null) && !s.nullable {
                 return Err(format!("{here}: the null kind stands only in a nullable slot"));
             }
+            if matches!(s.ty.kind, Kind::Never) && s.nullable {
+                return Err(format!("{here}: the never kind stands only in a non-nullable slot; a slot that holds only null is the null kind"));
+            }
             s.ty.check_at(&format!("{at}{step}"))
         };
         let field = |f: &Field| -> Result<(), String> {
             if f.default.is_some() && !f.optional {
                 return Err(format!("{here}: field {:?} has a default but is not optional", f.name));
+            }
+            if f.default.is_some() && matches!(f.ty.kind, Kind::Never) {
+                return Err(format!("{here}: field {:?} has a default, and never holds no value", f.name));
             }
             if f.read_only && f.write_only {
                 return Err(format!("{here}: field {:?} is read-only or write-only, never both", f.name));
@@ -1880,6 +1907,7 @@ impl Type {
                 }
                 numbers(&i.bounds).or_else(fail)?;
                 check_order(&i.bounds, number_order).or_else(fail)?;
+                check_multiple_of(&i.multiple_of).or_else(fail)?;
             }
             Kind::Uuid(u) => {
                 if let Some(versions) = &u.versions {
@@ -1897,10 +1925,12 @@ impl Type {
                 }
                 numbers(&f.bounds).or_else(fail)?;
                 check_bounds(&f.bounds, number_order).or_else(fail)?;
+                check_multiple_of(&f.multiple_of).or_else(fail)?;
             }
             Kind::Decimal(d) => {
                 numbers(&d.bounds).or_else(fail)?;
                 check_bounds(&d.bounds, number_order).or_else(fail)?;
+                check_multiple_of(&d.multiple_of).or_else(fail)?;
                 if let (Some(min), Some(max)) = (d.min_scale, d.max_scale) {
                     if min > max {
                         return fail(format!("min_scale {min} is above max_scale {max}"));
@@ -1951,6 +1981,9 @@ impl Type {
                     if s.fields.is_empty() && s.patterns.is_empty() {
                         return fail("a struct of no fields with extra keys is a map".into());
                     }
+                    if matches!(extra.ty.kind, Kind::Never) {
+                        return fail("omit extra to close a struct; extra never holds never".into());
+                    }
                     slot(extra, ".*")?;
                 }
             }
@@ -1968,6 +2001,9 @@ impl Type {
                     slot(e, &format!(".{i}"))?;
                 }
                 if let Some(rest) = &t.rest {
+                    if matches!(rest.ty.kind, Kind::Never) {
+                        return fail("omit rest to close a tuple; rest never holds never".into());
+                    }
                     slot(rest, ".*")?;
                 }
             }
@@ -2020,6 +2056,9 @@ impl Type {
                     if matches!(m.kind, Kind::Null) {
                         return fail("null is no member; the slot says a value may be null".into());
                     }
+                    if matches!(m.kind, Kind::Never) {
+                        return fail("never is no member; a union or intersection never holds it".into());
+                    }
                     m.check_at(&format!("{at}|{i}"))?;
                 }
                 // A list whose values are of several types is a union of one enum or literal of each.
@@ -2057,7 +2096,15 @@ impl Type {
                 slot(&m.key, "<key>")?;
                 slot(&m.value, "<value>")?;
             }
-            Kind::Range(r) | Kind::Multirange(r) => r.subtype.check_at(&format!("{at}<subtype>"))?,
+            Kind::Range(r) | Kind::Multirange(r) => {
+                if matches!(r.subtype.kind, Kind::Null | Kind::Never) {
+                    return fail(format!("a {}'s subtype is never {}", self.kind.name(), r.subtype.kind.name()));
+                }
+                r.subtype.check_at(&format!("{at}<subtype>"))?;
+            }
+            Kind::Never if self.label.is_some() || self.title.is_some() || self.comment.is_some() => {
+                return fail("never carries its ext alone".into());
+            }
             Kind::Opaque if self.label.is_none() => return fail("an opaque type has its label".into()),
             _ => {}
         }
@@ -2306,6 +2353,16 @@ fn numbers(b: &Bounds) -> Result<(), String> {
     match [&b.min, &b.exclusive_min, &b.max, &b.exclusive_max].into_iter().flatten().find(|v| number(v).is_none()) {
         Some(v) => Err(format!("the bound {v:?} is no number")),
         None => Ok(()),
+    }
+}
+
+/// Whether `multiple_of`, when present, is a positive number in canonical text (rule 5).
+fn check_multiple_of(divisor: &Option<String>) -> Result<(), String> {
+    let Some(v) = divisor.as_deref() else { return Ok(()) };
+    if is_canonical_number(v) && !v.starts_with('-') && v != "0" {
+        Ok(())
+    } else {
+        Err(format!("multiple_of {v:?} is not a positive number in canonical text"))
     }
 }
 
@@ -2986,11 +3043,48 @@ mod tests {
         let looped = |types: Value| descriptor(types, json!({"kind": "string"})).check().unwrap_err();
         assert!(looped(json!({"a": {"kind": "ref", "ref": "#/types/b"}, "b": {"kind": "ref", "ref": "#/types/a"}})).contains("stands for itself"));
         assert!(looped(json!({"a": {"kind": "union", "members": [{"kind": "ref", "ref": "#/types/a"}, {"kind": "string"}]}})).contains("stands for itself"));
-        // The null kind stands only in a nullable slot, so never by a name, nor as a parameter that is not one.
+        // The null kind stands only in a nullable slot, and never only in a non-nullable slot:
+        // neither appears by name, nor in a slot of the opposite nullability, nor in a union,
+        // intersection, enum, literal or range.
         assert!(looped(json!({"n": {"kind": "null"}})).contains("never the null kind"));
+        assert!(looped(json!({"n": {"kind": "never"}})).contains("never the never kind"));
         let mut nulls = descriptor(json!({}), json!({"kind": "string"}));
         nulls.params.push(Param { name: "p".into(), ty: Type::new(Kind::Null), nullable: false, optional: false, comment: None });
         assert!(nulls.check().unwrap_err().contains("nullable slot"));
+        let mut nevers = descriptor(json!({}), json!({"kind": "never"}));
+        nevers.check().unwrap();
+        nevers.params.push(Param { name: "p".into(), ty: Type::never(), nullable: true, optional: false, comment: None });
+        assert!(nevers.check().unwrap_err().contains("non-nullable slot"));
+        // Float `multiple_of` round-trips, formats in short notation, and rejects non-positive divisors.
+        assert_eq!(round_trip(json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "multiple_of": "0.5"})).short(), "float(11,52, ×0.5)");
+        assert_eq!(round_trip(json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "multiple_of": "0.5", "label": "float8"})).short(), "float8(×0.5)");
+        for bad in ["0", "-0", "-0.5", "+0.5", "0.50", ".5", "5.", "05", "1e-5", "NaN", ""] {
+            assert!(read(json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "multiple_of": bad})).check().is_err(), "{bad}");
+            assert!(read(json!({"kind": "integer", "multiple_of": bad})).check().is_err(), "{bad}");
+            assert!(read(json!({"kind": "decimal", "multiple_of": bad})).check().is_err(), "{bad}");
+        }
+        // `never` stands in non-nullable slots and carries ext alone.
+        round_trip(json!({"kind": "never"}));
+        round_trip(json!({"kind": "never", "ext": {"zod": {"source": "never"}}}));
+        round_trip(json!({"kind": "array", "element": {"type": {"kind": "never"}}}));
+        round_trip(json!({"kind": "struct", "fields": [{"pattern": "^_", "type": {"kind": "never"}}]}));
+        for bad in [
+            json!({"kind": "array", "element": {"type": {"kind": "never"}, "nullable": true}}),
+            json!({"kind": "struct", "fields": [{"name": "x", "type": {"kind": "never"}, "nullable": true}]}),
+            json!({"kind": "struct", "fields": [{"name": "x", "optional": true, "default": "a", "type": {"kind": "never"}}]}),
+            json!({"kind": "struct", "fields": [{"name": "a", "type": {"kind": "string"}}], "extra": {"type": {"kind": "never"}}}),
+            json!({"kind": "tuple", "elements": [{"type": {"kind": "string"}}], "rest": {"type": {"kind": "never"}}}),
+            json!({"kind": "union", "members": [{"kind": "string"}, {"kind": "never"}]}),
+            json!({"kind": "intersection", "members": [{"kind": "string"}, {"kind": "never"}]}),
+            json!({"kind": "literal", "type": {"kind": "never"}, "value": ""}),
+            json!({"kind": "range", "subtype": {"kind": "never"}}),
+            json!({"kind": "range", "subtype": {"kind": "null"}}),
+            json!({"kind": "never", "label": "empty"}),
+            json!({"kind": "never", "title": "Nothing"}),
+            json!({"kind": "never", "comment": "Impossible"}),
+        ] {
+            assert!(read(bad.clone()).check().is_err(), "{bad}");
+        }
         // The result is checked as the table it is.
         assert!(descriptor(json!({}), json!({"kind": "string"})).check().is_ok());
         let mut rows = descriptor(json!({}), json!({"kind": "string"}));

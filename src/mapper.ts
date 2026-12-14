@@ -13,20 +13,33 @@ type Handlers = Record<string, Handler>;
 
 
 let real: Handlers | undefined;
+let loading: Promise<Handlers | undefined> | undefined;
 let message = "";
 const opened = new Map<string, unknown>();
 
 /** The build-time half's methods, once it loads. */
 async function engine(): Promise<Handlers | undefined> {
   if (real) return real;
-  try {
-    const handlers = (await tooling()).mapperHandlers();
-    for (const params of opened.values()) await handlers.openProject!(params);
-    return (real = handlers);
-  } catch (e) {
-    message = (e as Error).message;
-    return undefined;
-  }
+  if (loading) return loading;
+  loading = (async () => {
+    let handlers: Handlers | undefined;
+    const replayed: unknown[] = [];
+    try {
+      handlers = (await tooling()).mapperHandlers();
+      for (const params of opened.values()) {
+        await handlers.openProject!(params);
+        replayed.push(params);
+      }
+      return (real = handlers);
+    } catch (e) {
+      if (handlers) await Promise.allSettled(replayed.map((params) => handlers!.closeProject!(params)));
+      message = (e as Error).message;
+      return undefined;
+    } finally {
+      loading = undefined;
+    }
+  })();
+  return loading;
 }
 
 const handle = (method: string, fallback: Handler): Handler => async (params) => {
