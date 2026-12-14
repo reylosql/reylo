@@ -64,8 +64,7 @@ fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
     }
 }
 
-/// Match OPENJSON's direct first argument, not its path. The batch need not parse: SQL Server
-/// accepts a variable for the path, where sqlparser expects a literal.
+/// Match OPENJSON's direct first argument, not its path, even if the batch does not parse.
 pub fn openjson(sql: &str, index: usize) -> bool {
     use sqlparser::dialect::MsSqlDialect;
     use sqlparser::keywords::Keyword;
@@ -147,6 +146,14 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
                     }
                 }
                 _ => writes(s, |_, value| self.mark(value)),
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+            // The path selects rows, not the types of OPENJSON's columns.
+            if let TableFactor::OpenJsonTable { json_path: Some(path), .. } = table {
+                self.locations.insert(path.span.start);
             }
             ControlFlow::Continue(())
         }
@@ -270,6 +277,15 @@ mod tests {
         let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
         let statements = crate::batch::parse(&rewritten.sql).unwrap();
         assert_eq!(widenable(&statements, &rewritten), ["term".to_string(), "name".to_string(), "r".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn an_openjson_path_does_not_hide_another_use() {
+        use crate::lex::{lex, rewrite, Target};
+        let sql = "select datalength(:x + N'x') from openjson(concat(:doc, :part), :path) j cross apply openjson(j.value, :x) k where j.value = :term and k.value = :label";
+        let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+        let statements = crate::batch::parse(&rewritten.sql).unwrap();
+        assert_eq!(widenable(&statements, &rewritten), ["path".to_string(), "term".to_string(), "label".to_string()].into_iter().collect());
     }
 
     #[test]

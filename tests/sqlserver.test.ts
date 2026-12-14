@@ -259,12 +259,16 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     const projected = await built(root, "projected", "select datalength(:term + N'x') as bytes" + pattern);
     assert.throws(() => projected["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
     await assert.rejects(projected.run(db.pool, { term: x + "y" }), /nvarchar\(4000\)/);
-    // The server accepts a variable path even where the batch parser cannot follow it.
+    // A variable OPENJSON path does not make either filter affect the result type.
     const start = "declare @path nvarchar(20) = N'$.items'; select ";
     const from = " from t cross apply openjson(N'{\"items\":[1]}', @path) j ";
-    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term");
+    const filtered = await built(root, "filtered", start + "t.id" + from + "where t.title = :term and t.label = :label");
+    const filters = { term: ROW_1.title, label: ROW_1.label };
+    assert.deepEqual(filtered["~standard"].query.encode(filters), [filters.term, filters.label]);
+    assert.deepEqual(plain(await filtered.run(db.pool, filters)), [{ id: 1 }]);
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
-    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from);
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
     assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
     const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
     await assert.rejects(mixed.run(db.pool, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);
