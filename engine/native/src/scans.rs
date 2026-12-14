@@ -730,7 +730,16 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// columns of its automatic indexes (`automatic`) are that program's.
 pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
     let programs = listing.chunk_by(|a, b| b.addr > a.addr);
-    distinct(programs.enumerate().flat_map(|(i, ops)| sqlite_program(ops, if i == 0 { automatic } else { &[] }, catalog)).collect())
+    // One finding for a table and its columns, the first a program gives, which one index
+    // serves: a foreign key's check in the statement's own program joins the child to the
+    // parent's row, and its action's program filters the same rows by the key it is passed.
+    let mut out: Vec<Scan> = Vec::new();
+    for scan in programs.enumerate().flat_map(|(i, ops)| sqlite_program(ops, if i == 0 { automatic } else { &[] }, catalog)) {
+        if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
+            out.push(scan);
+        }
+    }
+    out
 }
 
 /// The scans of one SQLite program. SQLite's `explain query plan` writes `SCAN calls` for a table
@@ -759,10 +768,13 @@ fn sqlite_program(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
     let mut out = Vec::new();
     let mut built = 0;
     for &(cursor, from, to) in &loops {
-        // A loop that runs only while a foreign key is violated, which an `FkIfZero` before it
-        // jumps past otherwise (as the one that looks for the rows a new parent key repairs),
-        // reads nothing where the statement keeps its keys.
-        if ops.iter().any(|o| o.opcode == "FkIfZero" && o.addr < from && o.p2 > to) {
+        // A loop that runs only while the statement itself has broken a foreign key, which an
+        // `FkIfZero 0` before it jumps past otherwise, reads nothing a statement that keeps its
+        // keys doesn't: the one that looks for the rows a parent's new key repairs runs on an
+        // update of the key, which reads the same rows for the old key first. `FkIfZero 1` waits
+        // on the transaction's deferred violations instead, which a child written before its
+        // parent leaves, so its loop is read as any other.
+        if ops.iter().any(|o| o.opcode == "FkIfZero" && o.p1 == 0 && o.addr < from && o.p2 > to) {
             continue;
         }
         let nested: Vec<(i64, i64)> = loops.iter().filter(|&&(_, a, b)| a > from && b < to).map(|&(_, a, b)| (a, b)).collect();
@@ -880,7 +892,7 @@ fn sqlite_program(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 fn writes(op: &Op) -> Option<i64> {
     match op.opcode.as_str() {
         "Column" | "Function" | "PureFunc" => Some(op.p3),
-        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" | "IdxRowid" | "Rowid" => Some(op.p2),
+        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" | "IdxRowid" | "Rowid" | "Param" => Some(op.p2),
         _ => None,
     }
 }
@@ -1366,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn each_sqlite_program_is_read_with_its_own_cursors_and_a_loop_only_a_violated_key_runs_is_none() {
+    fn each_sqlite_program_is_read_with_its_own_cursors_and_a_loop_only_a_key_the_statement_broke_runs_is_none() {
         // `delete from workspaces where id = ?1`, with `calls.workspace_id` a foreign key `on
         // delete cascade`: the statement's program counts the calls of the workspace on cursor 1,
         // and the cascade's program, listed after it from address 0, deletes them on cursor 0 and
@@ -1379,9 +1391,13 @@ mod tests {
         assert_eq!(messages(&cascade, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
         assert_eq!(messages(&listing, &[("calls", &["workspace_id"])]), Vec::<String>::new());
         // `insert into workspaces (name) values (?1)` where a trigger makes it write more than one
-        // row: the calls a new workspace's key repairs are looked for only while a key is violated.
-        let ops = [op(0, "Init", 0, 12, 0), op(1, "OpenWrite", 0, 2, 0), op(2, "NewRowid", 0, 1, 0), op(3, "FkIfZero", 0, 10, 0), op(4, "OpenRead", 1, 5, 0), op(5, "Rewind", 1, 10, 0), op(6, "Column", 1, 1, 3), op(7, "Ne", 1, 9, 3), op(8, "FkCounter", 0, -1, 0), op(9, "Next", 1, 6, 0), op(10, "Insert", 0, 2, 1), op(11, "Halt", 0, 0, 0)];
-        assert_eq!(messages(&ops, &[]), Vec::<String>::new());
+        // row: the calls a new workspace's key repairs are looked for only while the statement
+        // has broken a key; with the key `deferrable initially deferred`, while the transaction
+        // holds a call written before its workspace.
+        for (deferred, found) in [(0, vec![]), (1, vec!["SQLite reads every row of calls: no index serves its filter on workspace_id"])] {
+            let ops = [op(0, "Init", 0, 12, 0), op(1, "OpenWrite", 0, 2, 0), op(2, "NewRowid", 0, 1, 0), op(3, "FkIfZero", deferred, 10, 0), op(4, "OpenRead", 1, 5, 0), op(5, "Rewind", 1, 10, 0), op(6, "Column", 1, 1, 3), op(7, "Ne", 1, 9, 3), op(8, "FkCounter", deferred, -1, 0), op(9, "Next", 1, 6, 0), op(10, "Insert", 0, 2, 1), op(11, "Halt", 0, 0, 0)];
+            assert_eq!(messages(&ops, &[]), found, "FkIfZero {deferred}");
+        }
     }
 
     #[test]

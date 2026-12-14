@@ -618,11 +618,12 @@ mod tests {
              create trigger users_gone after delete on users begin delete from notes where body = old.email; end;",
         )
         .unwrap();
-        let read = |sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(&db, sql).unwrap().iter().map(|s| format!("{}: {}", s.table, s.columns.join(", "))).collect();
+        let read_on = |db: &Db, sql: &str| {
+            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, if s.join { " (join)" } else { "" }, s.columns.join(", "))).collect();
             found.sort();
             found
         };
+        let read = |sql: &str| read_on(&db, sql);
         // Each child's foreign key, which the delete counts and acts on (cascade, set null) in programs
         // of their own, and the trigger the cascade into users fires; projects' is indexed. The
         // statement finds orgs by its rowid.
@@ -639,6 +640,25 @@ mod tests {
         for sql in ["delete from orgs where id = ?1", "update orgs set id = ?1 where id = ?2", "update orgs set name = ?1 where id = ?2", "insert into orgs (name) values (?1)", "update org_names set name = ?1 where id = ?2", "delete from users where id = ?1"] {
             assert_eq!(read(sql), Vec::<String>::new(), "{sql}");
         }
+        // A key of two text columns, a deferred one, and a trigger of three statements, which
+        // reads `old` and `new` into registers its earlier statements wrote.
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table teams (slug text primary key, region text not null, unique (slug, region)) strict;
+             create table members (id integer primary key, slug text not null, region text not null, foreign key (slug, region) references teams (slug, region) on delete cascade) strict;
+             create table tags (id integer primary key, team text references teams deferrable initially deferred) strict;
+             create table a (id integer primary key, x text, y text) strict;
+             create table b (id integer primary key, x text) strict;
+             create trigger teams_moved after update of region on teams begin update a set y = 'z' where x = old.slug; delete from b where x = old.region; delete from a where y = new.slug; end;",
+        )
+        .unwrap();
+        // The delete's own check joins members to the team's row, and the cascade filters the
+        // same rows by the key it is passed: one finding. The deferred key is checked too.
+        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (join): slug, region", "tags (join): team"]);
+        // A new team ends a deferred violation a tag written before it left.
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags: team"]);
+        // A new region changes members' key, not tags', and the trigger filters by `old` and `new`.
+        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (join): slug, region"]);
     }
 
     #[test]
