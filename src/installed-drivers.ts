@@ -14,10 +14,11 @@
 // an app that declares no driver of the dialect (one that declares only a wrapper such as
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
 import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { observeMembership, observeVersion, type BuildInputs } from "./build-inputs.ts";
 
 /**
  * A driver as "reylo/module" exports it, the names that declare it, any one of which brings it, and
@@ -161,6 +162,17 @@ class Inputs {
   prefixes = new Map<string, boolean>();
   private validated = new WeakSet<object>();
 
+  /** The listing and literal-prefix choices that cannot be checked by file stamps alone. */
+  readonly membershipCurrent = (): boolean => {
+    for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
+    for (const path of this.absentFromListing) if (existsSync(path)) return false;
+    for (const [dir, listing] of this.listings) {
+      if (stamp(dir)?.identity !== listing.identity || listedChildren(dir) !== listing.children) return false;
+      if (listing.manifest === null && existsSync(join(dir, "package.json"))) return false;
+    }
+    return true;
+  };
+
   constructor(build?: object) {
     if (build) this.validated.add(build);
   }
@@ -220,7 +232,7 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefin
  * A host with a bounded build passes a fresh `build` object for each build, never a dev server's
  * lifetime. Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined; fresh?: boolean } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined; fresh?: boolean; inputs?: BuildInputs | undefined; membership?: boolean } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
@@ -247,8 +259,10 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
   })();
   const watched = new Set<string>(), missing = new Set<string>();
   for (const input of inputs) {
+    if (options.inputs && options.membership) observeMembership(options.inputs, input.membershipCurrent);
     for (const [path, present] of input.prefixes) if (!present) missing.add(path);
     for (const [path, value] of input.stamps) {
+      if (options.inputs && !input.listings.has(path) && !input.absentFromListing.has(path)) observeVersion(options.inputs, path, value?.version);
       if (value === undefined) missing.add(path);
       else if (!input.listings.has(path)) watched.add(path);
     }

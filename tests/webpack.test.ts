@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,9 @@ import loader, { rule } from "../src/webpack.ts";
 import { closeSessions } from "./helpers.ts";
 
 const SQL = "select id, email from users where id = :id";
+const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map((name) => [name, process.env[name]]));
+before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
+after(() => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
 
 test("webpack registers exact missing inputs, with a file fallback for loader hosts without addMissingDependency", async () => {
   const { root } = project("id integer primary key, email text");
@@ -30,6 +33,25 @@ test("webpack registers exact missing inputs, with a file fallback for loader ho
       assert.ok(files.includes(join(root, ".reylo.yaml")));
       assert.ok(!files.includes(root));
     }
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("webpack checks the build's project inputs after its SQL modules finish", async () => {
+  const { root } = project("id integer primary key, email text");
+  const checks: (() => void)[] = [];
+  const compilation = { errors: [] as Error[], hooks: { finishModules: { tap(_options: { name: string; stage: number }, check: () => void) { checks.push(check); } } } };
+  try {
+    await new Promise<void>((resolve, reject) => loader.call({
+      resourcePath: join(root, "q.sql"), rootContext: root, _compilation: compilation,
+      addDependency() {}, async: () => (error) => error ? reject(error) : resolve(),
+    }, SQL));
+    assert.equal(checks.length, 1);
+    writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+    checks[0]!();
+    assert.match(compilation.errors[0]!.message, /project or package inputs changed during the build/);
   } finally {
     await closeSessions();
     rmSync(root, { recursive: true, force: true });

@@ -133,6 +133,21 @@ export default function reylo() {
   let disabled = false;
   let polling = false;
   let filtered = false;
+  const concurrentBuild = "reylo: one plugin instance cannot run concurrent builds; create one per build.";
+  let owner: object | undefined;
+  const closed = new WeakSet<object>();
+  // Rollup keeps one context per graph. Rolldown creates a context per hook,
+  // but its contexts share one data object for that graph.
+  const graph = (context: object): object => {
+    const { meta, data } = context as { meta?: { rolldownVersion?: string }; data?: object };
+    return meta?.rolldownVersion && data ? data : context;
+  };
+  const start = (context: object) => {
+    const current = graph(context);
+    if (closed.has(current)) throw new Error("reylo: this build has already ended.");
+    if (owner && owner !== current) throw new Error(concurrentBuild);
+    if (!owner) { owner = current; build = {}; buildUsed = false; }
+  };
   const transforms = new Map<string, string[]>();
   // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
   // entry added to or removed from it changes them.
@@ -170,6 +185,8 @@ export default function reylo() {
   // a directory outside the root. Watch each exact path once, notifying Vite directly or
   // changing an existing file only the affected modules watch in a build.
   let signals: string | undefined;
+  let buildSignal: string | undefined;
+  let buildUsed = false;
   let serial = 0;
   // A new subscription starts after the build. Keep sending changes to existing
   // subscriptions meanwhile, even if another plugin fails before writeBundle.
@@ -397,11 +414,13 @@ export default function reylo() {
     reported.clear();
     if (signals) rmSync(signals, { recursive: true, force: true });
     signals = undefined;
+    buildSignal = undefined;
   }
   return {
     name: "reylo",
     enforce: "pre" as const,
     options(options: { watch?: false | { include?: unknown; exclude?: unknown; skipWrite?: boolean | undefined } | undefined }) {
+      if (build) throw new Error(concurrentBuild);
       const watch = options.watch;
       filtered = !!watch && (watch.include != null || watch.exclude != null);
       skipWrite = !!watch && !!watch.skipWrite;
@@ -412,12 +431,13 @@ export default function reylo() {
       disabled = options === null;
       polling = usesPolling(options);
     },
-    buildStart() {
+    buildStart(this: object) {
       building = !dev;
+      if (buildSignal) observed(buildSignal);
       for (const file of retired) rmSync(file, { force: true });
       retired.clear();
       // A dev server starts once for many rebuilds. Only a bounded build can share driver discovery.
-      if (!dev) build = {};
+      if (!dev) start(this);
     },
     // Vite's dev server bundles a dependency before any plugin's `load` runs, which would leave the
     // placeholder empty: reylo stays out of that, in every environment (the Cloudflare plugin's
@@ -456,13 +476,27 @@ export default function reylo() {
           }
           return { code, map: null };
         }
+        if (!dev && this.meta) start(this);
+        const compilation = dev ? undefined : build;
         const { bundledModule } = await tooling(dirname(id));
+        if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
+        buildUsed = true;
+        if (build && !dev && this.meta?.watchMode) {
+          signals ??= realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-")));
+          if (!buildSignal) {
+            buildSignal = join(signals, `build-${++serial}`);
+            writeFileSync(buildSignal, "");
+          }
+          this.addWatchFile(buildSignal);
+        }
         let result: Awaited<ReturnType<typeof bundledModule>>;
         for (;;) {
           const changes = new Set<string>();
           if (dev && !disabled) loading.add(changes);
           try {
-            result = await bundledModule(id, readSqlFile(id), root, dev ? undefined : build);
+            if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
+            result = await bundledModule(id, readSqlFile(id), root, compilation);
+            if (!dev && compilation !== build) throw new Error("reylo: this build has already ended.");
           } finally {
             loading.delete(changes);
           }
@@ -639,7 +673,11 @@ export default function reylo() {
       if (unobserved.size) observed(resolve(id));
     },
     closeWatcher: closeWatches,
-    closeBundle() {
+    closeBundle(this: object, error?: Error) {
+      if (error && !(this as { meta?: { rolldownVersion?: string } }).meta?.rolldownVersion) closed.add(graph(this));
+      if (owner === graph(this)) {
+        owner = undefined; build = undefined;
+      }
       if (dev) closeWatches();
     },
     writeBundle: { order: "post" as const, sequential: true, handler: finish },
@@ -647,8 +685,15 @@ export default function reylo() {
     buildEnd: {
       order: "post" as const,
       sequential: true,
-      async handler(this: { getModuleIds(): Iterable<string> }, error?: Error) {
+      async handler(this: { getModuleIds(): Iterable<string>; getWatchFiles?(): string[] }, error?: Error) {
+        if (!dev && owner !== graph(this)) {
+          if ((!owner && !buildUsed) || error?.message.includes(concurrentBuild)) return;
+          throw new Error("reylo: cannot identify this build's plugin context; create one plugin per build.");
+        }
+        const valid = !buildUsed || !build || (await tooling(root)).finishBuild(build);
+        if (!dev && owner && !(this as { meta?: { rolldownVersion?: string } }).meta?.rolldownVersion) closed.add(owner);
         build = undefined;
+        owner = undefined;
         transforms.clear();
         // A query no longer imported will never reach load again. A failed graph is incomplete:
         // its inputs must survive so the next fix can rebuild it.
@@ -657,7 +702,11 @@ export default function reylo() {
           for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, []);
         }
         await releaseConnections();
-        if (error || skipWrite) finish();
+        if (error || skipWrite || !valid) finish();
+        if (!valid) {
+          if (buildSignal) invalidate(buildSignal);
+          if (!error) throw Object.assign(new Error("reylo: project or package inputs changed during the build; try again."), { watchFiles: this.getWatchFiles?.() ?? [] });
+        }
       },
     },
   };

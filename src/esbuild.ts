@@ -3,7 +3,9 @@
 // result. Bun's runtime plugin answers `import` through it; `require()` needs a synchronous
 // answer, which `reylo/register` gives.
 import { readSqlFile } from "./sql-text.ts";
-import { dirname } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 
@@ -14,6 +16,7 @@ type Build = {
   onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents?: string; loader?: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[]; errors?: { text: string }[] } | undefined>): void;
   /** esbuild's and Bun.build's; Bun's runtime plugin has none. */
   onEnd?(callback: () => Promise<void>): void;
+  onDispose?(callback: () => void): void;
 };
 
 export default function reylo() {
@@ -21,12 +24,30 @@ export default function reylo() {
     name: "reylo",
     setup(build: Build) {
       let compilation: object | undefined;
-      build.onStart?.(() => { compilation = {}; });
+      let signalDir: string | undefined;
+      let signal: string | undefined;
+      let retry: NodeJS.Timeout | undefined;
+      let sequence = 0;
+      let used = false;
+      build.onStart?.(() => {
+        if (retry) clearTimeout(retry);
+        retry = undefined;
+        compilation = {};
+        used = false;
+      });
       build.onLoad({ filter: /\.sql$/ }, async (args) => {
+        used = true;
+        // An event after onEnd makes esbuild's watch rebuild even when the edit preceded
+        // installation of its first set of watches.
+        if (build.onDispose && !signal) {
+          signalDir = mkdtempSync(join(tmpdir(), "reylo-esbuild-"));
+          signal = join(signalDir, "build.signal");
+          writeFileSync(signal, "0\n");
+        }
         const result = await (await tooling(dirname(args.path))).bundledModule(args.path, readSqlFile(args.path), build.initialOptions?.absWorkingDir ?? process.cwd(), compilation);
         // In watch mode a new analysis of the statement (the type check's, after a migration)
         // rebuilds the module, and so does a change to the project file or a `.env` file.
-        const watchFiles = [...result.watched, ...result.missing];
+        const watchFiles = [...result.watched, ...result.missing, ...(signal ? [signal] : [])];
         if ("error" in result) {
           if (!build.initialOptions) throw result.error;
           return { errors: [{ text: result.error.message }], watchFiles };
@@ -41,7 +62,27 @@ export default function reylo() {
         // In watch mode a migration added or removed rebuilds it, as an edit to one does.
         return { contents: code, loader: "js", watchFiles: watched, watchDirs: dirs, ...(warning && { warnings: [{ text: warning }] }) };
       });
-      build.onEnd?.(releaseConnections);
+      build.onEnd?.(async () => {
+        const valid = !used || !compilation || (await tooling()).finishBuild(compilation);
+        await releaseConnections();
+        if (!valid) {
+          if (signal) {
+            const path = signal;
+            const notify = (delay: number) => {
+              retry = setTimeout(() => {
+                try { writeFileSync(path, `${++sequence}\n`); } catch {}
+                notify(Math.min(delay * 2, 30_000));
+              }, delay).unref();
+            };
+            notify(250);
+          }
+          throw new Error("reylo: project or package inputs changed during the build; try again.");
+        }
+      });
+      build.onDispose?.(() => {
+        if (retry) clearTimeout(retry);
+        if (signalDir) rmSync(signalDir, { recursive: true, force: true });
+      });
     },
   };
 }

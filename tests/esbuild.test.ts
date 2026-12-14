@@ -1,12 +1,195 @@
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
-import { context, type Plugin } from "esbuild";
+import { build, context, type Plugin } from "esbuild";
 import reylo from "../src/esbuild.ts";
+import { releaseConnections, Session } from "../src/analyze.ts";
+import { bundledModule } from "../src/loader.ts";
+
+const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map((name) => [name, process.env[name]]));
+before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
+after(() => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
+
+test("a build rejects SQL modules resolved from different input versions", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-build-inputs-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  for (const name of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, name + ".db"));
+    db.exec(`create table users (${name} text not null) strict`);
+    db.close();
+  }
+  const env = join(root, ".env");
+  const build = {};
+  try {
+    writeFileSync(env, "DATABASE_URL=file:./email.db\n");
+    const first = await bundledModule(join(root, "a.sql"), "select * from users", root, build);
+    if ("error" in first) throw first.error;
+    writeFileSync(env, "DATABASE_URL=file:./phone.db\n");
+    const second = await bundledModule(join(root, "b.sql"), "select * from users", root, build);
+    assert.ok("error" in second);
+    assert.match(second.error.message, /inputs changed during the build/);
+    const next = await bundledModule(join(root, "b.sql"), "select * from users", root, {});
+    if ("error" in next) throw next.error;
+    assert.match(next.code, /phone/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL modules in a build share its process environment", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-build-env-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  for (const name of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, name + ".db"));
+    db.exec(`create table users (${name} text not null) strict`);
+    db.close();
+  }
+  const previous = process.env.DATABASE_URL;
+  try {
+    process.env.DATABASE_URL = "file:./email.db";
+    const compilation = {};
+    const first = await bundledModule(join(root, "a.sql"), "select * from users", root, compilation);
+    process.env.DATABASE_URL = "file:./phone.db";
+    const second = await bundledModule(join(root, "b.sql"), "select * from users", root, compilation);
+    const next = await bundledModule(join(root, "b.sql"), "select * from users", root, {});
+    for (const result of [first, second, next]) if ("error" in result) throw result.error;
+    if ("code" in first && "code" in second && "code" in next) {
+      assert.match(first.code, /email/);
+      assert.match(second.code, /email/);
+      assert.match(next.code, /phone/);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previous;
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("esbuild reports inputs changed after its last SQL load", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-final-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from users");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table users (id integer primary key)");
+  db.close();
+  const wrapped: Plugin = { name: "controlled-reylo", setup(host) {
+    reylo().setup({ ...host, onLoad(options, callback) {
+      host.onLoad(options, async (args) => {
+        const result = await callback(args);
+        if (args.path.endsWith(".sql")) writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+        return result;
+      });
+    } });
+  } };
+  try {
+    await assert.rejects(build({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [wrapped] }), /inputs changed during the build/);
+  } finally {
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("esbuild watch rejects a mixed build and rebuilds without another edit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-mixed-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  for (const name of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, name + ".db"));
+    db.exec(`create table users (${name} text not null) strict`);
+    db.close();
+  }
+  const env = join(root, ".env");
+  writeFileSync(env, "DATABASE_URL=file:./email.db\n");
+  for (const name of ["a", "b"]) writeFileSync(join(root, name + ".sql"), "select * from users");
+  writeFileSync(join(root, "entry.js"), 'export { default as a } from "./a.sql"; export { default as b } from "./b.sql";\n');
+  let changed = false;
+  let tail = Promise.resolve();
+  const wrapped: Plugin = {
+    name: "controlled-reylo",
+    setup(build) {
+      reylo().setup({ ...build, onLoad(options, callback) {
+        build.onLoad(options, async (args) => {
+          if (!args.path.endsWith(".sql")) return callback(args);
+          const prior = tail;
+          let release!: () => void;
+          tail = new Promise<void>((resolve) => { release = resolve; });
+          await prior;
+          try {
+            const result = await callback(args);
+            if (!changed) { changed = true; writeFileSync(env, "DATABASE_URL=file:./phone.db\n"); }
+            return result;
+          } finally { release(); }
+        });
+      } });
+    },
+  };
+  const builds: { errors: string[]; output?: string }[] = [];
+  const results: Plugin = { name: "results", setup(build) { build.onEnd(({ errors }) => {
+    let output: string | undefined;
+    try { output = readFileSync(join(root, "out.js"), "utf8"); } catch {}
+    builds.push({ errors: errors.map((e) => e.text), ...(output === undefined ? {} : { output }) });
+  }); } };
+  const ctx = await context({ absWorkingDir: root, entryPoints: ["entry.js"], outfile: "out.js", bundle: true, external: ["reylo"], format: "esm", logLevel: "silent", plugins: [wrapped, results] });
+  try {
+    await ctx.watch();
+    for (const deadline = Date.now() + 20_000; builds.length < 2; await sleep(50)) if (Date.now() > deadline) assert.fail(`watch did not recover: ${JSON.stringify(builds)}`);
+    assert.ok(builds[0]!.errors.some((error) => error.includes("inputs changed during the build")));
+    assert.equal(builds[0]!.output, undefined);
+    assert.deepEqual(builds.at(-1)!.errors, []);
+    assert.match(builds.at(-1)!.output!, /phone/);
+    assert.doesNotMatch(builds.at(-1)!.output!, /email/);
+  } finally {
+    await ctx.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("esbuild's first watch build rereads inputs changed during SQL analysis", async (t) => {
+  for (const input of [".env", ".env.local", "custom.env", "explicit config"]) await t.test(input, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-first-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    for (const name of ["email", "phone"]) {
+      const db = new DatabaseSync(join(root, name + ".db"));
+      db.exec(`create table users (${name} text not null) strict`);
+      db.close();
+    }
+    const explicit = input === "explicit config";
+    const file = join(root, explicit ? "settings.yaml" : input);
+    const value = (name: string) => explicit ? `direct_url: file:./${name}.db\n` : `DATABASE_URL=file:./${name}.db\n`;
+    writeFileSync(file, value("email"));
+    if (!explicit) writeFileSync(join(root, ".reylo.yaml"), input === "custom.env" ? "env: [custom.env]\n" : "{}\n");
+    writeFileSync(join(root, "q.sql"), "select * from users");
+    const old = process.env.REYLO_CONFIG;
+    if (explicit) process.env.REYLO_CONFIG = file; else delete process.env.REYLO_CONFIG;
+    let changed = false;
+    const analyze = Session.prototype.analyze;
+    t.mock.method(Session.prototype, "analyze", async function (this: Session, ...args: Parameters<Session["analyze"]>) {
+      const result = await analyze.apply(this, args);
+      if (!changed) { changed = true; writeFileSync(file, value("phone")); }
+      return result;
+    });
+    const builds: string[] = [];
+    const results: Plugin = { name: "results", setup(build) { build.onEnd(({ outputFiles, errors }) => { builds.push(outputFiles?.[0]?.text ?? errors.map((e) => e.text).join("\n")); }); } };
+    const ctx = await context({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], format: "esm", write: false, logLevel: "silent", plugins: [reylo(), results] });
+    try {
+      await ctx.watch();
+      for (const deadline = Date.now() + 15_000; !builds.length; await sleep(50)) if (Date.now() > deadline) assert.fail("first watch build did not finish");
+      assert.match(builds[0]!, /phone/);
+      assert.doesNotMatch(builds[0]!, /email/);
+    } finally {
+      await ctx.dispose();
+      if (old === undefined) delete process.env.REYLO_CONFIG; else process.env.REYLO_CONFIG = old;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 test("esbuild follows a workspace query between databases as project files appear and disappear", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-project-"));

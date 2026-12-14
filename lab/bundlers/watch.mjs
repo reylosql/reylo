@@ -3,11 +3,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { sqlModule } from "../../src/loader.ts";
 import { releaseConnections } from "../../src/analyze.ts";
+
+const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map(name => [name, process.env[name]]));
+before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
+after(() => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
 
 async function watch(host, root, built, { include, exclude, disabled, cache, startup }) {
   const input = join(root, "q.sql");
@@ -20,6 +24,11 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
       mode: "development", devtool: false, context: root, entry: input, externals: [external],
       output: { path: root, filename: "out.js" },
       module: { rules: [{ test: /\.sql$/, use: fileURLToPath(import.meta.resolve("reylo/webpack")) }] },
+      ...(startup && { plugins: [{ apply(compiler) {
+        compiler.hooks.compilation.tap("create-during-build", compilation => {
+          compilation.hooks.finishModules.tapPromise("create-during-build", startup.buildEnd);
+        });
+      } }] }),
     });
     const watcher = compiler.watch({ aggregateTimeout: 30 }, (err, stats) => {
       if (err || stats.hasErrors()) built(String(err ?? stats.toString()));
@@ -51,7 +60,7 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rolldown", "rolldown startup", "rolldown filtered startup", "webpack", "rspack", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "rspack", "rspack startup", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -72,7 +81,7 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     const selectors = [[join(repo, ".env.local"), "DATABASE_URL=file:./phone.db\n"], [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"]];
     // A new cache entry can itself trigger a rebuild. Prepare even the entry that a
     // failed build will recover to before measuring selector changes alone.
-    const recovery = name === "rollup recovery" || name === "rollup startup";
+    const recovery = name === "rollup recovery" || name === "rollup recovery startup";
     if (recovery) unlinkSync(join(repo, ".env"));
     else await sqlModule(query, sql, app);
     for (const [path, text] of recovery ? [] : selectors) {
@@ -99,14 +108,15 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       next.resolve(code);
     }, {
       include: name === "rollup filtered" ? [query, join(repo, ".env"), ...selectors.map(([path]) => path)] : undefined,
-      exclude: name === "rolldown filtered startup" ? "**/unrelated.txt" : undefined,
+      exclude: name === "rolldown filtered startup" || name === "rolldown excluded existing startup" ? "**/unrelated.txt" : undefined,
       disabled: name === "vite disabled",
       cache: name === "rollup" ? { entry, plugin } : undefined,
       startup: startup && {
         name: "create-during-build",
         async buildEnd() {
           if (builds) return;
-          writeFileSync(...selectors[0]);
+          if (name === "rolldown excluded existing startup") writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./phone.db\n");
+          else writeFileSync(...selectors[0]);
           await delay(800);
         },
       },
@@ -122,7 +132,9 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       next = Promise.withResolvers();
     };
     if (startup) {
-      await expect(host === "rollup" ? "DATABASE_URL" : "email", false);
+      const failure = await Promise.race([next.promise, delay(5000, "", { ref: false })]);
+      assert.match(failure, recovery ? /DATABASE_URL/ : /project or package inputs changed during the build/);
+      next = Promise.withResolvers();
       await expect("phone");
       assert.equal(builds, 2);
       return;
@@ -171,3 +183,147 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     }
   });
 }
+
+test("concurrent Rollup builds cannot share a plugin instance", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rollup-concurrent-"));
+  const input = join(root, "index.js");
+  writeFileSync(input, "export const value = 1;\n");
+  const { rollup } = await import("rollup");
+  const { default: reylo } = await import("reylo/rollup");
+  const plugin = reylo();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = rollup({ input, plugins: [plugin, { name: "hold", async buildStart() { entered.resolve(); await release.promise; } }] });
+  try {
+    await entered.promise;
+    await assert.rejects(rollup({ input, plugins: [plugin] }), /cannot run concurrent builds/);
+  } finally {
+    release.resolve();
+    const bundle = await first;
+    await bundle.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a nested Rollup build does not prevent later reuse", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rollup-nested-"));
+  const input = join(root, "index.js");
+  writeFileSync(input, "export const value = 1;\n");
+  const { rollup } = await import("rollup");
+  const { default: reylo } = await import("reylo/rollup");
+  const plugin = reylo();
+  try {
+    await assert.rejects(rollup({ input, plugins: [plugin, { name: "nested", async buildStart() { await rollup({ input, plugins: [plugin] }); } }] }), /cannot run concurrent builds/);
+    const bundle = await rollup({ input, plugins: [plugin] });
+    await bundle.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Rollup tracks SQL loaded by an earlier buildStart hook", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rollup-preload-"));
+  const input = join(root, "index.js");
+  const query = join(root, "q.sql");
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  for (const name of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, name + ".db"));
+    db.exec(`create table users (${name} text not null) strict`);
+    db.close();
+  }
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./email.db\n");
+  writeFileSync(query, "select * from users");
+  writeFileSync(input, 'export { default } from "./q.sql";\n');
+  const { rollup } = await import("rollup");
+  const { default: reylo } = await import("reylo/rollup");
+  try {
+    await assert.rejects(rollup({ input, external: [/^reylo(\/|$)/], plugins: [{ name: "preload", buildStart: { order: "pre", sequential: true, async handler() {
+      await this.load({ id: query });
+      writeFileSync(join(root, ".env"), "DATABASE_URL=file:./phone.db\n");
+    } } }, reylo()] }), /project or package inputs changed during the build/);
+  } finally {
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a late SQL load cannot reopen a failed Rollup graph", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rollup-late-"));
+  const input = join(root, "index.js");
+  const query = join(root, "q.sql");
+  writeFileSync(input, 'import "./q.sql"; import "./bad.js";\n');
+  writeFileSync(query, "select 1");
+  writeFileSync(join(root, "bad.js"), "");
+  const { rollup } = await import("rollup");
+  const { default: reylo } = await import("reylo/rollup");
+  const plugin = reylo();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const settled = Promise.withResolvers();
+  const load = plugin.load.handler;
+  plugin.load.handler = async function(id) {
+    try { return await load.call(this, id); } finally { if (id === query) settled.resolve(); }
+  };
+  try {
+    const failing = rollup({ input, plugins: [{ name: "delay-and-fail", load: { order: "pre", async handler(id) {
+      if (id === query) { entered.resolve(); await release.promise; return null; }
+      if (id === join(root, "bad.js")) { await entered.promise; throw new Error("fixture load failure"); }
+      return null;
+    } } }, plugin] });
+    await assert.rejects(failing, /fixture load failure/);
+    release.resolve();
+    await settled.promise;
+    const clean = join(root, "clean.js");
+    writeFileSync(clean, "export const value = 1;\n");
+    const bundle = await rollup({ input: clean, plugins: [plugin] });
+    await bundle.close();
+  } finally { release.resolve(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a late preload cannot claim a graph that failed before Reylo started", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-rollup-late-preload-"));
+  const input = join(root, "index.js");
+  const query = join(root, "q.sql");
+  const bad = join(root, "bad.js");
+  writeFileSync(input, "export const value = 1;\n");
+  writeFileSync(query, "select 1");
+  writeFileSync(bad, "");
+  const { rollup } = await import("rollup");
+  const { default: reylo } = await import("reylo/rollup");
+  const plugin = reylo();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), settled = Promise.withResolvers();
+  const load = plugin.load.handler;
+  plugin.load.handler = async function(id) {
+    try { return await load.call(this, id); } finally { if (id === query) settled.resolve(); }
+  };
+  try {
+    const failing = rollup({ input, plugins: [{ name: "preload", buildStart: { order: "pre", sequential: true, async handler() {
+      await Promise.all([this.load({ id: query }), this.load({ id: bad })]);
+    } }, load: { order: "pre", async handler(id) {
+      if (id === query) { entered.resolve(); await release.promise; return null; }
+      if (id === bad) { await entered.promise; throw new Error("fixture preload failure"); }
+      return null;
+    } } }, plugin] });
+    await assert.rejects(failing, /fixture preload failure/);
+    release.resolve();
+    await settled.promise;
+    const bundle = await rollup({ input, plugins: [plugin] });
+    await bundle.close();
+  } finally { release.resolve(); rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const host of ["rollup", "rolldown"]) test(`${host} can reuse a plugin after another buildEnd fails`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-build-end-"));
+  const input = join(root, "index.js");
+  writeFileSync(input, "export const value = 1;\n");
+  const { [host]: compile } = await import(host);
+  const { default: reylo } = await import(`reylo/${host}`);
+  const plugin = reylo();
+  const run = async plugins => {
+    const bundle = await compile({ input, plugins });
+    try { await bundle.generate({ format: "es" }); } finally { await bundle.close(); }
+  };
+  try {
+    await assert.rejects(run([plugin, { name: "fail-once", buildEnd() { throw new Error("fixture buildEnd failure"); } }]), /fixture buildEnd failure/);
+    await run([plugin]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
