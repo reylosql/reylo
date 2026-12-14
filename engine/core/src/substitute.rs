@@ -1,7 +1,8 @@
 //! A `${VAR}` in the project file, and its value. A variable is `${NAME}`, or `${NAME:-fallback}`,
 //! whose fallback is read where `NAME` is unset or empty and may hold variables of its own, as a
-//! shell reads one. A name is a letter or `_`, then letters, digits and `_`; a `${` that opens
-//! neither is text. A value is taken as it is, never read for variables again. The type check reads
+//! shell reads one. A name is a letter or `_`, then letters, digits and `_`, and a variable is
+//! written on one line; a `${` that opens neither is text. A value is taken as it is, never read for
+//! variables again. The type check reads
 //! `direct_url` the same way (`interpolate` in src/project.ts), and both are held to
 //! variable-cases.json.
 
@@ -43,12 +44,13 @@ pub fn vars(text: &str) -> Vec<Var<'_>> {
     found
 }
 
-/// Where the `}` that closes a `${NAME:-` falls in what follows it, past any `${…}` inside.
+/// Where the `}` that closes a `${NAME:-` falls in what follows it, past any `${…}` inside, and
+/// before the line ends.
 fn fallback_end(body: &str) -> Option<usize> {
     let bytes = body.as_bytes();
     let mut depth = 1;
     let mut at = 0;
-    while at < bytes.len() {
+    while at < bytes.len() && bytes[at] != b'\n' && bytes[at] != b'\r' {
         if bytes[at] == b'$' && bytes.get(at + 1) == Some(&b'{') {
             depth += 1;
             at += 1;

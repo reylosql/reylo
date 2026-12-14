@@ -85,8 +85,10 @@ export type ResolvedProject = {
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
   unread?: string | undefined;
-  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
+  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code, which refuses it first where `need` does. */
   exclude?: unknown;
+  /** Why a key its caller reads can't be read: its value names a variable nothing sets, with no fallback. The type check's own keys are refused in `error`; a caller that reads another asks here first (`migrate.exclude`, and `dir` for the migrations). */
+  need: (key: string) => string | undefined;
   /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
   schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
@@ -387,8 +389,8 @@ export type Interpolated = { value: string; read: string[]; unset: string[] };
  * `text` with each `${VAR}` replaced by its value, which `get` gives where something sets it, and
  * each `${VAR:-fallback}` by its variable's, or where that is unset or empty by its fallback, read
  * the same way, as a shell reads one; a variable that needs one nothing sets is kept as written. A
- * name is a letter or `_`, then letters, digits and `_`, and a `${` that opens neither stays as
- * written. A value is never read for variables again. The engine reads the project file the same
+ * name is a letter or `_`, then letters, digits and `_`, a variable is written on one line, and a
+ * `${` that opens neither stays as written. A value is never read for variables again. The engine reads the project file the same
  * way (`substitute` in engine/core/src/substitute.rs), and both are held to
  * engine/core/src/variable-cases.json.
  */
@@ -404,10 +406,10 @@ export function interpolate(text: string, get: (name: string) => string | undefi
     out.value += rest.slice(0, at);
     const after = rest.slice(at + 2);
     const opened = /^([A-Za-z_][A-Za-z0-9_]*)(\}|:-)/.exec(after);
-    // Where a fallback's own `}` falls, past any `${…}` inside it; -1 where it never closes.
+    // Where a fallback's own `}` falls, past any `${…}` inside it and before the line ends; -1 where it never closes.
     let end = -1;
     if (opened?.[2] === ":-") {
-      for (let depth = 1, i = opened[0].length; i < after.length; i++) {
+      for (let depth = 1, i = opened[0].length; i < after.length && after[i] !== "\n" && after[i] !== "\r"; i++) {
         if (after.startsWith("${", i)) {
           depth++;
           i++;
@@ -618,10 +620,14 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // A key whose value names a variable nothing sets is refused where it is read, and reads as absent.
   const unset = config.unset ?? {};
   const within = (inner: string, outer: string) => inner === outer || inner.startsWith(`${outer}.`);
-  const need = (key: string): boolean => {
+  const need = (key: string): string | undefined => {
     const held = Object.keys(unset).find((k) => within(k, key) || within(key, k));
-    if (held !== undefined) error ??= unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown));
-    return held === undefined;
+    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown));
+  };
+  const typeCheckReads = (key: string): boolean => {
+    const refused = need(key);
+    error ??= refused;
+    return refused === undefined;
   };
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
@@ -731,13 +737,13 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...markers]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
-  const cache = join(resolve(root, (need("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
+  const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
   // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
   // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
   const known = url ? dialect !== undefined : cached.length === 1;
-  const drivers = known && need("js.drivers") ? config.js?.drivers : undefined;
+  const drivers = known && typeCheckReads("js.drivers") ? config.js?.drivers : undefined;
   if (drivers !== undefined) {
     // The place of a name in the key's list, or of the key.
     const at = (name?: string) => {
@@ -748,8 +754,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  const exclude = config.migrate?.exclude !== undefined && need("migrate.exclude") ? config.migrate.exclude : undefined;
-  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(exclude !== undefined && { exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */

@@ -363,7 +363,15 @@ function readsEveryKey(reader: Parameters<typeof resolveProject>[0]) {
   // One it reads is refused, naming it.
   const project = (yaml: string) => tree({ "package.json": "{}", ".reylo.yaml": `direct_url: file:./x.db\n${yaml}` });
   assert.equal(resolveProject(reader, project("dir: ${REYLO_DIR}\n"), {}).error, '.reylo.yaml: "dir" names ${REYLO_DIR}, which neither the environment nor .env.local nor .env sets.');
-  assert.equal(resolveProject(reader, project("migrate:\n  exclude:\n    tables: [${EXTRA_TABLE}]\n"), {}).error, '.reylo.yaml: "migrate.exclude.tables" names ${EXTRA_TABLE}, which neither the environment nor .env.local nor .env sets.');
+  // `migrate.exclude` is the migrations' to read and refuse, never the type check's.
+  const exclude = resolveProject(reader, project("migrate:\n  exclude:\n    tables: [${EXTRA_TABLE}]\n"), {});
+  assert.equal(exclude.error, undefined);
+  assert.equal(exclude.need("migrate.exclude"), '.reylo.yaml: "migrate.exclude.tables" names ${EXTRA_TABLE}, which neither the environment nor .env.local nor .env sets.');
+  assert.equal(exclude.need("dir"), undefined);
+  // A value is text, a boolean or a list, never a key, so it can't write a key that runs a command.
+  assert.equal(resolveProject(reader, project("migrate: { strict_checks: ${S:-true} }\n"), { S: 'true, schema: "$(touch pwned)"' }).error, '.reylo.yaml:2:27: "migrate.strict_checks" takes ${S:-true}, whose value adds the key "migrate.schema": a value can be text, a boolean or a list, never a key');
+  // A quoted variable nothing sets is named as a bare one is.
+  assert.equal(resolveProject(reader, project('js:\n  codecs:\n    decimal: "${DECIMAL}"\n'), {}).error, '.reylo.yaml: "js.codecs.decimal" names ${DECIMAL}, which neither the environment nor .env.local nor .env sets.');
   // The env files are named from the environment alone.
   assert.equal(resolveProject(reader, root, {}).error, '.reylo.yaml: "env" names ${STAGE}, which the environment does not set.');
   // A boolean that needs a variable nothing sets refuses the file, naming it.

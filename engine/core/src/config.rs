@@ -401,16 +401,17 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
 
 /// The file read with each `${VAR}` ([`crate::substitute`]) substituted in its text before it is
 /// parsed, its value taken as the file's own text, so that it can be a boolean or a list as well as
-/// text. A variable in a comment is left alone, and one in a command key's value is the host's
-/// ([`COMMAND_KEYS`]). A value that needs a variable nothing sets, with no fallback, keeps it as
-/// written and is named in [`Project::unset`], so that a host refuses it only where it reads the
-/// key; a value that isn't text can't keep it so, and the file is refused, naming the variable.
+/// text, but never a key: the file's keys are the ones it writes, and a variable in one, or in a
+/// comment, is left as written. One in a command key's value is the host's ([`COMMAND_KEYS`]). A
+/// value that needs a variable nothing sets, with no fallback, keeps it as written and is named in
+/// [`Project::unset`], so that a host refuses it only where it reads the key; a value that isn't
+/// text can't keep it so, and the file is refused, naming the variable.
 pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     if blank(text) {
         return Ok(Project::default());
     }
     let vars = substitute::vars(text);
-    let keys = keys_of(text, &vars)?;
+    let Written { keys, paths } = written(text, &vars)?;
     let environment = |name: &str| variables.environment.and_then(|e| e.get(name).cloned());
     let everywhere = |name: &str| environment(name).or_else(|| variables.files.and_then(|f| f.get(name).cloned()));
     // What each variable needs that nothing sets, where it needs anything.
@@ -427,13 +428,35 @@ pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
             substitute::value(var, get).map(|(value, _)| value).map_err(|names| *needs = names).ok()
         })
         .collect();
-    let edited = Edited::new(text, &vars, values);
+    let edited = Edited::new(text, &vars, values.clone());
+    if !vars.is_empty() {
+        let value: serde_yaml::Value = serde_yaml::from_str(&edited.text).map_err(|e| edited.error(text, &vars, e))?;
+        let mut added = None;
+        key_paths(&value, "", &|s| edited.restore(s, &vars), &mut |key| {
+            if added.is_none() && !paths.contains(key) {
+                added = Some(key.to_string());
+            }
+        });
+        if let Some(added) = added {
+            let name = added.rsplit('.').next().unwrap_or(&added);
+            let k = (0..vars.len()).filter(|&k| values[k].is_some()).find(|&k| values[k].as_deref().is_some_and(|v| v.contains(name))).or_else(|| values.iter().position(Option::is_some)).unwrap_or(0);
+            return Err(ConfigError {
+                message: format!("\"{}\" takes {}, whose value adds the key \"{added}\": a value can be text, a boolean or a list, never a key", keys[k].first().map_or("", String::as_str), vars[k].written),
+                start: vars[k].at,
+                end: vars[k].at + vars[k].written.len(),
+                unset: None,
+            });
+        }
+    }
     let mut project: Project = serde_yaml::from_str(&edited.text).map_err(|e| {
         let error = edited.error(text, &vars, e);
         // A value that isn't text, such as a boolean, can't keep a variable as written: the file
-        // can't be read until the variable is set.
-        match vars.iter().zip(&needs).zip(&keys).find(|((var, needs), _)| var.at == error.start && !needs.is_empty()) {
-            Some(((var, needs), keys)) => unset_error(&keys[0], needs, var),
+        // can't be read until the variable is set. The parse names the key, and places the error
+        // where its value starts, at the variable or at a quote or text before it on its line.
+        let at_key = |key: &str| error.message.strip_prefix(key).is_some_and(|rest| rest.starts_with(": ") || rest.starts_with('['));
+        let after = |var: &Var| var.at >= error.start && !text[error.start..var.at].contains('\n');
+        match vars.iter().zip(&needs).zip(&keys).find(|((var, needs), keys)| !needs.is_empty() && after(var) && keys.iter().any(|key| at_key(key))) {
+            Some(((var, needs), keys)) => unset_error(keys.iter().find(|key| at_key(key)).unwrap_or(&keys[0]), needs, var),
             None => error,
         }
     })?;
@@ -463,7 +486,7 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
         return Ok(None);
     }
     let vars = substitute::vars(text);
-    let keys = keys_of(text, &vars)?;
+    let keys = written(text, &vars)?.keys;
     let get = |name: &str| environment.get(name).cloned();
     let mut values = Vec::with_capacity(vars.len());
     for (var, keys) in vars.iter().zip(&keys) {
@@ -493,49 +516,74 @@ fn unset_error(key: &str, names: &[String], var: &Var) -> ConfigError {
     }
 }
 
-/// The keys each variable's value is in, by the variable's place in `vars`: none for one in a
-/// comment. A mapping's entries are in its keys, joined with `.` (`migrate.exclude.tables`), a
-/// sequence's items in the sequence's key, and a key's own text in the mapping it keys.
-fn keys_of(text: &str, vars: &[Var]) -> Result<Vec<Vec<String>>, ConfigError> {
-    let mut keys = vec![Vec::new(); vars.len()];
+/// The file as it writes itself, each variable standing for itself.
+struct Written {
+    /// The keys each variable's value is in, by the variable's place in `vars`: none for one in a
+    /// comment or a key. A mapping's entries are in its keys, joined with `.`
+    /// (`migrate.exclude.tables`), and a sequence's items in the sequence's key.
+    keys: Vec<Vec<String>>,
+    /// Every key the file writes, as [`key_paths`] names them.
+    paths: std::collections::BTreeSet<String>,
+}
+
+fn written(text: &str, vars: &[Var]) -> Result<Written, ConfigError> {
+    let mut written = Written { keys: vec![Vec::new(); vars.len()], paths: Default::default() };
     if vars.is_empty() {
-        return Ok(keys);
+        return Ok(written);
     }
-    let written = Edited::new(text, vars, vec![None; vars.len()]);
-    let value: serde_yaml::Value = serde_yaml::from_str(&written.text).map_err(|e| written.error(text, vars, e))?;
-    strings(&value, "", &|s| written.restore(s, vars), &mut |key, s| {
-        for k in written.markers(s) {
-            if !keys[k].iter().any(|have| have == key) {
-                keys[k].push(key.to_string());
+    let edited = Edited::new(text, vars, vec![None; vars.len()]);
+    let value: serde_yaml::Value = serde_yaml::from_str(&edited.text).map_err(|e| edited.error(text, vars, e))?;
+    let name = |s: &str| edited.restore(s, vars);
+    strings(&value, "", &name, &mut |key, s| {
+        for k in edited.markers(s) {
+            if !written.keys[k].iter().any(|have| have == key) {
+                written.keys[k].push(key.to_string());
             }
         }
     });
-    Ok(keys)
+    key_paths(&value, "", &name, &mut |key| {
+        written.paths.insert(key.to_string());
+    });
+    Ok(written)
 }
 
-/// Each string of `value`, its mappings' keys included, with the key it is in (see [`keys_of`]),
-/// a key's text written by `name`.
+/// The key `k` of a mapping under the key `key`, `k`'s text written by `name`.
+fn child(key: &str, k: &serde_yaml::Value, name: &dyn Fn(&str) -> String) -> String {
+    let written = match k {
+        serde_yaml::Value::String(s) => name(s),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    };
+    if key.is_empty() { written } else { format!("{key}.{written}") }
+}
+
+/// Each string value of `value` with the key it is in (see [`Written::keys`]), keys' text written
+/// by `name`.
 fn strings(value: &serde_yaml::Value, key: &str, name: &dyn Fn(&str) -> String, found: &mut dyn FnMut(&str, &str)) {
     use serde_yaml::Value;
     match value {
         Value::String(s) => found(key, s),
         Value::Sequence(items) => items.iter().for_each(|item| strings(item, key, name, found)),
+        Value::Mapping(map) => map.iter().for_each(|(k, v)| strings(v, &child(key, k, name), name, found)),
+        Value::Tagged(tagged) => strings(&tagged.value, key, name, found),
+        _ => {}
+    }
+}
+
+/// Each key of `value`'s mappings, as [`Written::keys`] names them.
+fn key_paths(value: &serde_yaml::Value, key: &str, name: &dyn Fn(&str) -> String, found: &mut dyn FnMut(&str)) {
+    use serde_yaml::Value;
+    match value {
+        Value::Sequence(items) => items.iter().for_each(|item| key_paths(item, key, name, found)),
         Value::Mapping(map) => {
             for (k, v) in map {
-                let written = match k {
-                    Value::String(s) => {
-                        found(key, s);
-                        name(s)
-                    }
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    _ => String::new(),
-                };
-                let child = if key.is_empty() { written } else { format!("{key}.{written}") };
-                strings(v, &child, name, found);
+                let child = child(key, k, name);
+                found(&child);
+                key_paths(v, &child, name, found);
             }
         }
-        Value::Tagged(tagged) => strings(&tagged.value, key, name, found),
+        Value::Tagged(tagged) => key_paths(&tagged.value, key, name, found),
         _ => {}
     }
 }
@@ -944,6 +992,36 @@ mod tests {
         let text = "dir: ${LONG}\nurl: ${LONG}\ndialect: x\n";
         let e = at(text).unwrap_err();
         assert_eq!(&text[e.start..e.end], "dialect");
+    }
+
+    #[test]
+    fn a_value_writes_no_key_and_a_variable_no_more_than_its_line() {
+        // A value that would add a key, as one that would run a command, is refused at its variable.
+        let at = |text: &str, pairs: &[(&str, &str)]| read(text, Variables { environment: Some(&set(pairs)), files: None });
+        for (text, value, key) in [
+            ("dir: ${REYLO_DIR:-reylo}\n", "reylo\ndirect_url: $(touch pwned)", "direct_url"),
+            ("migrate: { strict_checks: ${S:-true} }\n", "true, schema: \"$(touch pwned)\"", "migrate.schema"),
+            ("generators:\n  py: [uvx, gen, --token, ${TOKEN}]\n", "x]\n  pwn: [sh, -c, touch pwned]\n  z: [y", "generators.pwn"),
+            ("migrate:\n  exclude: ${EXCLUDE}\n", "{tables: [a]}", "migrate.exclude.tables"),
+        ] {
+            let name = text[text.find("${").unwrap() + 2..].split([':', '}']).next().unwrap();
+            let e = at(text, &[(name, value)]).unwrap_err();
+            assert!(e.message.contains(&format!("whose value adds the key \"{key}\"")), "{text}: {}", e.message);
+            assert!(text[e.start..e.end].starts_with("${"), "{text}");
+        }
+        // A list is a value, and a key is never a variable's.
+        assert_eq!(at("migrate:\n  exclude:\n    tables: ${T}\n", &[("T", "[a, b]")]).unwrap().migrate.exclude.tables, ["a", "b"]);
+        let e = at("${KEY}: true\n", &[("KEY", "sqlcommenter")]).unwrap_err();
+        assert!(e.message.starts_with("unknown field `${KEY}`"), "{}", e.message);
+        // A fallback runs to the end of its line at most, so one left open in a comment hides no key.
+        let p = parse("# A fallback reads ${VAR:-value\ndirect_url: postgres://localhost/dev\nmigrate:\n  exclude: { tables: [audit_*] }\n").unwrap();
+        assert_eq!((p.direct_url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("postgres://localhost/dev"), ["audit_*".to_string()].as_slice()));
+        let p = at("dir: ${REYLO_DIR:-db\nurl: postgres://localhost/dev\n", &[("REYLO_DIR", "x")]).unwrap();
+        assert_eq!((p.dir.as_deref(), p.url.as_deref()), (Some("${REYLO_DIR:-db"), Some("postgres://localhost/dev")));
+        // A variable nothing sets is named, quoted or after other text.
+        for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  drivers: '${DRIVERS}'\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n"] {
+            assert!(parse(text).unwrap_err().unset.is_some(), "{text}");
+        }
     }
 
     #[test]
