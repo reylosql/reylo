@@ -44,9 +44,14 @@ function canonical(path: string): string {
 }
 
 // A selector may itself be a symlink. Its name must be the same before and after it exists.
-function selector(path: string, resolved?: Map<string, string>): string {
+function selector(path: string, resolved?: Map<string, string>, local?: Map<string, string>): string {
   const dir = dirname(path);
-  return join(resolved?.get(dir) ?? canonical(dir), basename(path));
+  let parent = resolved?.get(dir) ?? local?.get(dir);
+  if (parent === undefined) {
+    parent = canonical(dir);
+    local?.set(dir, parent);
+  }
+  return join(parent, basename(path));
 }
 
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
@@ -143,7 +148,7 @@ export default function reylo() {
   // once, not the other paths each query watches.
   const workspacePaths = new WeakMap<string[], {
     anchor: string | undefined; root: string; dirs: Set<string>; outside: Map<string, WorkspaceListing>;
-    members: Map<string, FileStamp>; file: (path: string) => string;
+    members: Map<string, FileStamp>; resolved: Map<string, string>;
   }>();
   let dev: {
     emit(event: "change", path: string): boolean;
@@ -496,12 +501,17 @@ export default function reylo() {
               }
             }
             for (const dir of manifestDirs) resolved.set(dir, canonical(dir));
-            paths = { anchor, root: base, dirs, outside, members, file: (path) => selector(path, resolved) };
+            paths = { anchor, root: base, dirs, outside, members, resolved };
             workspacePaths.set(directories, paths);
           }
-          const files = new Set(watched.map(paths.file));
+          // Several selectors sit beside each other. Resolve each parent once per load,
+          // but not across loads, since a symlink outside the workspace can move.
+          const local = new Map<string, string>();
+          const resolved = paths.resolved;
+          const file = (path: string) => selector(path, resolved, local);
+          const files = new Set(watched.map(file));
           const outside: string[] = [];
-          for (const path of missing.map(paths.file)) {
+          for (const path of missing.map(file)) {
             if (path.startsWith(prefix)) files.add(path);
             else outside.push(path);
           }
@@ -524,7 +534,7 @@ export default function reylo() {
             // An edit during emission could not reach the old watcher.
             if (stamp(file)?.version !== version) {
               stale = true;
-              for (const pending of loading) pending.add(paths.file(file));
+              for (const pending of loading) pending.add(selector(file, resolved, local));
             }
           }
           // A dialect without driver discovery has no snapshot to replace another query's.

@@ -379,7 +379,12 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
     rmSync(join(root, "svc/reylo"), { recursive: true });
     await until(/Found 0 errors/);
   } finally {
-    child.kill();
+    // The compiler starts the mapper, which starts the engine. On Windows a
+    // direct kill leaves those descendants holding the test database open.
+    if (child.exitCode === null && child.signalCode === null && process.platform === "win32" && child.pid) {
+      const stopped = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { encoding: "utf8" });
+      if (stopped.status !== 0) child.kill();
+    } else if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
     rmSync(root, { recursive: true, force: true });
   }
