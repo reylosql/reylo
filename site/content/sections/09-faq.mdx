@@ -66,7 +66,7 @@ Cast the parameter to `nullable(…)` in the SQL, as in `where user_id = coalesc
 </Accordion>
 <Accordion title="How do I add observability to my queries?" id="faq-observability">
 
-Reylo publishes every query it runs on Node's tracing channel `reylo:query`. Your tracer or logger can [wrap each one in a span](/docs/typescript#observability).
+Reylo publishes queries on Node's tracing channel `reylo:query`, except for streams. Your tracer or logger can [wrap each one in a span](/docs/typescript#observability).
 
 </Accordion>
 <Accordion title="What happens if a migration changes a column after a build?" id="faq-schema-drift">
