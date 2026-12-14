@@ -2467,7 +2467,8 @@ impl Server {
                            from pg_catalog.pg_db_role_setting, unnest(setconfig) as value
                            where setdatabase = (select oid from pg_catalog.pg_database where datname = current_database())
                              and (setrole = 0 or (setrole = (select oid from pg_catalog.pg_roles where rolname = session_user)
-                                  and split_part(value, '=', 1) = 'search_path'))")
+                                  and split_part(value, '=', 1) = 'search_path'))
+                           order by setrole")
                     .await?
                     .iter()
                     .filter_map(|r| r.get("s").map(String::from))
@@ -2705,15 +2706,25 @@ impl Server {
                 return Err(cannot_create(pg_error(e), may.first().is_some_and(|r| r.text("may") == "true")));
             }
             created = true;
+            let mut login_path = None;
             for s in settings.iter() {
                 let Some((key, value)) = s.split_once('=') else { continue };
                 if matches!(key, "search_path" | "role:search_path") {
                     // Let Postgres read the list: a quoted schema can contain
-                    // commas, and a schema may not exist until replay. Keep a
-                    // role override scoped to this shadow, even on a cache hit.
-                    let scope = if key == "role:search_path" { "role current_user in database" } else { "database" };
+                    // commas, and a schema may not exist until replay.
                     let tx = admin.transaction().await.map_err(pg_error)?;
-                    tx.execute("select pg_catalog.set_config('search_path', $1, true)", &[&value]).await.map_err(pg_error)?;
+                    let row = tx.query_one("select pg_catalog.set_config('search_path', $1, true), session_user = current_user", &[&value]).await.map_err(pg_error)?;
+                    // Startup reads the login's settings, not the role a URL
+                    // switches to. That role owns the shadow but may not alter
+                    // the login. Apply its path last as the database default.
+                    let scope = if key == "search_path" {
+                        "database"
+                    } else if row.get::<_, bool>(1) {
+                        "role session_user in database"
+                    } else {
+                        login_path = Some(value);
+                        "database"
+                    };
                     tx.batch_execute(&format!("alter {scope} \"{name}\" set search_path from current")).await.map_err(pg_error)?;
                     tx.commit().await.map_err(pg_error)?;
                     continue;
@@ -2731,7 +2742,16 @@ impl Server {
                     }
                 }
             }
-            open_pg_shadow(url, &name).await
+            let client = open_pg_shadow(url, &name).await?;
+            if let Some(path) = login_path {
+                // A login-wide setting outranks the database default. A path
+                // explicitly supplied by the client outranks both, as usual.
+                let row = client.query_one("select setting = $1 or source = 'client' from pg_catalog.pg_settings where name = 'search_path'", &[&path]).await.map_err(pg_error)?;
+                if !row.get::<_, bool>(0) {
+                    return Err(Error::new("The login's search_path overrides the shadow database's. Set search_path explicitly in the connection URL.".into()));
+                }
+            }
+            Ok(client)
         }
         .await;
         let client = match made {
@@ -2872,7 +2892,7 @@ impl Server {
         let Shadow { db, name } = shadow;
         match self {
             Server::Postgres { admin, .. } => {
-                pg_close(admin, db, &name).await;
+                drop(db);
                 drop_pg_shadow(admin, &name).await;
             }
             Server::Mysql { admin, .. } => {
@@ -3262,6 +3282,9 @@ async fn pg_move(admin: &tokio_postgres::Client, url: &str, settings: &[String],
 /// A shadow this run created but no longer has an open session on.
 #[cfg(feature = "cli")]
 pub(crate) async fn drop_pg_shadow(admin: &tokio_postgres::Client, name: &str) {
+    // A failed open can also leave a backend exiting. A role that owns
+    // the database needn't have permission to terminate the login's session.
+    pg_wait_closed(admin, name).await;
     let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
     let _ = admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await;
 }
@@ -3272,6 +3295,11 @@ pub(crate) async fn drop_pg_shadow(admin: &tokio_postgres::Client, name: &str) {
 #[cfg(feature = "cli")]
 pub(crate) async fn pg_close(admin: &tokio_postgres::Client, db: Db, name: &str) {
     drop(db);
+    pg_wait_closed(admin, name).await;
+}
+
+#[cfg(feature = "cli")]
+async fn pg_wait_closed(admin: &tokio_postgres::Client, name: &str) {
     for _ in 0..200 {
         match pg_rows(admin, &format!("select count(*) as n from pg_stat_activity where datname = {}", literal(name))).await {
             Ok(rows) if rows.first().is_some_and(|r| r.text("n") != "0") => tokio::time::sleep(std::time::Duration::from_millis(5)).await,

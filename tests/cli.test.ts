@@ -248,6 +248,52 @@ test("analyze resolves Postgres names on the role's search path and compares set
   assert.equal(changes[0].unique.after.length, 1);
 });
 
+test("analyze resolves Postgres names on the login's path when the URL sets another role", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_login");
+  const role = `reylo_compare_active_${process.pid}`;
+  const login = `reylo_compare_login_${process.pid}`;
+  t.after(async () => {
+    try {
+      await sql.unsafe(`drop role if exists ${login}, ${role}`);
+    } finally {
+      await drop();
+    }
+  });
+  const connection = new URL(url);
+  const db = connection.pathname.slice(1);
+  await sql.unsafe(`
+    create role ${role} createdb;
+    create role ${login} login;
+    grant ${role} to ${login};
+    alter database ${db} set search_path = public;
+    alter role ${login} in database ${db} set search_path = tenant, public;
+  `);
+  connection.username = login;
+  connection.searchParams.set("options", `-crole=${role}`);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create schema tenant; create table tenant.items (id int); create table public.items (id int)");
+  writeFileSync(join(dir, "20261212000000_price.sql"), "alter table tenant.items add price int");
+  // Don't keep a cache database owned by this temporary role.
+  const compare = () => reylo(root, ["analyze", "--sql", "select * from items", "--url", connection.href.replaceAll("+", "%20"), "--migration", "20261212000000_price"], { env: { REYLO_NO_CACHE: "1" } });
+  const report = () => {
+    const run = compare();
+    assert.equal(run.status, 0, run.err || run.out);
+    return JSON.parse(run.out);
+  };
+  assert.equal(report().changes[0].columns[0].after.name, "price");
+  await sql.unsafe(`alter role ${login} set search_path = public`);
+  const refused = compare();
+  assert.equal(refused.status, 2);
+  assert.match(refused.err, /search_path overrides/);
+  assert.equal(refused.out, "");
+  assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
+  connection.searchParams.set("options", `-crole=${role} -csearch_path=public`);
+  assert.deepEqual(report(), { checked: 1, changes: [], unchecked: [] });
+});
+
 test("analyze ignores comments inside Postgres rows and JSON but keeps properties named comment and description", { skip: pgLive }, async (t) => {
   const { url, drop } = await postgresDatabase("reylo_compare_docs");
   t.after(drop);
