@@ -391,31 +391,45 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
   }
 });
 
-test("a tsc watch settles after a single project change", async () => {
+for (const warm of [false, true]) test(`a ${warm ? "warm selector" : "cold config"} tsc watch settles after a single project change`, async () => {
   const root = tree();
   rmSync(join(root, "svc/.reylo.yaml"));
+  if (warm) {
+    mkdirSync(join(root, "svc/reylo/migrations"), { recursive: true });
+    assert.deepEqual(tsc(root), []);
+    rmSync(join(root, "svc/go.mod"));
+  }
   writeFileSync(join(root, "main.ts"), MAIN.replace("export const b: string", "export const b: number"));
   const { default: getExePath } = await import(pathToFileURL(join(ROOT, "node_modules/typescript/lib/getExePath.js")).href);
   const compiler = getExePath({ fs, module, path, url });
-  const child = spawn(compiler, ["-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(compiler, ["-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, env: { ...process.env, TS_WATCH_DEBUG: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let output = "";
-  child.stdout.on("data", (data) => { output += data; });
-  child.stderr.on("data", (data) => { output += data; });
+  let history = "";
+  child.stdout.on("data", (data) => { output += data; history += data; });
+  child.stderr.on("data", (data) => { output += data; history += data; });
   const until = async (pattern: RegExp) => {
     const deadline = Date.now() + 30_000;
     while (!pattern.test(output)) {
-      if (child.exitCode !== null || Date.now() >= deadline) assert.fail(`watch did not report ${pattern}: ${output}`);
+      if (child.exitCode !== null || Date.now() >= deadline) assert.fail(`watch did not report ${pattern}: ${history}`);
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     output = "";
   };
   try {
     await until(/Found 0 errors/);
-    writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
+    if (warm) writeFileSync(join(root, "svc/go.mod"), "module example.com/svc\n");
+    else writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
     await until(/Found 1 error/);
+    const signals = () => {
+      const dir = join(root, "reylo/.cache/type-check");
+      return Object.fromEntries(readdirSync(dir).filter((file) => file.endsWith(".signal")).sort().map((file) => [file, readFileSync(join(dir, file), "utf8")]));
+    };
+    const before = signals();
+    if (warm) assert.ok(Object.keys(before).length > 0, history);
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    assert.doesNotMatch(output, /File change detected|Starting incremental compilation/);
+    assert.doesNotMatch(output, /File change detected|Starting incremental compilation/, history);
+    if (warm) assert.deepEqual(signals(), before, history);
   } finally {
     if (child.exitCode === null && child.signalCode === null && process.platform === "win32" && child.pid) {
       const stopped = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { encoding: "utf8" });
