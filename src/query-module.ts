@@ -13,7 +13,7 @@ export const RESERVED = new Set(
 /**
  * A file's stem as an export's name: its words in camelCase. Words are ASCII letters and digits,
  * which `_`, `-`, `.` and spaces separate and a capital starts (`get_user`, `get-user` and `GetUser`
- * are each `getUser`; `HTTPStatus` is `httpStatus`), as `reylo generate rust-sqlx` names a module
+ * are each `getUser`; `HTTPStatus` is `httpStatus`), as `reylo generate -g rust-sqlx` names a module
  * in snake_case (rust/reylo-build/src/generate.rs, `file_words`). A stem with any other character,
  * or whose name would start with a digit, has none.
  */

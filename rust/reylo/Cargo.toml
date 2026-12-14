@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
+keywords = ["sql", "sqlx", "postgres", "mysql", "sqlite"]
+categories = ["database"]
 description = "SQL typed by Reylo's engine at compile time, run on sqlx: #[reylo::query(\"…\")] mod name {} on Postgres, MySQL and SQLite."
 
 [dependencies]

@@ -97,7 +97,7 @@ test("reylo generate typescript writes one module that type-checks with no conte
   assert.equal(r.status, 0, r.err);
   assert.equal(r.out, "✓ Wrote src/queries.ts\n");
   const text = readFileSync(join(root, "src", "queries.ts"), "utf8");
-  assert.match(text, /^\/\/ Written by `reylo generate typescript` from src\/\*\*\/\*\.sql: edit the queries and run it again, never this file\.\n/);
+  assert.match(text, /^\/\/ Written by `reylo generate -g typescript` from src\/\*\*\/\*\.sql: edit the queries and run it again, never this file\.\n/);
   // The statement's leading comment documents its export, as it does an import's.
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = reylo\.defineSqliteQuery\(\{\n  sql: /);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
@@ -137,7 +137,7 @@ test("reylo generate typescript writes the drivers the package it is written int
 
 test("the first line names the paths from the package's directory, so the command runs again from there, wherever it ran", () => {
   const root = project({ "src/queries/get_user.sql": "select id, name from users where id = :id\n" }, { sqlite: SQLITE });
-  const first = (out: string) => /^\/\/ Written by `reylo generate typescript` from (.+): edit the queries and run it again, never this file\.\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
+  const first = (out: string) => /^\/\/ Written by `reylo generate -g typescript` from (.+): edit the queries and run it again, never this file\.\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
   assert.equal(reylo(join(root, "src"), ["generate", "-g", "typescript", "queries/*.sql", "--out", "queries.ts"]).status, 0);
   assert.equal(first("src/queries.ts"), "src/queries/*.sql");
   // Run again from the package's directory with that path, it writes the same file.

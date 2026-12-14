@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Reylo's Rust modules: a statement's analysis as Query, Row and run on sqlx, which #[reylo::query] expands to, reylo generate rust-sqlx writes to files, and a build script writes into Cargo's OUT_DIR."
+readme = "README.md"
+keywords = ["sql", "sqlx", "codegen", "postgres", "build-script"]
+categories = ["database", "development-tools::build-utils"]
+description = "Reylo's Rust modules: a statement's analysis as Query, Row and run on sqlx, which #[reylo::query] expands to, reylo generate -g rust-sqlx writes to files, and a build script writes into Cargo's OUT_DIR."
 
 [features]
 # A build script's modules (`rust_sqlx()`), on Postgres.
@@ -18,7 +21,7 @@ analyze = ["dep:reylo-engine", "dep:sha2", "dep:tokio"]
 postgres = ["analyze", "reylo-engine/postgres", "dep:tokio-postgres"]
 mysql = ["analyze", "reylo-engine/mysql", "dep:mysql_async"]
 sqlite = ["analyze", "reylo-engine/sqlite", "dep:rusqlite"]
-# The modules written to files, by `reylo generate rust-sqlx` or a build script: the inputs found, the
+# The modules written to files, by `reylo generate -g rust-sqlx` or a build script: the inputs found, the
 # items formatted as Rust source.
 generate = ["analyze", "dep:glob", "shown"]
 # A statement's types as the docs and the playground show them (`shown`), printed as Rust source.
