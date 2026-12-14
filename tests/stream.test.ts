@@ -158,9 +158,7 @@ test("a cursor fetches on demand, and returns its connection on break, throw and
     await rows.return!();
     assert.equal(await queued, first);
 
-    const signal = new AbortController().signal;
-    for await (const row of list.stream(pool, {}, { signal, pageSize: 1 })) break;
-    assert.equal(getEventListeners(signal, "abort").length, 0);
+    for await (const row of list.stream(pool, {}, { pageSize: 1 })) break;
     assert.equal(await pid(), first);
     const failure = new Error("consumer");
     await assert.rejects(async () => {
@@ -206,7 +204,11 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
   const locker = new pg.Client(own.url);
   await locker.connect();
   try {
-    for (const stage of ["before", "queued", "paused", "blocked"]) {
+    // The server, not the OS running this test, determines whether it can detect a disconnect.
+    const refusal = await own.sql.begin((tx: any) => tx.unsafe("set local client_connection_check_interval = '50ms'"))
+      .then(() => undefined, (error: Error & { code: string }) => error);
+    const stages = refusal ? ["before", "queued"] : ["before", "queued", "paused", "blocked"];
+    for (const stage of stages) {
       const controller = new AbortController();
       const signal = controller.signal;
       const reason = new Error(stage);
@@ -235,18 +237,27 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
       if (!pending) await rejected();
       assert.equal(getEventListeners(signal, "abort").length, 0);
       if (blocked) {
-        // On systems supporting client_connection_check_interval the backend notices the
-        // disconnect without first acquiring the lock.
-        if (process.platform !== "win32") {
-          const deadline = Date.now() + 5000;
-          while ((await own.sql`select 1 from pg_stat_activity where pid = ${blocked}`).length) {
-            assert.ok(Date.now() < deadline, "the backend is still waiting on the lock");
-            await delay(10);
-          }
+        const deadline = Date.now() + 5000;
+        while ((await own.sql`select 1 from pg_stat_activity where pid = ${blocked}`).length) {
+          assert.ok(Date.now() < deadline, "the backend is still waiting on the lock");
+          await delay(10);
         }
         await locker.query("rollback");
       }
     }
+    const signal = new AbortController().signal;
+    const rows = list.stream(pool, {}, { signal, pageSize: 1 });
+    if (refusal) {
+      assert.match(refusal.message, /client_connection_check_interval/);
+      await assert.rejects(rows[Symbol.asyncIterator]().next(), { code: refusal.code, message: refusal.message });
+      assert.equal((await list.run(pool)).length, 9);
+    } else {
+      const pid = async () => (await pool.query("select pg_backend_pid() p")).rows[0].p;
+      const first = await pid();
+      for await (const row of rows) break;
+      assert.equal(await pid(), first);
+    }
+    assert.equal(getEventListeners(signal, "abort").length, 0);
   } finally {
     await locker.end();
     await pool.end();
