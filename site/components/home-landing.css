@@ -658,6 +658,49 @@
   text-wrap: balance;
 }
 
+/* End CTA separator & ambient glow (open-canvas landings like /migrate): a 1px hairline fading
+   from the edges into Reylo yellow at the center, casting a downward amber bloom in dark mode. */
+.rh-cta-sep {
+  height: 1px;
+  margin-top: 5rem;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--color-fd-border) 22%,
+    color-mix(in oklab, hsl(41 96% 48%) 82%, var(--color-fd-border)) 50%,
+    var(--color-fd-border) 78%,
+    transparent 100%
+  );
+}
+
+.dark .rh-cta-sep {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    hsl(0 0% 18%) 22%,
+    color-mix(in oklab, var(--dk-accent) 70%, hsl(0 0% 25%)) 50%,
+    hsl(0 0% 18%) 78%,
+    transparent 100%
+  );
+}
+
+.rh .rh-cta-sep + .ml-end {
+  padding-block: 5.5rem 6.5rem;
+  overflow: hidden;
+}
+
+.dark .rh-cta-sep + .ml-end::before {
+  content: '';
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(44rem, 90%);
+  height: 14rem;
+  background: radial-gradient(ellipse at 50% 0%, rgb(251 196 14 / 0.18), transparent 72%);
+  pointer-events: none;
+}
+
 /* Before the call to action, a short blade, about a lightsaber's proportions, in the yellow, lit by
    night with the strongest of the saber glows (app/global.css): the one place a rule parts the page. */
 .rh-blade {
@@ -872,6 +915,14 @@
 
   .rh .ml-end {
     padding-block: 8rem 7rem;
+  }
+
+  .rh-cta-sep {
+    margin-top: 4rem;
+  }
+
+  .rh .rh-cta-sep + .ml-end {
+    padding-block: 4.5rem 5.5rem;
   }
 
   .rh-blade {

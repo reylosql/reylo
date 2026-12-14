@@ -123,7 +123,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     label: 'Kysely',
     group: 'orm',
     file: 'orm/kysely.md',
-    scope: 'Kysely 0.27–0.28 — Postgres, MySQL, SQLite',
+    scope: 'Kysely 0.27–0.29 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'knex',
@@ -137,7 +137,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     label: 'TypeORM',
     group: 'orm',
     file: 'orm/typeorm.md',
-    scope: 'TypeORM 0.3 — Postgres, MySQL, SQLite',
+    scope: 'TypeORM 0.3 / 1.1 — Postgres, MySQL, SQLite',
   },
   {
     slug: 'sequelize',
@@ -175,7 +175,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/postgres-js.md',
-    scope: 'postgres 3.x — Postgres',
+    scope: 'postgres 3.x / 4.2 — Postgres',
   },
   {
     slug: 'mysql2',
@@ -246,7 +246,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     label: 'Runtimes & caching',
     group: 'runtime',
     file: 'runtime/runtimes.md',
-    scope: 'Cloudflare Workers, Hyperdrive, D1, Vercel, PgBouncer, Next.js',
+    scope: 'Cloudflare Workers, Hyperdrive, D1, Vercel, Bun, PgBouncer, Next.js',
   },
 ];
 

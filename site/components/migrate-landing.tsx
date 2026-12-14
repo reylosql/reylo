@@ -45,6 +45,8 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
         <CompareTable set="migrate" />
       </section>
 
+      <div className="rh-cta-sep" aria-hidden="true" />
+
       <section className="ml-end">
         <h2>Ship faster with Reylo</h2>
         <Install centered docs={migrateDocsUrl} />

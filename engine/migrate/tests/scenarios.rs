@@ -4719,6 +4719,14 @@ async fn reylo_run_hands_over_every_value(mut p: P) {
     let shown: Vec<(Vec<String>, usize)> = tables.iter().map(|t| (t.columns.clone(), t.rows.len())).collect();
     assert_eq!(shown, [(vec!["x".to_string()], 60), (vec!["b".to_string(), "n".to_string(), "e".to_string()], 1), (vec!["x".to_string()], 0)]);
     assert_eq!(tables[1].rows[0], [Some("\\x00ff10".to_string()), None, Some(String::new())]);
+    // Both a SQLite file and a libSQL server: no earlier statement commits, no rows reach the sink.
+    if p.d == Dialect::Sqlite {
+        let items = [("delete".to_string(), "delete from t; select @id".to_string())];
+        let mut unexpected = |_: &str, _: &[reylo_migrate::db::Table]| panic!("ran a script with an unbound parameter");
+        assert_eq!(p.run(async |o, log| reylo_migrate::run_sql_rows(o, &items, Some(&mut unexpected), log).await).await, 1);
+        assert_has!(p.peek(), "parameter '@id'");
+        assert_eq!(p.rows("select x from t").await.len(), 60);
+    }
     if p.d != Dialect::Sqlserver {
         return;
     }

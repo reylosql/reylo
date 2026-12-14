@@ -426,7 +426,7 @@ $ reylo run --format jsonl 'select id, email, bio from users'
 
 Each value is the database's own text, so numbers are strings and binary data is hex after `\x`, as Postgres writes it by default. A `NULL` is `null`.
 
-On a SQLite file that isn't there, it refuses rather than make an empty database.
+On a SQLite file that isn't there, it refuses rather than make an empty database. It also refuses SQLite scripts with embedded NUL bytes or unbound parameters before running any inline SQL or `--file`. Write literal values or explicit `NULL` instead.
 
 ## `reylo play`
 
