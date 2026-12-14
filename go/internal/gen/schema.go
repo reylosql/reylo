@@ -34,6 +34,16 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 	if json.Unmarshal(text, &n) != nil {
 		return []schemaMember{{any: true}}, true
 	}
+	if not, ok := n["not"]; ok {
+		var b bool
+		if json.Unmarshal(not, &b) == nil && b {
+			return nil, false
+		}
+		var empty map[string]any
+		if json.Unmarshal(not, &empty) == nil && len(empty) == 0 {
+			return nil, false
+		}
+	}
 	if all, ok := n["anyOf"]; ok {
 		var each []json.RawMessage
 		_ = json.Unmarshal(all, &each)

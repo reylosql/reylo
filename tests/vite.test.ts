@@ -1,12 +1,57 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import reylo from "../src/vite.ts";
+import { tooling } from "../src/tooling-loader.ts";
 import { DatabaseSync } from "node:sqlite";
 import { closeSessions } from "./helpers.ts";
+
+test("Rolldown observes the first directory change but not ordinary files in the workspace", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-members-"));
+  const id = join(root, "q.sql");
+  const dir = join(root, "packages");
+  const member = join(dir, "db");
+  mkdirSync(dir);
+  writeFileSync(id, "select 1");
+  const info = statSync(dir, { bigint: true });
+  t.mock.method(await tooling(), "bundledModule", async () => ({
+    code: "", entry: id, watched: [], missing: [], directories: [dir],
+    listings: new Map([[dir, { identity: `${info.dev}:${info.ino}`, children: "[]" }]]),
+  }));
+  const plugin = reylo();
+  const files = new Set<string>();
+  const slow = () => {};
+  watchFile(dir, { persistent: false, interval: 60_000 }, slow);
+  try {
+    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
+    files.delete(id);
+    assert.equal(files.size, 1);
+    const signal = [...files][0]!;
+    const read = () => readFileSync(signal, "utf8");
+    const change = async (update: () => void) => {
+      const before = read();
+      update();
+      for (const deadline = Date.now() + 5000; read() === before; await sleep(50)) {
+        if (Date.now() > deadline) assert.fail("no rebuild for workspace membership");
+      }
+      plugin.watchChange(signal);
+    };
+    await change(() => mkdirSync(member));
+    const after = read();
+    writeFileSync(join(dir, "other.txt"), "unrelated");
+    await sleep(600);
+    assert.equal(read(), after);
+    await change(() => rmSync(member, { recursive: true }));
+    await change(() => mkdirSync(member));
+  } finally {
+    unwatchFile(dir, slow);
+    plugin.closeWatcher();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Rolldown's missing input watches stay local to the package that reads them", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-rolldown-"));
@@ -35,7 +80,8 @@ test("Rolldown's missing input watches stay local to the package that reads them
       if (Date.now() > deadline) assert.fail("no rebuild in a");
     }
     assert.deepEqual([...b].filter(changed), []);
-    await plugin.buildEnd.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
+    await plugin.buildEnd.handler.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
+    plugin.buildStart();
     assert.ok([...a].some((file) => size(file) === undefined));
     assert.deepEqual([...b].filter(changed), []);
   } finally {
@@ -46,7 +92,7 @@ test("Rolldown's missing input watches stay local to the package that reads them
 });
 
 test("Vite reports selector events by real path only to the queries that still read them", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-vite-project-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-vite-project-")));
   const app = join(root, "app");
   mkdirSync(app);
   for (const dir of [root, app]) writeFileSync(join(dir, "package.json"), "{}");
@@ -62,11 +108,16 @@ test("Vite reports selector events by real path only to the queries that still r
   const changed: string[] = [];
   plugin.configureServer({ watcher: { on: (event, listener) => (listeners[event] = listener), emit: (_, file) => changed.push(file) > 0 } });
   const load = () => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  // Node shares a path's first watchFile interval across callers. As when the first stat
+  // sees an already-created file, there will be no change callback during this test.
+  const local = join(root, ".env.local");
+  const slow = () => {};
+  watchFile(local, { persistent: false, interval: 60_000 }, slow);
   try {
     await load();
     listeners.add!(join(alias, "unrelated"));
-    writeFileSync(join(root, ".env.local"), "DATABASE_URL=file:./db.sqlite\n");
-    listeners.add!(join(root, ".env.local"));
+    writeFileSync(local, "DATABASE_URL=file:./db.sqlite\n");
+    listeners.add!(local);
     assert.deepEqual(changed, []);
     for (const deadline = Date.now() + 5000; !changed.length; await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild for parent .env.local");
@@ -85,6 +136,7 @@ test("Vite reports selector events by real path only to the queries that still r
     listeners.add!(join(alias, ".reylo.yaml"));
     assert.deepEqual(changed, [id, id, id, id]);
   } finally {
+    unwatchFile(local, slow);
     plugin.closeBundle();
     await closeSessions();
     rmSync(root, { recursive: true, force: true });

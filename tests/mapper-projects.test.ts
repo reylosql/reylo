@@ -9,7 +9,202 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import reylo from "../src/esbuild.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
-import { languageServer, ROOT } from "./helpers.ts";
+import { Session } from "../src/analyze.ts";
+import { reportedDiagnostics } from "../src/mapper-diagnostics.ts";
+import { createHash } from "node:crypto";
+import { languageServer, ROOT, pgLive, postgresDatabase } from "./helpers.ts";
+
+test("a workspace checks every query with a five-connection Postgres role", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("mapper_shared", "create table items (id integer primary key, title text not null)");
+  const role = `mapper_shared_${process.pid}`;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-mapper-pg-")));
+  try {
+    await db.sql.unsafe(`create role ${role} login connection limit 5`);
+    await db.sql.unsafe(`grant select on items to ${role}`);
+    const url = new URL(db.url);
+    url.username = role;
+    writeFileSync(join(root, "package.json"), '{"type":"module","workspaces":["packages/*"]}');
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${url.href}\n`);
+    writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, incremental: true, allowImportingTsExtensions: true }, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
+    mkdirSync(join(root, "node_modules"));
+    symlinkSync(ROOT, join(root, "node_modules", "reylo"));
+    const lines: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const dir = join(root, "packages", `p${i}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "package.json"), '{}');
+      writeFileSync(join(dir, "query.sql"), `select *, ${i} as n from items`);
+      lines.push(`import type { Row as R${i} } from "./packages/p${i}/query.sql"; declare const r${i}: R${i}; export const x${i}: string = r${i}.title;`);
+    }
+    writeFileSync(join(root, "main.ts"), lines.join("\n"));
+    // A package discovered after an offline open gets one retry of the shared session.
+    await db.sql.unsafe(`alter role ${role} connection limit 0`);
+    const mapper = mapperHandlers();
+    try {
+      await mapper.openProject!({ projectHandle: "recovery", configFileName: join(root, "tsconfig.json") });
+      for (let i = 0; i < 2; i++) {
+        const offline = await mapper.transform!({ projectHandle: "recovery", fileName: join(root, "packages/p0/query.sql"), content: "select *, 0 as n from items" });
+        assert.equal(reportedDiagnostics(offline as Parameters<typeof reportedDiagnostics>[0]).length, 1);
+      }
+      await db.sql.unsafe(`alter role ${role} connection limit 5`);
+      const result = await mapper.transform!({ projectHandle: "recovery", fileName: join(root, "packages/p1/query.sql"), content: "select *, 1 as n from items" });
+      assert.deepEqual(reportedDiagnostics(result as Parameters<typeof reportedDiagnostics>[0]), []);
+      assert.match((result as { text: string }).text, /title: string/);
+    } finally {
+      await mapper.closeProject!({ projectHandle: "recovery" });
+    }
+    assert.deepEqual(tsc(root), []);
+    assert.deepEqual(tsc(root), []);
+    await db.sql.unsafe("alter table items rename column title to display_name");
+    const errors = tsc(root);
+    assert.equal(errors.length, 12, errors.join("\n"));
+    assert.ok(errors.every((e) => e.includes("Property 'title' does not exist")), errors.join("\n"));
+    await db.sql.unsafe("alter table items rename column display_name to title");
+    rmSync(join(root, "reylo", ".cache"), { recursive: true, force: true });
+    rmSync(join(root, "tsconfig.tsbuildinfo"), { force: true });
+    assert.deepEqual(tsc(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await db.sql.unsafe(`drop owned by ${role}`).catch(() => {});
+    await db.sql.unsafe(`drop role if exists ${role}`);
+    await db.drop();
+  }
+});
+
+test("one tsconfig shares a session and identity across packages of an explicit project", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-shared-session-")));
+  const configFileName = join(root, "tsconfig.json");
+  writeFileSync(join(root, "package.json"), '{}');
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://localhost/example\n");
+  const dirs = Array.from({ length: 12 }, (_, i) => join(root, `packages/p${i}`));
+  for (const dir of dirs) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), '{}');
+  }
+  const cache = join(root, "reylo", ".cache", "type-check");
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, `${createHash("sha1").update(configFileName).digest("hex").slice(0, 16)}.json`), JSON.stringify(dirs));
+  let opens = 0, reads = 0, closes = 0;
+  const original = Session.openResolved;
+  Session.openResolved = async () => {
+    opens++;
+    return { identity: async () => { reads++; await Promise.resolve(); return "identity"; }, close: async () => { closes++; } } as Session;
+  };
+  try {
+    const mapper = mapperHandlers();
+    await mapper.openProject!({ projectHandle: "shared", configFileName });
+    assert.equal(opens, 1);
+    assert.equal(reads, 1);
+    // Another tsconfig opening owns its own session even when its project is the same.
+    await mapper.openProject!({ projectHandle: "other", configFileName });
+    assert.equal(opens, 2);
+    assert.equal(reads, 2);
+    await mapper.closeProject!({ projectHandle: "shared" });
+    assert.equal(closes, 1);
+    await mapper.closeProject!({ projectHandle: "other" });
+    assert.equal(closes, 2);
+  } finally {
+    Session.openResolved = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("closing a mapper project waits for its active transform before closing the session", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-close-mapper-")));
+  writeFileSync(join(root, "package.json"), '{}');
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://localhost/example\n");
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let closes = 0;
+  const original = Session.openResolved;
+  Session.openResolved = async () => ({ identity: async () => "identity", analyze: async () => { started(); await gate; throw new Error("finished"); }, close: async () => { closes++; } }) as unknown as Session;
+  try {
+    const mapper = mapperHandlers();
+    await mapper.openProject!({ projectHandle: "closing", configFileName: join(root, "tsconfig.json") });
+    const transform = Promise.resolve(mapper.transform!({ projectHandle: "closing", fileName: join(root, "q.sql"), content: "select 1" }));
+    const rejected = assert.rejects(transform, /finished/);
+    await entered;
+    const closing = Promise.resolve(mapper.closeProject!({ projectHandle: "closing" }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(closes, 0);
+    release();
+    await rejected;
+    await closing;
+    assert.equal(closes, 1);
+  } finally {
+    Session.openResolved = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("closing while a mapper project opens closes its session", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-open-close-")));
+  writeFileSync(join(root, "package.json"), '{}');
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://localhost/example\n");
+  let closes = 0;
+  const original = Session.openResolved;
+  Session.openResolved = async () => ({ identity: async () => "identity", close: async () => { closes++; } }) as unknown as Session;
+  try {
+    const mapper = mapperHandlers();
+    const opening = Promise.resolve(mapper.openProject!({ projectHandle: "opening", configFileName: join(root, "tsconfig.json") }));
+    const closing = Promise.resolve(mapper.closeProject!({ projectHandle: "opening" }));
+    await Promise.all([opening, closing]);
+    assert.equal(closes, 1);
+  } finally {
+    Session.openResolved = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reopening a handle waits for its previous session to close", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-reopen-")));
+  writeFileSync(join(root, "package.json"), '{}');
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://localhost/example\n");
+  let opens = 0, release!: () => void, started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const original = Session.openResolved;
+  Session.openResolved = async () => {
+    const number = ++opens;
+    return { identity: async () => "identity", close: async () => { if (number === 1) { started(); await gate; } } } as unknown as Session;
+  };
+  try {
+    const mapper = mapperHandlers();
+    const params = { projectHandle: "app", configFileName: join(root, "tsconfig.json") };
+    await mapper.openProject!(params);
+    const closing = Promise.resolve(mapper.closeProject!(params));
+    await entered;
+    const reopening = Promise.resolve(mapper.openProject!(params));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(opens, 1);
+    release();
+    await Promise.all([closing, reopening]);
+    assert.equal(opens, 2);
+    await mapper.closeProject!(params);
+  } finally {
+    Session.openResolved = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a shared offline session reports each package's own project path", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-mapper-path-")));
+  writeFileSync(join(root, "package.json"), '{"workspaces":["packages/*"]}');
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://127.0.0.1:1/no_database\n");
+  const dir = join(root, "packages", "a");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{}');
+  const mapper = mapperHandlers();
+  try {
+    await mapper.openProject!({ projectHandle: "offline", configFileName: join(root, "tsconfig.json") });
+    const result = await mapper.transform!({ projectHandle: "offline", fileName: join(dir, "q.sql"), content: "select 42" });
+    assert.match(reportedDiagnostics(result as Parameters<typeof reportedDiagnostics>[0])[0]!.messageText, /\.\.\/\.\.\/\.reylo\.yaml/);
+  } finally {
+    await mapper.closeProject!({ projectHandle: "offline" });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // The type check types each .sql file with the project of its own directory, as every build step
 // does (src/mapper-server.ts), whatever tsconfig imports it: here a SQLite package at the root, whose

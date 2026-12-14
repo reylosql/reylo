@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { defineQuery } from "../src/index.ts";
 import type { EngineType } from "../src/engine.ts";
 import { renderParamType } from "../src/render.ts";
 import { prepareRows, rowsOf, variant, type Members, type RowsType } from "../src/rows.ts";
-import { writeJson } from "../src/values.ts";
+import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 
 /** A structured parameter as the engine gives it: its type (one record, or an array of them) and its column list as written. */
@@ -228,4 +230,105 @@ test("an hstore member takes an object of its keys, written as the text hstore r
   assert.deepEqual(prepareRows("settings", settings, { prefs: { theme: "dark", gone: null } }, "postgres", true).value, { prefs: '"theme"=>"dark", "gone"=>NULL' });
   assert.throws(() => prepareRows("settings", settings, { prefs: { n: 1 } }, "postgres", true), /prefs.* is hstore, whose values are strings or null, and its key "n" holds 1/);
   assert.throws(() => prepareRows("settings", settings, { prefs: 1 }, "postgres", true), /prefs.* is hstore, an object of its keys/);
+});
+
+test("a never member refuses every value", () => {
+  const empty = structured(true, [["x", { kind: "never" }, "never", false, false]]).rows;
+  assert.throws(() => prepareRows("e", empty, { x: "anything" }, "postgres", true), /"x" is never, which holds no value; got "anything"/);
+  const emptyArray = structured(true, [["xs", array({ kind: "never" }, false), "never[]", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", emptyArray, { xs: [] }, "postgres", true).value, { xs: [] });
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [null] }, "postgres", true), /"xs" element 1 is never, which holds no value; got null/);
+  assert.throws(() => prepareRows("e", emptyArray, { xs: [[]] }, "postgres", true), /"xs" element 1 is never, which holds no value; got an array/);
+  const composite = structured(true, [["c", record([field("x", { kind: "never" }, false, true), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
+  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: '(,"{}")' });
+  assert.throws(() => prepareRows("e", composite, { c: { x: null, xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got null/);
+  assert.throws(() => prepareRows("e", composite, { c: { x: "a", xs: [] } }, "postgres", true), /field "x" is never, which holds no value/);
+  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" is never, which holds no value/);
+  const requiredComposite = structured(true, [["c", record([field("x", { kind: "never" }), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
+  assert.throws(() => prepareRows("e", requiredComposite, { c: { xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got undefined/);
+});
+
+test("ordinary query binding refuses values in never slots before the driver sees them", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sqliteNever = defineQuery<{ p: never }, { v: unknown }, "one", "sqlite">({
+      dialect: "sqlite",
+      sql: "select :p as v",
+      params: ["p"],
+      text: "select ? as v",
+      order: ["p"],
+      inputs: { p: { type: { kind: "never" }, nullable: false } },
+      columns: [["v", "unknown"]],
+      cardinality: "one",
+    });
+    for (const bad of ["hi", 1, null, undefined]) {
+      assert.throws(() => sqliteNever.runSync(db, { p: bad as never }), ParameterError);
+      assert.throws(() => sqliteNever["~standard"].query.encode({ p: bad as never }), ParameterError);
+    }
+    assert.throws(() => sqliteNever.runSync(db, {} as never), ParameterError);
+  } finally {
+    db.close();
+  }
+  const seen: unknown[][] = [];
+  const stubPg = {
+    getTypeParser: () => () => {},
+    query: async (q: any) => (seen.push(q.values ?? []), { rows: [{ ok: 1 }] }),
+  };
+  const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1::text[] = '{}'",
+    params: ["xs"],
+    text: "select 1 as ok where $1::text[] = '{}'",
+    order: ["xs"],
+    inputs: { xs: { type: { kind: "array", label: "_never", element: { type: { kind: "never" } } }, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  await pgNeverArray.run(stubPg, { xs: [] });
+  assert.deepEqual(seen, [["{}"]]);
+  assert.deepEqual(pgNeverArray["~standard"].query.encode({ xs: [] }), ["{}"]);
+  for (const bad of [["a"], [null], [[]], "not-an-array"]) {
+    await assert.rejects(() => pgNeverArray.run(stubPg, { xs: bad as never }), ParameterError);
+    assert.throws(() => pgNeverArray["~standard"].query.encode({ xs: bad as never }), ParameterError);
+  }
+  assert.equal(seen.length, 1, "rejected bindings never reach the driver");
+  const pgComposite = defineQuery<{ box: { a: number; b?: never } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["box"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["box"],
+    inputs: { box: { type: record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.box"), nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  await pgComposite.run(stubPg, { box: { a: 1 } });
+  assert.deepEqual(seen[1], ['("1",)']);
+  await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: null as never } }), ParameterError);
+  await assert.rejects(() => pgComposite.run(stubPg, { box: { a: 1, b: "x" as never } }), ParameterError);
+  assert.equal(seen.length, 2, "rejected composite bindings never reach the driver");
+  // Pattern fields apply to named keys too, and tagged unions reject values in `never` alternatives.
+  const patternStruct: EngineType = { kind: "struct", fields: [{ name: "x", type: { kind: "string" }, optional: true }, { pattern: "^x$", type: { kind: "never" } }] };
+  const pgPattern = defineQuery<{ s: { x?: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["s"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["s"],
+    inputs: { s: { type: patternStruct, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => pgPattern["~standard"].query.encode({ s: { x: "value" } }), ParameterError);
+  const tagged = defineQuery<{ u: { tag: "none"; value: never } | { tag: "ok"; value: string } }, { ok: number }, "one", "postgres">({
+    dialect: "postgres",
+    sql: "select 1 as ok where $1 is not null",
+    params: ["u"],
+    text: "select 1 as ok where $1 is not null",
+    order: ["u"],
+    inputs: { u: { type: { kind: "tagged_union", alternatives: [{ tag: "none", type: { kind: "never" } }, { tag: "ok", type: { kind: "string" } }] }, nullable: false } },
+    columns: [["ok", "int"]],
+    cardinality: "one",
+  });
+  assert.throws(() => tagged["~standard"].query.encode({ u: { tag: "none", value: "value" as never } }), ParameterError);
 });

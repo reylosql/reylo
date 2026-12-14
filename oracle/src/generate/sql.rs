@@ -1559,6 +1559,17 @@ impl<'d> Gen<'d> {
         self.select(None, &[], &sources, 0, false).sql
     }
 
+    /// A value written into the column `c` of `t`. In a SQLite table that isn't STRICT an INTEGER,
+    /// REAL or TEXT column keeps a value of another kind as it is, where Reylo trusts the declared
+    /// type all the same, a limit the docs name: the value is cast to that type, so a statement never
+    /// writes one there. A NUMERIC column's (a date's, a flag's, JSON's) takes what its kind writes.
+    fn written(&self, t: &Table, c: &Column, value: String) -> String {
+        match self.dialect == Dialect::Sqlite && !t.options.contains("STRICT") && matches!(c.sort, Int | Text | Float) {
+            true => format!("CAST({value} AS {})", c.ty),
+            false => value,
+        }
+    }
+
     fn write(&mut self, schema: &Schema, sources: &[Source]) -> String {
         let t = self.d.pick(&schema.tables).clone();
         let alias = match self.dialect {
@@ -1592,12 +1603,22 @@ impl<'d> Gen<'d> {
                 let body = if kind == 1 && self.dialect != Dialect::Clickhouse {
                     let sorts: Vec<Sort> = given.iter().map(|c| c.sort).collect();
                     let q = self.select(Some(&sorts), &[], sources, 1, false);
-                    q.sql
+                    let items: Vec<String> = given.iter().zip(&q.columns).map(|(c, (name, _))| self.written(&t, c, name.clone())).collect();
+                    match items.iter().zip(&q.columns).all(|(item, (name, _))| item == name) {
+                        true => q.sql,
+                        false => format!("SELECT {} FROM ({}) AS v", items.join(", "), q.sql),
+                    }
                 } else {
                     let rows = self.d.count(1, 2);
                     let rows: Vec<String> = (0..rows)
                         .map(|_| {
-                            let vals: Vec<String> = given.iter().map(|c| if self.d.chance(55) { self.param(c.sort) } else { self.expr(c.sort, &values_cx, 2) }).collect();
+                            let vals: Vec<String> = given
+                                .iter()
+                                .map(|c| {
+                                    let v = if self.d.chance(55) { self.param(c.sort) } else { self.expr(c.sort, &values_cx, 2) };
+                                    self.written(&t, c, v)
+                                })
+                                .collect();
                             format!("({})", vals.join(", "))
                         })
                         .collect();
@@ -1633,7 +1654,7 @@ impl<'d> Gen<'d> {
                 let mut sets = Vec::new();
                 for c in writable.iter().take(n) {
                     let v = self.expr(c.sort, &Cx { plain: false, ..cx }, 2);
-                    sets.push(format!("{} = {v}", c.name));
+                    sets.push(format!("{} = {}", c.name, self.written(&t, c, v)));
                 }
                 if sets.is_empty() {
                     return self.select(None, &[], sources, 0, false).sql;
@@ -1931,6 +1952,43 @@ mod tests {
             let schema = g.schema();
             let s = g.statement(&schema);
             assert!(s.starts_with("SELECT"), "{s}");
+        }
+    }
+
+    #[test]
+    fn no_sqlite_write_leaves_a_value_of_another_kind_in_a_column_outside_a_strict_table() {
+        for seed in 0..300 {
+            let mut d = Draw::random(seed);
+            let mut g = Gen::new(&mut d, Dialect::Sqlite);
+            let schema = g.schema();
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            if db.execute_batch(&schema.setup()).is_err() {
+                continue;
+            }
+            // Each INTEGER, REAL and TEXT column of a table that isn't STRICT, by the one kind it keeps.
+            let loose: Vec<(String, String, &str)> = schema
+                .tables
+                .iter()
+                .filter(|t| !t.options.contains("STRICT"))
+                .flat_map(|t| t.columns.iter().filter(|c| !c.generated).filter_map(move |c| match c.sort { Int => Some("integer"), Float => Some("real"), Text => Some("text"), _ => None }.map(|kind| (t.name.clone(), c.name.clone(), kind))))
+                .collect();
+            if loose.is_empty() {
+                continue;
+            }
+            // Every statement, with a REAL or a text no column of those kinds keeps bound to each parameter.
+            for _ in 0..10 {
+                let sql = g.statement(&schema);
+                let Ok(mut statement) = db.prepare(&sql) else { continue };
+                for i in 1..=statement.parameter_count() {
+                    let _ = statement.raw_bind_parameter(i, if i % 2 == 0 { rusqlite::types::Value::Real(0.3) } else { rusqlite::types::Value::Text("x".into()) });
+                }
+                let mut rows = statement.raw_query();
+                while let Ok(Some(_)) = rows.next() {}
+            }
+            for (t, c, kind) in &loose {
+                let other: i64 = db.query_row(&format!("select count(*) from \"{t}\" where typeof(\"{c}\") not in ('{kind}', 'null')"), [], |r| r.get(0)).unwrap();
+                assert_eq!(other, 0, "seed {seed}: {t}.{c} holds a value of another kind than {kind}");
+            }
         }
     }
 }

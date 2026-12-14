@@ -264,6 +264,12 @@ fn place(text: &str, offset: usize) -> String {
     format!("{line}:{column}")
 }
 
+/// Cargo sets CARGO_CRATE_NAME for rustc and rustdoc, and OUT_DIR for build scripts.
+/// CARGO_MANIFEST_DIR alone also reaches binaries launched by `cargo run`.
+fn cargo_build(env: &HashMap<String, String>) -> bool {
+    env.contains_key("CARGO_CRATE_NAME") || env.contains_key("OUT_DIR")
+}
+
 impl Project {
     /// The project of the working directory `cwd`.
     pub fn resolve(cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
@@ -294,7 +300,11 @@ impl Project {
             if let Some(at) = types_key(&text) {
                 return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)));
             }
-            config = config::parse(&text).map_err(|e| format!("{}:{}: {}", shown(cwd, path), place(&text, e.start), e.message))?;
+            config = config::parse(&text).map_err(|e| {
+                // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
+                let why = if cargo_build(&env) { "invalid project file" } else { &e.message };
+                format!("{}:{}: {why}", shown(cwd, path), place(&text, e.start))
+            })?;
         }
         let env_files = config.env.clone().unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect();
         // The files that decide which package is the project: configuration of its own in each
@@ -463,7 +473,14 @@ impl Project {
             match part {
                 Part::Text(_) => url.push_str(texts[k].as_deref().unwrap_or_default()),
                 Part::Command(c) => {
-                    let value = self.command_output(c).map_err(|why| format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file()))?;
+                    let value = self.command_output(c).map_err(|why| {
+                        // Neither the command nor its stderr belongs in Cargo's diagnostics.
+                        if cargo_build(&self.env) {
+                            format!("{}: a command in direct_url failed. Run it separately to see the error.", self.shown_file())
+                        } else {
+                            format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file())
+                        }
+                    })?;
                     url.push_str(&if encoded.contains(&k) { percent_encode(&value) } else { value });
                 }
             }
@@ -809,6 +826,21 @@ mod tests {
     }
 
     #[test]
+    fn cargo_builds_omit_yaml_values_but_cargo_run_keeps_the_parser_error() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-diagnostics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "direct_url postgres://u:private-marker@h/db\n").unwrap();
+        let runtime = HashMap::from([("CARGO_MANIFEST_DIR".to_string(), dir.display().to_string())]);
+        for name in ["CARGO_CRATE_NAME", "OUT_DIR"] {
+            let mut build = runtime.clone();
+            build.insert(name.to_string(), "demo".to_string());
+            assert_eq!(Project::resolve(&dir, build).err().unwrap(), ".reylo.yaml:1:1: invalid project file");
+        }
+        assert!(Project::resolve(&dir, runtime).err().unwrap().contains("invalid type"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn says_where_each_value_came_from_as_the_type_check_does() {
         if cfg!(unix) {
             // A path from the working directory, as Node's path.relative writes it.
@@ -906,7 +938,7 @@ mod tests {
         assert_eq!(p.type_check_url().unwrap().map(|(url, _)| url).as_deref(), Some("postgres://u:pw@h/app"));
         // A command a signal ends is said so, the signal named.
         std::fs::write(dir.join(".reylo.yaml"), "direct_url: postgres://u:$(kill -TERM $$)@h/app\n").unwrap();
-        let p = Project::resolve(&dir, HashMap::new()).unwrap();
+        let p = Project::resolve(&dir, HashMap::from([("CARGO_MANIFEST_DIR".into(), dir.display().to_string())])).unwrap();
         assert_eq!(p.type_check_url().unwrap_err(), ".reylo.yaml: \"direct_url\" runs `kill -TERM $$`, which ended on SIGTERM.");
         std::fs::remove_dir_all(&dir).unwrap();
     }

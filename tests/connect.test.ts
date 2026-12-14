@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -349,6 +350,62 @@ test("Postgres: a session a lock timeout gives up on is closed, so a role allowe
     await c.close();
     await sql.unsafe(`select pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = '${role}'`);
     await sql.unsafe(`drop role if exists ${role}`);
+    await drop();
+  }
+});
+
+test("Postgres: a lock or cancellation in the middle of a window belongs to that file alone", { skip: pgLive }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_window", "create table held (id int primary key); create table free (id int primary key)");
+  const cwd = mkdtempSync(join(tmpdir(), "reylo-window-"));
+  const statements = {
+    "first.sql": "select id from free",
+    "held.sql": "select id from held",
+    "bad.sql": "select missing from free",
+    "last.sql": "select id from free where id = :id",
+  };
+  const files = Object.keys(statements);
+  for (const [file, text] of Object.entries(statements)) writeFileSync(join(cwd, file), text);
+  try {
+    await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table held in access exclusive mode");
+      for (const [setting, message] of [["lock_timeout", /locked by another session/], ["statement_timeout", /cancelled the analysis/]] as const) {
+        const run = spawnSync(nativeBinary(), ["analyze", ...files, "--url", `${url}?options=-c%20${setting}%3D1s`], { cwd, encoding: "utf8", timeout: 20_000 });
+        assert.equal(run.status, 1, run.stderr);
+        const lines = run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+        assert.deepEqual(lines.map((line) => line.file), files);
+        assert.deepEqual(lines.map((line) => line.diagnostics.length), [0, 1, 1, 0]);
+        assert.match(lines[1].diagnostics[0].message, message);
+        assert.match(lines[2].diagnostics[0].message, /missing/);
+        assert.match(run.stderr, /held\.sql:[\s\S]*bad\.sql:/);
+      }
+    });
+  } finally {
+    await drop();
+  }
+});
+
+test("Postgres: a window interrupted by a disconnect finishes on a replacement session", { skip: pgLive }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_reopen_window", "create table held (id int primary key)");
+  const cwd = mkdtempSync(join(tmpdir(), "reylo-reopen-"));
+  writeFileSync(join(cwd, "a.sql"), "select 1 as n");
+  writeFileSync(join(cwd, "b.sql"), "select id from held");
+  writeFileSync(join(cwd, "c.sql"), "select 2 as n");
+  try {
+    const done = await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table held in access exclusive mode");
+      const closed = promisify(execFile)(nativeBinary(), ["lint", "a.sql", "b.sql", "c.sql", "--url", url], { cwd, env: { ...process.env, NO_COLOR: "1" }, timeout: 20_000 });
+      for (let tries = 0; ; tries++) {
+        await tx.unsafe("select pg_stat_clear_snapshot()");
+        const killed = await tx.unsafe("select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()");
+        if (killed[0]?.ended) break;
+        assert.ok(tries < 100, "the analysis never waited for the table's lock");
+        await new Promise((done) => setTimeout(done, 50));
+      }
+      // Release the lock before waiting for the replacement's describe.
+      return { closed };
+    });
+    assert.match((await done.closed).stdout, /✓ a\.sql\n✓ b\.sql\n✓ c\.sql/);
+  } finally {
     await drop();
   }
 });

@@ -67,4 +67,12 @@ DATABASE_URL=postgres://postgres@127.0.0.1:25432/rust_demo cargo run -p demo-rey
 
 Where the database cannot be reached (the server down, the file gone) or no URL is set, the macro reads the analysis `reylo/.cache/` holds, so a crate built once builds again offline.
 
-A crate's statements are compiled again when the project's `reylo/schema.sql`, its migrations' lock or its project file changes: the macro includes each in its expansion, so Cargo watches them.
+Cargo can reuse old types after changing `DATABASE_URL`, `.env` or `REYLO_CONFIG`. The same holds for editing the selected project file or changing the schema by hand. Clean the affected package with the same profile, `--target` and `--target-dir`. Match any `build.build-dir` or `CARGO_BUILD_BUILD_DIR` setting too. Then rebuild with the same features:
+
+```sh
+cargo clean -p my-app && cargo check -p my-app
+```
+
+A crate using `#[reylo::query]` recompiles when `reylo/schema.sql` or `reylo/reylo.lock` changes. Standalone `#[reylo::reflect]` doesn't watch those files.
+
+Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected build and target directory. Invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.

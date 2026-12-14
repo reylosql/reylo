@@ -1272,7 +1272,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     let divides = |divisor: &Option<String>| divisor.as_deref().filter(|d| !is_multiple(text, d).unwrap_or(true)).map(|d| format!("typed as a multiple of {d} holds {text}"));
     match &ty.kind {
         Kind::Integer(i) => width_contradiction(i, text).or_else(|| breaks(&i.bounds)).or_else(|| divides(&i.multiple_of)),
-        Kind::Float(f) => breaks(&f.bounds),
+        Kind::Float(f) => breaks(&f.bounds).or_else(|| divides(&f.multiple_of)),
         Kind::Decimal(d) => breaks(&d.bounds).or_else(|| divides(&d.multiple_of)),
         // RFC 9562's text form: the version is the 13th hex digit, and the variant the 17th, from
         // 8 to b.
@@ -1281,11 +1281,9 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
             let holds = digits.len() == 32 && versions.iter().any(|v| digits[12] == u32::from(*v)) && (8..=11).contains(&digits[16]);
             (!holds).then(|| format!("typed as a UUID of version {versions:?} holds {text}"))
         }
-        // An I-Regexp, which matches the whole value, as the expression it maps to.
-        Kind::String(StringType { pattern: Some(pattern), .. }) => {
-            let compiled = regex::Regex::new(&reylo_engine_core::schema::ecma_pattern(pattern)).ok()?;
-            (!compiled.is_match(text)).then(|| format!("typed as /{pattern}/ holds {text:?}"))
-        }
+        // An ECMAScript regular expression, which matches anywhere unless anchored.
+        Kind::String(StringType { pattern: Some(pattern), .. }) => (!matches_pattern(pattern, text)).then(|| format!("typed as /{pattern}/ holds {text:?}")),
+        Kind::Never => Some(format!("typed as never holds {text:?}")),
         _ => None,
     }
 }
@@ -1330,21 +1328,46 @@ fn decimal_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(if a_minus && !a_zero { magnitude.reverse() } else { magnitude })
 }
 
-/// Whether a plain decimal is a whole multiple of another; `None` where either does not fit.
+/// Whether a decimal number (plain or scientific notation) is a whole multiple of another;
+/// `None` where either is not a finite decimal or exceeds `i128` once aligned.
 fn is_multiple(value: &str, divisor: &str) -> Option<bool> {
-    let scaled = |text: &str, digits: usize| -> Option<i128> {
+    fn parts(text: &str) -> Option<(String, i32)> {
         let body = text.trim_start_matches(['-', '+']);
-        let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
-        if fraction.len() > digits {
+        let (mantissa, exp) = match body.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i32>().ok()?),
+            None => (body, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if (whole.is_empty() && fraction.is_empty()) || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
-        format!("{whole}{fraction}{}", "0".repeat(digits - fraction.len())).parse().ok()
+        let all = format!("{whole}{fraction}");
+        let trimmed = all.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some((String::new(), 0));
+        }
+        let sig = trimmed.trim_end_matches('0');
+        let trailing = trimmed.len() - sig.len();
+        let shift = i32::try_from(trailing).ok()?.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+        Some((sig.to_string(), exp.checked_add(shift)?))
+    }
+    let ((v_sig, v_exp), (d_sig, d_exp)) = (parts(value)?, parts(divisor)?);
+    if d_sig.is_empty() {
+        return None;
+    }
+    if v_sig.is_empty() {
+        return Some(true);
+    }
+    let base = v_exp.min(d_exp);
+    let scale = |sig: &str, exp: i32| -> Option<i128> {
+        let zeros = usize::try_from(exp.checked_sub(base)?).ok()?;
+        if sig.len().checked_add(zeros)? > 38 {
+            return None;
+        }
+        format!("{sig}{}", "0".repeat(zeros)).parse().ok()
     };
-    let fraction = |text: &str| text.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
-    let digits = fraction(value).max(fraction(divisor));
-    let trimmed = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() };
-    let (value, divisor) = (scaled(&trimmed(value), digits)?, scaled(&trimmed(divisor), digits)?);
-    (divisor != 0).then(|| value % divisor == 0)
+    let (v, d) = (scale(&v_sig, v_exp)?, scale(&d_sig, d_exp)?);
+    Some(v % d == 0)
 }
 
 /// Why a length breaks a size, if it does.
@@ -1589,7 +1612,7 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
             ("array", Value::Array(items)) => {
                 let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let rest = m.get("items").unwrap_or(&Value::Bool(true));
-                if deeper_arrays && prefix.is_empty() && !admits_array(rest) && items.iter().any(Value::is_array) {
+                if deeper_arrays && prefix.is_empty() && !is_false_schema(rest) && !admits_array(rest) && items.iter().any(Value::is_array) {
                     return None;
                 }
                 let count = items.len() as u64;
@@ -1629,8 +1652,23 @@ fn below(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     }
 }
 
+/// Whether a JSON Schema admits no value (`false`, `{"not": {}}`, `{"not": true}`, or an `anyOf` of them).
+fn is_false_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(false) => true,
+        Value::Object(m) => {
+            m.get("not").is_some_and(|n| *n == Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty))
+                || m.get("anyOf").and_then(Value::as_array).is_some_and(|xs| xs.iter().all(is_false_schema))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a JSON Schema admits an array at its top, which an array of its items may then hold.
 fn admits_array(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return false;
+    }
     match schema {
         Value::Bool(b) => *b,
         Value::Object(m) => {
@@ -2826,5 +2864,28 @@ mod tests {
         assert_eq!(assignments(&[int4.clone()], &null), [["NULL"], ["1"], ["2"], ["3"]]);
         // The empty state's one assignment holds no NULL a pool can do without.
         assert_eq!(first_values(&[int4, pool(&["NULL"])], &null), ["1", "NULL"]);
+    }
+
+    #[test]
+    fn float_multiple_of_and_never_catch_contradictions() {
+        assert_eq!(is_multiple("1.5", "0.5"), Some(true));
+        assert_eq!(is_multiple("-1.50", "0.5"), Some(true));
+        assert_eq!(is_multiple("0", "0.5"), Some(true));
+        assert_eq!(is_multiple("1.5e2", "5"), Some(true));
+        assert_eq!(is_multiple("1e-05", "0.5"), Some(false));
+        assert_eq!(is_multiple("1e+20", "3"), Some(false));
+        assert_eq!(is_multiple("1e50", "3"), None);
+        assert_eq!(is_multiple("NaN", "0.5"), None);
+        let float_half = Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, multiple_of: Some("0.5".into()), ..FloatType::default() }));
+        assert_eq!(fact_contradiction(&float_half, "1.5"), None);
+        assert!(fact_contradiction(&float_half, "1e-05").is_some());
+        assert!(fact_contradiction(&Type::never(), "anything").is_some());
+        assert!(!admits_array(&serde_json::json!({"not": {}})));
+        // Nested-array mode never widens an empty array (`items: {"not": {}}` or `items: false`) to accept `[[]]`.
+        for items in [serde_json::json!({"not": {}}), serde_json::json!(false)] {
+            let schema = serde_json::json!({"type": "array", "items": items});
+            assert_eq!(schema_contradiction(&schema, &serde_json::json!([]), "$", true), None);
+            assert!(schema_contradiction(&schema, &serde_json::json!([[]]), "$", true).is_some());
+        }
     }
 }

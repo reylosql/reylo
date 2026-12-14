@@ -955,6 +955,9 @@ fn schema_members<'a>(schema: &'a serde_json::Value, members: &mut Vec<SchemaMem
         }
         return;
     };
+    if m.get("not").is_some_and(|n| *n == serde_json::Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty)) {
+        return;
+    }
     if let Some(serde_json::Value::Array(all)) = m.get("anyOf") {
         for s in all {
             schema_members(s, members, null);
@@ -1586,5 +1589,7 @@ mod tests {
         for schema in [json!({}), json!({ "type": ["string", "integer"] }), json!({ "type": "array", "prefixItems": [{ "type": "string" }] }), json!({ "enum": ["a", 1] })] {
             assert_eq!(checked(schema.clone()).0, "::reylo::serde_json::Value", "{schema}");
         }
+        // `{"not": {}}` admits nothing, so a union with it collapses to the other member.
+        assert_eq!(checked(json!({ "anyOf": [{ "type": "string" }, { "not": {} }] })).0, "::reylo::sqlx::types::Json<::std::string::String>");
     }
 }

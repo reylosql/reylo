@@ -295,6 +295,37 @@ test("lint names what it needs, and refuses a flag it doesn't take", () => {
   assert.match(stdin.err, /^reylo lint: --watch checks files as they're saved, and - reads standard input once\n/);
 });
 
+test("Postgres: lint --watch forgets shared answers between passes, including for unchanged files", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_watch_window", "create table items (id int primary key)");
+  const root = project(own.url);
+  writeFileSync(join(root, "a.sql"), "select id from items");
+  writeFileSync(join(root, "b.sql"), "select id from items");
+  const { child, until } = watching(root, ["a.sql", "b.sql"]);
+  try {
+    await until(/✓ No errors or missing indexes in 2 statements/);
+    await own.sql.unsafe("alter table items rename id to item_id");
+    writeFileSync(join(root, "b.sql"), "select item_id from items");
+    await until(/a\.sql:1:8:[^\n]*id[\s\S]*✓ b\.sql\n\n✗ Errors in 1 of 2 statements/);
+  } finally {
+    child.kill();
+    await own.drop();
+  }
+});
+
+test("Postgres: a failed plan leaves neither its transaction nor its error on the next file", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_plan_window", "create table items (id int primary key)");
+  try {
+    const root = project(own.url);
+    writeFileSync(join(root, "a.sql"), "select id from items where id = 1 / 0");
+    writeFileSync(join(root, "b.sql"), "select id from items where id = :id");
+    const run = lint(root, ["a.sql", "b.sql"]);
+    assert.equal(run.status, 0, run.err);
+    assert.match(run.out, /stopped planning a\.sql .*division by zero\n✓ b\.sql\n\n✓ No errors or missing indexes in 1 statement/);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("lint reads Postgres's plan for any values of the parameters, and writes each condition with the statement's placeholders", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_lint", "create table workspaces (id int8 primary key, name text not null); create table calls (id int8 primary key, workspace_id int8 not null references workspaces, status text not null, at timestamptz not null); create index on calls (workspace_id, at);");
   try {
