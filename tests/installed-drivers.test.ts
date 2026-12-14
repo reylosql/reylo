@@ -28,10 +28,10 @@ function pkg(manifest: object, files: Record<string, string> = {}, dir = mkdtemp
 }
 
 /** A watch can see more than one change in a single filesystem clock tick. */
-function freezeDirectoryStamp(t: TestContext, dir: string) {
+function freezeDirectoryStamp(t: TestContext, ...dirs: string[]) {
   const stat = fs.statSync;
-  const unchanged = stat(dir, { bigint: true });
-  const mock = t.mock.method(fs, "statSync", (path: string, options: fs.StatSyncOptions) => path === dir ? unchanged : stat(path, options)).mock;
+  const unchanged = new Map(dirs.map((dir) => [dir, stat(dir, { bigint: true })]));
+  const mock = t.mock.method(fs, "statSync", (path: string, options: fs.StatSyncOptions) => unchanged.get(path) ?? stat(path, options)).mock;
   syncBuiltinESMExports();
   t.after(() => {
     mock.restore();
@@ -229,6 +229,30 @@ test("without a build, concurrent SQL loads share validation but the very next l
   assert.notEqual(added.directories, first.directories);
   rmSync(join(db, "package.json"));
   assert.equal((await load(queries[0]!, 0)).code, "pgDriver");
+});
+
+test("stability sampling rechecks only directories still awaiting their own watch", async (t) => {
+  const { web, worker } = recursiveWorkspace();
+  mockAnalysis(t);
+  const { workspace } = await bundledModule(join(web, "q.sql"), "select 1", web);
+  assert.ok(workspace);
+  const dir = join(worker, "new");
+  mkdirSync(dir);
+  freezeDirectoryStamp(t, dir);
+  workspace.invalidate();
+  const before = workspace.listings();
+  const reads = t.mock.method(fs, "readdirSync").mock;
+  syncBuiltinESMExports();
+  try {
+    assert.equal(workspace.listings(), before);
+    assert.deepEqual(reads.calls.map(({ arguments: [path] }) => path), [dir]);
+  } finally {
+    reads.restore();
+    syncBuiltinESMExports();
+  }
+  const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(dir, "db"));
+  assert.ok(workspace.listings().get(dir)?.members?.has(db));
+  await check(web, ["pgDriver", "postgresJsDriver"]);
 });
 
 test("Vite dev resolves shared workspace directories once and watches new members and each query's own inputs", async (t) => {
@@ -736,22 +760,35 @@ test("only manifest writes extend Vite's stability window across a directory swa
     listeners.get(other)!();
     t.mock.timers.tick(350);
     assert.deepEqual(changed, [id]);
-    // A new member was not in the last SQL load's list at all.
+    // The parent reports a new directory before it has a manifest or a watch of its own.
+    const early = join(other, "early");
+    mkdirSync(early);
+    freezeDirectoryStamp(t, other, early);
+    listeners.get(other)!();
+    t.mock.timers.tick(550);
+    writeFileSync(join(early, "package.json"), "{");
+    t.mock.timers.tick(150);
+    assert.deepEqual(changed, [id]);
+    pkg({ name: "early" }, {}, early);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, [id]);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, [id, id]);
+    // This time the manifest already exists when the parent reports the directory.
     mkdirSync(join(other, "cache"));
     listeners.get(other)!();
     t.mock.timers.tick(550);
-    freezeDirectoryStamp(t, other);
     const added = join(other, "added");
     mkdirSync(added);
     writeFileSync(join(added, "package.json"), "{");
     listeners.get(other)!();
     t.mock.timers.tick(150);
-    assert.deepEqual(changed, [id]);
+    assert.deepEqual(changed, [id, id]);
     pkg({ name: "added" }, {}, added);
     t.mock.timers.tick(700);
-    assert.deepEqual(changed, [id]);
-    t.mock.timers.tick(700);
     assert.deepEqual(changed, [id, id]);
+    t.mock.timers.tick(700);
+    assert.deepEqual(changed, [id, id, id]);
   } finally {
     plugin.closeBundle();
     t.mock.timers.reset();

@@ -8,14 +8,14 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, stat, watch, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, stat, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import type { WorkspaceListing, workspaceWatch } from "./installed-drivers.ts";
-import { stamp, type FileStamp } from "./file-stamp.ts";
+import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
 
 type WorkspaceWatch = ReturnType<typeof workspaceWatch>;
 
@@ -52,18 +52,14 @@ function selector(path: string, resolved?: Map<string, string>): string {
 /** Only subdirectories can be new packages. A build writing a file here changes the directory's
  * timestamp too, and rebuilding on that would start the same build over again. */
 function children(dir: string, listing: WorkspaceListing, parent?: WorkspaceListing): string | undefined {
-  try {
-    if (!listing.identity) return undefined;
-    if (!listing.manifest && stamp(dir)?.identity !== listing.identity) {
-      // Report a swap once, at the top of the replaced tree. A member's parent
-      // handles its manifest under Vite's watch policy. Below it, compare names.
-      const movedWithParent = parent?.identity && stamp(dirname(dir))?.identity !== parent.identity;
-      if (!movedWithParent) return undefined;
-    }
-    return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
-  } catch {
-    return undefined;
+  if (!listing.identity) return undefined;
+  if (!listing.manifest && stamp(dir)?.identity !== listing.identity) {
+    // Report a swap once, at the top of the replaced tree. A member's parent
+    // handles its manifest under Vite's watch policy. Below it, compare names.
+    const movedWithParent = parent?.identity && stamp(dirname(dir))?.identity !== parent.identity;
+    if (!movedWithParent) return undefined;
   }
+  return listedChildren(dir);
 }
 
 function usesPolling(options: unknown): boolean {
@@ -246,16 +242,13 @@ export default function reylo() {
     // Listing churn is not a write. Only a manifest version change starts
     // another interval, even when the replacement kept the same inode.
     if (settling) return;
+    // Use one baseline even when a selector with no driver list starts the window.
+    const workspace = pending.get(file)?.workspace ?? selectors.values().find((s) => s.workspace)?.workspace;
     const snapshot = () => {
       const watched = dev?.getWatched?.();
       // A directory can acquire a new package mid-window. Sample discovery's
       // current members, not just the files Vite already knows about.
       const versions: [string, string][] = [];
-      let workspace: WorkspaceWatch | undefined;
-      for (const path of waiting.values()) {
-        workspace = pending.get(path)?.workspace;
-        if (workspace) break;
-      }
       for (const listing of workspace?.listings().values() ?? []) {
         for (const [dir, value] of listing.members ?? []) {
           if (!activeMembers.has(join(dir, "package.json")) || subscribed(dir, watched)) versions.push([dir, value.version]);

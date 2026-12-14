@@ -17,7 +17,7 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
-import { stamp, type FileStamp } from "./file-stamp.ts";
+import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
 
 /**
  * A driver as "reylo/module" exports it, the names that declare it, any one of which brings it, and
@@ -276,10 +276,24 @@ function workspaceAt(root: string, build?: object) {
 
 /** A watch can observe two different listings with the same directory stamp.
  * Retire the shared snapshot, even if a timer already refreshed it since the SQL load. */
-export function workspaceWatch(root: string) {
+export function workspaceWatch(root: string, watched: WatchInputs["listings"]) {
   return {
     invalidate: () => workspaces.delete(root),
-    listings: () => workspaceAt(root).packages.paths.listings,
+    listings() {
+      // A parent event can precede creation of a new member's manifest. Until the
+      // next SQL load attaches watches, check newly discovered directories directly.
+      const current = workspaces.get(root)?.packages.paths.listings;
+      if (current && current !== watched) {
+        for (const [dir, listing] of current) {
+          if (!listing.identity || watched.get(dir)?.identity === listing.identity) continue;
+          if ((listing.manifest === null && stamp(join(dir, "package.json"))) || listedChildren(dir) !== listing.children) {
+            workspaces.delete(root);
+            break;
+          }
+        }
+      }
+      return workspaceAt(root).packages.paths.listings;
+    },
   };
 }
 

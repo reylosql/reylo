@@ -85,11 +85,10 @@ function watchInputs(session: Session, installed?: WatchInputs): ModuleWatches {
   // Driver discovery already checked each path, shared across queries in this build.
   for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
   for (const file of installed?.missing ?? []) if (!watched.has(file)) missing.add(file);
-  const root = installed?.root;
   return {
     watched: [...watched], missing: [...missing], directories: installed?.directories ?? [],
     listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
-    ...(root ? { workspace: workspaceWatch(root) } : {}),
+    ...(installed?.root ? { workspace: workspaceWatch(installed.root, installed.listings) } : {}),
   };
 }
 
