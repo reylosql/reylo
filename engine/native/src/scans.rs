@@ -728,15 +728,18 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// numbers its cursors and registers apart from the others, so each is read on its own
 /// ([`sqlite_program`]). `explain query plan`, with the plans of triggers on, names the columns
 /// of every program's automatic indexes (`automatic`) in the same order, so each program takes the
-/// lists the ones before it left.
+/// lists the ones before it left. One count the programs share is the statement's broken foreign
+/// keys, which only an `FkCounter 0` adding to it raises: where none does, a loop that runs only
+/// while it is above zero never runs.
 pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
     let programs = listing.chunk_by(|a, b| b.addr > a.addr);
     let mut automatic = automatic.iter();
+    let breaks_keys = listing.iter().any(|o| o.opcode == "FkCounter" && o.p1 == 0 && o.p2 > 0);
     // One finding for a table and its columns, the first a program gives, which one index
     // serves: a foreign key's check in the statement's own program joins the child to the
     // parent's row, and its action's program filters the same rows by the key it is passed.
     let mut out: Vec<Scan> = Vec::new();
-    for scan in programs.flat_map(|ops| sqlite_program(ops, &mut automatic, catalog)) {
+    for scan in programs.flat_map(|ops| sqlite_program(ops, &mut automatic, breaks_keys, catalog)) {
         if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
             out.push(scan);
         }
@@ -754,27 +757,34 @@ pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 /// `old` and `new` values, which the program reads from the one that runs it (`Param`), are no
 /// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
 /// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
-/// program's order).
-fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>, catalog: &SqliteCatalog) -> Vec<Scan> {
+/// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
+/// repairs, is read only where the statement can break a key (`breaks_keys`).
+fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>, breaks_keys: bool, catalog: &SqliteCatalog) -> Vec<Scan> {
     let mut opened: HashMap<i64, &Btree> = HashMap::new();
     for op in ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite") {
         if let Some(b) = catalog.roots.get(&(op.p3, op.p2)) {
             opened.insert(op.p1, b);
         }
     }
-    let autoindexes: Vec<i64> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").map(|o| o.p1).collect();
+    // Each automatic index the program builds takes the next list, whatever fills it: a table's
+    // loop, or a subquery's rows.
+    let autoindexes: Vec<(i64, i64, Vec<String>)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").map(|o| (o.addr, o.p1, automatic.next().cloned().unwrap_or_default())).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // The last instruction before `at` that writes register `reg`.
     let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && writes(o) == Some(reg)).last();
     let mut out = Vec::new();
     for &(cursor, from, to) in &loops {
+        if !breaks_keys && ops.iter().any(|o| o.opcode == "FkIfZero" && o.p1 == 0 && o.addr < from && o.p2 > to) {
+            continue;
+        }
         let nested: Vec<(i64, i64)> = loops.iter().filter(|&&(_, a, b)| a > from && b < to).map(|&(_, a, b)| (a, b)).collect();
         let own = |o: &&Op| o.addr > from && o.addr < to && !nested.iter().any(|&(a, b)| o.addr > a && o.addr < b);
         // The loop that fills an automatic index, in its own body rather than a loop inside it,
-        // counted whatever it reads, so that each takes its own list of columns.
-        if ops.iter().filter(own).any(|o| o.opcode == "IdxInsert" && autoindexes.contains(&o.p1)) {
-            let columns = automatic.next().cloned().unwrap_or_default();
+        // with the columns of the index it fills: the last opened on that cursor before it.
+        let fills = ops.iter().filter(own).find_map(|i| (i.opcode == "IdxInsert").then(|| autoindexes.iter().filter(|(at, c, _)| *c == i.p1 && *at < i.addr).last()).flatten());
+        if let Some((_, _, columns)) = fills {
+            let columns = columns.clone();
             if let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) {
                 out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
             }

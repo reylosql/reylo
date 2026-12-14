@@ -637,10 +637,12 @@ mod tests {
         // finding a child, and cascades into invoices.
         assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices: org_id", "users: org_id"]);
         // An `after` and a `before` trigger, and an `instead of` trigger on a view, whose update
-        // fires the `after` trigger. An insert its trigger makes write more than one row also looks
-        // for the children its new key repairs, which a child written before it leaves.
+        // fires the `after` trigger. An insert that writes more than one row (its trigger's, or a
+        // second row) has a loop for the children a new key repairs, which never runs where
+        // nothing in the statement breaks a key.
         assert_eq!(read("update orgs set name = ?1 where id = ?2"), ["audit: org_name"]);
-        assert_eq!(read("insert into orgs (name) values (?1)"), ["audit: org_name", "invoices: org_id", "users: org_id"]);
+        assert_eq!(read("insert into orgs (name) values (?1)"), ["audit: org_name"]);
+        assert_eq!(read("insert into orgs (name) values (?1), (?2)"), ["audit: org_name"]);
         assert_eq!(read("update org_names set name = ?1 where id = ?2"), ["audit: org_name"]);
         assert_eq!(read("delete from users where id = ?1"), ["notes: body"]);
         // An index on each column serves every one of them.
@@ -662,6 +664,8 @@ mod tests {
              create table people (id integer primary key, email text, phone text) strict;
              create table lookup (id integer primary key, by_email text, by_phone text, v text) strict;
              create table hits (id integer primary key, v text) strict;
+             create table other (id integer primary key, handle text) strict;
+             create trigger people_checked before insert on people begin insert into hits (v) select p.email from people p join (select distinct handle from other) o on o.handle = p.email where p.id > 0; end;
              create trigger people_added after insert on people begin insert into hits (v) select l.v from people p join lookup l on l.by_email = p.email; insert into hits (v) select l.v from people p join lookup l on l.by_phone = p.phone; end;
              create trigger teams_moved after update of region on teams begin update a set y = 'z' where x = old.slug; delete from b where x = old.region; delete from a where y = new.slug; end;",
         )
@@ -669,14 +673,17 @@ mod tests {
         // The delete's own check joins members to the team's row, and the cascade filters the
         // same rows by the key it is passed: one finding. The deferred key is checked too.
         assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (join): slug, region", "tags (join): team"]);
-        // A new team ends a deferred violation a tag written before it left.
+        // A new team ends a deferred violation a tag written before it left. A second row makes
+        // the insert look for the members a new key repairs, which no row of it breaks.
         assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags: team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags: team"]);
         // A new region changes members' key, not tags', and the trigger filters by `old` and `new`.
         assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (join): slug, region"]);
         // A row written before its parent, in one statement, breaks the key until the parent's row
         // comes, which looks for the children it repairs.
         assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes: parent_id"]);
-        // A trigger's joins that SQLite builds an automatic index for, each on its own columns.
+        // A trigger's joins that SQLite builds an automatic index for, each on its own columns,
+        // after another trigger's automatic index of a subquery's rows, which is no table's.
         assert_eq!(read_on(&db, "insert into people (email, phone) values (?1, ?2)"), ["lookup (join): by_email", "lookup (join): by_phone"]);
     }
 
