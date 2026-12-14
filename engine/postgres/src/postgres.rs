@@ -2144,7 +2144,7 @@ impl<'a> Engine<'a> {
 
     /// Where each target of `sql`'s select list, or of a write's RETURNING list, lies among its
     /// `count` result columns ([`crate::analysis::places`]). One `*` is what the other targets leave; of
-    /// several, each is as wide as the server describes it alone over the statement's FROM
+    /// several, each is as wide as the server describes it alone in the statement's scope
     /// ([`jsonshape::star_probes`]). Empty where the statement has no such list.
     fn places(&self, sql: &str, count: usize, trust: &Trust) -> Lazy<TargetPlaces> {
         let Some(mut widths) = infer::target_widths(sql) else { return Some(Vec::new()) };

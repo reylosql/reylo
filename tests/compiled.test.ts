@@ -200,6 +200,8 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "path.sql": "select public.posts.id from posts, archive.posts where public.posts.id = :id",
       "values.sql": "select v.*, p.id::int as cast_id, p.id, q.* from posts p cross join (values ((row(1,2)).*)) v cross join generate_series(1,1) q(n)",
       "target.sql": "with posts as (select 1 as id) delete from posts where posts.id = :id returning posts.id",
+      "returning.sql": "with members as (select 1 as n) update members m set post = :post from posts p where m.post = p.id returning m.*, p.id::int as cast_id, p.id as post_id, p.*",
+      "returning_cte.sql": "with members as (select id::int as n from authors) delete from members m using members q where m.author = :author returning m.*, m.post as post_id, q.*",
       "source.sql": "with posts as (select 1 as id) update posts p set writer = null from posts q where q.id = :id returning q.id",
       "separate.sql": "with changed as (update activity set (n, author) = (1, null)) insert into members(author, post) values (1, :id) returning post as id",
       "prefix.sql": "insert into members select :author, t.* from (values (1)) t",
@@ -225,6 +227,10 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
     assert.ok(files["after.sql"]!.includes(`post_id: ${post}`), files["after.sql"]!);
     assert.ok(files["values.sql"]!.includes(`cast_id: number; id: ${post}`), files["values.sql"]!);
+    assert.ok(files["returning.sql"]!.includes(`export type Params = { post: ${post} };`), files["returning.sql"]!);
+    assert.ok(files["returning.sql"]!.includes(`export type Row = { author: ${author}; post: ${post}; cast_id: number; post_id: ${post}; id: ${post}; writer: ${author} | null };`), files["returning.sql"]!);
+    assert.ok(files["returning_cte.sql"]!.includes(`export type Params = { author: ${author} };`), files["returning_cte.sql"]!);
+    assert.ok(files["returning_cte.sql"]!.includes(`export type Row = { author: ${author} | null; post: ${post} | null; post_id: ${post} | null; n: number | null };`), files["returning_cte.sql"]!);
     assert.ok(files["prefix.sql"]!.includes(`export type Params = { author: ${author} };`), files["prefix.sql"]!);
     for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source"]) {
       assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
