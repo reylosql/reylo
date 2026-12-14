@@ -185,7 +185,7 @@ test("a build validates a recursive workspace once across apps and queries, and 
 });
 
 function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown) {
-  const project = { watched: [], dialect: "postgres" };
+  const project = { watched: [] as string[], dialect: "postgres" };
   t.mock.method(Session, "for", async () => ({
     project,
     analyze: () => ({ ok: true, entry, analysis: { diagnostics: [], params: [], columns: [] } }),
@@ -708,6 +708,52 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
   } finally {
     await server.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const known of [false, true]) test(`a workspace joins Vite's pending env change (already loaded: ${known})`, async (t) => {
+  const root = pkg({ workspaces: ["packages/*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1", "analytics.sql": "select 2" }, join(root, "packages", "app"));
+  const env = join(root, ".env.local"), db = join(root, "packages", "db");
+  const analytics = join(app, "analytics.sql"), query = join(app, "q.sql");
+  const project = mockAnalysis(t);
+  const plugin = vite();
+  const watcher = Object.assign(new EventEmitter(), { options: { usePolling: true, awaitWriteFinish: { stabilityThreshold: 700 } } });
+  const changed: string[] = [];
+  watcher.on("change", (path) => changed.push(path));
+  plugin.configResolved({ root: app });
+  plugin.configureServer({ watcher });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(fs, "stat", (path: string, _options: unknown, done: (error: null, info?: fs.BigIntStats) => void) =>
+    done(null, fs.statSync(path, { bigint: true, throwIfNoEntry: false })));
+  syncBuiltinESMExports();
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile() {}, warn: assert.fail }, id);
+  try {
+    project.dialect = "clickhouse";
+    project.watched.push(env);
+    await load(analytics);
+    project.dialect = "postgres";
+    project.watched.length = 0;
+    writeFileSync(env, "X=1");
+    if (!known) t.mock.timers.tick(250); // The env watch starts the window before the first workspace load.
+    assert.equal((await load(query))?.code, "pgDriver");
+    mkdirSync(db);
+    if (!known) writeFileSync(join(db, "package.json"), "{");
+    t.mock.timers.tick(250);
+    t.mock.timers.tick(known ? 700 : 450);
+    if (!known) {
+      assert.deepEqual(changed, []);
+      pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
+      t.mock.timers.tick(700);
+      assert.deepEqual(changed, []);
+      t.mock.timers.tick(700);
+    }
+    assert.deepEqual(changed, [analytics, query]);
+    assert.equal((await load(query))?.code, known ? "pgDriver" : "pgDriver,postgresJsDriver");
+  } finally {
+    plugin.closeBundle();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 

@@ -242,14 +242,17 @@ export default function reylo() {
     // Listing churn is not a write. Only a manifest version change starts
     // another interval, even when the replacement kept the same inode.
     if (settling) return;
-    // Use one baseline even when a selector with no driver list starts the window.
-    const workspace = pending.get(file)?.workspace ?? selectors.values().find((s) => s.workspace)?.workspace;
+    // Take a baseline even if a query without drivers starts the window. If the
+    // workspace loads later, its first queued change needs a full interval too.
+    let workspace = pending.get(file)?.workspace ?? selectors.values().find((s) => s.workspace)?.workspace;
     const snapshot = () => {
+      workspace ??= waiting.values().map((path) => pending.get(path)?.workspace).find(Boolean);
+      if (!workspace) return;
       const watched = dev?.getWatched?.();
       // A directory can acquire a new package mid-window. Sample discovery's
       // current members, not just the files Vite already knows about.
       const versions: [string, string][] = [];
-      for (const listing of workspace?.listings().values() ?? []) {
+      for (const listing of workspace.listings().values()) {
         for (const [dir, value] of listing.members ?? []) {
           if (!activeMembers.has(join(dir, "package.json")) || subscribed(dir, watched)) versions.push([dir, value.version]);
         }
