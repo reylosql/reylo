@@ -215,7 +215,15 @@ pub(crate) fn installed_drivers(dialect: Dialect, app: Option<&Path>, dir: Optio
             all.iter().collect()
         }
     };
-    Some(keep.into_iter().map(|&(driver, _, _)| driver.to_string()).collect())
+    // pg-cursor augments pg, not another driver to name in js.drivers (src/installed-drivers.ts).
+    let driver_name = |&(driver, _, _): &DriverEntry| {
+        if driver == "pgDriver" && (read.is_none() || has("pg-cursor")) {
+            "pgCursorDriver".to_string()
+        } else {
+            driver.to_string()
+        }
+    };
+    Some(keep.into_iter().map(driver_name).collect())
 }
 
 fn nearest_package_json(from: &Path) -> Option<PathBuf> {
@@ -725,6 +733,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reylo-ts-drivers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+
+        // pg-cursor augments pg, including when js.drivers names pg explicitly.
+        std::fs::write(dir.join("package.json"), r#"{"dependencies":{"pg":"*"}}"#).unwrap();
+        assert_eq!(installed_drivers(Dialect::Postgres, Some(&dir), Some(&dir), None, true).unwrap(), vec!["pgDriver"]);
+        std::fs::write(dir.join("package.json"), r#"{"dependencies":{"pg":"*","pg-cursor":"*"}}"#).unwrap();
+        for declared in [None, Some(["pg".to_string()].as_slice())] {
+            assert_eq!(installed_drivers(Dialect::Postgres, Some(&dir), Some(&dir), declared, true).unwrap(), vec!["pgCursorDriver"]);
+        }
 
         // Bare package -> all 12 SQLite drivers.
         std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();

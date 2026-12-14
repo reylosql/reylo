@@ -37,6 +37,7 @@ const ELSEWHERE: Record<string, RegExp> = {
   "postgres.js": /as on postgres\.js/,
   "Bun.sql": /as on Bun\.sql/,
   "pg-promise": /a pg-promise database/,
+  "Postgres cursor": /client_connection_check_interval/,
   "mariadb": /as on mariadb's pool/,
   "libSQL": /as on @libsql\/client/,
   "Postgres's catalog reading": /pg_catalog\.pg_attribute/,
@@ -83,6 +84,8 @@ test("a bundle of a query holds its dialect's drivers, and no other dialect's no
 });
 
 test("a bundle holds js.codecs and Postgres's rarer types where a module passes them", async () => {
+  const cursor = await bundle(MODULE.postgres.replaceAll("pgDriver", "pgCursorDriver"));
+  assert.match(cursor.text, /client_connection_check_interval/);
   const coded = await bundle(`import { definePostgresQuery, codecRuntime, readTimestamptz, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select now() as at", params: [], columns: [["at", "timestamptz"]], codecs: { at: "instant" }, codecRuntime, readers: { timestamptz: readTimestamptz }, drivers: [pgDriver] });`);
   assert.ok(coded.files.includes("src/codecs.ts"));
   const typed = await bundle(`import { definePostgresQuery, postgresTypes, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select point(1, 2) as p", params: [], columns: [["p", "point"]], postgresTypes, drivers: [pgDriver] });`);

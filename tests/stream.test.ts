@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { defineQuery, stream, where, type Query } from "../src/index.ts";
+import { pgDriver } from "../src/decode.ts";
+import { sqlModule } from "../src/loader.ts";
+import { pg as postgresType } from "./descriptors.ts";
+import { closeSessions, driver, MODULE, pgLive, postgresDatabase } from "./helpers.ts";
+
+const setup = "create table items(id int primary key); insert into items select generate_series(1, 9); create sequence seq";
+const list = defineQuery<{}, { id: number }, "many", "postgres">({
+  dialect: "postgres", sql: "select id from items order by id desc", params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
+});
+
+test("unsupported clients, cardinalities and invalid options run nothing", { skip: pgLive }, async () => {
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: "postgres://127.0.0.1:1/postgres" });
+  const client = new pg.Client();
+  try {
+    assert.equal("stream" in list.bindClient(client), false);
+    await assert.rejects(Array.fromAsync(list.stream(client)), /pg Pool/);
+    const noCursor = defineQuery<{}, { id: number }, "many", "postgres">({
+      dialect: "postgres", sql: "select id from items", params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true, drivers: [pgDriver],
+    });
+    assert.throws(() => noCursor.bindClient(pool).stream(), /pg-cursor/);
+    for (const pageSize of [0, -1, 0.5, NaN, Infinity, 8193, 2 ** 32]) {
+      await assert.rejects(Array.fromAsync(list.stream(pool, {}, { pageSize })), RangeError);
+    }
+    const signal = new AbortController().signal;
+    for (const options of [{ signal: {} }, signal, null, { size: 5 }]) {
+      await assert.rejects(Array.fromAsync(list.stream(pool, {}, options as never)), TypeError);
+    }
+    for (const params of [{ signal }, { pageSize: 1 }, signal]) {
+      await assert.rejects(Array.fromAsync(list.stream(pool, params)), TypeError);
+    }
+    for (const cardinality of ["one", "maybeOne", "none"] as const) {
+      const single = defineQuery({ dialect: "postgres", sql: "select 1", params: [], cardinality, readOnly: true });
+      assert.equal("stream" in single.bindClient(pool), false);
+      assert.throws(() => single.stream(pool as never), /many-row/);
+    }
+    assert.equal(pool.totalCount, 0);
+  } finally {
+    await pool.end();
+  }
+});
+
+test("a Postgres import streams the same rows as .run(), with its own codecs and checks, on all three paths", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_stream_rows", setup);
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: own.url, max: 1, types: { getTypeParser: () => () => "not raw" } });
+  const dir = mkdtempSync(join(tmpdir(), "reylo-stream-"));
+  writeFileSync(join(dir, "package.json"), '{"dependencies":{"pg":"*","pg-cursor":"*"}}');
+  writeFileSync(join(dir, ".env"), `DATABASE_URL=${own.url}\n`);
+  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  codecs:\n    decimal: number\n    bytes: string\n");
+  async function built(name: string, sql: string) {
+    const file = join(dir, name + ".sql");
+    writeFileSync(file, sql);
+    const { code } = await sqlModule(file, sql, dir);
+    const out = join(dir, name + ".mjs");
+    writeFileSync(out, code.replace('from "reylo/module"', `from ${JSON.stringify(MODULE)}`));
+    return (await import(pathToFileURL(out).href)).default;
+  }
+  try {
+    const read = await built("export", `select id, id::bigint * 10000000000 as external_id, :ratio::numeric as ratio, :bytes::bytea as b,
+      array[id,null] as a, jsonb_build_object('id',id,'d',1.25::numeric) as j, date '2020-01-02' as day
+      from items where id > :after order by id desc`);
+    const bound = read.bindClient(pool);
+    const options = { pageSize: 3 };
+    for (const after of [9, 8, 3, 2]) {
+      const params = { after, ratio: 1.25, bytes: "AAEC" };
+      const expected = await read.run(pool, params);
+      assert.deepEqual(expected.map((row: { id: number }) => row.id), Array.from({ length: 9 - after }, (_, i) => 9 - i));
+      for (const rows of [read.stream(pool, params, options), bound.stream(params, options), stream(pool, read, params, options)]) {
+        assert.deepEqual(await Array.fromAsync(rows), expected);
+      }
+    }
+    await assert.rejects(Array.fromAsync(bound.stream({ after: 1, ratio: 2, bytes: "%" })), /export\.sql: Parameter "bytes"/);
+    const plain = await built("plain", "select id from items");
+    for (const unsafe of [
+      await built("delete", "delete from items returning id"),
+      await built("cte", "with d as (delete from items returning id) select * from d"),
+      await built("lock", "select id from items for update"),
+      await built("volatile", "select nextval('seq') from items"),
+      plain.extend(where`random() > 0`),
+    ]) {
+      assert.equal(unsafe.readOnly, false);
+      await assert.rejects(Array.fromAsync(unsafe.stream(pool)), /read-only/);
+    }
+    await own.sql.unsafe("alter table items alter column id type text using '0' || id::text");
+    await assert.rejects(Array.fromAsync(plain.stream(pool)), /unchanged columns/);
+    await own.sql.unsafe("create type mood as enum ('happy', 'sad')");
+    const custom = await built("custom", "select 'happy'::mood as mood from items");
+    await assert.rejects(Array.fromAsync(custom.stream(pool)), /built-in Postgres types/);
+  } finally {
+    await pool.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("the money parameter check runs on the cursor's own session, before opening the portal", { skip: pgLive }, async (t) => {
+  const own = await postgresDatabase("reylo_stream_money", setup);
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
+  const fees = defineQuery<{ fee: string }, { amount: string }, "many", "postgres">({
+    dialect: "postgres", sql: "select $1::money::numeric::text as amount from items", params: ["fee"], inputs: { fee: { type: postgresType("money") } },
+    columns: [["amount", "text"]], cardinality: "many", readOnly: true,
+  });
+  try {
+    const client = await pool.connect();
+    await client.query("set lc_monetary = 'C'");
+    const queries = t.mock.method(client, "query").mock;
+    client.release();
+    const rows = await Array.fromAsync(fees.stream(pool, { fee: "1234.50" }));
+    assert.equal(rows[0]?.amount, "1234.50");
+    assert.match(queries.calls[0]!.arguments[0].text, /::money::text/);
+  } finally {
+    await pool.end();
+    await own.drop();
+  }
+});
+
+test("a cursor fetches on demand, and returns its connection on break, throw and decode failure", { skip: pgLive }, async (t) => {
+  const own = await postgresDatabase("reylo_stream_pages", setup);
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
+  const pid = async () => (await pool.query("select pg_backend_pid() p")).rows[0].p;
+  const Cursor: { prototype: { read(size: number, callback: unknown): void } } = createRequire(import.meta.url)("pg-cursor");
+  const reads = t.mock.method(Cursor.prototype, "read").mock;
+  try {
+    const timed = new pg.Pool({ connectionString: own.url, max: 1, query_timeout: 3000 });
+    const binary = new pg.Pool({ connectionString: own.url, max: 1, binary: true });
+    try {
+      await assert.rejects(Array.fromAsync(list.stream(binary)), /binary: true/);
+      assert.equal(binary.idleCount, 1);
+      await assert.rejects(Array.fromAsync(list.stream(timed)), /query_timeout/);
+      assert.equal(timed.idleCount, 1);
+      assert.equal(reads.callCount(), 0);
+      assert.equal((await list.run(timed)).length, 9);
+    } finally {
+      await timed.end();
+      await binary.end();
+    }
+    const first = await pid();
+    const rows = list.stream(pool, {}, { pageSize: 2 })[Symbol.asyncIterator]();
+    assert.equal(pool.idleCount, 1);
+    assert.deepEqual((await rows.next()).value, { id: 9 });
+    const queued = pid();
+    assert.equal(pool.waitingCount, 1);
+    assert.deepEqual((await rows.next()).value, { id: 8 });
+    assert.equal(reads.callCount(), 1);
+    await rows.return!();
+    assert.equal(await queued, first);
+
+    const signal = new AbortController().signal;
+    for await (const row of list.stream(pool, {}, { signal, pageSize: 1 })) break;
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+    assert.equal(await pid(), first);
+    const failure = new Error("consumer");
+    await assert.rejects(async () => {
+      for await (const row of list.stream(pool, {}, { pageSize: 1 })) throw failure;
+    }, (error) => error === failure);
+    assert.equal(await pid(), first);
+
+    const bad = defineQuery<{}, unknown, "many", "postgres">({
+      dialect: "postgres", source: "bad.sql", sql: "select array[array[id]] as a from items", params: [], columns: [["a", "int[]"]], cardinality: "many", readOnly: true,
+    });
+    await assert.rejects(Array.fromAsync(bad.stream(pool, {}, { pageSize: 1 })), /bad\.sql: Column "a" holds an array of 2 dimensions/);
+    assert.equal(await pid(), first);
+    const late = defineQuery<{}, unknown, "many", "postgres">({
+      dialect: "postgres", sql: "select 100 / (i-5) as n from (select generate_series(1,9) as i) s", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
+    });
+    const seen: unknown[] = [];
+    await assert.rejects(async () => {
+      for await (const row of late.stream(pool, {}, { pageSize: 2 })) seen.push(row);
+    }, { code: "22012" });
+    assert.equal(seen.length, 4);
+    assert.deepEqual(await Array.fromAsync(list.stream(pool)), await list.run(pool));
+    const wide = defineQuery<{}, string, "many", "postgres">({
+      dialect: "postgres", sql: "select repeat('界', 21845) as body from generate_series(1,129)", params: [], columns: [["body", "text"]], value: true, cardinality: "many", readOnly: true,
+    });
+    reads.resetCalls();
+    let count = 0;
+    for await (const body of wide.stream(pool)) {
+      assert.equal(Buffer.byteLength(body), 65535);
+      count++;
+    }
+    assert.equal(count, 129);
+    assert.deepEqual(reads.calls.map((call) => call.arguments[0]), [128, 63]);
+  } finally {
+    await pool.end();
+    await own.drop();
+  }
+});
+
+test("an abort releases a single-slot pool before checkout, while queued, at a yield and during a blocked read", { skip: pgLive, timeout: 30000 }, async () => {
+  const own = await postgresDatabase("reylo_stream_abort", setup);
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: own.url, max: 1, connectionTimeoutMillis: 3000 });
+  const locker = new pg.Client(own.url);
+  await locker.connect();
+  try {
+    for (const stage of ["before", "queued", "paused", "blocked"]) {
+      const controller = new AbortController();
+      const signal = controller.signal;
+      const reason = new Error(stage);
+      if (stage === "before") controller.abort(reason);
+      const held = stage === "queued" ? await pool.connect() : undefined;
+      const blocked = stage === "blocked" ? (await pool.query("select pg_backend_pid() p")).rows[0].p : undefined;
+      if (blocked) await locker.query("begin; lock table items in access exclusive mode");
+      const rows = list.stream(pool, {}, { signal, pageSize: 1 })[Symbol.asyncIterator]();
+      if (stage === "paused") await rows.next();
+      const rejected = () => assert.rejects(rows.next(), (error) => error === reason);
+      const pending = stage === "paused" ? undefined : rejected();
+      if (stage === "queued") assert.equal(pool.waitingCount, 1);
+      if (blocked) {
+        // Observe the wait, rather than guessing how long the query takes to reach the server.
+        const deadline = Date.now() + 5000;
+        while (!(await own.sql`select 1 from pg_stat_activity where pid = ${blocked} and wait_event_type = 'Lock'`).length) {
+          assert.ok(Date.now() < deadline, "the cursor never reached the lock");
+          await delay(10);
+        }
+      }
+      controller.abort(reason);
+      if (stage === "before") assert.equal(pool.totalCount, 0);
+      if (pending) await pending;
+      held?.release();
+      await pool.query("select 1");
+      if (!pending) await rejected();
+      assert.equal(getEventListeners(signal, "abort").length, 0);
+      if (blocked) {
+        // On systems supporting client_connection_check_interval the backend notices the
+        // disconnect without first acquiring the lock.
+        if (process.platform !== "win32") {
+          const deadline = Date.now() + 5000;
+          while ((await own.sql`select 1 from pg_stat_activity where pid = ${blocked}`).length) {
+            assert.ok(Date.now() < deadline, "the backend is still waiting on the lock");
+            await delay(10);
+          }
+        }
+        await locker.query("rollback");
+      }
+    }
+  } finally {
+    await locker.end();
+    await pool.end();
+    await own.drop();
+  }
+});
+
+async function types(pool: { idleCount: number; connect(): Promise<{ release(): void }>; query(sql: string): Promise<{ rows: unknown[] }> }, client: { query(sql: string): Promise<{ rows: unknown[] }> }) {
+  const q = null! as Query<{ after: number }, { id: bigint }, "many", "postgres">;
+  const one = null! as Query<{}, number, "one", "postgres">;
+  const sqlite = null! as Query<{}, number, "many", "sqlite">;
+  const bound = q.bindClient(pool);
+  const rows: AsyncIterable<{ id: bigint }>[] = [q.stream(pool, { after: 1 }), bound.stream({ after: 1 }), stream(pool, q, { after: 1 })];
+  // @ts-expect-error not a pool
+  q.stream(client, { after: 1 });
+  // @ts-expect-error no cursor on a Client
+  q.bindClient(client).stream({ after: 1 });
+  // @ts-expect-error one row
+  one.stream(pool);
+  // @ts-expect-error one row
+  one.bindClient(pool).stream();
+  // @ts-expect-error wrong dialect
+  stream(pool, sqlite);
+  // @ts-expect-error required parameter
+  bound.stream();
+  // @ts-expect-error wrong parameter type
+  stream(pool, q, { after: "1" });
+  for await (const row of stream(pool, q, { after: 1 })) {
+    // @ts-expect-error an element, not the array or any
+    row.length;
+  }
+  return rows;
+}
+void types;

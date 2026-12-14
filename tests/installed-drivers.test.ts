@@ -1245,6 +1245,8 @@ test("a parent segment in a workspace glob can select a sibling of its literal p
 
 test("a module passes the drivers its app depends on, in the order they are tried", () => {
   assert.deepEqual(of("postgres", ["pg"]), ["pgDriver"]);
+  assert.deepEqual(of("postgres", ["pg", "pg-cursor"]), ["pgCursorDriver"]);
+  assert.deepEqual(installedDrivers("postgres", pkg({ dependencies: { pg: "*", "pg-cursor": "*" } }), { declared: ["pg"] })!.drivers, ["pgCursorDriver"]);
   assert.deepEqual(of("postgres", ["drizzle-orm", "postgres"], ["@electric-sql/pglite"]), ["drizzlePostgresDriver", "pgliteDriver", "postgresJsDriver"]);
   // Neon's Pool and Client are pg's shape, and its neon() function its own; pg-promise hands out pg's Pool.
   assert.deepEqual(of("postgres", ["@neondatabase/serverless"]), ["pgDriver", "neonDriver"]);
@@ -1351,7 +1353,7 @@ test("js.drivers names the drivers outright, and a wrapper is still kept where a
   assert.deepEqual(installedDrivers("postgres", pkg({}), { declared: ["bun", "@prisma/adapter-neon"] })!.drivers, ["pgDriver", "neonDriver", "bunPostgresDriver"]);
   // At a workspace's root, which says nothing of the app, the wrappers stay.
   const top = pkg({ name: "top", workspaces: ["apps/*"] });
-  assert.deepEqual(installedDrivers("postgres", top, { declared: ["pg"] })!.drivers, ["effectDriver", "drizzlePostgresDriver", "knexDriver", "pgDriver"]);
+  assert.deepEqual(installedDrivers("postgres", top, { declared: ["pg"] })!.drivers, ["effectDriver", "drizzlePostgresDriver", "knexDriver", "pgCursorDriver"]);
   // A module no bundler builds still passes every driver.
   assert.equal(installedDrivers("sqlite", null, { declared: ["d1"] })!.drivers.length, 12);
 });

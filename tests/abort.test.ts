@@ -60,22 +60,22 @@ test(".runSync(), .trySync() and the function .bindClient() returns take no opti
   for (const options of [{ signal }, signal, {}, null, { sginal: signal }]) {
     const run = (...args: unknown[]) => (one.runSync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
     const tryRun = (...args: unknown[]) => (one.trySync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
-    assert.throws(() => run(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .runSync() takes the parameters alone." });
+    assert.throws(() => run(options), { name: "TypeError", message: ".runSync() takes the parameters alone. Pass options to .run() or .try()." });
     // Thrown, never returned as the database's error.
-    assert.throws(() => tryRun(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .trySync() takes the parameters alone." });
+    assert.throws(() => tryRun(options), { name: "TypeError", message: ".trySync() takes the parameters alone. Pass options to .run() or .try()." });
   }
   // The function .bindClient() returns is a callback too, so only an argument that carries a signal is refused.
   for (const options of [{ signal }, signal]) {
-    await assert.rejects((one.bindClient(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: the function .bindClient() returns takes the parameters alone." });
+    await assert.rejects((one.bindClient(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "the function .bindClient() returns takes the parameters alone. Pass options to .run() or .try()." });
   }
   // Its index and array, as Array.prototype.map passes them, go through.
   const db = new DatabaseSync(":memory:");
   const echo = defineSqliteQuery<{ v: number }, number, "one">({ sql: "select ? as v", params: ["v"], cardinality: "one", value: true, inputs: { v: { type: lite("integer"), kind: "int", nullable: false } }, columns: [["v", "int"]], drivers: [syncSqliteDriver] });
   assert.deepEqual(await Promise.all([{ v: 1 }, { v: 2 }].map(echo.bindClient(db as never))), [1, 2]);
   db.close();
-  assert.throws(() => one.runSync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .runSync() takes no signal: only .run() and .try() do." });
-  assert.throws(() => one.trySync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .trySync() takes no signal: only .run() and .try() do." });
-  await assert.rejects(sleep.bindClient(untouchable)({ s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and the function .bindClient() returns takes no signal: only .run() and .try() do." });
+  assert.throws(() => one.runSync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .runSync() takes no signal. Pass { signal } to .run() or .try()." });
+  assert.throws(() => one.trySync(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and .trySync() takes no signal. Pass { signal } to .run() or .try()." });
+  await assert.rejects(sleep.bindClient(untouchable)({ s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal, and the function .bindClient() returns takes no signal. Pass { signal } to .run() or .try()." });
 });
 
 test("whileRunning: the cancel runs once, on abort, the listener goes when the statement settles, and the result waits for the cancel", async () => {
