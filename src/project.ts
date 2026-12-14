@@ -154,7 +154,7 @@ export function ownershipCandidates(from: string, env: Record<string, string | u
   for (const dir of ancestors(from, env)) {
     if (basename(dir) === "node_modules") break;
     const manifests = MANIFESTS.map((name) => join(dir, name));
-    const present = manifests.filter(existsSync);
+    const present = includeMarkers ? [] : manifests.filter(existsSync);
     // Discovery snapshots every candidate, including an absent one that can
     // appear during resolution. Afterward, a package.json remains significant
     // to driver selection even beside another manifest.
