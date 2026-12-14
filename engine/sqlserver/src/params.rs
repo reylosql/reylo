@@ -7,7 +7,8 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
+use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
+use sqlparser::tokenizer::Location;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -48,35 +49,47 @@ pub fn columns(statement: &Statement, host: &Host) -> Lazy<Columns> {
     Some(Columns { nullable })
 }
 
-/// The index a rewritten placeholder names (`@p_2` is the second parameter).
-fn param_index(e: &Expr) -> Option<usize> {
+/// The parameter a rewritten placeholder names (`@p_2` is the second parameter).
+fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
     match e {
-        Expr::Nested(inner) => param_index(inner),
-        Expr::Identifier(i) if i.quote_style.is_none() => i.value.strip_prefix("@p_")?.parse::<usize>().ok()?.checked_sub(1),
+        Expr::Nested(inner) => param(inner, order),
+        Expr::Identifier(i) if i.quote_style.is_none() => {
+            let n = i.value.strip_prefix("@p_")?;
+            if !matches!(n.as_bytes().first(), Some(b'1'..=b'9')) {
+                return None;
+            }
+            order.get(n.parse::<usize>().ok()?.checked_sub(1)?)
+        }
         _ => None,
     }
 }
 
-fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
-    order.get(param_index(e)?)
-}
-
-/// Whether the parameter the server could not type is OPENJSON's document.
+/// Match OPENJSON's direct first argument, not its path. The batch need not parse: SQL Server
+/// accepts a variable for the path, where sqlparser expects a literal.
 pub fn openjson(sql: &str, index: usize) -> bool {
-    struct Document(usize);
-    impl Visitor for Document {
-        type Break = ();
+    use sqlparser::dialect::MsSqlDialect;
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Token, Tokenizer};
 
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            if let TableFactor::OpenJsonTable { json_expr, .. } = factor {
-                if param_index(json_expr) == Some(self.0) {
-                    return ControlFlow::Break(());
-                }
-            }
-            ControlFlow::Continue(())
+    let Ok(mut tokens) = Tokenizer::new(&MsSqlDialect {}, sql).tokenize() else { return false };
+    tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+    let name = format!("@p_{}", index + 1);
+    tokens.iter().enumerate().any(|(i, token)| {
+        if !matches!(token, Token::Word(w) if w.keyword == Keyword::OPENJSON) || (i > 0 && tokens[i - 1] == Token::Period) {
+            return false;
         }
-    }
-    crate::batch::parse(sql).is_some_and(|statements| statements.visit(&mut Document(index)).is_break())
+        let mut rest = tokens[i + 1..].iter().peekable();
+        if rest.next() != Some(&Token::LParen) {
+            return false;
+        }
+        let mut depth = 0;
+        while rest.next_if(|t| **t == Token::LParen).is_some() {
+            depth += 1;
+        }
+        matches!(rest.next(), Some(Token::Word(w)) if w.quote_style.is_none() && w.value == name)
+            && (0..depth).all(|_| rest.next() == Some(&Token::RParen))
+            && matches!(rest.next(), Some(Token::Comma | Token::RParen))
+    })
 }
 
 /// The parameters the caller may pass null for, by name.
@@ -95,43 +108,93 @@ pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Column
 }
 
 /// A wider declaration can change a result's type, as DATALENGTH of a MAX value returns bigint,
-/// not int. Only widen when every occurrence goes straight into a comparison, a cast or a column:
-/// the predicate, target type or column then fixes the result type. An unparsed use counts too.
-pub fn widenable(statements: &[&Statement], order: &[String], lexed: &crate::lex::Lexed) -> HashSet<String> {
+/// not int. Only widen when every occurrence goes straight into a comparison or a destination
+/// with its own type (a cast, column, variable or procedure parameter). An unparsed use counts too.
+pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     use sqlparser::ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
-    let mut remaining = HashMap::new();
-    for p in &lexed.placeholders {
-        *remaining.entry(p.name.clone()).or_insert(0i32) += 1;
-    }
-    let mut consume = |e: &Expr| {
-        if let Some(n) = param(e, order).and_then(|p| remaining.get_mut(p)) {
-            *n -= 1;
+
+    #[derive(Default)]
+    struct Fixed(HashSet<Location>);
+    impl Fixed {
+        fn mark(&mut self, mut e: &Expr) {
+            while let Expr::Nested(inner) = e {
+                e = inner;
+            }
+            if let Expr::Identifier(i) = e {
+                self.0.insert(i.span.start);
+            }
         }
-    };
-    for &s in statements {
-        writes(s, |_, value| consume(value));
-        let _ = sqlparser::ast::visit_expressions(s, |e| {
+    }
+    impl Visitor for Fixed {
+        type Break = ();
+
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::Declare { stmts } => {
+                    for d in stmts {
+                        if let Some(DeclareAssignment::MsSqlAssignment(value)) = &d.assignment {
+                            self.mark(value);
+                        }
+                    }
+                }
+                Statement::Execute { name: Some(_), parameters, .. } => {
+                    for value in parameters {
+                        self.mark(value);
+                    }
+                }
+                _ => writes(s, |_, value| self.mark(value)),
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
-                Expr::Cast { expr, .. } | Expr::Convert { expr, data_type: Some(_), .. } => consume(expr),
+                Expr::Cast { expr, .. } | Expr::Convert { expr, data_type: Some(_), .. } => self.mark(expr),
                 Expr::BinaryOp { left, op: Eq | NotEq | Gt | GtEq | Lt | LtEq, right } | Expr::Like { expr: left, pattern: right, .. } => {
-                    consume(left);
-                    consume(right);
+                    self.mark(left);
+                    self.mark(right);
                 }
                 Expr::InList { expr, list, .. } => {
-                    consume(expr);
-                    list.iter().for_each(&mut consume);
+                    self.mark(expr);
+                    for item in list {
+                        self.mark(item);
+                    }
                 }
                 Expr::Between { expr, low, high, .. } => {
-                    consume(expr);
-                    consume(low);
-                    consume(high);
+                    self.mark(expr);
+                    self.mark(low);
+                    self.mark(high);
                 }
                 _ => {}
             }
-            ControlFlow::<()>::Continue(())
-        });
+            ControlFlow::Continue(())
+        }
     }
-    remaining.into_iter().filter_map(|(name, n)| (n == 0).then_some(name)).collect()
+
+    // Match each occurrence by position, not by name: a batch can also declare locals like
+    // @p_01. The parser counts characters from one; the rewrite records byte offsets.
+    let mut fixed = Fixed::default();
+    for statement in statements {
+        let _ = statement.visit(&mut fixed);
+    }
+    let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
+    let mut at = Location::new(1, 1);
+    let mut last = 0;
+    for token in &rewritten.tokens {
+        for c in rewritten.sql[last..token.start].chars() {
+            if c == '\n' {
+                at.line += 1;
+                at.column = 1;
+            } else {
+                at.column += 1;
+            }
+        }
+        if !fixed.0.contains(&at) {
+            safe.remove(&token.name);
+        }
+        last = token.start;
+    }
+    safe
 }
 
 /// Each assigned expression and its column name, empty for an INSERT without a column list.
@@ -171,12 +234,22 @@ mod tests {
     #[test]
     fn every_use_must_admit_a_wider_binding() {
         use crate::lex::{lex, rewrite, Target};
-        let sql = "select datalength(:a + 'x'), cast(:b as varchar(10)) from t where x = :a and y = :b and [@p_1] = :c";
+        let sql = "declare @p_02 int = 1;\nif :d = N'é' select datalength(:a + 'x'), cast(:b as varchar(10)) from t where x = :a and y = :b and [@p_1] = :c and @p_02 = 1";
         let lexed = lex(sql, crate::dialect::Dialect::Sqlserver).unwrap();
         let rewritten = rewrite(sql, &lexed, Target::AtNumbered);
-        let s = parse(&rewritten.sql);
-        assert_eq!(widenable(&[&s], &rewritten.order, &lexed), ["b".to_string(), "c".to_string()].into_iter().collect());
-        assert!(widenable(&[], &rewritten.order, &lexed).is_empty());
+        let statements = crate::batch::parse(&rewritten.sql).unwrap();
+        assert_eq!(widenable(&statements, &rewritten), ["b".to_string(), "c".to_string(), "d".to_string()].into_iter().collect());
+        assert!(widenable(&[], &rewritten).is_empty());
+    }
+
+    #[test]
+    fn only_the_direct_openjson_document_gets_the_cast_hint() {
+        let sql = "select * from OpEnJsOn(/*json*/ ((@p_1)), @p_2)";
+        assert!(openjson(sql, 0));
+        assert!(!openjson(sql, 1));
+        for sql in ["select * from openjson(@p_01)", "select * from openjson([@p_1])", "select * from openjson((@p_1) + '[]')", "select * from dbo.openjson(@p_1)", "select 'openjson(@p_1)'"] {
+            assert!(!openjson(sql, 0), "{sql}");
+        }
     }
 
     #[test]

@@ -31,14 +31,14 @@ use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectIte
 /// `suggested_precision`, `suggested_scale`). An error where a parameter's type cannot be deduced.
 pub const UNDECLARED: &str = "exec sys.sp_describe_undeclared_parameters @tsql = @P1";
 
-/// The database's default collation, which a parameter of a character type takes.
-pub const DATABASE_COLLATION: &str = "select convert(nvarchar(128), databasepropertyex(db_name(), 'Collation'))";
+/// The code page of the database's default collation, which a character parameter takes.
+pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage'))";
 
 /// The first result set's columns, given the parameters' declarations (`@P2`, NULL for none), in
 /// browse mode, which names each column's source and adds the source's hidden key columns. A
 /// statement the server refuses is one row with its error in the last two columns, not an error.
 /// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
-pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, collation_name, \
+pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')), \
     source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
 
@@ -109,11 +109,11 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let deduced: Deduced = if rewritten.order.is_empty() {
         Vec::new()
     } else {
-        let collation = host.query(DATABASE_COLLATION, Vec::new(), Scope::Session);
+        let code_page = host.query(DATABASE_CODE_PAGE, Vec::new(), Scope::Session);
         let undeclared = host.query(UNDECLARED, vec![json!(apart)], Scope::Statement);
-        let collation = collation?.ok().and_then(|rows| rows.first()?.first().and_then(as_str).map(String::from));
+        let code_page = code_page?.ok().and_then(|rows| rows.first().map(|row| int(row.first()))).unwrap_or(0);
         match undeclared? {
-            Ok(rows) => deduced(&rows, rewritten.order.len(), collation.as_deref()),
+            Ok(rows) => deduced(&rows, rewritten.order.len(), code_page),
             Err(e) => {
                 let message = authored(&e.message);
                 // A parameter the server cannot type takes a cast, at the parameter.
@@ -207,7 +207,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
-    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(&all, &rewritten.order, &lexed));
+    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
     let params: Vec<Param> = lexed
         .params
         .iter()
@@ -337,7 +337,7 @@ fn each_use_apart<'a>(rewritten: &lex::Rewritten, lexed: &'a Lexed) -> (String, 
 /// Each parameter's deduced type, in binding order, by the name the rewrite gave it (`@p_1`).
 /// A parameter of a character type takes the database's default collation, whose code page its
 /// length in bytes is counted in.
-fn deduced(rows: &[Vec<Value>], count: usize, collation: Option<&str>) -> Deduced {
+fn deduced(rows: &[Vec<Value>], count: usize, code_page: i64) -> Deduced {
     let mut out: Deduced = vec![None; count];
     for row in rows {
         let Some(name) = row.get(1).and_then(as_str) else { continue };
@@ -346,7 +346,7 @@ fn deduced(rows: &[Vec<Value>], count: usize, collation: Option<&str>) -> Deduce
         if n == 0 || n > count {
             continue;
         }
-        out[n - 1] = Some(Described { name: ty.to_string(), max_length: int(row.get(4)), precision: int(row.get(5)) as u32, scale: int(row.get(6)) as u32, collation: collation.map(String::from) });
+        out[n - 1] = Some(Described { name: ty.to_string(), max_length: int(row.get(4)), precision: int(row.get(5)) as u32, scale: int(row.get(6)) as u32, code_page });
     }
     out
 }
@@ -369,7 +369,7 @@ fn described_column(row: &Vec<Value>) -> Described1 {
     Described1 {
         name: text(row.get(2)).unwrap_or_default(),
         nullable: row.get(3).and_then(as_bool).unwrap_or(true),
-        ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, collation: text(row.get(8)) },
+        ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, code_page: int(row.get(8)) },
     }
 }
 
@@ -644,8 +644,8 @@ mod tests {
     #[test]
     fn a_parameter_the_server_cannot_type_asks_for_a_cast() {
         let a = analyzed("select :p as p", &|sql, _| {
-            if sql == DATABASE_COLLATION {
-                return Ok(vec![vec![json!("SQL_Latin1_General_CP1_CI_AS")]]);
+            if sql == DATABASE_CODE_PAGE {
+                return Ok(vec![vec![json!(1252)]]);
             }
             assert_eq!(sql, UNDECLARED);
             Err(crate::api::DbError { message: "The parameter type for '@p_1' cannot be uniquely deduced; two possibilities are 'sql_variant' and 'xml'.".into(), code: Some("11506".into()), position: None })
@@ -660,7 +660,7 @@ mod tests {
         let sql = "select :other from t cross apply openjson(:doc) with (id int) j";
         for n in [1, 2] {
             let a = analyzed(sql, &|query, _| {
-                if query == DATABASE_COLLATION {
+                if query == DATABASE_CODE_PAGE {
                     return Ok(vec![]);
                 }
                 Err(crate::api::DbError { message: format!("Cannot deduce '@p_{n}'."), code: Some("11506".into()), position: None })
@@ -672,7 +672,7 @@ mod tests {
         }
         let sql = "select cast(:doc as nvarchar(max)) as original from openjson(:doc)";
         let a = analyzed(sql, &|query, _| {
-            if query == DATABASE_COLLATION {
+            if query == DATABASE_CODE_PAGE {
                 return Ok(vec![]);
             }
             Err(crate::api::DbError { message: "Cannot deduce '@p_2'.".into(), code: Some("11506".into()), position: None })

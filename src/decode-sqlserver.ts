@@ -58,10 +58,11 @@ function optionsOf(c: AnyClient): { useUTC?: boolean; decimalAsString?: boolean 
   return undefined;
 }
 
-/** A Uint8Array that is not a Buffer as a Buffer over the same memory: tedious takes a Buffer alone. */
+/** A plain Buffer over the same bytes. Even for a Buffer, keep mssql's valueOf() from
+ * replacing the checked value with a stream, which tedious always declares as MAX. */
 function asBuffer(v: unknown): unknown {
-  const NodeBuffer = (globalThis as { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
-  return v instanceof Uint8Array && NodeBuffer !== undefined && !NodeBuffer.isBuffer(v) ? NodeBuffer.from(v.buffer, v.byteOffset, v.byteLength) : v;
+  const NodeBuffer = (globalThis as { Buffer?: { from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
+  return v instanceof Uint8Array && NodeBuffer !== undefined ? NodeBuffer.from(v.buffer, v.byteOffset, v.byteLength) : v;
 }
 
 /** A string's length in UTF-8, which no code page's encoding of it exceeds. */
@@ -116,11 +117,17 @@ function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: stri
       const length = bindLength ?? size?.exact ?? size?.max;
       const unicode = name === "nvarchar" || name === "nchar" || name === "sysname";
       const binary = name === "binary" || name === "varbinary";
-      const units = unicode || (t.kind === "string" && t.encoding === "windows-1252");
+      // tedious sends a stream as MAX even with an explicit length.
+      if (bindLength !== undefined && v != null && (binary ? !(v instanceof Uint8Array) || Symbol.asyncIterator in v : typeof v !== "string")) {
+        throw new ParameterError(`Parameter "${parameter}" takes a ${binary ? "Uint8Array" : "string"} with a known length, not ${describe(v)}.`);
+      }
+      // tedious writes one byte per UTF-16 code unit on the single-byte Windows and OEM pages.
+      const units = unicode || (t.kind === "string" && (t.encoding?.startsWith("windows-") || t.encoding?.startsWith("IBM")));
       const measured = typeof v === "string" ? (units ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0;
       if (bindLength !== undefined && measured > bindLength) {
         const wide = unicode ? "nvarchar" : binary ? "varbinary" : "varchar";
-        throw new ParameterError(`Parameter "${parameter}" exceeds ${name}(${bindLength}). A longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
+        const exceeds = !unicode && !binary && t.kind === "string" && !t.encoding ? "may exceed" : "exceeds";
+        throw new ParameterError(`Parameter "${parameter}" ${exceeds} ${name}(${bindLength}). A longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
       }
       if (measured <= (length ?? 1)) {
         if (name === "char") return types.Char?.(length ?? 1);
@@ -366,7 +373,9 @@ async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, 
   // Check every declaration before adding any inputs to a caller's Request.
   const declarations = names.map((name, i) => {
     const input = query.inputs?.[name];
-    return types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength) : undefined;
+    const declaration = types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength) : undefined;
+    if (declaration === undefined && input?.bindLength !== undefined) throw new ParameterError(`Parameter "${name}" needs its SQL Server declaration: rebuild this query with mssql.`);
+    return declaration;
   });
   names.forEach((name, i) => {
     const t = query.inputs?.[name]?.type;
@@ -411,6 +420,11 @@ export const sqlserver: Runtime<"sqlserver"> = {
   run: runSqlserver,
   readError: readSqlserverError,
   decoder: sqlserverDecoder,
+  // A raw list of values cannot tell the driver which SQL Server declaration to use.
+  rawValue(query, name, v) {
+    if (query.inputs?.[name]?.bindLength !== undefined) throw new ParameterError(`Parameter "${name}" needs its SQL Server declaration to preserve the result type. Run this query with .run(), not as a Standard Query.`);
+    return v;
+  },
   // Each value is bound as the analysis typed it where the statement runs (`runSqlserver`). An
   // integer that tedious would truncate is refused first, so `where id = :id` with 3.5 can't match
   // the row with id 3.
