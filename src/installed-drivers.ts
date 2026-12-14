@@ -17,7 +17,7 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
-import { stamp, type FileStamp } from "./file-stamp.ts";
+import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
 
 /**
  * A driver as "reylo/module" exports it, the names that declare it, any one of which brings it, and
@@ -220,7 +220,7 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefin
  * A host with a bounded build passes a fresh `build` object for each build, never a dev server's
  * lifetime. Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined; fresh?: boolean } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
@@ -228,7 +228,7 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
   const inputs = [owners];
   const appDir = app === null ? undefined : nearest(resolve(app), owners);
   const sqlDir = appDir && dir !== undefined ? nearest(resolve(dir), owners) : undefined;
-  const result = appDir === undefined ? undefined : readApp(appDir, sqlDir, workspace, options.build);
+  const result = appDir === undefined ? undefined : readApp(appDir, sqlDir, workspace, options.build, options.fresh);
   if (result) inputs.push(...result.inputs);
   const read = result?.read;
   const names = withCarried(dialect, read?.names ?? []);
@@ -274,19 +274,39 @@ function workspaceAt(root: string, build?: object) {
   return entry;
 }
 
-/** A watch timer needs membership, never the app's driver selection. */
-export function workspaceListings(root: string) {
-  return workspaceAt(root).packages.paths.listings;
+/** A watch can observe two different listings with the same directory stamp.
+ * Retire the shared snapshot, even if a timer already refreshed it since the SQL load. */
+export function workspaceWatch(root: string, watched: WatchInputs["listings"]) {
+  return {
+    invalidate: () => workspaces.delete(root),
+    listings() {
+      // A parent event can precede creation of a new member's manifest. Until the
+      // next SQL load attaches watches, check newly discovered directories directly.
+      const current = workspaces.get(root)?.packages.paths.listings;
+      if (current && current !== watched) {
+        for (const [dir, listing] of current) {
+          if (!listing.identity || watched.get(dir)?.identity === listing.identity) continue;
+          if ((listing.manifest === null && stamp(join(dir, "package.json"))) || listedChildren(dir) !== listing.children) {
+            workspaces.delete(root);
+            break;
+          }
+        }
+      }
+      return workspaceAt(root).packages.paths.listings;
+    },
+  };
 }
 
 /** One decision per pair of packages. Decisions in the same workspace share its membership and inputs. */
-function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean, build?: object) {
+function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean, build?: object, fresh = false) {
   const key = `${appDir}\0${sqlDir ?? appDir}\0${workspace}`;
   const hit = cache.get(key);
-  if (hit && hit.inputs.every((input) => input.current(build))) return hit;
+  const current = !hit?.paths?.root || workspaces.get(hit.paths.root)?.packages.paths === hit.paths;
+  if (!fresh && hit && current && hit.inputs.every((input) => input.current(build))) return hit;
   const files = new Inputs(build);
   const inputs = [files];
   const found = workspaceRoot(appDir, files);
+  if (fresh && found !== undefined) workspaces.delete(found);
   let members = undefined;
   if (found !== undefined && (found !== appDir || workspace)) {
     const entry = workspaceAt(found, build);

@@ -446,6 +446,90 @@ pub fn alters_table(statement: &Statement) -> bool {
     head(statement, 2) == "ALTER TABLE"
 }
 
+/// A Postgres table's name for to_regclass, and the constraint being validated, if any.
+pub(crate) struct PgAlterTable {
+    pub table: String,
+    pub validation: Option<String>,
+    #[cfg(feature = "cli")]
+    pub asynchronous: bool,
+}
+
+/// DSQL accepts one validation per asynchronous job, not Postgres's list of actions.
+#[cfg(feature = "cli")]
+pub(crate) fn single_validation(a: &syntax::postgres::protobuf::AlterTableStmt) -> bool {
+    use syntax::postgres::protobuf::{node::Node as N, AlterTableType as At};
+    matches!(a.cmds.as_slice(), [cmd] if matches!(&cmd.node, Some(N::AlterTableCmd(c)) if c.subtype == At::AtValidateConstraint as i32))
+}
+
+/// Let Postgres read identifiers, including U&"…" and UESCAPE. Try the ordinary grammar first:
+/// ASYNC can itself be the table or schema. Only a validation may use it as a modifier.
+#[cfg(feature = "cli")]
+pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
+    use crate::diff::postgres::quote_ident;
+    use syntax::postgres::protobuf::{node::Node as N, AlterTableType as At};
+
+    let read = |text: &str, asynchronous: bool| {
+        let parsed = syntax::postgres::parse(text, 0).ok()?;
+        let [raw] = parsed.protobuf.stmts.as_slice() else { return None };
+        let N::AlterTableStmt(a) = raw.stmt.as_ref()?.node.as_ref()? else { return None };
+        let r = a.relation.as_ref()?;
+        let validation = a.cmds.iter().find_map(|cmd| {
+            let N::AlterTableCmd(c) = cmd.node.as_ref()? else { return None };
+            (c.subtype == At::AtValidateConstraint as i32).then(|| c.name.clone())
+        });
+        if asynchronous && !single_validation(a) {
+            return None;
+        }
+        let table = [&r.catalogname, &r.schemaname, &r.relname].into_iter().filter(|n| !n.is_empty()).map(|n| quote_ident(n)).collect::<Vec<_>>().join(".");
+        Some(PgAlterTable { table, validation, asynchronous })
+    };
+    read(&s.text, false).or_else(|| {
+        let keyword = s.tokens.get(2)?;
+        if keyword.upper() != "ASYNC" {
+            return None;
+        }
+        let mut text = s.text.clone();
+        let base = s.tokens[0].start;
+        text.replace_range(keyword.start - base..keyword.end - base, " ");
+        read(&text, true)
+    })
+}
+
+/// Embedded status has no Postgres parser. Read ordinary names, never the U of an escaped name.
+/// A host connection is never DSQL, so `async` here is always a name.
+#[cfg(not(feature = "cli"))]
+pub(crate) fn pg_alter_table(s: &Statement) -> Option<PgAlterTable> {
+    fn identifier(tokens: &[Token]) -> Option<&str> {
+        let (name, tail) = tokens.split_first()?;
+        if matches!(tail, [amp, quoted, ..] if name.upper() == "U" && amp.text == "&" && quoted.kind == TokenKind::Quoted && name.end == amp.start && amp.end == quoted.start) {
+            return None;
+        }
+        matches!(name.kind, TokenKind::Word | TokenKind::Quoted).then_some(name.text.as_str())
+    }
+
+    let mut rest = s.tokens.get(2..)?;
+    if matches!(rest, [i, e, ..] if i.upper() == "IF" && e.upper() == "EXISTS") {
+        rest = &rest[2..];
+    }
+    if rest.first()?.upper() == "ONLY" {
+        rest = &rest[1..];
+    }
+    let mut table = identifier(rest)?.to_string();
+    rest = &rest[1..];
+    while rest.first().is_some_and(|t| t.text == ".") {
+        table.push('.');
+        table.push_str(identifier(&rest[1..])?);
+        rest = &rest[2..];
+    }
+    let validation = rest.windows(2).position(|w| w[0].upper() == "VALIDATE" && w[1].upper() == "CONSTRAINT").and_then(|v| identifier(&rest[v + 2..])).map(|name| {
+        match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(n) => n.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        }
+    });
+    Some(PgAlterTable { table, validation })
+}
+
 fn head_of(tokens: &[Token], count: usize) -> String {
     tokens.iter().take(count).map(|t| if t.kind == TokenKind::Word { t.text.to_ascii_uppercase() } else { t.text.clone() }).collect::<Vec<_>>().join(" ")
 }

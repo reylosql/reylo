@@ -34,7 +34,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use tiberius::ColumnData;
+use tiberius::{ColumnData, ColumnType};
 
 pub struct Server {
     admin: Conn,
@@ -294,7 +294,7 @@ fn text(value: &ColumnData<'_>) -> Option<String> {
 
 /// What kind of value a driver decodes a value of this variant as, by the engine's type: None where
 /// it agrees, else why not.
-fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
+fn variant_contradiction(ty: &Type, value: &ColumnData<'_>, sent: Option<ColumnType>) -> Option<String> {
     use ColumnData::*;
     let label = ty.label.as_deref().unwrap_or_default();
     let ok = match (&ty.base().kind, value) {
@@ -305,9 +305,12 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Boolean(_), Bit(_)) => true,
         (Kind::Float(_), F32(_)) => label == "real" || label == "float",
         (Kind::Float(_), F64(_)) => label == "float",
-        // tiberius reads money as a float; the run time's driver reads it as a decimal.
-        (Kind::Decimal(_), F64(_)) => matches!(label, "money" | "smallmoney"),
-        (Kind::Decimal(_), Numeric(_)) => matches!(label, "decimal" | "numeric"),
+        // Money and a decimal both decode as a decimal: the type the server sent the column as tells them apart.
+        (Kind::Decimal(_), Numeric(_)) => match label {
+            "money" => sent == Some(ColumnType::Money),
+            "smallmoney" => sent == Some(ColumnType::Money4),
+            _ => matches!(label, "decimal" | "numeric") && !matches!(sent, Some(ColumnType::Money | ColumnType::Money4)),
+        },
         (Kind::String(_), String(_)) => true,
         (Kind::Bytes(_), Binary(_)) => true,
         (Kind::Uuid(_), Guid(_)) => true,
@@ -322,7 +325,12 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::Opaque, _) | (Kind::Unknown, _) | (Kind::Enum(_) | Kind::Literal(_), _) => true,
         _ => false,
     };
-    (!ok).then(|| format!("typed {} comes back as {}", ty.short(), variant_name(value)))
+    let came = match (value, sent) {
+        (Numeric(_), Some(ColumnType::Money)) => "money",
+        (Numeric(_), Some(ColumnType::Money4)) => "smallmoney",
+        _ => variant_name(value),
+    };
+    (!ok).then(|| format!("typed {} comes back as {came}", ty.short()))
 }
 
 fn variant_name(value: &ColumnData<'_>) -> &'static str {
@@ -727,8 +735,9 @@ fn run_text(rewritten: &str, decls: &[String], values: &[String]) -> String {
 }
 
 enum Outcome {
-    /// The first result set's rows, and how many result sets the run returned.
-    Rows(Vec<Vec<ColumnData<'static>>>, usize),
+    /// The first result set's rows, the type the server sent each of its columns as, and how many
+    /// result sets the run returned.
+    Rows(Vec<Vec<ColumnData<'static>>>, Vec<ColumnType>, usize),
     Failed(String, u32),
     TimedOut,
 }
@@ -743,7 +752,9 @@ async fn run_one(conn: &mut Conn, sql: &str, timeout_ms: u64) -> Outcome {
         Ok(Err(e)) => Outcome::Failed(message(&e), code(&e)),
         Ok(Ok(results)) => {
             let sets = results.len();
-            Outcome::Rows(results.into_iter().next().unwrap_or_default().into_iter().map(|row| row.into_iter().collect()).collect(), sets)
+            let first = results.into_iter().next().unwrap_or_default();
+            let sent = first.first().map(|row| row.columns().iter().map(|c| c.column_type()).collect()).unwrap_or_default();
+            Outcome::Rows(first.into_iter().map(|row| row.into_iter().collect()).collect(), sent, sets)
         }
     }
 }
@@ -846,7 +857,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                         }
                         tallies[k].fail(why);
                     }
-                    Outcome::Rows(rows, sets) => {
+                    Outcome::Rows(rows, sent, sets) => {
                         // A batch's analysis types its first result set, and refuses one that may return more.
                         if sets > 1 {
                             problems.push(format!("{file}: typed as one result set, returned {sets} with ({shown})"));
@@ -880,10 +891,9 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                                     continue;
                                 };
                                 let Some(ty) = &types[i] else { continue };
-                                let money = matches!(ty.label.as_deref(), Some("money" | "smallmoney"));
-                                let why = variant_contradiction(ty, value)
+                                let why = variant_contradiction(ty, value, sent.get(i).copied())
                                     .or_else(|| sized_contradiction(ty, value, text))
-                                    .or_else(|| if money || matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
+                                    .or_else(|| if matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
                                 if let Some(why) = why {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }

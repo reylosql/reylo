@@ -533,6 +533,45 @@ impl Session {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
 
+    /// Internal to the CLI. No plan runs until every request here has settled or the connection
+    /// has been retired. The ordinary single-statement path takes any unfinished slot in order.
+    #[doc(hidden)]
+    pub async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Failure>>> {
+        let connection = &mut self.connection;
+        if let Err(error) = connection.ready().await {
+            return vec![Some(Err(Failure::of(&error)))];
+        }
+        let client = &connection.client;
+        let host = answers::PreparedAnswers(client, &connection.prepared);
+        let results = crate::replay::run_window::<crate::engines::postgres::Postgres, _>(sql, &host, &mut connection.answers).await;
+        let mut window = Vec::with_capacity(sql.len());
+        for (slot, text) in results.into_iter().zip(sql) {
+            window.push(match slot {
+                Some(Ok(mut analysis)) => {
+                    held_to_iso(&mut analysis, text, &client.date_style);
+                    Some(Ok(analysis))
+                }
+                // Retry only interrupted statements, never a settled cancellation or refusal.
+                // The next request opens the replacement through Connection::ready.
+                Some(Err(ReplayError::Host(e))) if e.kind == Kind::Ended || (client.is_closed() && e.code.is_none()) => {
+                    client.retire();
+                    None
+                }
+                Some(Err(error)) => {
+                    if matches!(&error, ReplayError::Host(e) if e.kind == Kind::Locked) {
+                        client.retire();
+                    }
+                    Some(Err(Failure::of(&crate::failed(&error, false))))
+                }
+                None => None,
+            });
+        }
+        if client.retired() {
+            connection.answers.clear();
+        }
+        window
+    }
+
     /// Runs a catalog query on this session and returns its rows as JSON values.
     pub async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
         self.connection.query(sql, &[]).await.map_err(|answer| Failure::of(&answer))

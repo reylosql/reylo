@@ -14,11 +14,11 @@ import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { installedDrivers, workspaceListings, type WatchInputs } from "./installed-drivers.ts";
+import { installedDrivers, workspaceWatch, type WatchInputs } from "./installed-drivers.ts";
 
 type ModuleWatches = WatchInputs & {
   /** Recheck membership while Vite waits for writes, before another SQL load. */
-  currentListings?: () => WatchInputs["listings"];
+  workspace?: ReturnType<typeof workspaceWatch>;
 };
 
 export type SqlModule = ModuleWatches & {
@@ -60,7 +60,7 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     let installed: WatchInputs | undefined;
     let result: { code: string; entry: string } | { error: Error };
     try {
-      const module = await moduleInputOf(path, sql, app, session, build);
+      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0);
       installed = module.installed;
       result = { code: await emit(path, session, module.input), entry: module.entry };
     } catch (error) {
@@ -68,6 +68,7 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     }
     const { changed, ...inputs } = watchInputs(session, dirname(path), installed);
     if (!changed && ownership.every(([file, before]) => selectorStamp(file) === before)) return { ...result, ...inputs };
+    inputs.workspace?.invalidate();
     if (attempt) {
       // The last attempt may have left a different project in charge. Watch that project's inputs
       // too, so fixing its configuration can recover the failed build.
@@ -121,11 +122,10 @@ function watchInputs(session: Session, from: string, installed?: WatchInputs): M
     watched.delete(file);
     missing.add(file);
   }
-  const root = installed?.root;
   return {
     watched: [...watched], missing: [...missing], directories: installed?.directories ?? [], changed,
     listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
-    ...(root ? { currentListings: () => workspaceListings(root) } : {}),
+    ...(installed?.root ? { workspace: workspaceWatch(installed.root, installed.listings) } : {}),
   };
 }
 
@@ -145,7 +145,7 @@ function driverBatch(): Promise<object> {
  * `reylo/.cache/` entry the analysis came from; or the error that fails the build, which starts
  * with `path`.
  */
-export async function moduleInputOf(path: string, sql: string, app: string | null = null, session?: Session, build?: object) {
+export async function moduleInputOf(path: string, sql: string, app: string | null = null, session?: Session, build?: object, fresh = false) {
   session ??= await Session.for(dirname(path));
   let outcome = await session.analyze(sql);
   // A statement nothing typed may have been analyzed against a schema read a few seconds
@@ -182,7 +182,7 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   // The drivers the app declares, or the project file names, which the module passes, so that the
   // app bundles theirs alone.
   if (!build && app !== null) build = await driverBatch();
-  const options = { dir: dirname(path), declared: session.project.drivers, build };
+  const options = { dir: dirname(path), declared: session.project.drivers, build, fresh };
   const installed = installedDrivers(dialect, app, options);
   if (installed) input.drivers = installed.drivers;
   return { input, session, entry: outcome.entry, installed };
