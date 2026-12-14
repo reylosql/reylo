@@ -36,11 +36,11 @@ function openRegular(path: string, create: boolean): number {
     }
   }
   const before = lstatSync(path);
-  if (!before.isFile() || before.isSymbolicLink()) throw new Error("signal is not a regular file");
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error("signal is not a private regular file");
   const fd = openSync(path, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = fstatSync(fd);
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino) throw new Error("signal changed while opening");
+    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) throw new Error("signal changed while opening");
     return fd;
   } catch (error) {
     try { closeSync(fd); } catch {}
@@ -49,8 +49,8 @@ function openRegular(path: string, create: boolean): number {
 }
 
 /** Acquire a reusable signal without resetting a path another compiler watches. */
-export function mapperSignal(prefix: string, key: string) {
-  mkdirSync(dirname(prefix), { recursive: true });
+export function mapperSignal(prefix: string, key: string, prepare?: () => void) {
+  if (!prepare) mkdirSync(dirname(prefix), { recursive: true });
   prefix = join(realpathSync(dirname(prefix)), basename(prefix));
   rotor = (rotor + randomInt(1, SLOTS)) % SLOTS;
   let hash = rotor;
@@ -70,7 +70,8 @@ export function mapperSignal(prefix: string, key: string) {
         notify() {
           let fd: number | undefined;
           try {
-            mkdirSync(dirname(path), { recursive: true });
+            if (prepare) prepare();
+            else mkdirSync(dirname(path), { recursive: true });
             fd = openRegular(path, true);
             writeFileSync(fd, randomBytes(16).toString("hex") + "\n");
           } catch {
@@ -96,16 +97,32 @@ export function mapperSignal(prefix: string, key: string) {
 export function localMapperSignal(record: string, key: string, temp = tmpdir()) {
   const user = String(process.getuid?.() ?? process.env.USERNAME ?? "user");
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-  let dir = realpathSync(temp);
-  for (const part of [`reylo-mapper-${hash(user).slice(0, 16)}`, "shared", "watch", "input"]) {
-    dir = join(dir, part);
-    try { mkdirSync(dir, { mode: 0o700 }); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    const stat = lstatSync(dir);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
-      throw new Error(`mapper signal directory is not private: ${dir}`);
+  const parent = realpathSync(temp);
+  const name = `reylo-mapper-${hash(user).slice(0, 16)}`;
+  for (let bank = 0; bank < SLOTS; bank++) {
+    try {
+      const parts = [bank ? `${name}-${bank}` : name, "shared", "watch", "input"];
+      const dir = join(parent, ...parts);
+      const prepare = () => {
+        let path = parent;
+        for (const part of parts) {
+          path = join(path, part);
+          try { mkdirSync(path, { mode: 0o700 }); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          }
+          const stat = lstatSync(path);
+          if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
+            throw new Error(`mapper signal directory is not private: ${path}`);
+          }
+        }
+      };
+      prepare();
+      const prefix = join(dir, "signal");
+      if (!recordWritable(prefix)) throw new Error(`mapper signal directory is not writable: ${dir}`);
+      return mapperSignal(prefix, `${record}\0${key}`, prepare);
+    } catch {
+      // A damaged or inaccessible bank must not disable every other project.
     }
   }
-  return mapperSignal(join(dir, "signal"), `${record}\0${key}`);
+  throw new Error(`cannot create a private mapper signal in ${parent}`);
 }

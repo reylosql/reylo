@@ -533,7 +533,7 @@ test("a writable signal does not hide a directory that cannot update its record"
     await mapper.closeProject!({ projectHandle: "app" });
     const original = fs.openSync;
     const mock = t.mock.method(fs, "openSync", ((...args: Parameters<typeof fs.openSync>) => {
-      if (String(args[0]).endsWith(".probe")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      if (String(args[0]).startsWith(root) && String(args[0]).endsWith(".probe")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
       return original(...args);
     }) as typeof fs.openSync).mock;
     syncBuiltinESMExports();

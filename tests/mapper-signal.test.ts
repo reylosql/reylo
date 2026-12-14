@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { localMapperSignal, mapperSignal, recordWritable } from "../src/mapper-signal.ts";
@@ -58,6 +59,32 @@ test("a signal never writes through a symlink", { skip: process.platform === "wi
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a signal never overwrites a hard-linked file", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-hardlink-"));
+  const target = join(root, "target");
+  writeFileSync(target, "unchanged");
+  try {
+    for (let i = 0; i < 16; i++) linkSync(target, join(root, `project.${i}.signal`));
+    assert.throws(() => mapperSignal(join(root, "project"), "same handle"));
+    assert.equal(readFileSync(target, "utf8"), "unchanged");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a signal linked after acquisition does not overwrite the other name", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-live-link-"));
+  try {
+    const lease = mapperSignal(join(root, "project"), "handle");
+    try {
+      lease.notify();
+      const backup = join(root, "backup");
+      linkSync(lease.path, backup);
+      const before = readFileSync(backup, "utf8");
+      lease.notify();
+      assert.equal(readFileSync(backup, "utf8"), before);
+    } finally { lease.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("abrupt mapper exits cannot accumulate new signal files", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-signal-exit-"));
   const source = new URL("../src/mapper-signal.ts", import.meta.url).href;
@@ -93,4 +120,59 @@ test("the fallback reuses a bounded private directory", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("the fallback skips a damaged bank without modifying it", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-damaged-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const bank = dirname(dirname(dirname(dirname(first.path))));
+    first.close();
+    rmSync(bank, { recursive: true });
+    writeFileSync(bank, "do not touch");
+    const second = localMapperSignal("record", "handle", root);
+    try {
+      second.notify();
+      assert.notEqual(dirname(dirname(dirname(dirname(second.path)))), bank);
+      assert.equal(readFileSync(bank, "utf8"), "do not touch");
+    } finally { second.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the fallback skips an unwritable bank", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-unwritable-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const dir = dirname(first.path);
+    first.close();
+    const open = fs.openSync;
+    const mock = t.mock.method(fs, "openSync", (path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+      if (String(path).startsWith(join(dir, "signal.")) && String(path).endsWith(".probe")) {
+        throw Object.assign(new Error("read only"), { code: "EACCES" });
+      }
+      return open(path, flags, mode);
+    }).mock;
+    syncBuiltinESMExports();
+    try {
+      const second = localMapperSignal("record", "handle", root);
+      try { second.notify(); assert.notEqual(dirname(second.path), dir); assert.ok(fs.existsSync(second.path)); }
+      finally { second.close(); }
+    } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a deleted fallback bank is recreated private and remains reusable", () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-recreate-"));
+  try {
+    const first = localMapperSignal("record", "handle", root);
+    const dir = dirname(first.path);
+    const bank = dirname(dirname(dirname(dir)));
+    try {
+      rmSync(bank, { recursive: true });
+      first.notify();
+      assert.ok(fs.existsSync(first.path));
+      const second = localMapperSignal("record", "handle", root);
+      try { assert.equal(dirname(second.path), dir); } finally { second.close(); }
+    } finally { first.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
