@@ -901,13 +901,18 @@ async function retryLock(lock: string): Promise<boolean> {
   return false;
 }
 
+/** Keep cache entries out of version control, including files written as watch signals. */
+export function ignoreCache(cache: string): void {
+  const ignore = join(cache, ".gitignore");
+  if (!existsSync(ignore)) writeFileSync(ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
+}
+
 /** Writes a complete file or leaves the old one in place. */
 export function writeCache(cache: string, file: string, text: string): boolean {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    const ignore = join(cache, ".gitignore");
-    if (!existsSync(ignore)) writeFileSync(ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
+    ignoreCache(cache);
     writeFileSync(tmp, text);
     renameSync(tmp, file);
     return true;

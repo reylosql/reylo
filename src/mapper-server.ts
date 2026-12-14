@@ -3,8 +3,7 @@
 // database, the engine, the cache in `reylo/.cache/`, shared with the bundler plugins)
 // is `src/analyze.ts`; this file renders it as types and places its diagnostics in the file.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
@@ -12,12 +11,13 @@ import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
 import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
 import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, MANIFESTS, OWN_CONFIG, packageDir, packageLocator, projectRoot, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
 import type { Codecs } from "./codecs.ts";
-import { Session, writeCache } from "./analyze.ts";
+import { ignoreCache, Session, writeCache } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
 import { trimmedStatement } from "./loader.ts";
 import { rowKeys, type Key } from "./intellisense.ts";
 import { SelectorWatch } from "./selector-watch.ts";
+import { localMapperSignal, mapperSignal, recordWritable } from "./mapper-signal.ts";
 
 type Project = {
   /** Where the project is and the file it reads (`placeOf`): two directories whose projects have the same key share one. */
@@ -68,28 +68,23 @@ type Opened = {
   boundaries: Map<string, string | undefined>;
   monitor: SelectorWatch;
   signal: string;
-  signalTemp?: string;
+  releaseSignal: () => void;
   signalTimer?: NodeJS.Timeout;
-  generation: number;
   pendingRecord?: NodeJS.Timeout;
   /** Whether `openProject` has answered, after which a project opened anew is recorded. */
   answered: boolean;
 };
-const signals = new Set<string>();
-process.once("exit", () => { for (const signal of signals) try { rmSync(signal, { force: true }); } catch {} });
 function closeSessions(tsconfig: Opened): Promise<void> {
   return tsconfig.closing ??= (async () => {
     await Promise.allSettled(tsconfig.active);
     await Promise.allSettled(tsconfig.dirs.values());
     tsconfig.monitor.close();
     if (tsconfig.signalTimer) clearTimeout(tsconfig.signalTimer);
-    let cleanupError: unknown;
-    try { if (tsconfig.signalTemp) rmSync(tsconfig.signalTemp, { recursive: true, force: true }); } catch (error) { cleanupError = error; }
+    tsconfig.releaseSignal();
     if (tsconfig.pendingRecord) flushRecord(tsconfig);
     const closed = await Promise.allSettled([...tsconfig.sessions.values()].map(async (session) => (await session).close()));
     const failed = closed.find((result) => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
-    if (cleanupError) throw cleanupError;
   })();
 }
 
@@ -301,29 +296,27 @@ export function mapperHandlers(): MapperHandlers {
       // The record as it stood: where there was none (a cache cleared, never written, or not writable),
       // this opening cannot know which projects its files belong to, so its identity matches no other.
       const before = recorded(record);
-      let signal = `${record}.${process.pid}.${createHash("sha1").update(p.projectHandle).digest("hex").slice(0, 12)}.signal`;
-      if (!existsSync(signal)) writeCache(own.cache, signal, "0\n");
-      let signalTemp: string | undefined;
-      const probe = `${signal}.${Math.random().toString(36).slice(2)}.probe`;
-      let writable = false;
-      try { writeFileSync(probe, ""); rmSync(probe); writable = statSync(signal).isFile(); } catch {}
-      if (writable) signals.add(signal);
-      const recordWritable = writable;
-      const canonicalSignal = real(signal).split(sep).join("/");
-      if (dirname(canonicalSignal).split("/").filter(Boolean).length < 5 || canonicalSignal.includes("/node_modules/.") || canonicalSignal.includes("/.git/") || canonicalSignal.includes("/.#")) writable = false;
-      if (!writable) {
-        signalTemp = mkdtempSync(join(tmpdir(), "reylo-mapper-signal-"));
-        mkdirSync(join(signalTemp, "watch", "input"), { recursive: true });
-        signal = join(realpathSync(join(signalTemp, "watch", "input")), "signal");
-        writeFileSync(signal, "0\n");
+      let lease: ReturnType<typeof mapperSignal> | undefined;
+      try { lease = mapperSignal(record, p.projectHandle); } catch {}
+      let canRecord = lease !== undefined && recordWritable(record);
+      if (canRecord) try { ignoreCache(own.cache); } catch { canRecord = false; }
+      if (!canRecord) { lease?.close(); lease = undefined; }
+      const canonicalSignal = lease && join(real(dirname(lease.path)), basename(lease.path)).split(sep).join("/");
+      if (canonicalSignal && (dirname(canonicalSignal).split("/").filter(Boolean).length < 5 || canonicalSignal.includes("/node_modules/.") || canonicalSignal.includes("/.git/") || canonicalSignal.includes("/.#"))) {
+        lease?.close();
+        lease = undefined;
       }
+      const cacheSignal = lease !== undefined;
+      if (!lease) {
+        lease = localMapperSignal(record, p.projectHandle);
+      }
+      const chosen = lease;
+      const signal = chosen.path;
       let ready!: () => void;
-      const tsconfig: Opened = { dir, cache: own.cache, record, signal, generation: 0, projects: new Map(), sessions: new Map(), identities: new Map(), active: new Set(), ready: new Promise<void>((resolve) => { ready = resolve; }), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), packageDir: packageLocator(), boundaries: new Map(), monitor: undefined!, answered: false };
-      if (signalTemp) tsconfig.signalTemp = signalTemp;
+      const tsconfig: Opened = { dir, cache: own.cache, record, signal, releaseSignal: chosen.close, projects: new Map(), sessions: new Map(), identities: new Map(), active: new Set(), ready: new Promise<void>((resolve) => { ready = resolve; }), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), packageDir: packageLocator(), boundaries: new Map(), monitor: undefined!, answered: false };
       const notify = () => {
-        if (tsconfig.signalTemp) {
-          try { writeFileSync(signal, `${++tsconfig.generation}\n`); } catch {}
-        } else writeCache(tsconfig.cache, signal, `${++tsconfig.generation}\n`);
+        if (cacheSignal) try { mkdirSync(own.cache, { recursive: true }); ignoreCache(own.cache); } catch { return; }
+        chosen.notify();
       };
       tsconfig.monitor = new SelectorWatch(() => {
         notify();
@@ -356,7 +349,7 @@ export function mapperHandlers(): MapperHandlers {
         return JSON.stringify([project.key, project.settings, await identity]);
       }));
       const associations = before?.map((from, i) => [from, projects[i + 1]!.key]);
-      const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, before && recordWritable ? [identities.sort(), associations] : `unrecorded ${process.pid} ${Date.now()} ${Math.random()}`])).digest("hex");
+      const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, before && canRecord ? [identities.sort(), associations] : `unrecorded ${process.pid} ${Date.now()} ${Math.random()}`])).digest("hex");
       const root = real(dir);
       const watched = [...new Set(uniqueProjects.flatMap((project) => project.watched))].filter((file) => !relative(root, real(file)).startsWith(".."));
       return { configIdentity, watchedFiles: [...new Set([record, signal, ...watched])], optionDiagnostics };
