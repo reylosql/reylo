@@ -173,9 +173,9 @@ pub mod get_user {
 
 ### Parameters
 
-Each `:name` in the statement is a field of `Query`. A parameter can appear more than once: Reylo takes the narrowest compatible type across uses, and makes it nullable only when every use allows null.
+Each `:name` in the statement is a field of `Query`.
 
-Its type comes from its cast, or from where the statement uses it. A text parameter is a `&str`, and an array a `Vec` with no `Option` elements. To accept null, cast it to `nullable(…)`, which makes its field an `Option`:
+A parameter can appear more than once: Reylo takes the narrowest compatible type across uses, and makes it nullable only when every use allows null. Its type comes from its cast, or from where the statement uses it. A text parameter is a `&str`, and an array a `Vec` with no `Option` elements. To accept null, cast it to `nullable(…)`, which makes its field an `Option`:
 
 ```rust
 #[reylo::query("

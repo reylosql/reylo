@@ -1,6 +1,6 @@
 # reylo-build
 
-Build-script codegen for [`reylo`](https://crates.io/crates/reylo), compiling `.sql` files into typed sqlx modules in Cargo's `OUT_DIR`. Add `reylo` as a dependency and `reylo-build` as a build dependency (matching database features such as `mysql` or `sqlite` on both crates):
+Build-script codegen for [`reylo`](https://crates.io/crates/reylo), compiling `.sql` files into typed sqlx modules in Cargo's `OUT_DIR`:
 
 ```toml
 [dependencies]
@@ -9,6 +9,8 @@ reylo = "0.11" # Postgres (default); or features = ["mysql"] / ["sqlite"]
 [build-dependencies]
 reylo-build = "0.11" # Postgres (default); or features = ["mysql"] / ["sqlite"]
 ```
+
+Match database features such as `mysql` or `sqlite` on both crates.
 
 Generate the module file from `build.rs`:
 
