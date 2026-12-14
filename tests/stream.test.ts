@@ -256,6 +256,24 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
       const first = await pid();
       for await (const row of rows) break;
       assert.equal(await pid(), first);
+
+      // A short final page must not hold a transaction while the consumer is paused.
+      const last = new AbortController();
+      const page = list.stream(pool, {}, { signal: last.signal, pageSize: 10 })[Symbol.asyncIterator]();
+      let reused;
+      try {
+        assert.deepEqual((await page.next()).value, { id: 9 });
+        assert.equal(pool.idleCount, 1);
+        reused = await pool.connect();
+        assert.equal(reused.getTransactionStatus(), "I");
+        assert.deepEqual((await page.next()).value, { id: 8 });
+        last.abort();
+        await assert.rejects(page.next(), (error) => error === last.signal.reason);
+        assert.equal((await reused.query("select pg_backend_pid() p")).rows[0].p, first);
+      } finally {
+        reused?.release();
+        await page.return!();
+      }
     }
     assert.equal(getEventListeners(signal, "abort").length, 0);
   } finally {

@@ -1051,7 +1051,7 @@ for await (const post of listPosts.stream(pool, {}, { pageSize: 512, signal })) 
 - Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
 - Each cursor holds a pool connection. Don't wait for another query on an exhausted pool inside the loop.
 - A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
-- A `break` or `throw` closes the cursor. Aborting discards the connection and rejects with `signal.reason`. A signal requires a server that supports `client_connection_check_interval`.
+- A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
 
 ### `.runSync()`
 

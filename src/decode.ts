@@ -1578,16 +1578,13 @@ async function openCursor(client: Client, cursor: Cursor, signal: AbortSignal | 
   }
   return {
     check,
-    async read(size: number) {
+    read(size: number) {
       check();
       // The promise form of read() loses the field metadata. Even the callback omits it
       // on a read past the end, where the driver returns just an empty array.
-      const page = await wait(new Promise<Page>((resolve, reject) => {
+      return wait(new Promise<Page>((resolve, reject) => {
         cursor.read(size, (error, rows, result) => error ? reject(error) : resolve({ rows, fields: result?.fields }));
       }));
-      // A short page arrives only after ReadyForQuery. No more work for this connection.
-      if (page.rows.length < size && !signal) release();
-      return page;
     },
     async close() {
       if (released) return;
@@ -1640,6 +1637,9 @@ export const pgCursorDriver: PostgresDriver = {
       let first = true;
       for (;;) {
         const { rows, fields } = await connection.read(size);
+        // A short page arrives after ReadyForQuery. End the transaction before the consumer can pause.
+        const done = rows.length < size;
+        if (done) await connection.close();
         if (first) {
           // No catalog query can run on this checkout while the portal is open. Refuse a
           // type its oid cannot verify, rather than decode a changed column by its old type.
@@ -1660,7 +1660,7 @@ export const pgCursorDriver: PostgresDriver = {
           yield row;
         }
         connection.check();
-        if (rows.length < size) return;
+        if (done) return;
         size = pageSize ?? nextSize(rows);
       }
     } finally {

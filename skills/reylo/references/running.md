@@ -18,7 +18,7 @@
 ## Streaming Postgres rows
 
 - Install `pg-cursor` alongside `pg` and rebuild. Pass a `pg.Pool` to `for await (const row of query.stream(pool, params))`, `query.bindClient(pool).stream(params)` or `stream(pool, query, params)` (import `stream` from `reylo`). Use a read-only Postgres query with `many` cardinality and built-in column types. Unsupported queries fail instead of buffering.
-- Options follow the parameters (use `{}` for none). Set `pageSize` to 1–8192 rows or omit it for 128 rows first and a target of 4 MiB per page thereafter. A cursor holds a pool connection, so don't await another checkout from an exhausted pool inside the loop. A `break` or `throw` closes the cursor. Aborting via `signal` discards the connection and rejects with `signal.reason`.
+- Options follow the parameters (use `{}` for none). Set `pageSize` to 1–8192 rows or omit it for 128 rows first and a target of 4 MiB per page thereafter. A cursor holds a pool connection, so don't await another checkout from an exhausted pool inside the loop. A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
 
 ## Tracing and Standard Query
 
