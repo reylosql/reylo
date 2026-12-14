@@ -2247,8 +2247,8 @@ pub enum Server {
         /// Why a shadow's `create database` may refuse the target's locale: a name the shadow server
         /// knows by no spelling, as the refusal says.
         locale: Option<String>,
-        /// The target database's own settings (`alter database … set`), such as a search_path, which
-        /// decide where an unqualified name goes.
+        /// The target database's settings, including a search path set on
+        /// the connecting role for this database alone (`role:search_path`).
         settings: Vec<String>,
         /// The target's default privileges (`alter default privileges`), which grant on what a
         /// migration creates, as a platform's do (Supabase's grant every new table to its API's
@@ -2370,7 +2370,7 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 }
 
 #[cfg(feature = "cli")]
-const PG_LISTS: &[&str] = &["search_path", "temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
+const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
 #[cfg(feature = "cli")]
 impl Server {
@@ -2463,7 +2463,11 @@ impl Server {
                     None => " template template0".to_string(),
                 };
                 let mut settings: Vec<String> = target
-                    .rows("select unnest(setconfig) as s from pg_db_role_setting where setrole = 0 and setdatabase = (select oid from pg_database where datname = current_database())")
+                    .rows("select case when setrole = 0 then value else 'role:' || value end as s
+                           from pg_catalog.pg_db_role_setting, unnest(setconfig) as value
+                           where setdatabase = (select oid from pg_catalog.pg_database where datname = current_database())
+                             and (setrole = 0 or (setrole = (select oid from pg_catalog.pg_roles where rolname = session_user)
+                                  and split_part(value, '=', 1) = 'search_path'))")
                     .await?
                     .iter()
                     .filter_map(|r| r.get("s").map(String::from))
@@ -2703,6 +2707,17 @@ impl Server {
             created = true;
             for s in settings.iter() {
                 let Some((key, value)) = s.split_once('=') else { continue };
+                if matches!(key, "search_path" | "role:search_path") {
+                    // Let Postgres read the list: a quoted schema can contain
+                    // commas, and a schema may not exist until replay. Keep a
+                    // role override scoped to this shadow, even on a cache hit.
+                    let scope = if key == "role:search_path" { "role current_user in database" } else { "database" };
+                    let tx = admin.transaction().await.map_err(pg_error)?;
+                    tx.execute("select pg_catalog.set_config('search_path', $1, true)", &[&value]).await.map_err(pg_error)?;
+                    tx.batch_execute(&format!("alter {scope} \"{name}\" set search_path from current")).await.map_err(pg_error)?;
+                    tx.commit().await.map_err(pg_error)?;
+                    continue;
+                }
                 let value = if PG_LISTS.contains(&key) {
                     value.split(',').map(|v| literal(v.trim().trim_matches('"'))).collect::<Vec<_>>().join(", ")
                 } else {

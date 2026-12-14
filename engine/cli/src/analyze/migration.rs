@@ -5,6 +5,7 @@ use crate::lsp::reading;
 use reylo_migrate::{commands::compare_migrations, Error};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 pub(super) async fn compare(target: &Target, range: &str) -> i32 {
     let [database] = target.databases.as_slice() else {
@@ -80,7 +81,7 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
     i32::from(!unchecked.is_empty())
 }
 
-/// A database-qualified table can resolve to the same live table at both ends.
+/// A database-qualified name can resolve to the same live object at both ends.
 /// Read the query's sources: a comma can introduce a table, and on SQL Server
 /// `schema.table.column` has as many parts as `database.schema.table`.
 fn outside_shadow(dialect: Dialect, sql: &str) -> Option<String> {
@@ -94,14 +95,19 @@ fn outside_shadow(dialect: Dialect, sql: &str) -> Option<String> {
         tree = crate::lsp::mysql_reading(tree, sql);
     }
     if dialect == Dialect::Mysql && tree.errors.is_empty() {
-        // Every join spelling and every write target goes through TableName.
+        // A routine can reach the live database even in a SELECT without a FROM.
         for (i, node) in tree.nodes.iter().enumerate() {
             match syntax::mysql::kind_name(node.kind) {
                 "UseStmt" => return Some("USE changes the database.".into()),
-                "TableName" | "TableNameOptWild" => {
+                "TableName" | "TableNameOptWild" | "FunctionCallGeneric" => {
                     let parts = tree.children(i as syntax::NodeId);
                     if parts.get(1).is_some_and(|&dot| tree.slice(dot) == ".") {
-                        return Some(format!("it names the database {} instead of the shadow. Leave table names unqualified.", tree.slice(parts[0])));
+                        return Some(mysql_database(tree.slice(parts[0])));
+                    }
+                }
+                "CallStmt" => {
+                    if let Some(issue) = reylo_migrate::sql::unreplayable(sql, reylo_migrate::Dialect::Mysql) {
+                        return Some(issue.why);
                     }
                 }
                 _ => {}
@@ -118,7 +124,12 @@ fn outside_shadow(dialect: Dialect, sql: &str) -> Option<String> {
     let sources = || scopes.queries.iter().flat_map(|q| &q.sources);
     if dialect == Dialect::Mysql {
         if let Some(db) = sources().find_map(|s| s.schema.as_ref()) {
-            return Some(format!("it names the database {db} instead of the shadow. Leave table names unqualified."));
+            return Some(mysql_database(db));
+        }
+        for t in tokens.windows(4) {
+            if t[0].is_name() && t[1].is_punct(".") && t[2].is_name() && t[3].is_punct("(") {
+                return Some(mysql_database(t[0].text));
+            }
         }
         // INSERT and REPLACE needn't write INTO before their target.
         return reylo_migrate::sql::unreplayable(sql, reylo_migrate::Dialect::Mysql).map(|issue| issue.why);
@@ -137,6 +148,16 @@ fn outside_shadow(dialect: Dialect, sql: &str) -> Option<String> {
     None
 }
 
+fn mysql_database(name: &str) -> String {
+    format!("it names the database {name} instead of the shadow. Leave table and routine names unqualified.")
+}
+
+/// Neither the order a catalog returns its keys nor the order of columns in
+/// a composite key changes which rows must be distinct.
+fn keys(unique: &[Vec<String>]) -> BTreeSet<BTreeSet<&String>> {
+    unique.iter().map(|key| key.iter().collect()).collect()
+}
+
 fn difference(old: &StatementDescriptor, new: &StatementDescriptor) -> Map<String, Value> {
     let (a, b) = (old.result.table(), new.result.table());
     let mut change = Map::new();
@@ -151,7 +172,7 @@ fn difference(old: &StatementDescriptor, new: &StatementDescriptor) -> Map<Strin
     if a.cardinality != b.cardinality {
         change.insert("cardinality".into(), json!({"before": a.cardinality, "after": b.cardinality}));
     }
-    if a.unique != b.unique {
+    if a.unique != b.unique && keys(&a.unique) != keys(&b.unique) {
         change.insert("unique".into(), json!({"before": a.unique, "after": b.unique}));
     }
     if a.order != b.order {

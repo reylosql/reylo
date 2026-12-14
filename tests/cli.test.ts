@@ -191,6 +191,63 @@ for (const [dialect, open, skip] of [["MySQL", mysqlDatabase, mysqlLive], ["SQL 
   });
 }
 
+test("analyze compares a MySQL routine only when the call resolves on the shadow", { skip: mysqlLive }, async (t) => {
+  const initial = "create function current_score() returns int deterministic return 1";
+  const { url, drop } = await mysqlDatabase("reylo_compare_routine", initial);
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), initial);
+  writeFileSync(join(dir, "20261212000000_drop.sql"), "drop function current_score");
+  writeFileSync(join(dir, "20261213000000_score.sql"), "create function current_score() returns varchar(10) deterministic return 'a'");
+  const db = new URL(url).pathname.slice(1);
+  writeFileSync(join(root, "local.sql"), "select current_score() as score");
+  writeFileSync(join(root, "qualified.sql"), `select \`${db}\`.current_score() as score`);
+  writeFileSync(join(root, "call.sql"), `call ${db}.refresh_score()`);
+  const run = reylo(root, ["analyze", "local.sql", "qualified.sql", "call.sql", "--url", url, "--migration", "20261212000000_drop..20261213000000_score"]);
+  assert.equal(run.status, 1, run.err || run.out);
+  const { checked, changes, unchecked } = JSON.parse(run.out);
+  assert.equal(checked, 1);
+  assert.equal(changes[0].file, "local.sql");
+  assert.notEqual(changes[0].columns[0].before.type.kind, changes[0].columns[0].after.type.kind);
+  assert.equal(unchecked.length, 2);
+  for (const { before, after } of unchecked) {
+    assert.match(before[0].message, /names the database/);
+    assert.deepEqual(before, after);
+  }
+});
+
+test("analyze resolves Postgres names on the role's search path and compares sets of unique keys", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_path");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  const db = new URL(url).pathname.slice(1);
+  await sql.unsafe(`alter role current_user in database ${db} set search_path = "tenant,one", public`);
+  writeFileSync(join(dir, "init.sql"), `
+    create schema "tenant,one";
+    create table "tenant,one".items (a int not null, b int not null, c int not null);
+    create unique index first_key on "tenant,one".items (a, b);
+    create unique index next_key on "tenant,one".items (c);
+  `);
+  writeFileSync(join(dir, "20261212000000_rebuild.sql"), "drop index first_key; create unique index first_key on items (b, a)");
+  writeFileSync(join(dir, "20261213000000_drop.sql"), "drop index next_key; alter table items add price int");
+  const compare = (name: string) => {
+    const run = reylo(root, ["analyze", "--sql", "select * from items", "--url", url, "--migration", name]);
+    assert.equal(run.status, 0, run.err || run.out);
+    return JSON.parse(run.out);
+  };
+  assert.deepEqual(compare("20261212000000_rebuild"), { checked: 1, changes: [], unchecked: [] });
+  const { changes } = compare("20261213000000_drop");
+  assert.equal(changes[0].columns[0].after.name, "price");
+  assert.equal(changes[0].unique.before.length, 2);
+  assert.equal(changes[0].unique.after.length, 1);
+});
+
 test("analyze ignores comments inside Postgres rows and JSON but keeps properties named comment and description", { skip: pgLive }, async (t) => {
   const { url, drop } = await postgresDatabase("reylo_compare_docs");
   t.after(drop);
