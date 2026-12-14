@@ -173,7 +173,7 @@ pub mod get_user {
 
 ### Parameters
 
-Each `:name` in the statement is a field of `Query`. A parameter can appear more than once when every use agrees on its type and nullability.
+Each `:name` in the statement is a field of `Query`. A parameter can appear more than once: Reylo takes the narrowest compatible type across uses, and makes it nullable only when every use allows null.
 
 Its type comes from its cast, or from where the statement uses it. A text parameter is a `&str`, and an array a `Vec` with no `Option` elements. To accept null, cast it to `nullable(…)`, which makes its field an `Option`:
 
@@ -406,7 +406,7 @@ Each analyzed statement is cached in `reylo/.cache/`.
 When `DATABASE_URL` is unset or unreachable, the macro reads from that cache so rebuilds succeed offline. Because `reylo/.cache/` is ignored by git by default, CI or container builds without a database have two options:
 
 - Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command only scans `.sql` files, not inline macros.
-- Use [`reylo generate -g rust-sqlx`](#codegen) and commit the generated `src/queries.rs` instead.
+- Move inline statements into `.sql` files, replace the `#[reylo::query]` calls with modules from [`reylo generate -g rust-sqlx`](#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
 
 ## Codegen
 

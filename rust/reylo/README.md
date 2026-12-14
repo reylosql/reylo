@@ -40,6 +40,8 @@ Enable optional features for the databases and types your queries use:
 | Vectors | `pgvector` |
 | Migrations | `migrate` (default) |
 
+For sqlx 0.8, set `default-features = false` and enable `sqlx_0_8` alongside your database feature (see the [Rust setup docs](https://reylo.dev/docs/rust#install)).
+
 Set `DATABASE_URL` to your development database (or put it in `.env`) and build. Analyses are cached in `reylo/.cache/` for offline rebuilds.
 
 ## Codegen and build scripts
