@@ -311,6 +311,7 @@ What `reylo lint` checks:
 - **Empty databases.** Postgres plans inside a rolled-back transaction with `enable_seqscan`, partition pruning, and custom plans off. Each candidate is then checked against `pg_catalog`. MySQL binds typed stand-in values and checks `information_schema.statistics`. SQLite reads `EXPLAIN` and `EXPLAIN QUERY PLAN` against its index pragmas.
 - **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite. ClickHouse and SQL Server check errors only.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+- **SQLite triggers and foreign keys.** On SQLite, the check also covers tables read by triggers and foreign-key actions such as `on delete cascade`. Each finding names the scanned table and sits at the statement's first word when that table isn't named. Postgres and MySQL don't check triggers or foreign-key actions.
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
 Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
