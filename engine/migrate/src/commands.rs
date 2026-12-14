@@ -6635,9 +6635,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         _ => None,
     };
     // A database ahead of the files was held to its fingerprint alone, never to a replay of its
-    // history, so the build's shadow is held to its schema.
+    // history, so the build's shadow is held to its schema; but for a run that doesn't check for
+    // drift, which leaves another app's objects out of everything it compares.
     let live = match (command, &result) {
-        (Some(_), Ok(plan)) if !plan.ahead.is_empty() => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
+        (Some(_), Ok(plan)) if !plan.ahead.is_empty() && opts.drift_check => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
         _ => None,
     };
     db.close().await;

@@ -3901,6 +3901,15 @@ async fn a_deploy_with_no_drift_check_runs_beside_another_apps_tables(mut p: P) 
     assert!(!out.contains("This database matches its migrations"), "{out}");
     assert_eq!(p.migrate_unchecked().await, 0, "{}", p.peek());
     assert_eq!(p.history().await, ["20261027100000_t.sql", "20261027110000_u.sql"]);
+    // Rolled back past u, a build on the shadow of what the deploy leaves replays u from the
+    // history, and isn't held to the database's schema, which holds the other app's tables.
+    let u = p.dir.join("migrations").join("20261027110000_u.sql");
+    let text = std::fs::read_to_string(&u).unwrap();
+    std::fs::remove_file(&u).unwrap();
+    let build = vec!["sh".to_string(), "-c".to_string(), "true".to_string()];
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::dry_run_then(&Options { drift_check: false, ..o.clone() }, Some(&build), log).await).await, 0, "{}", p.peek());
+    std::fs::write(&u, text).unwrap();
     assert_eq!(p.rows("select count(*) as n from __reylo_migrations where fingerprint is not null").await[0].text("n"), "0");
     p.exec(&format!("create table host3 (id {int})")).await;
     p.output();
