@@ -202,6 +202,7 @@ class Inputs {
 
 const cache = new Map<string, { read: Read; inputs: Inputs[]; paths: WorkspacePaths | undefined }>();
 const workspaces = new Map<string, { packages: ReturnType<typeof workspacePackages>; inputs: Inputs }>();
+const refreshed = new WeakMap<object, Set<string>>();
 /**
  * The names an app declares, those it declares for its run time apart (a runtime dependency, or
  * Cloudflare's drivers by any of its tools: not a devDependency otherwise), and whether it runs on
@@ -306,7 +307,11 @@ function readApp(appDir: string, sqlDir: string | undefined, workspace: boolean,
   const files = new Inputs(build);
   const inputs = [files];
   const found = workspaceRoot(appDir, files);
-  if (fresh && found !== undefined) workspaces.delete(found);
+  if (fresh && found !== undefined) {
+    let roots = build && refreshed.get(build);
+    if (build && !roots) refreshed.set(build, (roots = new Set()));
+    if (!roots?.has(found)) { workspaces.delete(found); roots?.add(found); }
+  }
   let members = undefined;
   if (found !== undefined && (found !== appDir || workspace)) {
     const entry = workspaceAt(found, build);
