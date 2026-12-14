@@ -48,6 +48,9 @@ struct Connection {
     answers: AnswerCache<Describe>,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
+    /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
+    /// connection first ([`Connection::fresh`]).
+    stale: bool,
 }
 
 impl Connection {
@@ -88,6 +91,7 @@ impl Connection {
     /// A query's rows, as mysql2 reads them, over the connection opened again once where it was
     /// lost; a failure is the answer the program gives for it.
     async fn rows(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
+        self.fresh().await?;
         let mut result = rows(&mut self.conn, text.clone()).await;
         if matches!(result, Err(ref e) if !matches!(e, mysql_async::Error::Server(_))) && self.lost().await {
             self.reopen().await?;
@@ -103,6 +107,16 @@ impl Connection {
         self.conn.ping().await.is_err()
     }
 
+    /// The connection opened again where a prepare left it unanswered ([`Connection::stale`]); until
+    /// that succeeds, every request tries again.
+    async fn fresh(&mut self) -> Result<(), Value> {
+        if self.stale {
+            self.reopen().await?;
+            self.stale = false;
+        }
+        Ok(())
+    }
+
     /// The connection opened again where the server dropped it, as the old one is.
     async fn reopen(&mut self) -> Result<(), Value> {
         let mut conn = connect(&self.url, self.bridge.as_deref()).await?.0;
@@ -116,20 +130,21 @@ impl Connection {
     /// The analysis of one statement over the connection, opened again once where the server
     /// dropped it; a failure is the answer the program gives for it.
     async fn analyze(&mut self, sql: &str) -> Result<Analysis, Value> {
+        self.fresh().await?;
+        let unanswered = |result: &Result<Analysis, ReplayError<crate::HostError>>| matches!(result, Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Unanswered);
         let mut result = answers::analyze(&mut self.conn, sql, &mut self.answers).await;
-        // A prepare left unanswered: its reply may still come on this connection, so another
-        // serves what follows, and the statement's analysis fails with why.
-        if let Err(e @ ReplayError::Host(crate::HostError { kind: HostErrorKind::Unanswered, .. })) = &result {
-            let failed = crate::failed(e, false);
-            self.reopen().await?;
-            return Err(failed);
-        }
-        if matches!(result, Err(ReplayError::Host(_))) && self.lost().await {
+        if !unanswered(&result) && matches!(result, Err(ReplayError::Host(_))) && self.lost().await {
             self.reopen().await?;
             result = answers::analyze(&mut self.conn, sql, &mut self.answers).await;
         }
+        // A prepare left unanswered: its reply may still come on this connection, which nothing asks
+        // again; the statement's analysis fails with why, and the next request opens another.
+        if unanswered(&result) {
+            self.stale = true;
+        }
         match result {
             Ok(analysis) => Ok(analysis),
+            Err(e) if self.stale => Err(crate::failed(&e, false)),
             // Another session's lock: the database answers, and the next analysis asks again. A
             // connection that went while the engine asked: the database cannot be reached.
             Err(e) => {
@@ -201,7 +216,7 @@ impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup }, version })
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, stale: false }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -289,7 +304,7 @@ impl Program for Mysql {
                     Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup, stale: false });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
