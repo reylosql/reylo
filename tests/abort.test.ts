@@ -4,7 +4,7 @@ import { getEventListeners } from "node:events";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { defineQuery, defineSqliteQuery } from "../src/index.ts";
+import { defineQuery, defineSqliteQuery, where } from "../src/index.ts";
 import { syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { lite } from "./descriptors.ts";
 import { whileRunning } from "../src/execute.ts";
@@ -213,6 +213,9 @@ test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is canc
     await cancels((signal) => readSleep.run(pool, { s: 5 }, { signal }));
     assert.equal(await one.run(pool), 1);
     assert.deepEqual(await runsToItsEnd((signal) => sleep.run(pool, { s: 0.3 }, { signal })), [""]);
+    const rows = defineQuery<{}, { n: number }, "many", "postgres">({ dialect: "postgres", sql: "select 1 as n", params: [], columns: [["n", "int"]], cardinality: "many", outer: {}, readOnly: true });
+    const filtered = rows.extend(where`exists (select from pg_sleep(0.3))`);
+    assert.deepEqual(await runsToItsEnd((signal) => filtered.run(pool, {}, { signal })), [{ n: 1 }]);
   } finally {
     await pool.end();
   }

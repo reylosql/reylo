@@ -82,11 +82,21 @@ DATABASE_URL=postgres://postgres@localhost:5432/app
 
 The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:` with a path relative to the crate.
 
-A change to `reylo/schema.sql` or the migrations' lock compiles the crate again. After a change made another way, such as SQL run by hand, compile it again yourself:
+Cargo can reuse old types after changing `DATABASE_URL`, `.env` or `REYLO_CONFIG`. This includes edits to `direct_url` in the project file. After switching databases, editing the project file or changing the schema by hand, clean the affected package:
 
 ```sh
-touch src/main.rs && cargo build
+cargo clean -p my-app && cargo check -p my-app
 ```
+
+Use the same profile, target and target directory for both commands. Match any `build.build-dir` or `CARGO_BUILD_BUILD_DIR` setting and rebuild with the original features:
+
+```sh
+cargo clean -p my-app --release && cargo build -p my-app --release
+```
+
+Edits to `reylo/schema.sql` or `reylo/reylo.lock` recompile crates using `#[reylo::query]`. Standalone `#[reylo::reflect]` doesn't watch those files.
+
+Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After upgrading, run a full `cargo clean` once for each affected build and target directory. Invalidate old CI build caches. Rotate credentials if anyone outside the intended audience had access to those artifacts or caches.
 
 ### Command line
 

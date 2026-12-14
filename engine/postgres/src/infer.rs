@@ -2353,6 +2353,17 @@ pub fn combine(kind: SetKind, left: &[DescribedColumn], right: &[DescribedColumn
     )
 }
 
+/// A bare () is the identity in the product of grouping sets. Keep GROUPING SETS ((), ())
+/// intact: it produces two groups. Keep the original clause to distinguish GROUP BY () from
+/// no grouping at all, including in nested queries.
+pub(crate) fn group_keys(s: &SelectStmt, dialect: Dialect) -> impl Iterator<Item = &Node> {
+    s.group_clause.iter().filter(move |g| dialect != Dialect::Postgres || !matches!(g.node.as_ref(), Some(NodeEnum::GroupingSet(set)) if set.kind == protobuf::GroupingSetKind::GroupingSetEmpty as i32))
+}
+
+pub(crate) fn empty_group(s: &SelectStmt, dialect: Dialect) -> bool {
+    !s.group_clause.is_empty() && group_keys(s, dialect).next().is_none()
+}
+
 /// Whether a subquery returns exactly one row once it aggregates: no grouping, no `HAVING` to
 /// drop the one group, no `LIMIT` or `OFFSET` to skip it, and no set operation or `VALUES` to be
 /// something other than one `SELECT`. Postgres: "If a query contains aggregate function calls,
@@ -2376,7 +2387,7 @@ pub fn keeps_one_row(select: &SelectStmt, target: &Node, dialect: Dialect, trust
         Some(Some(NodeEnum::AConst(c))) => matches!(c.val.as_ref(), Some(protobuf::a_const::Val::Ival(i)) if i.ival >= 1),
         Some(_) => false,
     };
-    set_kind(select).is_none() && select.values_lists.is_empty() && select.group_clause.is_empty() && select.having_clause.is_none() && select.limit_offset.is_none() && limit_keeps && one_value(target, dialect, trust) && clauses_one_value(select, dialect, trust)
+    set_kind(select).is_none() && select.values_lists.is_empty() && group_keys(select, dialect).next().is_none() && select.having_clause.is_none() && select.limit_offset.is_none() && limit_keeps && one_value(target, dialect, trust) && clauses_one_value(select, dialect, trust)
 }
 
 /// Whether a SELECT's ORDER BY, DISTINCT ON and window definitions call nothing that may return a
@@ -2386,9 +2397,12 @@ fn clauses_one_value(select: &SelectStmt, dialect: Dialect, trust: &Trust) -> bo
     [&select.sort_clause, &select.distinct_clause, &select.window_clause].iter().flat_map(|c| c.iter()).all(|n| one_value(n, dialect, trust))
 }
 
-/// Whether a SELECT is one row whatever it reads: no FROM, no WHERE, nothing that groups or
-/// limits it, and a target that is one value ([`one_value`]).
+/// A single empty group needs no aggregate to produce its row. Otherwise only a SELECT
+/// without a FROM or WHERE is one row on its face.
 pub fn one_row(select: &SelectStmt, target: &Node, dialect: Dialect, trust: &Trust) -> bool {
+    if empty_group(select, dialect) {
+        return keeps_one_row(select, target, dialect, trust);
+    }
     select.from_clause.is_empty() && select.where_clause.is_none() && single_row(select) && one_value(target, dialect, trust) && clauses_one_value(select, dialect, trust)
 }
 

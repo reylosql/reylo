@@ -47,6 +47,7 @@ const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_INTEGER: c_int = 1;
 const SQLITE_FLOAT: c_int = 2;
+const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
 
 /// One connection to a database on libSQL's engine.
@@ -126,7 +127,7 @@ impl Local {
     }
 
     /// The rows of one statement, every value as text, as rusqlite's are read: an integer and a
-    /// real as Rust writes them, a blob's bytes read as UTF-8.
+    /// real as Rust writes them, a blob's bytes in hexadecimal ([`crate::db::binary_text`]).
     pub fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
         let table = self.query(sql, usize::MAX)?;
         Ok(table.rows.into_iter().map(|values| Row::new(table.columns.clone(), values)).collect())
@@ -158,12 +159,13 @@ impl Local {
                         SQLITE_NULL => None,
                         SQLITE_INTEGER => Some(reylo_libsql_column_int64(s, i).to_string()),
                         SQLITE_FLOAT => Some(reylo_libsql_column_double(s, i).to_string()),
-                        _ => {
+                        kind => {
                             // A blob's bytes and a text's alike: the pointer is read first, then its length.
                             let data = reylo_libsql_column_blob(s, i).cast::<u8>();
                             let len = reylo_libsql_column_bytes(s, i) as usize;
                             let data = if data.is_null() { reylo_libsql_column_text(s, i) } else { data };
-                            Some(if data.is_null() || len == 0 { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).into_owned() })
+                            let bytes = if data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(data, len) };
+                            Some(if kind == SQLITE_BLOB { crate::db::binary_text(bytes) } else { String::from_utf8_lossy(bytes).into_owned() })
                         }
                     })
                     .collect();
@@ -242,7 +244,7 @@ mod tests {
         db.exec_with("insert into docs (id, emb, note) values (1, vector(?), ?)", &["[1,2,3]", "a"]).unwrap();
         db.exec("alter table docs alter column note to note text not null").unwrap();
         let rows = db.rows("select id, 1.0 as f, note, null as n, x'6869' as b from docs").unwrap();
-        assert_eq!((rows[0].text("id"), rows[0].text("f"), rows[0].text("note"), rows[0].get("n"), rows[0].text("b")), ("1", "1", "a", None, "hi"));
+        assert_eq!((rows[0].text("id"), rows[0].text("f"), rows[0].text("note"), rows[0].get("n"), rows[0].text("b")), ("1", "1", "a", None, "\\x6869"));
         let names: Vec<String> = db.rows("select name from sqlite_schema order by name").unwrap().iter().map(|r| r.text("name").to_string()).collect();
         assert!(names.contains(&"libsql_vector_meta_shadow".to_string()), "{names:?}");
         let mut copy = Local::memory().unwrap();

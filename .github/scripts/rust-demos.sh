@@ -40,10 +40,19 @@ DATABASE_URL="$mysql/rust_demo" cargo run -q -p demo-mysql --features live
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live
+bash rust/demo-sqlite/refresh.sh
 echo '::endgroup::'
 echo '::group::demo-codegen, reylo generate and reylo-build'
 (cd rust/demo-codegen && DATABASE_URL="$server/rust_demo" ../../target/debug/reylo generate src/queries -g rust-sqlx --out src/queries.rs)
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-codegen --features live
+# Cargo stores each watched variable's value. A change to the URL alone must leave the
+# build script fresh, but a dry run's opaque key must make it run again.
+codegen_fresh() {
+  cargo build -q -p demo-codegen --features live --message-format=json |
+    jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-codegen") | .fresh] == [$fresh]'
+}
+DATABASE_URL="$server/rust_demo?application_name=other" codegen_fresh true
+REYLO_ANALYSIS_KEY=shadow DATABASE_URL="$server/rust_demo" codegen_fresh false
 query=rust/demo-codegen/src/queries/get_user.sql
 cp "$query" "${RUNNER_TEMP:-/tmp}/get_user.sql"
 # A checkout that ends its lines in CRLF, as git does on Windows, compiles the same modules.

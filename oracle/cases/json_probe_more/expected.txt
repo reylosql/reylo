@@ -34,5 +34,5 @@ srf_tested_from.sql: many () -> { j: jsonb { x: int32? } }
 sub_where_owned_outer.sql: many () -> { id: int4, j: jsonb { v: string? }? } key (id)
 whole_row_alias_outer.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string?, j: any, n: int32? }, n: int64 } }
 whole_row_star_outer.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string?, j: any, n: int32? }, n: int64 } }
-window_filter_top_untested.sql: many () -> { j: jsonb ({ v: string })[]? }
+window_filter_top_untested.sql: at_most_one () -> { j: jsonb ({ v: string })[]? }
 window_filter_untested.sql: many () -> { j: jsonb ({ x: string })[]? }

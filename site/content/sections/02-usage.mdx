@@ -1166,6 +1166,8 @@ getUser.readOnly;
 
 A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
+When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting preserve the original flag. A count drops sorts, even across chained calls, but keeps filters.
+
 ### `.bindClient()`
 
 To bind the query to a client, call `.bindClient()`:
@@ -1254,7 +1256,7 @@ import getUser from "./get_user.sql";
 const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
 ```
 
-Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client accepts any query. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
+Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client can accept any order. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
 
 #### Binding and dynamic queries
 
@@ -1277,7 +1279,7 @@ const bound = getUser.bindParams({ id: 1 });
 const sameStream = bound.watch(live, { every: 5000 });
 ```
 
-Dynamic queries built with `.extend()` support `.watch()` too, and `count()` narrows a list query to one row.
+You can watch a read-only query with paging or a count. A count narrows a list query to one row. On polling clients, `.watch()` throws a `TypeError` if the SQL includes a filter or sort from `.extend()`, even on a bound query.
 
 #### Implementing a client
 

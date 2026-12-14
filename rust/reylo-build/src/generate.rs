@@ -20,6 +20,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+// Internal to the CLI, like the generator itself.
+pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
+
 /// The first line of every file the generator writes, which it looks for before it writes over one.
 const MARK: &str = "// Written by `reylo generate rust-sqlx`";
 
@@ -171,8 +174,7 @@ impl Generator {
             for file in watched {
                 println!("cargo:rerun-if-changed={}", file.display());
             }
-            println!("cargo:rerun-if-env-changed=DATABASE_URL");
-            // A key for each dry run's shadow, never its URL: Cargo keeps a variable's value in its records.
+            // Never watch DATABASE_URL itself: Cargo saves the value in its fingerprint.
             println!("cargo:rerun-if-env-changed=REYLO_ANALYSIS_KEY");
             return Ok(vec![written]);
         }

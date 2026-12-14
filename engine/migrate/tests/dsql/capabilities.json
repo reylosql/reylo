@@ -1655,6 +1655,12 @@
    "message": "unsupported ALTER TABLE VALIDATE CONSTRAINT statement"
   },
   {
+   "name": "alter_validate_fk_async",
+   "sql": "alter table async t_fk validate constraint fk_y",
+   "verdict": "accepted",
+   "source": "Documented, not measured: https://docs.aws.amazon.com/aurora-dsql/latest/userguide/alter-table-syntax-support.html"
+  },
+  {
    "name": "alter_drop_fk",
    "sql": "alter table t_fk drop constraint fk_y",
    "verdict": "accepted"

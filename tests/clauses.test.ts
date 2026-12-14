@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
-import { readMode } from "../src/clauses.ts";
+import { CLAUSE, readMode, type Clause } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
@@ -37,6 +37,7 @@ function posts<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Queried<{
     inputs: { team_id: { type: { kind: "integer", bits: 64 } as never, kind: "int", nullable: false } },
     columns: [["id", "int"], ["title", "text"], ["points", "int"], ["author", "text"]],
     cardinality: "many",
+    readOnly: true,
     outer: {},
     source: "posts.sql",
   });
@@ -47,6 +48,13 @@ type Posts = Queried<{ team_id: number }, Post, "many", any>;
 
 async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Queried<{ team_id: number }, number, "one", any>) => Promise<number>) {
   const { $id: id, $title: title, $points: points, $author: author } = q;
+  const sorted = q.extend(orderBy`${points} desc`);
+  assert.equal(sorted.readOnly, false);
+  assert.equal(sorted.extend(limit(1)).readOnly, false);
+  assert.equal(sorted.extend(count()).readOnly, true);
+  assert.equal(sorted.extend(where`${points} > ${1}`, count()).readOnly, false);
+  assert.equal(q.extend(limit(1)).extend(offset(1)).readOnly, true);
+  assert.equal(q.readOnly, true);
   // A count counts the rows the filters keep, and a sort leaves it as it is.
   assert.equal(await total(q.extend(count())), 4);
   assert.equal(await total(q.extend(where`${points} > ${7}`, count())), 2);
@@ -159,6 +167,25 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.close();
 });
 
+test("an older assembler that copies readOnly keeps it only for the SQL that adds no fragments", () => {
+  const q = posts("sqlite");
+  const older = <Out extends "rows" | "count">(clause: Clause<unknown, Out>): Clause<unknown, Out> => ({
+    [CLAUSE]: {
+      ...clause[CLAUSE],
+      assemble(module, clauses) {
+        const result = clause[CLAUSE].assemble(module, clauses);
+        const { base, clauses: all } = result.composed!;
+        return { ...result, readOnly: base.readOnly, composed: { base, clauses: all } };
+      },
+    },
+  });
+  const filtered = q.extend(older(where`id > 0`));
+  assert.equal(filtered.readOnly, false);
+  assert.equal(filtered.extend(older(count())).readOnly, false);
+  assert.equal(q.extend(older(limit(1))).readOnly, true);
+  assert.equal(q.extend(orderBy`id`).extend(older(count())).readOnly, true);
+});
+
 test("a query takes clauses where it returns any number of rows and leaves sorting and paging to them", () => {
   const define = (statement: string, extra: object) => {
     const base = posts("sqlite");
@@ -188,6 +215,27 @@ test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgL
     assert.deepEqual((plain(await q.extend(where`${title} ilike ${"A%"}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1]);
     assert.deepEqual((plain(await q.extend(orderBy`${author} desc nulls last`, orderBy`${id}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [5, 3, 1, 2]);
     assert.deepEqual((plain(await q.extend(where`${id} = any(${[1, 3]}::int[])`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1, 3]);
+  } finally {
+    await drop();
+  }
+});
+
+test("a retry of a filtered count must not repeat a write in the filter", { skip: pgLive }, async () => {
+  const { sql: db, drop } = await postgresDatabase("clause_retry", SETUP.join(";\n"));
+  try {
+    await db.unsafe(`create table reads (post_id int);
+      create function record_read(i int) returns boolean language plpgsql volatile as $$
+      begin insert into reads values (i); return true; end $$`).simple();
+    const q = posts("postgres");
+    const record = sql`record_read(${q.$id})`;
+    const filtered = q.extend(where`${record}`).extend(count());
+    const params = { team_id: 2 };
+    assert.equal(await filtered.run(db, params), 1);
+    if (filtered.readOnly) await filtered.run(db, params);
+    assert.deepEqual(plain(await db.unsafe("select post_id from reads")), [{ post_id: 4 }]);
+    const unsafe = defineQuery<{}, { id: number }, "many", "postgres">({ dialect: "postgres", sql: "select id from posts where record_read(id)", columns: [["id", "int"]], params: [], outer: {}, cardinality: "many", readOnly: false });
+    assert.equal(unsafe.extend(limit(1)).readOnly, false);
+    assert.equal(unsafe.extend(orderBy`id`).extend(count()).readOnly, false);
   } finally {
     await drop();
   }

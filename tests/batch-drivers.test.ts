@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batch, defineQuery } from "../src/index.ts";
+import { batch, count, defineQuery, orderBy, where } from "../src/index.ts";
 import { lite, pg } from "./descriptors.ts";
 import { driver, DRIVERS, pgLive, postgresDatabase } from "./helpers.ts";
 
@@ -71,6 +71,11 @@ test("batch() on @libsql/client runs one transaction, a read one where every sta
   const seen = modes(client);
   await exercise(client, async () => Number((await client.execute("select count(*) as n from users")).rows[0].n));
   assert.deepEqual(seen, ["write", "write", "read"]);
+  const users = defineQuery<{}, { id: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select id from users", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, readOnly: true });
+  const sorted = users.extend(orderBy`id`);
+  assert.deepEqual(await batch(client, [sorted.extend(count()).bindParams()]), [2]);
+  assert.deepEqual(await batch(client, [sorted.extend(where`id > 1`, count()).bindParams()]), [1]);
+  assert.deepEqual(seen.slice(3), ["read", "write"]);
   // On a Transaction, the batch runs in it, and goes when it rolls back.
   const tx = await client.transaction("write");
   assert.deepEqual(await batch(tx, [addUser.bindParams({ email: "t@x" }), countUsers.bindParams()]), [{ id: 3 }, { n: 3 }]);

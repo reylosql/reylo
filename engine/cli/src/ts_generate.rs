@@ -15,6 +15,7 @@ use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, RESERVED, UNTYPED,
 };
+use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
@@ -23,10 +24,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const ANALYSES: u32 = 3;
-const ENTRIES_KEPT: usize = 4;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) const USAGE: &str = "Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
@@ -128,7 +128,7 @@ struct Runner {
     /// Keyed by `(dialect, url, base)` so every query on one database shares one connection and `AnswerCache`.
     sessions: HashMap<(Dialect, String, PathBuf, PathBuf), Result<Session, Failure>>,
     /// Cached live schema fingerprint + stamp per `(dialect, url, base)`, trusted for `SCHEMA_TTL`.
-    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, Instant)>,
+    schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, SystemTime)>,
     warned_unverified: HashSet<String>,
 }
 
@@ -331,23 +331,28 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             let analysis_result = match runner.sessions.get_mut(&session_key).unwrap() {
                 Err(failure) => Err(failure.clone()),
                 Ok(session) => {
+                    let entry = read_entry(&own_cache);
+                    let started = SystemTime::now();
+                    let mut destination = None;
                     // Read live schema fingerprint + stamp, trusting a cached read for SCHEMA_TTL.
                     let schema_res: Result<Option<reylo_engine::Schema>, Failure> = match runner.schemas.get(&session_key) {
-                        Some((cached, at)) if at.elapsed() < SCHEMA_TTL => Ok(cached.clone()),
+                        Some((cached, at)) if at.elapsed().is_ok_and(|age| age < SCHEMA_TTL)
+                            && !cached.as_ref().is_some_and(|s| needs_recheck(&own_cache, entry.as_ref(), &s.fingerprint, *at)) => Ok(cached.clone()),
                         _ => match session.schema().await {
                             Ok(s) => {
+                                destination = Some(own_cache.as_path());
                                 if let Some((Some(prev), _)) = runner.schemas.get(&session_key) {
                                     if prev != &s {
                                         session.forget();
                                     }
                                 }
                                 let next = Some(s);
-                                runner.schemas.insert(session_key.clone(), (next.clone(), Instant::now()));
+                                runner.schemas.insert(session_key.clone(), (next.clone(), started));
                                 Ok(next)
                             }
                             Err(Failure::Unreachable(why)) => Err(Failure::Unreachable(why)),
                             Err(_) => {
-                                runner.schemas.insert(session_key.clone(), (None, Instant::now()));
+                                runner.schemas.insert(session_key.clone(), (None, started));
                                 Ok(None)
                             }
                         },
@@ -355,16 +360,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                     match schema_res {
                         Err(e) => Err(e),
                         Ok(mut live_schema) => {
-                            // Reuse an existing cache entry matching the live schema fingerprint,
-                            // skipping entries carrying non-cacheable server errors.
-                            let cached_hit = live_schema.as_ref().and_then(|s| {
-                                let fp = s.fingerprint.as_str();
-                                read_cache_entry(&own_cache)
-                                    .filter(|e| e["schema"].as_str() == Some(fp) && cacheable(dialect, &e["analysis"]))
-                                    .or_else(|| matching_schema_entry(&queries_dir, &stmt_key, dialect, fp))
-                            });
-                            if let Some(entry) = cached_hit {
-                                Ok(entry["analysis"].clone())
+                            let cached_hit = live_schema.as_ref().and_then(|s| matching(destination, entry.as_ref(), dialect, &s.fingerprint));
+                            if let Some(hit) = cached_hit {
+                                Ok(hit)
                             } else {
                                 let mut final_val: Option<Value> = None;
                                 let mut err_out: Option<Failure> = None;
@@ -401,7 +399,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                                 session.forget();
                                                 if moved {
                                                     live_schema = now_schema;
-                                                    runner.schemas.insert(session_key.clone(), (live_schema.clone(), Instant::now()));
+                                                    runner.schemas.insert(session_key.clone(), (live_schema.clone(), started));
                                                 }
                                                 if attempt < ANALYSES && again {
                                                     continue;
@@ -410,11 +408,11 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                                 break;
                                             }
                                             if refused {
-                                                let _ = std::fs::remove_file(&own_cache);
+                                                forget_entry(&own_cache, entry.as_ref());
                                             } else if kept && cacheable(dialect, &val) {
                                                 if let Some(ref s) = live_schema {
                                                     if now_schema.as_ref() == Some(s) {
-                                                        write_cache_entry(&cache_dir, &own_cache, &stmt_key, dialect, &s.fingerprint, &val);
+                                                        write_entry(&own_cache, entry.as_ref(), dialect, &s.fingerprint, &val);
                                                     }
                                                 }
                                             }
@@ -624,29 +622,6 @@ fn statement_key(dialect: Dialect, sql: &str) -> String {
     sha256_hex(&payload)[..32].to_string()
 }
 
-fn read_cache_entry(path: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    (val["version"].as_u64() == Some(1) && val.get("analysis").is_some_and(Value::is_object)).then_some(val)
-}
-
-fn newest_entry(queries_dir: &Path, key: &str) -> Option<Value> {
-    let prefix = format!("{key}-");
-    let mut best: Option<(f64, Value)> = None;
-    for entry in std::fs::read_dir(queries_dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        let Some(val) = read_cache_entry(&entry.path()) else { continue };
-        let at = val["at"].as_f64().unwrap_or(f64::NEG_INFINITY);
-        if best.as_ref().is_none_or(|(b, _)| at > *b) {
-            best = Some((at, val));
-        }
-    }
-    best.map(|(_, v)| v)
-}
-
 fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> {
     let queries_dir = cache_dir.join("queries");
     let mut best: Option<(f64, Dialect, Value)> = None;
@@ -667,84 +642,6 @@ fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {
         project::sqlite_path(url, base).unwrap_or_default()
     } else {
         server_name(url, dialect)
-    }
-}
-
-/// Whether an analysis may be kept in or served from `reylo/.cache/` on a live run
-/// (`reylo_engine::server_errors::kept`).
-fn cacheable(dialect: Dialect, analysis: &Value) -> bool {
-    items(&analysis["diagnostics"]).iter().all(|d| {
-        let Some(code) = d.get("server_code").and_then(Value::as_str) else { return true };
-        reylo_engine::server_errors::kept(dialect, code, d.get("message").and_then(Value::as_str))
-    })
-}
-
-fn matching_schema_entry(queries_dir: &Path, key: &str, dialect: Dialect, schema: &str) -> Option<Value> {
-    let prefix = format!("{key}-");
-    for entry in std::fs::read_dir(queries_dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        if let Some(val) = read_cache_entry(&entry.path()) {
-            if val["schema"].as_str() == Some(schema) && cacheable(dialect, &val["analysis"]) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn write_cache_entry(cache_dir: &Path, own: &Path, stmt_key: &str, dialect: Dialect, schema: &str, analysis: &Value) {
-    let queries_dir = cache_dir.join("queries");
-    if std::fs::create_dir_all(&queries_dir).is_err() {
-        return;
-    }
-    let ignore = cache_dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
-    }
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let payload = json!({
-        "version": 1,
-        "dialect": dialect.name(),
-        "schema": schema,
-        "analysis": analysis,
-        "at": at,
-    });
-    let tmp = own.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, format!("{payload}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, own);
-        prune_cache_entries(&queries_dir, stmt_key, own);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-fn prune_cache_entries(queries_dir: &Path, stmt_key: &str, written: &Path) {
-    let prefix = format!("{stmt_key}-");
-    let Ok(entries) = std::fs::read_dir(queries_dir) else { return };
-    let mut others: Vec<(f64, PathBuf)> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p != written
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
-        })
-        .map(|p| {
-            let at = read_cache_entry(&p).and_then(|v| v["at"].as_f64()).unwrap_or(f64::NEG_INFINITY);
-            (at, p)
-        })
-        .collect();
-    if others.len() < ENTRIES_KEPT {
-        return;
-    }
-    others.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let drop_count = others.len() - ENTRIES_KEPT + 1;
-    for (_, path) in others.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -783,7 +680,7 @@ fn offline_for_database(cache_dir: &Path, dialect: Dialect, url: &str, base: &Pa
     let key = statement_key(dialect, sql);
     let server = cache_server_id(dialect, url, base);
     let own = queries_dir.join(format!("{key}-{}.json", &sha256_hex(&server)[..16]));
-    if let Some(entry) = read_cache_entry(&own) {
+    if let Some(entry) = read_entry(&own) {
         return Some(entry);
     }
     if others {
@@ -912,7 +809,7 @@ fn warn_unverified(warned: &mut HashSet<String>, why: &str, project_root: &Path,
             None => String::new(),
         }
     };
-    let day = entry["at"]
+    let day = entry.get("analyzedAt").unwrap_or(&entry["at"])
         .as_f64()
         .filter(|n| n.is_finite())
         .map(|ms| format!(", analyzed {}", format_utc_date((ms / 1000.0) as i64)))

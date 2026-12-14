@@ -1,6 +1,6 @@
 //! Compare contracts, not the SQL text, documentation, or a database's execution plans.
 
-use super::{check, fail, failed, Dialect, DialectVersion, Session, StatementDescriptor, Target};
+use super::{fail, failed, Dialect, DialectVersion, Session, StatementDescriptor, Target, Window};
 use reylo_migrate::{commands::compare_migrations, Error};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -32,8 +32,9 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         session.for_an_editor(1).await.map_err(Error::new)?;
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
         let mut descriptors = Vec::with_capacity(target.inputs.len());
-        for input in &target.inputs {
-            let (descriptor, _) = check(&mut session, &input.sql, &version, dialect, project).await.map_err(|e| Error::new(failed(input, &e)))?;
+        let mut window = Window::default();
+        for (at, input) in target.inputs.iter().enumerate() {
+            let (descriptor, _) = window.check(&mut session, target, at, &version).await.map_err(|e| Error::new(failed(input, &e)))?;
             descriptors.push(descriptor);
         }
         Ok(descriptors)

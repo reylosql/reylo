@@ -60,7 +60,7 @@ What `reylo lsp` provides as you edit a `.sql` file:
 
 Run [`reylo lint`](/docs/cli#reylo-lint) with `--watch` to see the same database errors in your terminal or CI loop.
 
-Analysis runs off the editor's message loop, so a locked table or unreachable server doesn't block edits.
+Analysis and schema reads run off the editor's message loop, so a locked table or unreachable server doesn't block edits. Each uses two workers, so one blocked project doesn't stall another. Each project's jobs stay in order.
 
 ## Files without a database
 
