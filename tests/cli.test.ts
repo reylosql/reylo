@@ -263,7 +263,7 @@ test("analyze resolves Postgres names on the login's path when the URL sets anot
   const db = connection.pathname.slice(1);
   await sql.unsafe(`
     create role ${role} createdb;
-    create role ${login} login;
+    create role ${login} login noinherit;
     grant ${role} to ${login};
     alter database ${db} set search_path = public;
     alter role ${login} in database ${db} set search_path = tenant, public;
@@ -285,13 +285,15 @@ test("analyze resolves Postgres names on the login's path when the URL sets anot
   };
   assert.equal(report().changes[0].columns[0].after.name, "price");
   await sql.unsafe(`alter role ${login} set search_path = public`);
-  const refused = compare();
-  assert.equal(refused.status, 2);
-  assert.match(refused.err, /search_path overrides/);
-  assert.equal(refused.out, "");
-  assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
+  assert.equal(report().changes[0].columns[0].after.name, "price");
   connection.searchParams.set("options", `-crole=${role} -csearch_path=public`);
   assert.deepEqual(report(), { checked: 1, changes: [], unchecked: [] });
+  writeFileSync(join(dir, "20261212000000_price.sql"), "alter table tenant.missing add price int");
+  const failed = compare();
+  assert.equal(failed.status, 2);
+  assert.match(failed.err, /tenant\.missing/);
+  assert.equal(failed.out, "");
+  assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
 });
 
 test("analyze ignores comments inside Postgres rows and JSON but keeps properties named comment and description", { skip: pgLive }, async (t) => {

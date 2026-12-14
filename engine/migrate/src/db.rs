@@ -2706,26 +2706,22 @@ impl Server {
                 return Err(cannot_create(pg_error(e), may.first().is_some_and(|r| r.text("may") == "true")));
             }
             created = true;
-            let mut login_path = None;
             for s in settings.iter() {
                 let Some((key, value)) = s.split_once('=') else { continue };
                 if matches!(key, "search_path" | "role:search_path") {
                     // Let Postgres read the list: a quoted schema can contain
                     // commas, and a schema may not exist until replay.
                     let tx = admin.transaction().await.map_err(pg_error)?;
-                    let row = tx.query_one("select pg_catalog.set_config('search_path', $1, true), session_user = current_user", &[&value]).await.map_err(pg_error)?;
+                    tx.execute("select pg_catalog.set_config('search_path', $1, true)", &[&value]).await.map_err(pg_error)?;
                     // Startup reads the login's settings, not the role a URL
-                    // switches to. That role owns the shadow but may not alter
-                    // the login. Apply its path last as the database default.
-                    let scope = if key == "search_path" {
-                        "database"
-                    } else if row.get::<_, bool>(1) {
-                        "role session_user in database"
+                    // switches to. Only the login needs to alter its own path;
+                    // commit restores the role that owns the shadow.
+                    let alter = if key == "role:search_path" {
+                        "set local role none; alter role session_user in database"
                     } else {
-                        login_path = Some(value);
-                        "database"
+                        "alter database"
                     };
-                    tx.batch_execute(&format!("alter {scope} \"{name}\" set search_path from current")).await.map_err(pg_error)?;
+                    tx.batch_execute(&format!("{alter} \"{name}\" set search_path from current")).await.map_err(pg_error)?;
                     tx.commit().await.map_err(pg_error)?;
                     continue;
                 }
@@ -2742,16 +2738,7 @@ impl Server {
                     }
                 }
             }
-            let client = open_pg_shadow(url, &name).await?;
-            if let Some(path) = login_path {
-                // A login-wide setting outranks the database default. A path
-                // explicitly supplied by the client outranks both, as usual.
-                let row = client.query_one("select setting = $1 or source = 'client' from pg_catalog.pg_settings where name = 'search_path'", &[&path]).await.map_err(pg_error)?;
-                if !row.get::<_, bool>(0) {
-                    return Err(Error::new("The login's search_path overrides the shadow database's. Set search_path explicitly in the connection URL.".into()));
-                }
-            }
-            Ok(client)
+            open_pg_shadow(url, &name).await
         }
         .await;
         let client = match made {
