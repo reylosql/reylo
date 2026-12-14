@@ -143,6 +143,33 @@ test("incremental identity associates each package with its own session identity
   }
 });
 
+test("a warm mapper open resolves shared watch paths once", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-paths-")));
+  const configFileName = join(root, "tsconfig.json");
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: postgres://test:test@127.0.0.1:1/example\n");
+  const dirs = Array.from({ length: 128 }, (_, i) => join(root, "queries", String(i)));
+  for (const dir of dirs) mkdirSync(dir, { recursive: true });
+  const cache = join(root, "reylo", ".cache", "type-check");
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, `${createHash("sha1").update(configFileName).digest("hex").slice(0, 16)}.json`), JSON.stringify(dirs));
+  const original = Session.openResolved;
+  Session.openResolved = async () => ({ identity: async () => "identity", close: async () => {} }) as unknown as Session;
+  const calls = t.mock.method(fs, "realpathSync").mock;
+  module.syncBuiltinESMExports();
+  const mapper = mapperHandlers();
+  try {
+    await mapper.openProject!({ projectHandle: "paths", configFileName });
+    assert.ok(calls.callCount() < 2000, String(calls.callCount()));
+  } finally {
+    await mapper.closeProject!({ projectHandle: "paths" });
+    calls.restore();
+    module.syncBuiltinESMExports();
+    Session.openResolved = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("closing a mapper project waits for its active transform before closing the session", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-close-mapper-")));
   writeFileSync(join(root, "package.json"), '{}');

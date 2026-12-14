@@ -349,14 +349,17 @@ export function mapperHandlers(): MapperHandlers {
       // SQLite drivers). An incremental `tsc` keeps a file's type errors, and those of the files that
       // import it, while its text and this identity stay the same, so a migration that changes a
       // column's type is checked again.
-      const identities = await Promise.all([...new Set(projects)].map(async (project) => {
+      const uniqueProjects = [...new Set(projects)];
+      const identities = await Promise.all(uniqueProjects.map(async (project) => {
         let identity = tsconfig.identities.get(project.session);
         if (!identity) tsconfig.identities.set(project.session, (identity = project.session.then((s) => s.identity()).catch((e: unknown) => `unopened ${(e as Error).message}`)));
         return JSON.stringify([project.key, project.settings, await identity]);
       }));
       const associations = before?.map((from, i) => [from, projects[i + 1]!.key]);
       const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, before && recordWritable ? [identities.sort(), associations] : `unrecorded ${process.pid} ${Date.now()} ${Math.random()}`])).digest("hex");
-      return { configIdentity, watchedFiles: [...new Set([record, signal, ...projects.flatMap((project) => project.watched.filter((file) => !relative(real(dir), real(file)).startsWith("..")))])], optionDiagnostics };
+      const root = real(dir);
+      const watched = [...new Set(uniqueProjects.flatMap((project) => project.watched))].filter((file) => !relative(root, real(file)).startsWith(".."));
+      return { configIdentity, watchedFiles: [...new Set([record, signal, ...watched])], optionDiagnostics };
       } catch (error) {
         if (opened.get(p.projectHandle) === tsconfig) opened.delete(p.projectHandle);
         ready();
