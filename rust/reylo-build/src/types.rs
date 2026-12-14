@@ -1530,6 +1530,8 @@ fn parse_mysql_enum_labels(written: &str) -> Option<Vec<String>> {
                     'r' => label.push('\r'),
                     't' => label.push('\t'),
                     'Z' => label.push('\x1a'),
+                    '%' => label.push_str("\\%"),
+                    '_' => label.push_str("\\_"),
                     other => label.push(other),
                 }
             } else {
@@ -2066,5 +2068,6 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"flags\")]pubflags:::core::option::Option<u64>"), "{all}");
         assert!(all.contains("#[serde(rename=\"status\")]pubstatus:Status"), "{all}");
         assert!(all.contains("pubenumStatus{New,Gone,}"), "{all}");
+        assert_eq!(parse_mysql_enum_labels(r#"enum('a\%b', 'c\_d', 'it''s')"#), Some(vec![r"a\%b".into(), r"c\_d".into(), "it's".into()]));
     }
 }

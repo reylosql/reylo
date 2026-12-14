@@ -369,7 +369,7 @@ async fn main() -> Result<(), sqlx::Error> {
     }
     .run(&pool)
     .await?;
-    assert_eq!((echoed[0].id, echoed[0].raw.as_slice(), echoed[0].score, echoed[0].pin, echoed[0].when_at, echoed[0].meta["tag"].as_str()), (1, &[0x00, 0x01, 0xff][..], f64::INFINITY, PgPoint { x: 1.5, y: -2.0 }, ts, Some("a")));
+    assert_eq!((echoed[0].id, echoed[0].raw.as_slice(), echoed[0].score, &echoed[0].pin, echoed[0].when_at, echoed[0].meta["tag"].as_str()), (1, &[0x00, 0x01, 0xff][..], f64::INFINITY, &PgPoint { x: 1.5, y: -2.0 }, ts, Some("a")));
     assert!(echoed[1].raw.is_empty() && echoed[1].score.is_nan() && echoed[1].meta["tag"] == "b");
 
     let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
