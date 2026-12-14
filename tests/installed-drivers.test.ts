@@ -16,8 +16,11 @@ import { postgresDrivers } from "../src/decode.ts";
 import { mysqlDrivers } from "../src/decode-mysql.ts";
 import { sqliteDrivers } from "../src/decode-sqlite.ts";
 
+// Match the native paths Vite watches, including the long name of a Windows 8.3 temp directory.
+const temp = fs.realpathSync.native(tmpdir());
+
 /** A package at `dir` (a new directory where none is given) declaring `manifest`, with `files` beside it. */
-function pkg(manifest: object, files: Record<string, string> = {}, dir = mkdtempSync(join(tmpdir(), "reylo-drivers-"))): string {
+function pkg(manifest: object, files: Record<string, string> = {}, dir = mkdtempSync(join(temp, "reylo-drivers-"))): string {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify(manifest));
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
@@ -317,7 +320,7 @@ test("Vite dev watches recursive workspace listings and absent manifests without
 });
 
 test("a manifest save and a same-name child keep the native directory subscriptions", async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const root = pkg({ workspaces: ["packages/**"] });
   const web = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "web"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   for (let i = 0; i < 50; i++) pkg({ name: String(i) }, {}, join(root, "packages", String(i)));
@@ -451,9 +454,14 @@ test("Vite rebinds workspace watches when a literal prefix is replaced with the 
   // A Linux native watch stays attached to the old inode, without an event.
   const native = fs.watch;
   const stale = Object.assign(new EventEmitter(), { close: t.mock.fn() });
-  const libs = fs.realpathSync(join(root, "shared", "libs"));
-  t.mock.method(fs, "watch", (dir: string, options: { persistent: boolean }, listener: fs.WatchListener<string>) =>
-    dir === libs ? stale : native(dir, options, listener));
+  const libs = join(root, "shared", "libs");
+  const old = join(root, "old");
+  t.mock.method(fs, "watch", (dir: string, options: { persistent: boolean }, listener: fs.WatchListener<string>) => {
+    if (dir === libs) return stale;
+    // An open descendant watch can prevent the rename on Windows.
+    if (dir === db && !fs.existsSync(old)) return Object.assign(new EventEmitter(), { close() {} });
+    return native(dir, options, listener);
+  });
   syncBuiltinESMExports();
   const plugin = vite();
   const watcher = new EventEmitter();
@@ -478,7 +486,7 @@ test("Vite rebinds workspace watches when a literal prefix is replaced with the 
     assert.equal((await load())?.code, "pgDriver");
     assert.equal(stale.close.mock.callCount(), 1);
     changed.clear();
-    renameSync(join(root, "shared"), join(root, "old"));
+    renameSync(join(root, "shared"), old);
     mkdirSync(db, { recursive: true });
     assert.equal(await refresh(), "pgDriver");
     pkg({ name: "db", dependencies: { postgres: "*" } }, {}, db);
@@ -591,7 +599,7 @@ function viteClient(root: string, watch?: object) {
 for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore and write stability settings to external manifests in ${pattern}`, {
   skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
 }, async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: [pattern] }));
+  const root = pkg({ workspaces: [pattern] });
   const app = pkg({ dependencies: { pg: "*", db: "*", extra: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
   const db = pkg({ name: "db", dependencies: { postgres: "*" } }, {}, join(root, "packages", "db"));
   const extra = pkg({ name: "extra", dependencies: { "@neondatabase/serverless": "*" } }, {}, join(root, "packages", "extra"));
@@ -635,7 +643,7 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
 });
 
 test("only manifest writes extend Vite's stability window across a directory swap", async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const root = pkg({ workspaces: ["packages/**"] });
   const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   const other = pkg({ name: "other" }, {}, join(root, "packages", "other"));
@@ -704,7 +712,7 @@ test("only manifest writes extend Vite's stability window across a directory swa
 });
 
 for (const delay of [0, 700]) test(`Vite and the registration sample report each manifest edit once (stability ${delay}ms)`, async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
+  const root = pkg({ workspaces: ["packages/*"] });
   const app = pkg({ dependencies: { pg: "*", db: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   const plugin = vite();
@@ -737,7 +745,7 @@ for (const delay of [0, 700]) test(`Vite and the registration sample report each
 });
 
 test("an ignored member swap rebinds native watches below it without reloading SQL", async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: ["packages/**"] }));
+  const root = pkg({ workspaces: ["packages/**"] });
   const app = pkg({ dependencies: { pg: "*", db: "*", later: "*" } }, { "q.sql": "select 1" }, join(root, "packages", "app"));
   const db = pkg({ name: "db" }, {}, join(root, "packages", "db"));
   const next = join(root, "next");
@@ -818,7 +826,7 @@ test("a literal member swap and later edit invalidate Vite SQL", async (t) => {
 test("Vite client transforms watch external workspace listings without importing them", {
   skip: !fs.existsSync(new URL("../lab/jest/node_modules/vite", import.meta.url)) && "lab/jest is not installed",
 }, async (t) => {
-  const root = fs.realpathSync(pkg({ workspaces: ["packages/*"] }));
+  const root = pkg({ workspaces: ["packages/*"] });
   const app = pkg({ dependencies: { pg: "*", db: "*" } }, {}, join(root, "packages", "app"));
   const db = join(root, "packages", "db");
   writeFileSync(join(app, "q.sql"), "select 1");
