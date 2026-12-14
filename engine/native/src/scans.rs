@@ -682,7 +682,8 @@ fn balanced(text: &str) -> bool {
     depth == 0
 }
 
-/// One instruction of a SQLite program, as `explain` lists it.
+/// One instruction of a SQLite program, as `explain` lists it. Its address, its cursors (`p1`
+/// mostly) and its registers are the program's own: [`sqlite`] reads each program apart.
 #[derive(Clone, Debug)]
 pub struct Op {
     pub addr: i64,
@@ -721,17 +722,29 @@ const TESTS: [&str; 6] = ["Ne", "Lt", "Le", "Gt", "Ge", "NotNull"];
 /// The tests an OR's earlier branches make, each jumping forward in the loop's body when it holds.
 const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotNull"];
 
-/// The scans of a SQLite program, `explain`'s answer. SQLite's `explain query plan` writes `SCAN
-/// calls` for a table it reads whole whether it filters the rows or not, so the program is read
-/// instead: a loop that starts at a table's (or an index's) first row and goes to its next, and
-/// that skips a row on a test ([`TESTS`]), reads the table whole to filter it. Each test is traced
-/// back through its registers to the column it compares, read bare or through a function. The loop
-/// is held to the catalog, as the module's comment says: it is reported unless an index starts
-/// with a column one of its tests compares bare. A test that compares another table's column is a
-/// join. A table SQLite builds an automatic index of, for a join, is a join no index serves, on the
-/// columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
-/// program's order).
-pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
+/// The scans of a SQLite statement, from `explain`'s listing of it: the statement's own program,
+/// then a program for each trigger it fires and each foreign key action it takes (`on delete
+/// cascade`), which a `Program` instruction runs. Each program counts its addresses from 0 and
+/// numbers its cursors and registers apart from the others, so each is read on its own
+/// ([`sqlite_program`]). `explain query plan` plans the statement's own program alone, so the
+/// columns of its automatic indexes (`automatic`) are that program's.
+pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
+    let programs = listing.chunk_by(|a, b| b.addr > a.addr);
+    distinct(programs.enumerate().flat_map(|(i, ops)| sqlite_program(ops, if i == 0 { automatic } else { &[] }, catalog)).collect())
+}
+
+/// The scans of one SQLite program. SQLite's `explain query plan` writes `SCAN calls` for a table
+/// it reads whole whether it filters the rows or not, so the program is read instead: a loop that
+/// starts at a table's (or an index's) first row and goes to its next, and that skips a row on a
+/// test ([`TESTS`]), reads the table whole to filter it. Each test is traced back through its
+/// registers to the column it compares, read bare or through a function. The loop is held to the
+/// catalog, as the module's comment says: it is reported unless an index starts with a column one
+/// of its tests compares bare. A test that compares another table's column is a join; a trigger's
+/// `old` and `new` values, which the program reads from the one that runs it (`Param`), are no
+/// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
+/// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
+/// program's order), or on none it names where it plans no such program.
+fn sqlite_program(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
     let mut opened: HashMap<i64, &Btree> = HashMap::new();
     for op in ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite") {
         if let Some(b) = catalog.roots.get(&(op.p3, op.p2)) {
@@ -746,6 +759,12 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
     let mut out = Vec::new();
     let mut built = 0;
     for &(cursor, from, to) in &loops {
+        // A loop that runs only while a foreign key is violated, which an `FkIfZero` before it
+        // jumps past otherwise (as the one that looks for the rows a new parent key repairs),
+        // reads nothing where the statement keeps its keys.
+        if ops.iter().any(|o| o.opcode == "FkIfZero" && o.addr < from && o.p2 > to) {
+            continue;
+        }
         let nested: Vec<(i64, i64)> = loops.iter().filter(|&&(_, a, b)| a > from && b < to).map(|&(_, a, b)| (a, b)).collect();
         let own = |o: &&Op| o.addr > from && o.addr < to && !nested.iter().any(|&(a, b)| o.addr > a && o.addr < b);
         // The loop that fills an automatic index, in its own body rather than a loop inside it,
@@ -854,7 +873,7 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         }
         out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
     }
-    distinct(out)
+    out
 }
 
 /// The register an instruction writes.
@@ -1344,6 +1363,25 @@ mod tests {
         // `select id from calls where status is null`.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 7, 0), op(3, "Column", 0, 3, 1), op(4, "NotNull", 1, 6, 0), op(5, "ResultRow", 1, 1, 0), op(6, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on status");
+    }
+
+    #[test]
+    fn each_sqlite_program_is_read_with_its_own_cursors_and_a_loop_only_a_violated_key_runs_is_none() {
+        // `delete from workspaces where id = ?1`, with `calls.workspace_id` a foreign key `on
+        // delete cascade`: the statement's program counts the calls of the workspace on cursor 1,
+        // and the cascade's program, listed after it from address 0, deletes them on cursor 0 and
+        // looks a workspace up on cursor 1.
+        let main = [op(0, "Init", 0, 15, 0), op(2, "OpenWrite", 0, 2, 0), op(3, "Variable", 1, 2, 0), op(4, "SeekRowid", 0, 14, 2), op(5, "Rowid", 0, 3, 0), op(6, "OpenRead", 1, 5, 0), op(7, "Rewind", 1, 12, 0), op(8, "Column", 1, 1, 4), op(9, "Ne", 3, 11, 4), op(10, "FkCounter", 0, 1, 0), op(11, "Next", 1, 8, 0), op(12, "Delete", 0, 1, 0), op(13, "Program", 3, 0, 5), op(14, "Halt", 0, 0, 0)];
+        let cascade = [op(0, "Init", 0, 1, 0), op(1, "Null", 0, 1, 0), op(2, "OpenRead", 0, 5, 0), op(3, "Rewind", 0, 9, 0), op(4, "Column", 0, 1, 2), op(5, "Param", 0, 3, 0), op(6, "Ne", 3, 8, 2), op(7, "RowSetAdd", 1, 4, 0), op(8, "Next", 0, 4, 0), op(9, "OpenWrite", 0, 5, 0), op(10, "OpenRead", 1, 2, 0), op(11, "Halt", 0, 0, 0)];
+        let listing: Vec<Op> = main.iter().chain(&cascade).cloned().collect();
+        let messages = |ops: &[Op], leading: &[(&str, &[&str])]| sqlite(ops, &[], &sample(leading)).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
+        assert_eq!(messages(&listing, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        assert_eq!(messages(&cascade, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
+        assert_eq!(messages(&listing, &[("calls", &["workspace_id"])]), Vec::<String>::new());
+        // `insert into workspaces (name) values (?1)` where a trigger makes it write more than one
+        // row: the calls a new workspace's key repairs are looked for only while a key is violated.
+        let ops = [op(0, "Init", 0, 12, 0), op(1, "OpenWrite", 0, 2, 0), op(2, "NewRowid", 0, 1, 0), op(3, "FkIfZero", 0, 10, 0), op(4, "OpenRead", 1, 5, 0), op(5, "Rewind", 1, 10, 0), op(6, "Column", 1, 1, 3), op(7, "Ne", 1, 9, 3), op(8, "FkCounter", 0, -1, 0), op(9, "Next", 1, 6, 0), op(10, "Insert", 0, 2, 1), op(11, "Halt", 0, 0, 0)];
+        assert_eq!(messages(&ops, &[]), Vec::<String>::new());
     }
 
     #[test]

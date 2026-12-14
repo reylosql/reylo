@@ -82,8 +82,9 @@ impl Session {
     }
 
     /// The tables the statement reads every row of where an index could narrow the read
-    /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
-    /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls
+    /// ([`crate::scans::sqlite`]), from the programs SQLite compiles for its rewritten text (its
+    /// own, and one for each trigger it fires and each foreign key action it takes), which `explain`
+    /// lists without running them. A statement the SQLite here won't compile (one that calls
     /// a function only the app's driver has) is unchecked, with SQLite's error.
     pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
@@ -597,6 +598,47 @@ mod tests {
         // A UNIQUE that aborts deletes nothing.
         assert_eq!(reached("abort", "unique"), (vec!["p".to_string()], false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_tables_triggers_and_foreign_key_actions_read_whole_are_found_in_their_own_programs() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table orgs (id integer primary key, name text not null) strict;
+             create table users (id integer primary key, org_id integer not null references orgs on delete cascade, email text not null) strict;
+             create table invoices (id integer primary key, org_id integer references orgs on delete set null on update cascade, cents integer not null) strict;
+             create table projects (id integer primary key, org_id integer not null references orgs on delete cascade) strict;
+             create index projects_org on projects (org_id);
+             create table audit (id integer primary key, org_name text not null, at text) strict;
+             create table notes (id integer primary key, body text) strict;
+             create view org_names as select id, name from orgs;
+             create trigger orgs_renamed after update of name on orgs begin update audit set at = 'renamed' where org_name = old.name; end;
+             create trigger orgs_created before insert on orgs begin delete from audit where org_name = new.name; end;
+             create trigger org_names_renamed instead of update on org_names begin update orgs set name = new.name where id = old.id; end;
+             create trigger users_gone after delete on users begin delete from notes where body = old.email; end;",
+        )
+        .unwrap();
+        let read = |sql: &str| {
+            let mut found: Vec<String> = sqlite_scans(&db, sql).unwrap().iter().map(|s| format!("{}: {}", s.table, s.columns.join(", "))).collect();
+            found.sort();
+            found
+        };
+        // Each child's foreign key, which the delete counts and acts on (cascade, set null) in programs
+        // of their own, and the trigger the cascade into users fires; projects' is indexed. The
+        // statement finds orgs by its rowid.
+        assert_eq!(read("delete from orgs where id = ?1"), ["invoices: org_id", "notes: body", "users: org_id"]);
+        // A key that changes is counted in each child and cascades into invoices.
+        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices: org_id", "users: org_id"]);
+        // An `after` and a `before` trigger, and an `instead of` trigger on a view, whose update fires the `after` trigger.
+        assert_eq!(read("update orgs set name = ?1 where id = ?2"), ["audit: org_name"]);
+        assert_eq!(read("insert into orgs (name) values (?1)"), ["audit: org_name"]);
+        assert_eq!(read("update org_names set name = ?1 where id = ?2"), ["audit: org_name"]);
+        assert_eq!(read("delete from users where id = ?1"), ["notes: body"]);
+        // An index on each column serves every one of them.
+        db.execute_batch("create index users_org on users (org_id); create index invoices_org on invoices (org_id); create index audit_name on audit (org_name); create index notes_body on notes (body);").unwrap();
+        for sql in ["delete from orgs where id = ?1", "update orgs set id = ?1 where id = ?2", "update orgs set name = ?1 where id = ?2", "insert into orgs (name) values (?1)", "update org_names set name = ?1 where id = ?2", "delete from users where id = ?1"] {
+            assert_eq!(read(sql), Vec::<String>::new(), "{sql}");
+        }
     }
 
     #[test]
