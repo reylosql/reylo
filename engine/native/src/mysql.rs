@@ -97,27 +97,29 @@ impl Connection {
         self.rows(text, true).await
     }
 
-    /// The rows of the schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), which
-    /// are ASCII, so the same in any character set.
+    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), read with whatever
+    /// `character_set_results` the connection holds.
     async fn schema(&mut self) -> Result<crate::Schema, Value> {
         self.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string(), false).await.map(|rows| crate::Schema::of(&rows, None))
     }
 
-    /// A query's rows, as mysql2 reads them, over the connection opened again once where it was
-    /// lost; a failure is the answer the program gives for it.
-    async fn rows(&mut self, text: String, host: bool) -> Result<Vec<Vec<Value>>, Value> {
+    /// A query's rows, as mysql2 reads them, under the session's own `character_set_results` where
+    /// `own`, over the connection opened again once where it was lost; a failure is the answer the
+    /// program gives for it.
+    async fn rows(&mut self, text: String, own: bool) -> Result<Vec<Vec<Value>>, Value> {
         self.fresh().await?;
-        let mut result = self.asked(text.clone(), host).await;
+        let mut result = self.read(text.clone(), own).await;
         if matches!(result, Err(ref e) if !matches!(e, mysql_async::Error::Server(_))) && self.lost().await {
             self.reopen().await?;
-            result = self.asked(text, host).await;
+            result = self.read(text, own).await;
         }
         // A lock is answered as on every round; any other failure as `open`'s is.
         result.map_err(|e| answers::lock(&e).map_or_else(|| failure(&e), |locked| crate::failed(&ReplayError::Host(locked), false)))
     }
 
-    async fn asked(&mut self, text: String, host: bool) -> mysql_async::Result<Vec<Vec<Value>>> {
-        if host {
+    /// [`Connection::rows`], once over the connection as it is.
+    async fn read(&mut self, text: String, own: bool) -> mysql_async::Result<Vec<Vec<Value>>> {
+        if own {
             self.results.restore(&mut self.conn).await?;
         }
         rows(&mut self.conn, text).await
@@ -760,9 +762,9 @@ mod tests {
             let opened = program.serve(&json!({ "op": "open", "url": base })).await.unwrap();
             let query = json!({ "op": "query", "conn": opened["conn"], "sql": "select convert('é' using latin1), @@session.character_set_results" });
             for _ in 0..2 {
-                for op in ["run", "schema"] {
+                for (op, status) in [("run", "analysis"), ("schema", "schema")] {
                     let answer = program.serve(&json!({ "op": op, "conn": opened["conn"], "sql": "select constraint_name from information_schema.check_constraints where constraint_name = 'é'" })).await.unwrap();
-                    assert!(["analysis", "schema"].contains(&answer["status"].as_str().unwrap()), "{answer}");
+                    assert_eq!(answer["status"], status, "{answer}");
                 }
                 assert_eq!(program.serve(&query).await.unwrap()["rows"], json!([["é", "utf8mb4"]]));
             }
@@ -780,7 +782,7 @@ mod tests {
             assert!(held(&mut connection, "a").await);
             for _ in 0..2 {
                 let failure = connection.query("set @ran = 1".to_string()).await.expect_err("refused");
-                assert!(failure["message"].as_str().unwrap().contains("character_set_results"), "{failure}");
+                assert!(failure["message"].as_str().unwrap().starts_with("cannot put back the session's character_set_results: "), "{failure}");
                 assert!(held(&mut connection, "b").await);
             }
             let ran: Option<Option<u64>> = connection.conn.query_first("select @ran").await.unwrap();
@@ -798,7 +800,6 @@ mod tests {
                 let mut connection = Session::open(&url).await.expect("the test server").connection;
                 for alias in ["a", "b"] {
                     assert!(!held(&mut connection, alias).await, "{refused}");
-                    assert!(matches!(connection.results, Results::Own), "{refused}");
                     let own: Option<String> = connection.conn.query_first("select @@character_set_results").await.unwrap();
                     assert_eq!(own.as_deref(), Some("utf8mb4"), "{refused}");
                 }
@@ -845,7 +846,7 @@ mod tests {
                 let failure = connection.analyze(stalled).await.expect_err("unanswered");
                 assert!(failure["message"].as_str().unwrap().contains("did not answer"), "{failure}");
                 assert!(connection.stale);
-                assert!(held(&mut connection, "b").await);
+                assert!(held(&mut connection, "c").await);
                 let now = session(&mut connection).await;
                 assert_eq!(now.0, "utf8mb4");
                 assert_ne!(now.1, first.1);
@@ -907,7 +908,8 @@ mod tests {
                 let sql = format!("select id from `café` where `{column}` = '{}'", literal.replace('\'', "''"));
                 let analysis = connection.analyze(&sql).await.expect("analyzed");
                 assert_eq!(analysis.diagnostics.len(), 0, "{sql}");
-                assert!(matches!(connection.results, Results::Held(Some(_))), "{sql}");
+                let results: Option<Option<String>> = connection.conn.query_first("select @@character_set_results").await.unwrap();
+                assert_eq!(results, Some(None), "{sql}");
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
                 assert_eq!(planned, plan(&mut plain, &analysis).await.expect("planned"), "{sql}");
