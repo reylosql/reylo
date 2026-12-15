@@ -27,12 +27,11 @@ type LoaderContext = {
   async(): (error: Error | null, code?: string, map?: unknown) => void;
 };
 
-type Compilation = { errors?: Error[]; getAssets?(): { name: string }[]; deleteAsset?(name: string): void; hooks?: { finishModules?: { tap(options: { name: string; stage: number }, callback: () => void): void } } };
+type Compilation = { errors?: Error[]; hooks?: { finishModules?: { tap(options: { name: string; stage: number }, callback: () => void): void } } };
 type Compiler = {
   watching?: { invalidate(): void };
   hooks?: {
     shouldEmit?: { tap(options: { name: string; stage: number }, callback: (compilation: Compilation) => false | undefined): void };
-    emit?: { tap(options: { name: string; stage: number }, callback: (compilation: Compilation) => void): void };
     done?: { tap(name: string, callback: (stats: { compilation: Compilation }) => void): void };
     watchRun?: { tap(name: string, callback: () => void): void };
     watchClose?: { tap(name: string, callback: () => void): void };
@@ -48,11 +47,6 @@ function trackCompiler(compiler: Compiler, finishBuild: (build: object) => boole
   let retry: NodeJS.Timeout | undefined;
   const cancel = () => { if (retry) clearTimeout(retry); retry = undefined; };
   compiler.hooks?.shouldEmit?.tap({ name: "reylo", stage: Number.MIN_SAFE_INTEGER }, (compilation) => checked.has(compilation) && !check(compilation, finishBuild) ? false : undefined);
-  compiler.hooks?.emit?.tap({ name: "reylo", stage: Number.MAX_SAFE_INTEGER }, (compilation) => {
-    if (!checked.has(compilation) || check(compilation, finishBuild)) return;
-    if (!compilation.getAssets || !compilation.deleteAsset) throw new Error("reylo: cannot prevent an inconsistent build from being emitted.");
-    for (const { name } of compilation.getAssets()) compilation.deleteAsset(name);
-  });
   compiler.hooks?.done?.tap("reylo", ({ compilation }) => {
     if (!failed.has(compilation) || !compiler.watching) return;
     cancel();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -26,15 +26,14 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
       module: { rules: [{ test: /\.sql$/, use: fileURLToPath(import.meta.resolve("reylo/webpack")) }] },
       ...(startup && { plugins: [{ apply(compiler) {
         if (startup.late) compiler.hooks.shouldEmit.tap("allow", () => true);
-        if (startup.emit) compiler.hooks.emit.tapPromise("create-during-build", startup.buildEnd);
-        else compiler.hooks.compilation.tap("create-during-build", compilation => {
+        compiler.hooks.compilation.tap("create-during-build", compilation => {
           const hook = startup.late ? compilation.hooks.processAssets : compilation.hooks.finishModules;
           hook.tapPromise("create-during-build", startup.buildEnd);
         });
       } }] }),
     });
     const watcher = compiler.watch({ aggregateTimeout: 30 }, (err, stats) => {
-      if (err || stats.hasErrors()) built(err ? "fatal: " + String(err) : stats.toString());
+      if (err || stats.hasErrors()) built(String(err ?? stats.toString()));
       else output();
     });
     return () => new Promise(resolve => watcher.close(resolve));
@@ -63,7 +62,7 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "webpack late startup", "webpack emit startup", "rspack", "rspack startup", "rspack late startup", "rspack emit startup", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -117,7 +116,6 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       startup: startup && {
         name: "create-during-build",
         late: name.includes("late"),
-        emit: name.includes("emit"),
         async buildEnd() {
           if (builds) return;
           if (name === "rolldown excluded existing startup") writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./phone.db\n");
@@ -140,10 +138,6 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     if (startup) {
       const failure = await Promise.race([next.promise, delay(5000, "", { ref: false })]);
       assert.match(failure, recovery ? /DATABASE_URL/ : /project or package inputs changed during the build/);
-      if (name.includes("emit")) {
-        assert.doesNotMatch(failure, /^fatal:/);
-        assert.equal(existsSync(join(app, "out.js")), false);
-      }
       next = Promise.withResolvers();
       await expect("phone");
       assert.equal(builds, 2);
