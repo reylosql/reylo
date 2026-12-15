@@ -586,9 +586,44 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   }
 });
 
-test("analyze keeps the same extension baseline when an applied prefix needs it", { skip: pgLive }, async (t) => {
+test("analyze refuses an ambiguous extension when a later search path hides the original function", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_digest");
+  t.after(drop);
+  const name = new URL(url).pathname.slice(1);
+  await sql.unsafe(`alter database ${name} set search_path = app, public`);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), `
+    create schema app;
+    create function app.digest(text, text) returns text language sql as $$ select $1 $$;
+    create view public.hashed as select digest('data'::text, 'sha256'::text) as hash;
+  `);
+  writeFileSync(join(dir, "20261212000000_bytes.sql"), "drop view public.hashed; create view public.hashed as select 'data'::bytea as hash");
+  writeFileSync(join(dir, "20261213000000_hash.sql"), "create extension if not exists pgcrypto with schema public");
+  const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+  const compare = () => run("analyze", "--sql", "select * from public.hashed", "--migration", "20261212000000_bytes");
+  const before = compare();
+  assert.equal(before.status, 0, before.err);
+  const [column] = JSON.parse(before.out).changes[0].columns;
+  assert.equal(column.before.type.label, "text");
+  assert.equal(column.after.type.label, "bytea");
+  const deployed = run("migrate", "deploy");
+  assert.equal(deployed.status, 0, deployed.err || deployed.out);
+  assert.deepEqual(compare(), before);
+  await sql.unsafe(`alter database ${name} set search_path = public`);
+  const changed = compare();
+  assert.equal(changed.status, 2, changed.out || changed.err);
+  assert.match(changed.err, /pgcrypto.*fingerprint/i);
+  assert.equal(changed.out, "");
+});
+
+test("analyze requires a checkpoint when only one extension baseline replays", { skip: pgLive }, async (t) => {
   const { url, drop } = await postgresDatabase("reylo_compare_view", "create extension pgcrypto");
   t.after(drop);
+  const separate = await postgresDatabase("reylo_compare_checkpoint", "create extension pgcrypto");
+  t.after(separate.drop);
   const root = project();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "reylo", "migrations");
@@ -598,27 +633,32 @@ test("analyze keeps the same extension baseline when an applied prefix needs it"
   writeFileSync(init, `create table items (id int); ${view}`);
   const price = join(dir, "20261212000000_price.sql");
   writeFileSync(price, "alter table items add price int");
+  const run = (target: string, ...args: string[]) => reylo(root, [...args, "--url", target], { env: { REYLO_NO_CACHE: "1" } });
+  const deploy = (target: string) => {
+    const result = run(target, "migrate", "deploy");
+    assert.equal(result.status, 0, result.err || result.out);
+  };
+  const compare = (target = url) => run(target, "analyze", "--sql", "select * from items", "--migration", "20261212000000_price");
+  deploy(separate.url);
   writeFileSync(join(dir, "20261213000000_hash.sql"), "create extension if not exists pgcrypto");
-  const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
-  const compare = () => run("analyze", "--sql", "select * from items", "--migration", "20261212000000_price");
   const before = compare();
   assert.equal(before.status, 0, before.err);
   assert.equal(JSON.parse(before.out).changes[0].columns[0].after.name, "price");
-  const deployed = run("migrate", "deploy");
-  assert.equal(deployed.status, 0, deployed.err || deployed.out);
-  assert.deepEqual(compare(), before);
-  // An edited migration isn't evidence that a replay failure was impossible.
-  writeFileSync(init, `create table items (id bigint); ${view}`);
-  const edited = compare();
-  assert.equal(edited.status, 2, edited.out || edited.err);
-  assert.equal(edited.out, "");
-  writeFileSync(init, `create table items (id int); ${view}`);
+  // Only the separate deployment recorded a fingerprint before the
+  // conditional install. A successful replay alone isn't that evidence.
+  deploy(separate.url);
+  assert.deepEqual(compare(separate.url), before);
+  deploy(url);
+  const ambiguous = compare();
+  assert.equal(ambiguous.status, 2, ambiguous.out || ambiguous.err);
+  assert.match(ambiguous.err, /pgcrypto.*fingerprint.*init.sql.*digest/i);
+  assert.equal(ambiguous.out, "");
   writeFileSync(join(dir, "20261214000000_more.sql"), "create extension if not exists citext; create extension if not exists hstore");
-  const more = run("migrate", "deploy");
-  assert.equal(more.status, 0, more.err || more.out);
+  deploy(url);
   const bounded = compare();
   assert.equal(bounded.status, 2, bounded.err || bounded.out);
-  assert.match(bounded.err, /fingerprint/);
+  assert.match(bounded.err, /hstore.*fingerprint/);
+  assert.doesNotMatch(bounded.err, /init\.sql/);
   assert.equal(bounded.out, "");
 });
 
@@ -742,6 +782,16 @@ for (const scoped of [false, true]) {
     for (const builderUrl of [target.href, url, shadow.href]) {
       if (builderUrl !== target.href) writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
       const run = reylo(root, ["analyze", "--sql", "select * from items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: builderUrl, REYLO_NO_CACHE: "1" } });
+      assert.equal(run.status, 0, run.err || run.out);
+      assert.equal(JSON.parse(run.out).changes[0]?.columns[0].after.name, "price", run.out);
+    }
+    if (!scoped) {
+      // The login gets USAGE through PUBLIC. A separate grant to the login
+      // would leave public.items first on the search path after the revoke.
+      await sql.unsafe(`alter role ${login} in database ${target.pathname.slice(1)} set search_path = public, local_schema`);
+      writeFileSync(join(dir, "init.sql"), "create table public.items (id int); create schema local_schema; create table local_schema.items (id int)");
+      writeFileSync(join(dir, "20261212000000_price.sql"), `set local role ${builder}; revoke usage on schema public from public; reset role; alter table items add price int`);
+      const run = reylo(root, ["analyze", "--sql", "select * from local_schema.items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
       assert.equal(run.status, 0, run.err || run.out);
       assert.equal(JSON.parse(run.out).changes[0]?.columns[0].after.name, "price", run.out);
     }

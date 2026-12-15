@@ -5387,14 +5387,12 @@ fn with_extensions(mut server: Server, opts: &Options, leave: Vec<String>) -> Se
 struct ExtensionBaselines {
     omit: Vec<Vec<String>>,
     unknown: Vec<String>,
-    /// Unchanged files known to have run successfully on the target.
-    applied: usize,
 }
 
 #[cfg(feature = "cli")]
 impl ExtensionBaselines {
     fn known(omit: Vec<String>) -> Self {
-        Self { omit: vec![omit], unknown: vec![], applied: 0 }
+        Self { omit: vec![omit], unknown: vec![] }
     }
 
     fn uncertain(&self) -> Error {
@@ -5485,12 +5483,10 @@ async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, fil
             omit.push(mixed);
         }
     }
-    let applied = rows.iter().filter(|r| r.applied).zip(&files[..replay.len()])
+    let baselines = ExtensionBaselines { omit, unknown };
+    let checkpoint = rows.iter().filter(|r| r.applied).zip(&files[..limit])
         .take_while(|(r, f)| r.name == f.name && same_statements(&r.sql, &f.sql, Dialect::Postgres))
-        .count();
-    let baselines = ExtensionBaselines { omit, unknown, applied };
-    let checkpoint = rows.iter().filter(|r| r.applied).take(applied.min(limit))
-        .enumerate().filter_map(|(i, r)| r.fingerprint.as_deref().filter(|v| !is_pending(v)).map(|v| (i + 1, v)))
+        .enumerate().filter_map(|(i, (r, _))| r.fingerprint.as_deref().filter(|v| !is_pending(v)).map(|v| (i + 1, v)))
         .last();
     if let Some((count, fingerprint)) = checkpoint {
         for omit in &baselines.omit {
@@ -6988,21 +6984,17 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
             };
             let mut trial = with_extensions(server, &opts, omit.clone());
             let mut shadows = Shadows::new(&mut trial, &opts.url, &opts.root, &opts.cache, &replay).await;
-            let mut impossible = false;
             let result: Result<R, Error> = async {
                 let lane = shadows.comparison_lane(&mut db).await?;
                 baselines.verify(&mut shadows, lane, omit).await?;
                 let mut endpoint = async |steps: &[Migration]| {
                     shadows.push(lane, steps.iter().map(Step::of));
                     shadows.mark(lane);
-                    if let Err((name, e)) = shadows.open_with_error(lane).await? {
-                        // An applied migration that needs a missing function,
-                        // type, relation or schema rules out this baseline.
-                        // An edit, a draft or a connection failure can't.
-                        impossible = baselines.unknown.iter().any(|ext| omit.contains(ext))
-                            && prefix[..baselines.applied].iter().any(|m| m.name == name)
-                            && matches!(e.code.as_deref(), Some("42883" | "42704" | "42P01" | "3F000"));
-                        return Err(Error::new(format!("{name} failed on the shadow database: {e}")));
+                    if let Err((name, why)) = shadows.open(lane).await? {
+                        // Even unchanged SQL may have run under a different
+                        // search_path. A failed replay can't rule out a baseline.
+                        let context = if baselines.unknown.is_empty() { String::new() } else { format!("{} ", baselines.uncertain()) };
+                        return Err(Error::new(format!("{context}{name} failed on the shadow database: {why}")));
                     }
                     if let Some(target) = &version {
                         let shadow = server_version(shadows.db(lane)).await?;
@@ -7017,9 +7009,6 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
             }.await;
             shadows.finish().await;
             trial.close().await;
-            if impossible {
-                continue;
-            }
             let answer = result?;
             if agreed.as_ref().is_some_and(|previous| previous != &answer) {
                 return Err(baselines.uncertain());

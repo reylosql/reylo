@@ -2810,9 +2810,10 @@ impl Server {
                 shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
             } else {
                 if !inherits {
-                    // The owner can grant these rights too. Without the
-                    // grant option Postgres can accept a GRANT as a no-op.
-                    shadow.db.exec(&format!("grant all on database \"{name}\" to {actor} with grant option; grant all on schema public to {actor} with grant option")).await?;
+                    // Let the project create objects and grant CREATE.
+                    // USAGE must still come from the copied schema grants
+                    // so a migration can revoke it from PUBLIC or a group.
+                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor} with grant option; grant create on schema public to {actor} with grant option")).await?;
                 }
                 shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
                 for grant in &project_defaults {

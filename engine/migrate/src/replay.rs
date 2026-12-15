@@ -135,8 +135,8 @@ impl<'s> Shadows<'s> {
             }
         }
         let spinning = crate::terminal::spinner(SPINNING);
-        if let Err((name, e)) = self.advance(l, n, &spinning).await? {
-            return Ok(Err((name, e.message)));
+        if let Err(failed) = self.advance(l, n, &spinning).await? {
+            return Ok(Err(failed));
         }
         let mut keep = false;
         if self.cache.is_some() && self.lanes[l].caching && clean(&mut self.lanes[l]).await {
@@ -163,11 +163,6 @@ impl<'s> Shadows<'s> {
 
     /// Makes the lane a database that has run all its steps, for a command to read.
     pub(crate) async fn open(&mut self, l: usize) -> Result<Result<(), Failed>, Error> {
-        Ok(self.open_with_error(l).await?.map_err(|(name, e)| (name, e.message)))
-    }
-
-    /// Like `open`, retaining the database's error code on a failed step.
-    pub(crate) async fn open_with_error(&mut self, l: usize) -> Result<Result<(), (String, Error)>, Error> {
         let n = self.lanes[l].steps.len();
         let spinning = crate::terminal::spinner(SPINNING);
         self.advance(l, n, &spinning).await
@@ -198,7 +193,7 @@ impl<'s> Shadows<'s> {
 
     /// Brings the lane's database to `n` steps: from the longest cached prefix, else a new shadow;
     /// `spinning` says which step runs.
-    async fn advance(&mut self, l: usize, n: usize, spinning: &Spinner) -> Result<Result<(), (String, Error)>, Error> {
+    async fn advance(&mut self, l: usize, n: usize, spinning: &Spinner) -> Result<Result<(), Failed>, Error> {
         let d = self.server.dialect();
         if self.lanes[l].shadow.is_none() {
             let mut started = None;
@@ -256,7 +251,7 @@ impl<'s> Shadows<'s> {
                 lane.steps.truncate(i + 1);
                 lane.keys.truncate((i + 2).min(lane.keys.len()));
                 lane.marks.retain(|&m| m <= i + 1);
-                return Ok(Err((step.label, e)));
+                return Ok(Err((step.label, e.message)));
             }
             let at = lane.at;
             if lane.marks.contains(&at) && lane.caching && at > lane.from {
