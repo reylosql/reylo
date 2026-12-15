@@ -732,11 +732,11 @@ struct Masked {
 }
 
 impl Masked {
-    fn new(text: &str, held: &std::collections::HashSet<char>) -> Masked {
+    fn new(text: &str, held: &std::collections::HashSet<char>) -> Option<Masked> {
         // The marks are two characters the file never holds: not in its text, and not spelled by
         // one of its escapes (`\uE000`, `\U0000E000`), so that every mark its own values hold is
         // one the masking put there; nor one a variable's value was found to hold (`held`). The
-        // Private Use Area holds 6,400 characters; a file meeting every one would be no project file.
+        // Private Use Area holds 6,400 characters; a file and values meeting all but one are none.
         let pua = |c: &char| ('\u{E000}'..='\u{F8FF}').contains(c);
         let mut met: std::collections::HashSet<char> = text.chars().filter(pua).chain(held.iter().copied()).collect();
         for (at, _) in text.match_indices('\\') {
@@ -747,7 +747,7 @@ impl Masked {
             }
         }
         let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !met.contains(c));
-        let (open, close) = (free.next().unwrap_or('\u{F8FE}'), free.next().unwrap_or('\u{F8FF}'));
+        let (open, close) = (free.next()?, free.next()?);
         fn braces(text: &str, base: usize, out: &mut Vec<(usize, bool)>) {
             for var in substitute::file_vars(text) {
                 out.push((base + var.at + 1, true));
@@ -770,7 +770,7 @@ impl Masked {
             from = brace + 1;
         }
         out.push_str(&text[from..]);
-        Masked { text: out, open, close, braces: at }
+        Some(Masked { text: out, open, close, braces: at })
     }
 
     /// The offset in the file's text of `at` in this one: a brace's own, anywhere inside it.
@@ -806,7 +806,9 @@ impl Masked {
     fn parse<T: serde::de::DeserializeOwned>(text: &str, variables: Variables) -> Result<(Masked, T), ConfigError> {
         let mut held = std::collections::HashSet::new();
         loop {
-            let masked = Masked::new(text, &held);
+            let Some(masked) = Masked::new(text, &held) else {
+                return Err(ConfigError { message: "the file and the values its variables hold use every character of Unicode's Private Use Area, two of which Reylo marks a variable with".to_string(), start: 0, end: 0, unset: None });
+            };
             match masked.parse_once(text, variables) {
                 Ok(read) => return Ok((masked, read)),
                 Err(Ok(error)) => return Err(error),
@@ -1231,6 +1233,10 @@ mod tests {
         assert_eq!((p.dir.as_deref(), p.url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("\u{E000}scratch\u{E001}"), Some("\u{E003}${X}"), ["a\u{E002}b".to_string(), "c\u{E004}d".to_string()].as_slice()));
         // So is one a fallback's escape spells only once YAML has read the file.
         assert_eq!(env_files("env: \"${FILES:-[\\\".env.stage\\x5CuE000\\\"]}\"\n", &HashMap::new()).unwrap(), Some(vec![".env.stage\u{E000}".to_string()]));
+        // A file and values that leave no two characters to mark a variable with are refused, never read again and again.
+        let crowded: String = ('\u{E000}'..'\u{F8FE}').collect();
+        let e = at(&format!("# {crowded}\nmigrate:\n  exclude:\n    tables: ${{T}}\n"), &[("T", "[\"\u{F8FE}\"]")]).unwrap_err();
+        assert!(e.message.contains("Private Use Area"), "{}", e.message);
         // A key is never a variable's.
         let e = at("${KEY}: true\n", &[("KEY", "sqlcommenter")]).unwrap_err();
         assert!(e.message.starts_with("unknown field `${KEY}`"), "{}", e.message);
