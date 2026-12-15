@@ -2769,13 +2769,21 @@ impl Server {
         let builder = creator.first().ok_or_else(|| Error::new("couldn't identify the shadow login".into()))?;
         let superuser = builder.text("superuser") == "on";
         let mut inherits = false;
+        let mut owner_usage = false;
         if !superuser {
-            let selectable = format!("select pg_catalog.pg_has_role(current_user, oid, 'USAGE') as inherits
+            // schema_grants leaves the owner's grants to the owner. In a
+            // new database pg_database_owner can be a different login.
+            let selectable = format!("select pg_catalog.pg_has_role(current_user, oid, 'USAGE') as inherits,
+                exists (select from pg_catalog.pg_namespace n,
+                    pg_catalog.aclexplode(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) x
+                    where n.nspname = 'public' and pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE')
+                      and x.grantee = n.nspowner and x.privilege_type = 'USAGE') as owner_usage
                 from pg_catalog.pg_roles where rolname = {} and rolname <> current_user and
                 pg_catalog.pg_has_role(session_user, oid, case when pg_catalog.current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)", literal(builder.text("actor")));
             let membership = target.rows(&selectable).await?;
             let Some(member) = membership.first() else { return Ok(None) };
             inherits = member.flag("inherits");
+            owner_usage = member.flag("owner_usage");
         }
         // Give each role its own defaults. An ordinary builder may not
         // set the project's, so install those as the project itself.
@@ -2810,10 +2818,10 @@ impl Server {
                 shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
             } else {
                 if !inherits {
-                    // Let the project create objects and grant CREATE.
-                    // USAGE must still come from the copied schema grants
-                    // so a migration can revoke it from PUBLIC or a group.
-                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor} with grant option; grant create on schema public to {actor} with grant option")).await?;
+                    // Don't turn USAGE through PUBLIC or a group into a
+                    // direct grant that would outlive a revoke.
+                    let rights = if owner_usage { "create, usage" } else { "create" };
+                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor} with grant option; grant {rights} on schema public to {actor} with grant option")).await?;
                 }
                 shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
                 for grant in &project_defaults {

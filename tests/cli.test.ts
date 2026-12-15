@@ -648,6 +648,11 @@ test("analyze requires a checkpoint when only one extension baseline replays", {
   // conditional install. A successful replay alone isn't that evidence.
   deploy(separate.url);
   assert.deepEqual(compare(separate.url), before);
+  // The same checkpoint matters when the install precedes the selected range.
+  writeFileSync(join(dir, "20261213120000_tax.sql"), "alter table items add tax int");
+  const later = run(separate.url, "analyze", "--sql", "select * from items", "--migration", "20261213120000_tax");
+  assert.equal(later.status, 0, later.err || later.out);
+  assert.equal(JSON.parse(later.out).changes[0].columns[0].after.name, "tax");
   deploy(url);
   const ambiguous = compare();
   assert.equal(ambiguous.status, 2, ambiguous.out || ambiguous.err);
@@ -749,12 +754,13 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
 for (const scoped of [false, true]) {
   test(`analyze preserves ${scoped ? "the order of schema defaults" : "schema grant authority without inheritance"} across shadow logins`, { skip: pgLive }, async (t) => {
     const { url, sql, drop } = await postgresDatabase("reylo_compare_schema");
+    const database = new URL(url).pathname.slice(1);
     const login = `reylo_schema_login_${process.pid}`;
     const builder = `reylo_schema_builder_${process.pid}`;
     const reader = `reylo_schema_reader_${process.pid}`;
     t.after(async () => {
       try {
-        await sql.unsafe(`drop schema if exists audit cascade; drop role ${login}, ${builder}, ${reader}`);
+        await sql.unsafe(`alter database ${database} owner to current_user; drop schema if exists audit cascade; drop role ${login}, ${builder}, ${reader}`);
       } finally {
         await drop();
       }
@@ -788,12 +794,19 @@ for (const scoped of [false, true]) {
     if (!scoped) {
       // The login gets USAGE through PUBLIC. A separate grant to the login
       // would leave public.items first on the search path after the revoke.
-      await sql.unsafe(`alter role ${login} in database ${target.pathname.slice(1)} set search_path = public, local_schema`);
+      await sql.unsafe(`alter role ${login} in database ${database} set search_path = public, local_schema`);
       writeFileSync(join(dir, "init.sql"), "create table public.items (id int); create schema local_schema; create table local_schema.items (id int)");
       writeFileSync(join(dir, "20261212000000_price.sql"), `set local role ${builder}; revoke usage on schema public from public; reset role; alter table items add price int`);
       const run = reylo(root, ["analyze", "--sql", "select * from local_schema.items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
       assert.equal(run.status, 0, run.err || run.out);
       assert.equal(JSON.parse(run.out).changes[0]?.columns[0].after.name, "price", run.out);
+      // A database owner can still use public through pg_database_owner.
+      await sql.unsafe(`alter database ${database} owner to ${login}; revoke usage on schema public from public`);
+      const [access] = await sql`select has_schema_privilege(${login}, 'public', 'USAGE') as allowed`;
+      assert.equal(access.allowed, true);
+      const owner = reylo(root, ["analyze", "--sql", "select * from public.items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
+      assert.equal(owner.status, 0, owner.err || owner.out);
+      assert.equal(JSON.parse(owner.out).changes[0]?.columns[0].after.name, "price", owner.out);
     }
   });
 }

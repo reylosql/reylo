@@ -5424,20 +5424,20 @@ impl ExtensionBaselines {
 /// fingerprint. Return any extensions that fingerprint couldn't settle.
 /// Never run SQL from the database or past the selected end.
 #[cfg(feature = "cli")]
-async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], start: usize, replay: &[&str]) -> Result<ExtensionBaselines, Error> {
+async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], replay: &[&str]) -> Result<ExtensionBaselines, Error> {
     let mut leave = left_extensions(server, opts);
     if db.dialect() != Dialect::Postgres {
         return Ok(ExtensionBaselines::known(leave));
     }
-    // init describes the starting schema. Anything created before the
-    // first endpoint is already present when the comparison starts.
+    // init describes the starting schema. Replay always starts there,
+    // even when both endpoints follow a conditional install.
     let mut seen = BTreeSet::new();
     let mut conditional = BTreeSet::new();
     let mut limit = replay.len();
     for (i, file) in files.iter().enumerate() {
         for (name, touch) in extension_first_touches(&[&file.sql]) {
             let name = name.to_lowercase();
-            if !seen.insert(name.clone()) || i < start || file.name == INIT || crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
+            if !seen.insert(name.clone()) || file.name == INIT || crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
                 continue;
             }
             match touch {
@@ -6974,7 +6974,7 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
         let replay: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
         let server = shadow_server_for(&mut db, &opts, Runner::CurrentUser).await?;
-        let baselines = comparison_extensions(&mut db, &server, &opts, &files, start, &replay).await?;
+        let baselines = comparison_extensions(&mut db, &server, &opts, &files, &replay).await?;
         let mut first = Some(server);
         let mut agreed = None;
         for omit in &baselines.omit {
