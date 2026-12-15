@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -64,7 +65,7 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rollup no temp", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "rolldown no temp", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rollup no temp", "rollup lost temp", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "rolldown no temp", "rolldown lost temp", "rolldown partial signal", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -111,6 +112,11 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     const warnings = [];
     const restoreTemp = () => { for (const [key, value] of Object.entries(temp)) if (value === undefined) delete process.env[key]; else process.env[key] = value; };
     if (name.endsWith(" no temp")) for (const key of Object.keys(temp)) process.env[key] = join(repo, "missing-temp");
+    const signalTemp = join(repo, "signal-temp");
+    if (name.endsWith(" lost temp") || name.endsWith(" partial signal")) {
+      mkdirSync(signalTemp);
+      for (const key of Object.keys(temp)) process.env[key] = signalTemp;
+    }
     let close;
     t.after(async () => {
       try { await close?.(); await releaseConnections(); }
@@ -158,6 +164,39 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       return;
     }
     await expect("email");
+    if (name.endsWith(" lost temp") || name.endsWith(" partial signal")) {
+      const dir = join(signalTemp, readdirSync(signalTemp).find(file => file.startsWith("reylo-watch-")));
+      if (name.endsWith(" lost temp")) {
+        rmSync(dir, { recursive: true });
+        writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./phone.db\n");
+        await expect("phone");
+        assert.ok(readdirSync(signalTemp).some(file => file.startsWith("reylo-watch-")));
+        writeFileSync(join(repo, ".env.local"), "DATABASE_URL=file:./email.db\n");
+        await expect("email");
+      } else {
+        const files = readdirSync(dir).filter(file => /^\d+$/.test(file));
+        assert.ok(files.length > 0);
+        const shared = join(dir, readdirSync(dir).find(file => file.startsWith("build-")));
+        const before = readFileSync(shared, "utf8");
+        const original = fs.writeFileSync;
+        let refused = 0;
+        const mock = t.mock.method(fs, "writeFileSync", (file, ...args) => {
+          if (files.some(name => file === join(dir, name))) { refused++; throw new Error("signal write refused"); }
+          return original(file, ...args);
+        });
+        try {
+          syncBuiltinESMExports();
+          writeFileSync(...selectors[0]);
+          await expect("phone");
+          assert.ok(refused > 0);
+          assert.notEqual(readFileSync(shared, "utf8"), before);
+        } finally {
+          mock.mock.restore();
+          syncBuiltinESMExports();
+        }
+      }
+      return;
+    }
     if (name.endsWith(" no temp")) {
       assert.ok(warnings.some(message => message.includes("cannot create watch signals")));
       const before = builds;

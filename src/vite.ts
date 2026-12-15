@@ -210,10 +210,12 @@ export default function reylo() {
   function invalidate(signal: string, delay = 500) {
     observed(signal);
     try { writeFileSync(signal, String(++serial)); } catch {
+      const fallback = signal !== buildSignal ? buildSignal : undefined;
       if (buildSignal === signal) buildSignal = undefined;
       for (const watch of pending.values()) if (watch.signal === signal) watch.signal = undefined;
       retired.add(signal);
       signalUnavailable = true;
+      if (fallback) invalidate(fallback);
       return;
     }
     // Back off past the host's build delay. Stop after a minute if a filter ignores
@@ -452,6 +454,13 @@ export default function reylo() {
     buildStart(this: object) {
       building = !dev;
       signalUnavailable = false;
+      if (signals && !existsSync(signals)) {
+        for (const signal of unobserved.keys()) observed(signal);
+        for (const watch of pending.values()) watch.signal = undefined;
+        retired.clear();
+        signals = undefined;
+        buildSignal = undefined;
+      }
       if (buildSignal) observed(buildSignal);
       for (const file of retired) try { rmSync(file, { force: true }); } catch {}
       retired.clear();
