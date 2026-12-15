@@ -81,8 +81,9 @@ export default function reylo() {
         return { contents: code, loader: "js", watchFiles: watched, watchDirs: dirs, ...(warning && { warnings: [{ text: warning }] }) };
       });
       build.onEnd?.(async () => {
-        const valid = !used || !compilation || (await tooling()).finishBuild(compilation);
+        const current = used ? compilation : undefined;
         await releaseConnections();
+        const valid = !current || (await tooling()).finishBuild(current);
         if (!valid) {
           if (signal) {
             const path = signal;

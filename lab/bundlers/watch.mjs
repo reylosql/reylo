@@ -8,7 +8,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { sqlModule } from "../../src/loader.ts";
-import { releaseConnections } from "../../src/analyze.ts";
+import { releaseConnections, Session } from "../../src/analyze.ts";
 
 const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map(name => [name, process.env[name]]));
 before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
@@ -253,6 +253,48 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     }
   });
 }
+
+for (const host of ["esbuild", "rollup", "rolldown"]) test(`${host} rejects a project change while connections close`, async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-build-close-"));
+  const config = join(root, ".reylo.yaml");
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(config, "direct_url: file:./email.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from users\n");
+  for (const column of ["email", "phone"]) {
+    const db = new DatabaseSync(join(root, column + ".db"));
+    db.exec("create table users (" + column + " text not null) strict");
+    db.close();
+  }
+  const release = Session.prototype.release;
+  let changed = false;
+  const mock = t.mock.method(Session.prototype, "release", async function() {
+    await release.call(this);
+    await new Promise(resolve => setImmediate(resolve));
+    if (!changed) { changed = true; writeFileSync(config, "direct_url: file:./phone.db\n"); }
+  });
+  try {
+    const { default: reylo } = await import("reylo/" + host);
+    const plugin = reylo();
+    if (host === "esbuild") {
+      const { build } = await import("esbuild");
+      await assert.rejects(build({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [plugin] }), /inputs changed during the build/);
+    } else {
+      plugin.configResolved({ root });
+      const bundler = await import(host);
+      const options = { input: join(root, "q.sql"), external: [/^reylo(\/|$)/], plugins: [plugin] };
+      if (host === "rolldown") {
+        const bundle = await bundler.rolldown(options);
+        try { await assert.rejects(bundle.generate({ format: "es" }), /inputs changed during the build/); }
+        finally { await bundle.close(); }
+      } else await assert.rejects(bundler.rollup(options), /inputs changed during the build/);
+    }
+    assert.ok(changed, "a connection was closed during the build");
+  } finally {
+    mock.mock.restore();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("concurrent Rollup builds cannot share a plugin instance", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-rollup-concurrent-"));

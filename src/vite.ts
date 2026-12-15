@@ -735,7 +735,7 @@ export default function reylo() {
           if ((!owner && !buildUsed) || error?.message.includes(concurrentBuild)) return;
           throw new Error("reylo: cannot identify this build's plugin context; create one plugin per build.");
         }
-        const valid = !buildUsed || !build || (await tooling(root)).finishBuild(build);
+        const current = buildUsed ? build : undefined;
         if (!dev && owner && !(this as { meta?: { rolldownVersion?: string } }).meta?.rolldownVersion) closed.add(owner);
         build = undefined;
         owner = undefined;
@@ -748,6 +748,7 @@ export default function reylo() {
           for (const id of inputs.keys()) if (!live.has(id)) watchChanges(id, []);
         }
         await releaseConnections();
+        const valid = !current || (await tooling(root)).finishBuild(current);
         if (error || skipWrite || !valid) finish();
         if (!valid) {
           if (buildSignal) invalidate(buildSignal);
