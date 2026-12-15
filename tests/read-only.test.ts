@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { pgLive, mysqlLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, closeSessions } from "./helpers.ts";
+import { pgLive, mysqlLive, sqlserverLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, sqlserverDatabase, closeSessions } from "./helpers.ts";
 
 // A query's `.readOnly`: true only where the engine is certain the statement writes nothing. Each
 // statement is built into a module, as a build step builds it.
@@ -141,6 +141,32 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function
       ["select id from locking_again", false],
       // A table named by its schema, its own included, is one the catalog's walk does not reach.
       [`select id from ${new URL(db.url).pathname.slice(1)}.locking_view`, false],
+    ];
+    for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
+  } finally {
+    await db.drop();
+    await closeSessions();
+  }
+});
+
+test("on SQL Server, only a batch whose every statement only reads is read-only", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_read_only", "create table t (id int primary key, name nvarchar(50)); create table u (id int); create table v (id int); create sequence s;");
+  try {
+    const cases: [string, boolean][] = [
+      ["select id from t", true],
+      ["select id, name from t with (nolock) where id = 1", true],
+      ["declare @n int = 1; select id from t where id = @n", true],
+      ["insert into t (id, name) values (1, N'x')", false],
+      ["with x as (select 1 as id) delete from t where id in (select id from x)", false],
+      // SELECT INTO fills a table from any UNION, which nests its first arm deeper with each arm.
+      ["select id into t2 from t union all select id from u union all select id from v", false],
+      // A hint that holds its locks until the transaction ends.
+      ["select id from t with (updlock, holdlock) where id = 1", false],
+      ["select top 1 id from t with (updlock, readpast, rowlock) order by id", false],
+      // A SET of an option stays on the connection after the batch.
+      ["set nocount on; select id from t", false],
+      ["set transaction isolation level serializable; select id from t", false],
+      ["select next value for s as id", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {

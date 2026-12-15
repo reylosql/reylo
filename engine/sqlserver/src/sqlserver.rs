@@ -274,7 +274,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         structured: Vec::new(),
         errors: None,
         capabilities: None,
-        read_only: statements.is_some() && all.iter().all(|s| read_only(s)),
+        read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
         tables: statements.as_ref().map(|_| all_tables(&all)),
         domains: Default::default(),
@@ -467,41 +467,24 @@ pub(crate) fn write(statement: &Statement) -> Option<&Statement> {
     }
 }
 
-/// A query that makes no table of its rows (`SELECT … INTO`) writes nothing, and a write, WITH-led
-/// or not, writes.
-fn read_only(statement: &Statement) -> bool {
-    match statement {
-        _ if write(statement).is_some() => false,
-        Statement::Query(q) => !selects_into(q),
-        // A batch's declarations, its own settings and its messages write nothing.
-        Statement::Declare { .. } | Statement::Set(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) | Statement::RaisError { .. } => true,
-        _ => false,
-    }
-}
-
-fn selects_into(q: &Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => selects_into(q),
-        SetExpr::SetOperation { left, .. } => matches!(left.as_ref(), SetExpr::Select(s) if s.into.is_some()),
-        _ => false,
-    }
-}
-
 /// The select list, or the `OUTPUT` list, the result's columns are written by.
 pub(crate) fn result_items(statement: &Statement) -> Option<&[SelectItem]> {
-    fn output(o: &Option<OutputClause>) -> Option<&[SelectItem]> {
-        match o {
-            Some(OutputClause::Output { select_items, into_table: None, .. }) => Some(select_items.as_slice()),
-            _ => None,
-        }
-    }
     match write(statement).unwrap_or(statement) {
         Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
-        Statement::Insert(i) => output(&i.output),
-        Statement::Update(u) => output(&u.output),
-        Statement::Delete(d) => output(&d.output),
-        Statement::Merge(m) => output(&m.output),
+        w => match output(w) {
+            Some(OutputClause::Output { select_items, into_table: None, .. }) => Some(select_items.as_slice()),
+            _ => None,
+        },
+    }
+}
+
+/// A write's `OUTPUT` clause, which sends its rows or fills a table with them.
+pub(crate) fn output(write: &Statement) -> Option<&OutputClause> {
+    match write {
+        Statement::Insert(i) => i.output.as_ref(),
+        Statement::Update(u) => u.output.as_ref(),
+        Statement::Delete(d) => d.output.as_ref(),
+        Statement::Merge(m) => m.output.as_ref(),
         _ => None,
     }
 }
@@ -553,6 +536,16 @@ fn tables(statement: &Statement) -> Tables {
             through.push((cte.alias.name.value.clone(), read));
         }
     }
+    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
+    // it names, but a table variable, which is the batch's own.
+    let into = match write(statement).unwrap_or(statement) {
+        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
+        w => match output(w) {
+            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
+            _ => None,
+        },
+    };
+    t.write.extend(into.iter().flat_map(|i| &i.targets).map(Expr::to_string).filter(|n| !n.starts_with('@')));
     match write(statement).unwrap_or(statement) {
         Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
         Statement::Insert(i) => {
@@ -759,6 +752,24 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_is_read_only_where_its_every_statement_only_reads() {
+        // The rule is the tree's ([`crate::reads`]); here, that the analysis takes it.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, read_only) in [
+            ("select id from users with (nolock)", true),
+            ("declare @n int = 1; select id from users where id = @n", true),
+            ("select a into t2 from t union all select a from u union all select a from v", false),
+            ("select top 1 id from q with (updlock, readpast, rowlock) order by id", false),
+            ("set nocount on; select id from users", false),
+            ("select * from openquery(lnk, 'select 1 as a')", false),
+            ("select 1 as a\ncheckpoint", false),
+            ("select next value for dbo.s as id", false),
+        ] {
+            assert_eq!(analyzed(sql, &nothing).read_only, read_only, "{sql}");
+        }
+    }
+
+    #[test]
     fn a_parameter_the_server_cannot_type_asks_for_a_cast() {
         let a = analyzed("select :p as p", &|sql, _| {
             if sql == DATABASE_CODE_PAGE {
@@ -838,5 +849,12 @@ mod tests {
         assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
         let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
         assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
+        // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
+        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
+        assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
+        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
+        assert_eq!(t.write, ["dbo.log", "t"]);
+        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
+        assert_eq!(t.write, ["t"]);
     }
 }
