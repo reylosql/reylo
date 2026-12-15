@@ -14,9 +14,10 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_int};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-/// The serializer keeps one schema replay and one capture in globals, so calls are serialized.
+/// The serializer keeps the replays of the last few schemas and one statement's capture in globals
+/// of its SQLite, which is built without mutexes, so calls are serialized.
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// The version of the tree's format, which the walker writes as the tree's first member
@@ -737,6 +738,8 @@ extern "C" {
     fn reylo_sqlite_free(p: *mut c_char);
     fn reylo_sqlite_version() -> *const c_char;
     fn reylo_sqlite_method_index(ddl: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn reylo_sqlite_replays(kept: *mut c_int, open: *mut c_int, built: *mut c_int) -> c_int;
 }
 
 /// Whether `ddl` is an index of an access method SQLite doesn't have, as Turso's own engine writes
@@ -768,6 +771,11 @@ pub type Listed<'a> = (&'a str, i32, char);
 /// the embedded build has and the host does not. `sent` is the statement as the application runs it,
 /// whose text names the columns.
 pub fn analyze(ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)], host: Option<&[Listed]>) -> Result<Tree, String> {
+    analyze_held(&LOCK.lock().unwrap_or_else(|e| e.into_inner()), ddl, sql, sent, functions, host)
+}
+
+/// [`analyze`], with [`LOCK`] held.
+fn analyze_held(_held: &MutexGuard<'_, ()>, ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)], host: Option<&[Listed]>) -> Result<Tree, String> {
     let owned: Vec<CString> = ddl.iter().map(|d| CString::new(d.replace('\0', " ")).unwrap()).collect();
     let pointers: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
     let names: Vec<CString> = functions.iter().map(|(n, _)| CString::new(n.replace('\0', " ")).unwrap()).collect();
@@ -781,7 +789,6 @@ pub fn analyze(ddl: &[String], sql: &str, sent: &str, functions: &[(&str, i32)],
     let n_host = if host.is_some() { listed.len() as c_int } else { -1 };
     let sql = CString::new(sql.replace('\0', " ")).map_err(|e| e.to_string())?;
     let sent = CString::new(sent.replace('\0', " ")).map_err(|e| e.to_string())?;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let json = unsafe {
         let p = reylo_sqlite_analyze(pointers.as_ptr(), pointers.len() as c_int, sql.as_ptr(), sent.as_ptr(), name_pointers.as_ptr(), arities.as_ptr(), name_pointers.len() as c_int, host_pointers.as_ptr(), host_arities.as_ptr(), host_kinds.as_ptr(), n_host);
         if p.is_null() {
@@ -844,6 +851,115 @@ mod tests {
         assert!(read(&t).is_ok());
         // A failed statement's tree has no statement.
         assert!(read(&json!({ "version": TREE_VERSION, "error": { "message": "no such table: x", "offset": 14 }, "schemaErrors": [] })).is_ok());
+    }
+
+    /// The replays' upkeep: how many may be kept, how many are, how many connections they hold
+    /// open, and how many were built.
+    struct Replays {
+        bound: i32,
+        kept: i32,
+        open: i32,
+        built: i32,
+    }
+
+    /// Read with [`LOCK`] held, as every test of the replays holds it throughout, so that no other
+    /// test's statement builds or drops one in between.
+    fn replays(_held: &MutexGuard<'_, ()>) -> Replays {
+        let (mut kept, mut open, mut built) = (0, 0, 0);
+        let bound = unsafe { reylo_sqlite_replays(&mut kept, &mut open, &mut built) };
+        Replays { bound, kept, open, built }
+    }
+
+    fn ddl(steps: &[&str]) -> Vec<String> {
+        steps.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn names(t: &Tree) -> Vec<&str> {
+        t.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn schemas_taken_in_turn_keep_their_replays_and_one_past_the_bound_closes_the_oldest() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str| analyze_held(&held, ddl, sql, sql, &[], None).unwrap();
+        let (a, b) = (ddl(&["create table turn_a (x integer not null)"]), ddl(&["create table turn_b (y text)"]));
+        let before = replays(&held);
+        for _ in 0..3 {
+            assert!(run(&a, "select x from turn_a").error.is_none());
+            assert!(run(&b, "select y from turn_b").error.is_none());
+        }
+        let after = replays(&held);
+        assert_eq!(after.built - before.built, 2, "A and B, each built once");
+        // As many schemas again as may be kept: each is built, the oldest kept is closed to make
+        // room for it, and no connection outlives its replay.
+        for i in 0..after.bound {
+            assert!(run(&ddl(&[&format!("create table turn_{i} (z)")]), &format!("select z from turn_{i}")).error.is_none());
+            let now = replays(&held);
+            assert!(now.kept <= now.bound && now.kept == now.open, "{} kept, {} open, {} at most", now.kept, now.open, now.bound);
+        }
+        assert_eq!(replays(&held).built - after.built, after.bound);
+        assert!(run(&a, "select x from turn_a").error.is_none());
+        assert_eq!(replays(&held).built - after.built, after.bound + 1, "A was closed, and is built again");
+    }
+
+    #[test]
+    fn a_kept_replay_reports_its_own_failed_steps_and_triggers() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str| analyze_held(&held, ddl, sql, sql, &[], None).unwrap();
+        let broken = ddl(&["create table own_a (x integer)", "create table own_broken (", "create trigger own_t after insert on own_a begin select 1; end"]);
+        let clean = ddl(&["create table own_b (y)"]);
+        let first = run(&broken, "select x from own_a");
+        let built = replays(&held).built;
+        let other = run(&clean, "select y from own_b");
+        let again = run(&broken, "select x from own_a");
+        assert_eq!(replays(&held).built, built + 1, "the broken schema's replay is kept");
+        for t in [&first, &again] {
+            assert_eq!(t.schema_errors.iter().map(|e| e.index).collect::<Vec<_>>(), [1], "{:?}", t.schema_errors);
+            assert_eq!(t.triggers.iter().map(|t| (t.table.as_str(), t.timing.as_str(), t.event.as_str())).collect::<Vec<_>>(), [("own_a", "after", "insert")]);
+        }
+        assert!(other.schema_errors.is_empty() && other.triggers.is_empty(), "{:?} {:?}", other.schema_errors, other.triggers);
+    }
+
+    #[test]
+    fn a_replay_is_kept_by_everything_it_is_built_from() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |ddl: &[String], sql: &str, functions: &[(&str, i32)], host: Option<&[Listed]>| analyze_held(&held, ddl, sql, sql, functions, host).unwrap();
+        let error = |t: Tree| t.error.map(|e| e.message).unwrap_or_default();
+        // Two steps, and one step holding both with a byte between them that SQLite reads as no token.
+        let steps = ddl(&["create table by_t (a)", "create table by_u (b)"]);
+        let joined = ddl(&["create table by_t (a)\u{1}create table by_u (b)"]);
+        assert_eq!(error(run(&steps, "select b from by_u", &[], None)), "");
+        assert_eq!(error(run(&joined, "select b from by_u", &[], None)), "no such table: by_u");
+        // Two functions of the host's, and one whose name holds both.
+        let t = ddl(&["create table by_v (c)"]);
+        assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f", 1), ("by_g", 2)], None)), "");
+        assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f/1\u{2}by_g", 2)], None)), "no such function: by_g");
+        // A function's argument count, and the kind of one the host's SQLite lists.
+        assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 1)], None)), "");
+        assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 2)], None)), "wrong number of arguments to function by_h()");
+        let aggregate = |kind: char| run(&t, "select by_k(c) from by_v", &[], Some(&[("by_k", 1, kind)][..])).statement.unwrap().aggregate;
+        assert!(aggregate('a'));
+        assert!(!aggregate('s'));
+        assert!(aggregate('a'));
+    }
+
+    #[test]
+    fn a_pragma_given_a_value_leaves_no_replay_behind() {
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |sql: &str| analyze_held(&held, &ddl(&["create table set_t (a integer)"]), sql, sql, &[], None).unwrap();
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        let kept = replays(&held);
+        // SQLite sets it as it prepares the statement, on the connection it prepares it on.
+        let set = run("pragma full_column_names = 1");
+        assert!(set.error.is_none() && set.pragma.as_ref().is_some_and(|p| p.value), "{:?}", set.pragma);
+        let now = replays(&held);
+        assert_eq!((now.kept, now.open), (kept.kept - 1, kept.open - 1));
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        // One that only reads changes nothing, and the replay is kept.
+        let built = replays(&held).built;
+        assert!(run("pragma full_column_names").pragma.is_some_and(|p| !p.value));
+        assert_eq!(names(&run("select a from set_t")), ["a"]);
+        assert_eq!(replays(&held).built, built);
     }
 
     #[test]
