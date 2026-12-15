@@ -154,11 +154,25 @@ test("esbuild retries signal creation on a later build", async (t) => {
   }) as typeof fs.mkdtempSync).mock;
   syncBuiltinESMExports();
   let ctx: Awaited<ReturnType<typeof context>> | undefined;
+  let removeDuringLoad = false;
   const disposed = Promise.withResolvers<void>();
   const wrapped: Plugin = { name: "observe-dispose", setup(host) {
-    reylo().setup({ ...host, onDispose(callback) {
-      host.onDispose(() => { try { callback(); } finally { disposed.resolve(); } });
-    } });
+    reylo().setup({ ...host,
+      onLoad(options, callback) {
+        host.onLoad(options, async (args) => {
+          const result = await callback(args);
+          if (removeDuringLoad && args.path.endsWith(".sql")) {
+            removeDuringLoad = false;
+            rmSync(signalDir!, { recursive: true, force: true });
+            writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n# changed\n");
+          }
+          return result;
+        });
+      },
+      onDispose(callback) {
+        host.onDispose(() => { try { callback(); } finally { disposed.resolve(); } });
+      },
+    });
   } };
   try {
     ctx = await context({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [wrapped] });
@@ -167,6 +181,32 @@ test("esbuild retries signal creation on a later build", async (t) => {
     const second = await ctx.rebuild();
     assert.equal(second.warnings.length, 0);
     assert.equal(attempts, 2);
+    assert.ok(signalDir && existsSync(signalDir));
+    const deleted = signalDir;
+    rmSync(deleted, { recursive: true, force: true });
+    const third = await ctx.rebuild();
+    assert.equal(third.warnings.length, 0);
+    assert.equal(attempts, 3);
+    assert.ok(signalDir && signalDir !== deleted && existsSync(signalDir));
+    const missing = join(signalDir, "build.signal");
+    const write = fs.writeFileSync;
+    let retries = 0;
+    const writeMock = t.mock.method(fs, "writeFileSync", ((...args: Parameters<typeof fs.writeFileSync>) => {
+      if (args[0] === missing) retries++;
+      return write(...args);
+    }) as typeof fs.writeFileSync).mock;
+    try {
+      syncBuiltinESMExports();
+      removeDuringLoad = true;
+      await assert.rejects(ctx.rebuild(), /inputs changed during the build/);
+      await sleep(1100);
+      assert.equal(retries, 1);
+    } finally {
+      writeMock.restore();
+      syncBuiltinESMExports();
+    }
+    await ctx.rebuild();
+    assert.equal(attempts, 4);
     assert.ok(signalDir && existsSync(signalDir));
   } finally {
     await ctx?.dispose();

@@ -3,7 +3,7 @@
 // result. Bun's runtime plugin answers `import` through it; `require()` needs a synchronous
 // answer, which `reylo/register` gives.
 import { readSqlFile } from "./sql-text.ts";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
@@ -30,9 +30,15 @@ export default function reylo() {
       let retry: NodeJS.Timeout | undefined;
       let sequence = 0;
       let used = false;
+      function clearSignal() {
+        if (signalDir) try { rmSync(signalDir, { recursive: true, force: true }); } catch {}
+        signalDir = undefined;
+        signal = undefined;
+      }
       build.onStart?.(() => {
         if (retry) clearTimeout(retry);
         retry = undefined;
+        if (signal && !existsSync(signal)) clearSignal();
         compilation = {};
         used = false;
         signalAttempted = !!signal;
@@ -82,7 +88,11 @@ export default function reylo() {
             const path = signal;
             const notify = (delay: number) => {
               retry = setTimeout(() => {
-                try { writeFileSync(path, `${++sequence}\n`); } catch {}
+                try { writeFileSync(path, `${++sequence}\n`); } catch {
+                  if (signal === path) clearSignal();
+                  retry = undefined;
+                  return;
+                }
                 notify(Math.min(delay * 2, 30_000));
               }, delay).unref();
             };
@@ -93,7 +103,7 @@ export default function reylo() {
       });
       build.onDispose?.(() => {
         if (retry) clearTimeout(retry);
-        if (signalDir) try { rmSync(signalDir, { recursive: true, force: true }); } catch {}
+        clearSignal();
       });
     },
   };
