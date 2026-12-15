@@ -18,6 +18,19 @@ use serde_json::Value;
 pub const SCHEMA_QUERY: &str = "select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
     union all select 'key', m.name, f.\"table\", f.on_update, f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'";
 
+/// Whether running the statement does nothing but read: no table it names is written, it changes
+/// nothing the database defines, no transaction and nothing on the connection, and it reaches
+/// nothing past them. Tables it cannot name are read, on SQLite: every effect that may write them
+/// comes with a flag ([`unread`], or `ddl` for a PRAGMA that changes the file).
+pub fn only_reads(capabilities: &Capabilities) -> bool {
+    let Capabilities { tables, ddl, transaction, session, external } = capabilities;
+    let rows = match tables {
+        CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
+        CapabilityTables::Unknown(_) => true,
+    };
+    rows && !ddl && !transaction && !session && !external
+}
+
 /// What a statement may do as far as the statement alone says. [`refine`] adds what the schema says.
 pub fn of_statement(t: &Tree) -> Capabilities {
     let mut capabilities = Capabilities::default();
@@ -76,8 +89,11 @@ const SCHEMA_PRAGMAS: &[&str] = &[
     "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "database_list", "collation_list", "function_list", "module_list", "pragma_list", "compile_options",
     "user_version", "application_id", "schema_version", "data_version", "page_count", "page_size", "max_page_count", "freelist_count", "encoding", "journal_mode", "journal_size_limit", "foreign_keys", "busy_timeout",
     "cache_size", "cache_spill", "synchronous", "temp_store", "auto_vacuum", "automatic_index", "case_sensitive_like", "cell_size_check", "checkpoint_fullfsync", "defer_foreign_keys", "fullfsync", "hard_heap_limit",
-    "ignore_check_constraints", "legacy_alter_table", "locking_mode", "mmap_size", "query_only", "read_uncommitted", "recursive_triggers", "reverse_unordered_selects", "secure_delete", "soft_heap_limit", "threads", "trusted_schema", "writable_schema",
+    "ignore_check_constraints", "legacy_alter_table", "locking_mode", "mmap_size", "query_only", "read_uncommitted", "recursive_triggers", "reverse_unordered_selects", "secure_delete", "soft_heap_limit", "threads", "trusted_schema", "writable_schema", "analysis_limit",
 ];
+
+/// The PRAGMAs that check the database, reading every table's rows and changing nothing.
+const CHECK_PRAGMAS: &[&str] = &["integrity_check", "quick_check", "foreign_key_check"];
 
 /// The PRAGMAs whose argument says what to read, or how much (a table, an index, how many errors
 /// to report, `optimize`'s mask), and sets nothing. They are the ones SQLite gives an `arg` column
@@ -94,12 +110,12 @@ fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) {
         capabilities.session = true;
         capabilities.ddl = true;
     }
-    // Any PRAGMA but one of a setting or the schema may read every table's rows
-    // (`integrity_check`, `foreign_key_check`) or change the file (`optimize`, which may run
-    // ANALYZE, `wal_checkpoint`, `incremental_vacuum`), with or without an argument.
+    // A check reads every table's rows; any other PRAGMA but one of a setting or the schema may
+    // also change the file (`optimize`, which may run ANALYZE, `wal_checkpoint`,
+    // `incremental_vacuum`), with or without an argument.
     if !SCHEMA_PRAGMAS.contains(&name) {
-        capabilities.ddl = true;
         capabilities.unknown_tables();
+        capabilities.ddl |= !CHECK_PRAGMAS.contains(&name);
     }
 }
 

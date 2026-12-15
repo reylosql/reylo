@@ -5322,24 +5322,27 @@ mod tests {
 
     #[test]
     fn a_pragma_does_the_same_as_a_command_and_as_a_table() {
+        use crate::capabilities::only_reads;
         use crate::types::Access::Read;
-        let every_table = any_table(true, false, false);
-        // PRAGMA optimize may run ANALYZE, which writes sqlite_stat1; a check reads every table.
-        for pragma in ["optimize", "integrity_check", "quick_check", "foreign_key_check"] {
-            for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1")] {
-                assert_eq!(capabilities_of(&sql, &Extras::default()), every_table, "{sql}");
+        // PRAGMA optimize may run ANALYZE, which makes and writes sqlite_stat1; a check reads every
+        // table and changes nothing.
+        for (pragma, changes) in [("optimize", true), ("integrity_check", false), ("quick_check", false), ("foreign_key_check", false)] {
+            let expected = any_table(changes, false, false);
+            for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1"), format!("select count(*) as n from t, pragma_{pragma}"), format!("select * from pragma_{pragma}(1)")] {
+                let capabilities = capabilities_of(&sql, &Extras::default());
+                assert_eq!(capabilities, expected, "{sql}");
+                assert_eq!(only_reads(&capabilities), !changes, "{sql}");
             }
-        }
-        for sql in ["select * from pragma_optimize(0x10002)", "select * from pragma_integrity_check('t')", "select * from pragma_foreign_key_check('t')", "select count(*) as n from t, pragma_quick_check"] {
-            assert_eq!(capabilities_of(sql, &Extras::default()).tables, every_table.tables, "{sql}");
         }
         // One that reads a setting or the schema reads no table's rows, with or without parentheses.
         for sql in ["select * from pragma_table_info('t')", "select * from pragma_table_info where arg = 't'", "select name from pragma_index_list('t')", "select * from pragma_journal_mode", "select * from pragma_user_version", "select name from pragma_function_list"] {
             assert_eq!(capabilities_of(sql, &Extras::default()), named(&[]), "{sql}");
         }
         assert_eq!(capabilities_of("select t.id, c.name from t join pragma_table_info('t') c", &Extras::default()), named(&[("t", Read)]));
-        // A check limited to a number of errors sets nothing.
-        assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), every_table);
+        // A value sets something, but a table to describe or a number of errors to report.
+        assert_eq!(capabilities_of("pragma user_version = 5", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, ..named(&[]) });
+        assert_eq!(capabilities_of("pragma table_info(t)", &Extras::default()), named(&[]));
+        assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), any_table(false, false, false));
     }
 
     #[test]
@@ -5370,7 +5373,11 @@ mod tests {
         assert_eq!(capabilities_of("update t set name = n.name from names n", &none), written, "update from a view");
         // dbstat and sqlite_dbpage read every table's pages, by their module's own table or one of the schema.
         for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage"] {
-            assert!(capabilities_of(sql, &none).tables_unknown(), "{sql}");
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+        }
+        // A write to a virtual table writes what its module keeps, which the statement does not name.
+        for sql in ["insert into docs (body) values ('x')", "insert into docs (docs) values ('optimize')", "insert into sqlite_dbpage (pgno, data) values (1, x'00')"] {
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
         }
     }
 
@@ -5378,6 +5385,7 @@ mod tests {
     fn a_function_of_the_hosts_runs_code_the_engine_does_not_read() {
         let unread = || any_table(true, true, true);
         let registered = Extras { total: vec![TotalFunction { name: "slugify".into(), arity: 1, returns: Affinity::Text }], host: None };
+        assert!(!crate::capabilities::only_reads(&capabilities_of("select slugify(name) as s from t", &registered)));
         for sql in [
             "select slugify(name) as s from t",
             "select count(*) filter (where slugify(name) = 'x') as n from t",

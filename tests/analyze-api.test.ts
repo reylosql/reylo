@@ -162,7 +162,7 @@ test("analyze says what a SQLite statement reaches past the tables it names: a P
   // A PRAGMA read as a table runs the PRAGMA: optimize may run ANALYZE, which writes sqlite_stat1, and a check reads every table.
   assert.deepEqual(optimize!.capabilities, { tables: "unknown", ddl: true });
   assert.deepEqual(optimized!.capabilities, { tables: "unknown", ddl: true });
-  assert.deepEqual(checked!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(checked!.capabilities, { tables: "unknown" });
   assert.deepEqual(info!.capabilities, { tables: {} });
   // dbstat reads every table's pages.
   assert.deepEqual(stat!.capabilities, { tables: "unknown" });

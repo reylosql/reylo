@@ -157,9 +157,13 @@ test("on SQLite, a SELECT is read-only and a write is not", async () => {
   db.close();
   assert.equal(await readOnly(`file:${path}`, "select id from t"), true);
   assert.equal(await readOnly(`file:${path}`, "insert into t (name) values ('x') returning id"), false);
-  // SQLite's own operators, functions and modules write nothing: JSON's arrows, a full-text search, a PRAGMA that reads the schema.
-  for (const sql of ["select data ->> '$.a' as a, data -> 'b' as b from t", "select body from docs where docs match :q", "select t.id from t, json_each(t.data) j", "select name from pragma_table_info('t')"]) {
+  // SQLite's own operators, functions and modules write nothing: JSON's arrows, a full-text search, a PRAGMA that reads the schema or checks the tables.
+  for (const sql of ["select data ->> '$.a' as a, data -> 'b' as b from t", "select body from docs where docs match :q", "select t.id from t, json_each(t.data) j", "select name from pragma_table_info('t')", "select * from pragma_foreign_key_check"]) {
     assert.equal(await readOnly(`file:${path}`, sql), true, sql);
+  }
+  // PRAGMA optimize read as a table runs it, which may run ANALYZE; a function only the connection's SQLite has runs code the engine does not read.
+  for (const sql of ["select * from pragma_optimize", "select * from pragma_optimize(0x10002)", "select load_extension('x') as e"]) {
+    assert.equal(await readOnly(`file:${path}`, sql), false, sql);
   }
   await closeSessions();
 });
