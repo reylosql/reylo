@@ -58,6 +58,11 @@ pub struct Tree {
     /// Each virtual table the statement reads or writes, which `tables` leaves out, by its name.
     #[serde(default)]
     pub virtual_tables: HashMap<String, VirtualTable>,
+    /// Each table of the schema whose own schema calls a function whose code is the host's
+    /// ([`Tree::host_calls`]), by the name its DDL spells: SQLite runs it as it writes a row of the
+    /// table, and a CHECK's as `PRAGMA integrity_check` and `quick_check` check one.
+    #[serde(default)]
+    pub host_tables: HashMap<String, HostTable>,
     /// Each view the statement reads, which `tables` leaves out too, by the name its DDL spells.
     #[serde(default)]
     pub views: Vec<String>,
@@ -136,6 +141,14 @@ pub struct VirtualTable {
     pub eponymous: bool,
 }
 
+/// A table whose schema calls a function of the host's: in a default or a CHECK, which an INSERT or
+/// an UPDATE runs, or, where `deletes`, in an index or a generated column, which a DELETE runs too.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostTable {
+    pub deletes: bool,
+}
+
 /// A PRAGMA: its name, lowercased and its schema left off, and whether it is given a value
 /// (`PRAGMA x = v`, `PRAGMA x(v)`).
 #[derive(Debug, Clone, Deserialize)]
@@ -164,9 +177,6 @@ pub struct PublicParam {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TableInfo {
     pub strict: bool,
-    /// A default, a generated column, a CHECK or an index of the table calls a function whose code
-    /// is the host's ([`Tree::host_calls`]), which SQLite runs as it writes a row.
-    pub host_calls: bool,
     /// The table is WITHOUT ROWID: its primary key is its rows' key (libSQL's `vector_top_k` returns it).
     pub without_rowid: bool,
     #[serde(deserialize_with = "present")]
@@ -617,7 +627,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "views", "hostCalls", "unsafeCalls", "triggers", "pragma"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "hostTables", "views", "hostCalls", "unsafeCalls", "triggers", "pragma"] }
     }
 }
 
@@ -838,7 +848,7 @@ mod tests {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "views": [], "hostCalls": false, "unsafeCalls": [], "triggers": [], "pragma": null, "schemaErrors": [] })
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "hostTables": {}, "views": [], "hostCalls": false, "unsafeCalls": [], "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {

@@ -173,6 +173,33 @@ test("analyze says what a SQLite statement reaches past the tables it names: a P
   assert.deepEqual(extension!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
 });
 
+test("analyze says a SQLite write runs the functions its tables' schemas call, through a foreign key's action too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("slugify", { deterministic: true }, (name) => String(name).toLowerCase());
+  db.exec(`
+    create table parent (id integer primary key);
+    create table child (id integer primary key, name text, parent_id integer references parent on delete cascade);
+    create index child_slug on child (slugify(name));
+    create table ids (id text default (app_id()), n integer);
+  `);
+  db.close();
+  const [cascaded, deleted, read, defaulted] = await same(`file:${file}`, [
+    "delete from parent where id = :id",
+    "delete from child where id = :id",
+    "select name from child where name = :name",
+    "insert into ids (n) values (:n)",
+  ]);
+  const unread = { tables: "unknown", ddl: true, session: true, external: true };
+  // Deleting a row finds its index entry, whose key calls the application's slugify.
+  assert.deepEqual(deleted!.capabilities, unread);
+  assert.deepEqual(cascaded!.capabilities, unread);
+  assert.deepEqual(read!.capabilities, { tables: { child: "read" } });
+  // A DEFAULT that calls a function no SQLite here has still lets the INSERT prepare.
+  assert.deepEqual(defaulted!.diagnostics, []);
+  assert.deepEqual(defaulted!.capabilities, unread);
+});
+
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_capabilities", `
     create table users (id int8 primary key generated always as identity, email text not null);

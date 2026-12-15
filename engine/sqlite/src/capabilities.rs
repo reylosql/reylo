@@ -6,7 +6,7 @@
 //! key's action writes, and a trigger's body, which the engine does not read and so may touch any
 //! table.
 
-use crate::sqlite_tree::{PragmaInfo, Tree};
+use crate::sqlite_tree::Tree;
 use reylo_engine_core::api::{Analysis, Scope};
 use crate::host::Host;
 use reylo_engine_core::host::Lazy;
@@ -37,7 +37,7 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
         if !table.eponymous {
             capabilities.touch(name.clone(), Access::Read);
         }
-        unnamed_writes |= module(&table.module, &mut capabilities);
+        unnamed_writes |= module(&table.module, t, &mut capabilities);
     }
     if let Some(dml) = &t.dml {
         capabilities.touch(dml.table.clone(), Access::Write);
@@ -54,9 +54,10 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
     }
     // A function of the host's runs code the engine does not read (`load_extension`, which this
     // SQLite leaves out, is one where the host's SQLite has it), called by the statement or, as it
-    // writes a row, by the table's schema. A read runs one only in a virtual generated column,
-    // which SQLite allows a deterministic function alone.
-    if t.host_calls || t.dml.as_ref().and_then(|dml| t.tables.get(&dml.table)).is_some_and(|info| info.host_calls) {
+    // writes a row, by the table's schema. A read runs one of the schema's only in a virtual
+    // generated column, which SQLite allows a deterministic function alone, or as a PRAGMA that
+    // checks the tables does.
+    if t.host_calls || t.dml.as_ref().is_some_and(|dml| t.host_tables.get(&dml.table).is_some_and(|host| dml.kind != "delete" || host.deletes)) {
         unread(&mut capabilities);
     }
     for name in &t.unsafe_calls {
@@ -107,12 +108,12 @@ fn unsafe_call(name: &str, capabilities: &mut Capabilities) -> bool {
 /// read the database itself: a PRAGMA's, which reads what the PRAGMA does, and `dbstat` and
 /// `sqlite_dbpage`, which read every table's pages.
 /// Whether it writes a table the statement cannot name, as a PRAGMA's may.
-fn module(module: &str, capabilities: &mut Capabilities) -> bool {
+fn module(module: &str, t: &Tree, capabilities: &mut Capabilities) -> bool {
     let module = module.to_ascii_lowercase();
     if let Some(name) = module.strip_prefix("pragma_") {
         // A PRAGMA's table form takes an argument only where it says what to read
         // ([`ARGUMENT_PRAGMAS`]), which sets nothing.
-        return pragma(name, false, capabilities);
+        return pragma(name, false, !t.host_tables.is_empty(), capabilities);
     }
     if matches!(module.as_str(), "dbstat" | "sqlite_dbpage") {
         capabilities.unknown_tables();
@@ -141,8 +142,9 @@ const ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "
 
 /// What a PRAGMA does, by its name and whether it is given a value, written as a command (`PRAGMA
 /// x`, `PRAGMA x = v`, `PRAGMA x(v)`) or read as a table (`pragma_x`, `pragma_x(v)`), which runs
-/// the command; and whether it may write a table it cannot name.
-fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) -> bool {
+/// the command; and whether it may write a table it cannot name. `host_schema` says a table's
+/// schema calls a function of the host's, which a check of the CHECKs and indexes runs.
+fn pragma(name: &str, value: bool, host_schema: bool, capabilities: &mut Capabilities) -> bool {
     // A value sets something: on the connection (`foreign_keys`), or in the file (`user_version`,
     // `journal_mode`); one that says what to read is no setting.
     if value && !ARGUMENT_PRAGMAS.contains(&name) {
@@ -153,6 +155,9 @@ fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) -> bool {
     // A check reads every table's rows; any other PRAGMA but one of a setting or the schema may
     // also change the file (`optimize`, which may run ANALYZE, `wal_checkpoint`,
     // `incremental_vacuum`), with or without an argument.
+    if host_schema && matches!(name, "integrity_check" | "quick_check") {
+        unread(capabilities);
+    }
     let changes = !SCHEMA_PRAGMAS.contains(&name) && !CHECK_PRAGMAS.contains(&name);
     if !SCHEMA_PRAGMAS.contains(&name) {
         capabilities.unknown_tables();
@@ -162,13 +167,14 @@ fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) -> bool {
 }
 
 /// What a command (DDL, a PRAGMA, a transaction's control) does, by its first keyword, and for a
-/// PRAGMA, by its name and whether it is given a value, as SQLite read them (`pragma`).
-pub fn of_command(sql: &str, kind: &str, pragma: Option<&PragmaInfo>) -> Capabilities {
+/// PRAGMA, by its name and whether it is given a value, as SQLite read them (`t.pragma`).
+pub fn of_command(sql: &str, kind: &str, t: &Tree) -> Capabilities {
     let mut capabilities = Capabilities::default();
     match kind {
         "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => capabilities.transaction = true,
         "pragma" => {
-            self::pragma(pragma.map_or("", |p| p.name.as_str()), pragma.is_some_and(|p| p.value), &mut capabilities);
+            let read = t.pragma.as_ref();
+            pragma(read.map_or("", |p| p.name.as_str()), read.is_some_and(|p| p.value), !t.host_tables.is_empty(), &mut capabilities);
         }
         // A plan: no rows of a table.
         "explain" => {}
@@ -227,6 +233,8 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let cascades = !insert || crate::sqlite::may_cascade(analysis, host)?;
     let acts = |action: Option<String>| action.is_some_and(|a| matches!(a.as_str(), "cascade" | "set null" | "set default"));
     let mut reached: Vec<String> = Vec::new();
+    let mut host_tables: Option<Vec<String>> = None;
+    let direct = written.clone();
     let mut queue = written;
     while let Some(table) = queue.pop() {
         if reached.iter().any(|t| is(t, &table)) {
@@ -237,6 +245,17 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         if tagged("trigger").any(|row| text(row, 1).is_some_and(|t| is(&t, &table))) {
             unread(&mut capabilities);
             return Some(Some(capabilities));
+        }
+        // A table an action writes, whose schema calls a function of the host's, as the
+        // statement's own table's does ([`of_statement`]).
+        if !direct.iter().any(|t| is(t, &table)) {
+            if host_tables.is_none() {
+                host_tables = Some(crate::sqlite::host_tables(host)?);
+            }
+            if host_tables.iter().flatten().any(|t| is(t, &table)) {
+                unread(&mut capabilities);
+                return Some(Some(capabilities));
+            }
         }
         for row in tagged("key") {
             let (Some(child), Some(parent)) = (text(row, 1), text(row, 2)) else { continue };

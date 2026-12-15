@@ -965,7 +965,6 @@ static int replacesConflict(Table *pTab){
   return 0;
 }
 
-static int schemaCallsHost(Table *pTab);
 
 /* Whether an INSERT that leaves the column out writes something other than NULL to it: a DEFAULT
 ** that is not the bare NULL. A generated column keeps its expression where a default would be. */
@@ -987,7 +986,6 @@ static void tables(sqlite3_str *s){
     u8 *aRefused;
     key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
-    kv_bool(s, "hostCalls", schemaCallsHost(pTab));
     kv_bool(s, "withoutRowid", (pTab->tabFlags & TF_WithoutRowid)!=0);
     kv_str(s, "rowidAlias", pTab->iPKey>=0 ? pTab->aCol[pTab->iPKey].zCnName : 0);
     kv_bool(s, "ignores", ignoresConflict(pTab));
@@ -1102,26 +1100,75 @@ static int hostDefines(const char *zName){
   return 0;
 }
 
-/* Whether an expression of a table's schema calls a function of the host's: a column's default or
-** generated value, a CHECK, an index's key or its WHERE, which SQLite evaluates as it writes a row.
-** It resolved each as it read the schema, with no authorizer to ask (statementAuth). */
+/* Whether an expression of a table's schema calls a function of the host's (hostDefines), or one no
+** SQLite here has, which its DEFAULT names (stubDefaults). */
 static int hostCallIn(Walker *pWalker, Expr *p){
   if( p->op==TK_FUNCTION && !ExprHasProperty(p, EP_IntValue) && hostDefines(p->u.zToken) ){ pWalker->eCode = 1; return WRC_Abort; }
   return WRC_Continue;
 }
-static int schemaCallsHost(Table *pTab){
+static int callsHost(ExprList *pList, Expr *pExpr){
   Walker w;
-  Index *pIdx;
-  int i;
   memset(&w, 0, sizeof(w));
   w.xExprCallback = hostCallIn;
-  for(i=0; i<pTab->nCol && !w.eCode; i++) sqlite3WalkExpr(&w, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
-  if( !w.eCode ) sqlite3WalkExprList(&w, pTab->pCheck);
-  for(pIdx=pTab->pIndex; pIdx && !w.eCode; pIdx=pIdx->pNext){
-    sqlite3WalkExprList(&w, pIdx->aColExpr);
-    if( !w.eCode ) sqlite3WalkExpr(&w, pIdx->pPartIdxWhere);
-  }
+  sqlite3WalkExprList(&w, pList);
+  if( !w.eCode ) sqlite3WalkExpr(&w, pExpr);
   return w.eCode;
+}
+
+/* Each table of the schema whose schema calls a function of the host's, which SQLite runs as it
+** writes a row of the table, with no authorizer to ask (statementAuth): in a default, a CHECK or a
+** generated column, or in an index's key or its WHERE, which it runs as it deletes a row too. */
+static void hostTables(sqlite3_str *s){
+  int iDb, i;
+  sqlite3_str_appendchar(s, 1, '{');
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      Index *pIdx;
+      int bWrite, bDelete = 0;
+      if( !IsOrdinaryTable(pTab) ) continue;
+      for(pIdx=pTab->pIndex; pIdx && !bDelete; pIdx=pIdx->pNext) bDelete = callsHost(pIdx->aColExpr, pIdx->pPartIdxWhere);
+      for(i=0; i<pTab->nCol && !bDelete; i++){
+        Column *pCol = &pTab->aCol[i];
+        if( pCol->colFlags & COLFLAG_GENERATED ) bDelete = callsHost(0, sqlite3ColumnExpr(pTab, pCol));
+      }
+      bWrite = bDelete || callsHost(pTab->pCheck, 0);
+      for(i=0; i<pTab->nCol && !bWrite; i++) bWrite = callsHost(0, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
+      if( !bWrite ) continue;
+      key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
+      kv_bool(s, "deletes", bDelete);
+      closeObj(s); sqlite3_str_appendchar(s, 1, ',');
+    }
+  }
+  closeObj(s);
+}
+
+/* A DEFAULT names its functions unresolved: SQLite checks none as it makes the table, and refuses
+** an INSERT that takes the default where the function is missing. Each one this build lacks is the
+** application's, so the replay stubs it, as the retry above stubs one a CHECK or an index calls. */
+static int stubMissing(Walker *pWalker, Expr *p){
+  (void)pWalker;
+  if( p->op==TK_FUNCTION && !ExprHasProperty(p, EP_IntValue) && sqlite3FindFunction(gDb, p->u.zToken, -2, SQLITE_UTF8, 0)==0 ){
+    sqlite3_create_function_v2(gDb, p->u.zToken, -1, SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS, 0, hostFunctionStub, 0, 0, 0);
+  }
+  return WRC_Continue;
+}
+static void stubDefaults(void){
+  Walker w;
+  int iDb, i;
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = stubMissing;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( !IsOrdinaryTable(pTab) ) continue;
+      for(i=0; i<pTab->nCol; i++) if( !(pTab->aCol[i].colFlags & COLFLAG_GENERATED) ) sqlite3WalkExpr(&w, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
+    }
+  }
 }
 
 /* A function the statement calls, by its name, as SQLite's authorizer is asked of each, in a view
@@ -1669,6 +1716,7 @@ static int openSchema(
   }
   reylo_trigger_hook = 0;
   settleTriggers();
+  stubDefaults();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual
   ** table's shadow table directly unless the application turns defensive mode on itself. */
   sqlite3_set_authorizer(gDb, 0, 0);
@@ -1797,7 +1845,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 ** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i]; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
 ** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
-** returning, ddlSelect, tables, virtualTables, views, hostCalls, unsafeCalls, triggers, pragma, columns, params,
+** returning, ddlSelect, tables, virtualTables, hostTables, views, hostCalls, unsafeCalls, triggers, pragma, columns, params,
 ** readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
@@ -1887,6 +1935,7 @@ char *reylo_sqlite_analyze(
     kv_bool(out, "readonly", sqlite3_stmt_readonly(pStmt));
     key(out, "tables"); tables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "virtualTables"); virtualTables(out); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "hostTables"); hostTables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "views"); views(out); sqlite3_str_appendchar(out, 1, ',');
     kv_bool(out, "hostCalls", gHostCall);
     key(out, "unsafeCalls"); sqlite3_str_appendchar(out, 1, '[');

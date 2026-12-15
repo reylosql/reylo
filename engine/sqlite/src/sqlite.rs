@@ -342,7 +342,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     if let lex::Statement::Command(kind) = statement {
         let columns: Vec<Column> = t.columns.iter().map(|c| Column::new(c.name.clone(), Type::unknown(), true)).collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
-        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, t.pragma.as_ref());
+        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, &t);
         let analysis = Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -525,6 +525,19 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
         _ => false,
     };
     Some(t.tables.get(&dml.table).is_none_or(replaces) || dml.upserts.iter().any(|u| u.do_update))
+}
+
+/// The tables of the host's schema whose own schema calls a function of the host's
+/// ([`tree::Tree::host_tables`]), by the names the replay of it gives them, from the answers the
+/// analysis read; none where the host can't say its schema, which the analysis refuses first.
+pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<String>> {
+    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let (Ok(rows), functions) = (schema?, functions?) else { return Some(Vec::new()) };
+    let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
+    let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
+    let t = tree::analyze(&ddl, "select 1", "select 1", &[], listed(host_functions.as_deref()).as_deref()).ok();
+    Some(t.map(|t| t.host_tables.into_keys().collect()).unwrap_or_default())
 }
 
 /// Whether a WITH query reads itself: an arm of its statement has a FROM item SQLite marks as the
@@ -5437,12 +5450,25 @@ mod tests {
         ]
         .map(String::from);
         let calls = Extras { total: ["app_id", "app_valid"].map(|name| TotalFunction { name: name.into(), arity: if name == "app_id" { 0 } else { 1 }, returns: Affinity::Any }).to_vec(), host: None };
-        for sql in ["insert into ids (n) values (1)", "insert into checked (data) values ('{}')", "update checked set data = '{}'", "delete from indexed"] {
-            assert_eq!(analyze_ddl(sql, &schema, &calls).analysis.capabilities.unwrap(), unread(), "{sql}");
-        }
-        for (sql, table) in [("select data from checked", "checked"), ("select name from indexed", "indexed"), ("insert into plain (n) values (1)", "plain")] {
-            let access = if sql.starts_with("select") { crate::types::Access::Read } else { crate::types::Access::Write };
-            assert_eq!(analyze_ddl(sql, &schema, &calls).analysis.capabilities.unwrap(), named(&[(table, access)]), "{sql}");
+        // SQLite checks no function a DEFAULT names as it makes the table, so where the replay
+        // knows none of these names either, the INSERT that takes the default still prepares.
+        for extras in [&calls, &Extras::default()] {
+            for sql in ["insert into ids (n) values (1)", "insert into checked (data) values ('{}')", "update checked set data = '{}'", "delete from indexed", "select * from pragma_integrity_check", "pragma quick_check"] {
+                let analysis = analyze_ddl(sql, &schema, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                assert_eq!(analysis.capabilities.unwrap(), unread(), "{sql}");
+                assert!(!analysis.read_only, "{sql}");
+            }
+            // A DELETE runs no default or CHECK, and a read or a key check none of the schema's.
+            for (sql, capabilities) in [
+                ("select data from checked", named(&[("checked", crate::types::Access::Read)])),
+                ("select name from indexed", named(&[("indexed", crate::types::Access::Read)])),
+                ("delete from checked", named(&[("checked", crate::types::Access::Write)])),
+                ("insert into plain (n) values (1)", named(&[("plain", crate::types::Access::Write)])),
+                ("select * from pragma_foreign_key_check", any_table(false, false, false)),
+            ] {
+                assert_eq!(analyze_ddl(sql, &schema, extras).analysis.capabilities.unwrap(), capabilities, "{sql}");
+            }
         }
     }
 
