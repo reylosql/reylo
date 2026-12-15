@@ -542,11 +542,15 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
 fn tables(statement: &Statement) -> Tables {
     let mut t = Tables::default();
     let mut ctes: Vec<String> = Vec::new();
-    // A WITH-led write reads its WITH queries, and one it writes through is no table.
+    // A WITH-led write reads its WITH queries, each with the tables it reads.
+    let mut through: Vec<(String, Vec<String>)> = Vec::new();
     if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
             ctes.push(cte.alias.name.value.clone());
-            query_tables(&cte.query, &mut t.read, &mut ctes);
+            let mut read = Vec::new();
+            query_tables(&cte.query, &mut read, &mut ctes);
+            t.read.extend(read.iter().cloned());
+            through.push((cte.alias.name.value.clone(), read));
         }
     }
     match write(statement).unwrap_or(statement) {
@@ -592,6 +596,12 @@ fn tables(statement: &Statement) -> Tables {
             t.read.extend(read);
         }
         _ => {}
+    }
+    // A write through a WITH query writes the table under it, one of those the query reads, and
+    // through a WITH query it reads, one of that one's.
+    for _ in 0..through.len() {
+        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| c.eq_ignore_ascii_case(n)).flat_map(|(_, read)| read.iter().cloned())).collect();
+        t.write.extend(under);
     }
     t.read.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
     t.write.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
@@ -710,12 +720,13 @@ mod tests {
     #[test]
     fn a_write_a_with_clause_leads_is_the_write() {
         // The tree holds a WITH-led write as a query whose body is the write: it writes all the
-        // same, and through a WITH query it writes only the tables that query reads.
+        // same, and through a WITH query it writes the table under it.
         let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
         for (sql, kind, written, read) in [
             ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
             ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
-            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec![], vec!["users"]),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
             ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
             ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
         ] {
