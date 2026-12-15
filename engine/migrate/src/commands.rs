@@ -6489,8 +6489,13 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
         return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
-    Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }
-        .note("Nothing was recorded, so the next deploy runs it again.")
+    let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
+    // Stopped at a time limit or on a cancel, as a deploy on a host with a deadline of its own is:
+    // nothing in the file failed, so it runs again as it is.
+    if e.stopped() {
+        return problem.note("The database stopped it at a time limit or on a cancel request, so the file needs no change.").fix("Deploy again with time for it to finish", &["reylo migrate deploy"]);
+    }
+    problem
         .fix("Fix the file, update the lock, then deploy again", &["reylo migrate dev", "reylo migrate deploy"])
         .fix("If another database already ran it, write a new migration instead", &["reylo migrate new <name>"])
 }
