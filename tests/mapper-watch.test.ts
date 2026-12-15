@@ -38,8 +38,10 @@ const DEADLINE = 15_000;
 
 /** A tree in a directory of its own, beside `outside`, a directory no project holds. */
 function tree(): { root: string; outside: string; remove: () => void } {
-  // The real path in full: TypeScript's build mode watches a file's real directory and drops its events
-  // under any other name, which a Windows runner's temporary directory has (RUNNER~1).
+  // The real path in full, which the compiler is started in: the content mapper names the record and
+  // the project files by the name TypeScript gives the tsconfig, and build mode drops a watched file's
+  // events under any name but its real one, which a Windows runner's temporary directory is not
+  // (RUNNER~1). The fallback signal lives there by that short name all the same.
   const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-watch-inputs-")));
   const root = join(parent, "app");
   const outside = join(parent, "outside");
@@ -85,15 +87,11 @@ type Compiler = Host & {
   quiet(): Promise<void>;
 };
 
-/** `tsc --watch`, or with `build` `tsc --build --watch`: each compile's errors, read from its output. */
-async function tscWatch(root: string, build = false): Promise<Compiler> {
+/** `tsc --watch`, or with `build` `tsc --build --watch`, in `env`: each compile's errors, read from its output. */
+async function tscWatch(root: string, build = false, env: Record<string, string> = {}): Promise<Compiler> {
   const { default: getExePath } = await import(pathToFileURL(join(ROOT, "node_modules/typescript/lib/getExePath.js")).href);
   const compiler = getExePath({ fs, module, path, url });
-  // The temporary directory, where the mapper's fallback signal lives, by its full real path too: a
-  // Windows runner names it by an 8.3 short name (RUNNER~1), and build mode drops events for a watched
-  // file named otherwise than its real path.
-  const temp = realpathSync.native(tmpdir());
-  const child = spawn(compiler, [build ? "-b" : "-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, env: { ...process.env, TS_WATCH_DEBUG: "1", ...(process.platform === "win32" && { TEMP: temp, TMP: temp }) }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(compiler, [build ? "-b" : "-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, env: { ...process.env, ...env, TS_WATCH_DEBUG: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let output = "";
   let history = "";
@@ -415,5 +413,49 @@ for (const build of [false, true]) test(`${build ? "tsc --build --watch" : "tsc 
   } finally {
     await host.close();
     remove();
+  }
+});
+
+test("tsc --build --watch sees the mapper's fallback signal however its temporary directory is named", async () => {
+  // Build mode watches a file's real directory and drops its events under any other name, so the
+  // signal must be named by its real path: through a link (a junction on Windows), and on Windows on a
+  // subst drive. The temporary directory a Windows runner names by an 8.3 short name is the case above.
+  const base = mkdtempSync(join(tmpdir(), "reylo-watch-temps-"));
+  const target = join(base, "target");
+  mkdirSync(target);
+  symlinkSync(target, join(base, "link"), process.platform === "win32" ? "junction" : "dir");
+  const temps = [join(base, "link")];
+  let drive: string | undefined;
+  if (process.platform === "win32") {
+    for (const letter of "QRSTUVWXYZ") if (spawnSync("subst", [`${letter}:`, target]).status === 0) { drive = letter; break; }
+    assert.ok(drive, "no drive letter was free for subst");
+    temps.push(`${drive}:\\`);
+  }
+  try {
+    for (const temp of temps) {
+      const { root, outside, remove } = tree();
+      // svc reads an env file outside the tsconfig's directory, which only the mapper watches, and the
+      // cache cannot be written, so the mapper signals through the temporary directory.
+      writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
+      writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
+      mkdirSync(join(root, "reylo"));
+      writeFileSync(join(root, "reylo", ".cache"), "");
+      const host = await tscWatch(root, true, { TEMP: temp, TMP: temp, TMPDIR: temp });
+      try {
+        await host.settle([]);
+        writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
+        await host.settle([B]);
+        // The signal went through that temporary directory, whose real one is the target.
+        assert.ok(readdirSync(target).some((name) => name.startsWith("reylo-mapper-")), readdirSync(target).join(", "));
+        writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
+        await host.settle([]);
+      } finally {
+        await host.close();
+        remove();
+      }
+    }
+  } finally {
+    if (drive) spawnSync("subst", [`${drive}:`, "/D"]);
+    rmSync(base, { recursive: true, force: true });
   }
 });

@@ -17,7 +17,7 @@ import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.t
 import { trimmedStatement } from "./loader.ts";
 import { rowKeys, type Key } from "./intellisense.ts";
 import { SelectorWatch } from "./selector-watch.ts";
-import { localMapperSignal, mapperSignal, recordWritable } from "./mapper-signal.ts";
+import { isNetworkPath, localMapperSignal, mapperSignal, recordWritable } from "./mapper-signal.ts";
 
 /** How long after a change the mapper first writes its signal: past TypeScript's 500 ms watch coalescing (`tsconfig.monitor`). */
 const SIGNAL_AFTER = 1000;
@@ -304,8 +304,10 @@ export function mapperHandlers(): MapperHandlers {
       let canRecord = lease !== undefined && recordWritable(record);
       if (canRecord) try { ignoreCache(own.cache); } catch { canRecord = false; }
       if (!canRecord) { lease?.close(); lease = undefined; }
-      const canonicalSignal = lease && join(real(dirname(lease.path)), basename(lease.path)).split(sep).join("/");
-      if (canonicalSignal && (dirname(canonicalSignal).split("/").filter(Boolean).length < 5 || canonicalSignal.includes("/node_modules/.") || canonicalSignal.includes("/.git/") || canonicalSignal.includes("/.#"))) {
+      // The signal by the name TypeScript watches it by (`watchedPath`), held to what TypeScript's
+      // watcher refuses: a network path, a directory too near the root, and what it ignores.
+      const canonicalSignal = lease && lease.path.split(sep).join("/");
+      if (canonicalSignal && (isNetworkPath(canonicalSignal) || dirname(canonicalSignal).split("/").filter(Boolean).length < 5 || canonicalSignal.includes("/node_modules/.") || canonicalSignal.includes("/.git/") || canonicalSignal.includes("/.#"))) {
         lease?.close();
         lease = undefined;
       }
