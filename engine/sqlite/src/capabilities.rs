@@ -18,24 +18,16 @@ use serde_json::Value;
 pub const SCHEMA_QUERY: &str = "select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
     union all select 'key', m.name, f.\"table\", f.on_update, f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'";
 
-/// Whether running the statement does nothing but read: no table it names is written, it changes
-/// nothing the database defines, no transaction and nothing on the connection, and it reaches
-/// nothing past them. Tables it cannot name are read, on SQLite: every effect that may write them
-/// comes with a flag ([`unread`], or `ddl` for a PRAGMA that changes the file).
-pub fn only_reads(capabilities: &Capabilities) -> bool {
-    let Capabilities { tables, ddl, transaction, session, external } = capabilities;
-    let rows = match tables {
-        CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
-        CapabilityTables::Unknown(_) => true,
-    };
-    rows && !ddl && !transaction && !session && !external
-}
-
-/// What a statement may do as far as the statement alone says. [`refine`] adds what the schema says.
-pub fn of_statement(t: &Tree) -> Capabilities {
+/// What a statement may do as far as the statement alone says ([`refine`] adds what the schema
+/// says), and whether it does nothing but read: no table it names is written, it changes nothing the
+/// database defines, no transaction and nothing on the connection, it reaches nothing past them,
+/// and it writes no table it cannot name, which a write to one SQLite builds in and FTS3's
+/// `optimize()` do and reading every table's pages does not.
+pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
     let mut capabilities = Capabilities::default();
+    let mut unnamed_writes = false;
     // Every table and view SQLite resolved a name of the statement to, in a view it reads, a
-    // subquery, a FILTER or an UPDATE's FROM alike; a WITH query is no table.
+    // subquery, a FILTER, an upsert or an UPDATE's FROM alike; a WITH query is no table.
     for table in t.tables.keys().chain(&t.views) {
         capabilities.touch(table.clone(), Access::Read);
     }
@@ -45,7 +37,7 @@ pub fn of_statement(t: &Tree) -> Capabilities {
         if !table.eponymous {
             capabilities.touch(name.clone(), Access::Read);
         }
-        module(&table.module, &mut capabilities);
+        unnamed_writes |= module(&table.module, &mut capabilities);
     }
     if let Some(dml) = &t.dml {
         capabilities.touch(dml.table.clone(), Access::Write);
@@ -53,6 +45,7 @@ pub fn of_statement(t: &Tree) -> Capabilities {
         // index (or, for `sqlite_dbpage`, any page), which the statement does not name.
         if t.virtual_tables.contains_key(&dml.table) {
             capabilities.unknown_tables();
+            unnamed_writes = true;
         }
         // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
         if dml.kind == "insert" && t.tables.get(&dml.table).is_some_and(|info| info.autoincrement) {
@@ -64,7 +57,45 @@ pub fn of_statement(t: &Tree) -> Capabilities {
     if t.host_calls {
         unread(&mut capabilities);
     }
-    capabilities
+    for name in &t.unsafe_calls {
+        unnamed_writes |= unsafe_call(name, &mut capabilities);
+    }
+    let Capabilities { tables, ddl, transaction, session, external } = &capabilities;
+    let named_reads = match tables {
+        CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
+        CapabilityTables::Unknown(_) => true,
+    };
+    let reads = named_reads && !unnamed_writes && !ddl && !transaction && !session && !external;
+    (capabilities, reads)
+}
+
+/// What a call of one of SQLite's own functions that it does not mark innocuous reaches past its
+/// arguments, and whether it writes a table the statement cannot name. Most read only the virtual
+/// table the statement passes them, which it names, or are aggregates SQLite leaves unmarked:
+/// full-text search's and the R*Tree's functions, and the percentile extension's. FTS3's
+/// `optimize()` merges the table's index, a write; `rtreecheck()` reads the R*Tree its argument
+/// names; `fts3_tokenizer()` given a tokenizer registers it on the connection. Any other, which a
+/// later SQLite may add, is taken to run code the engine does not read.
+fn unsafe_call(name: &str, capabilities: &mut Capabilities) -> bool {
+    match name {
+        "match" | "bm25" | "highlight" | "snippet" | "offsets" | "matchinfo" | "fts5" | "fts5_get_locale" | "rtreenode" | "rtreedepth" | "geopoly_debug" | "median" | "percentile" | "percentile_cont" | "percentile_disc" => false,
+        "optimize" => {
+            capabilities.unknown_tables();
+            true
+        }
+        "rtreecheck" => {
+            capabilities.unknown_tables();
+            false
+        }
+        "fts3_tokenizer" => {
+            capabilities.session = true;
+            false
+        }
+        _ => {
+            unread(capabilities);
+            true
+        }
+    }
 }
 
 /// What reading a virtual table reaches beyond the virtual table itself. A virtual table of a
@@ -73,15 +104,18 @@ pub fn of_statement(t: &Tree) -> Capabilities {
 /// and the tables that hold its index, which the virtual table stands for, but for the ones that
 /// read the database itself: a PRAGMA's, which reads what the PRAGMA does, and `dbstat` and
 /// `sqlite_dbpage`, which read every table's pages.
-fn module(module: &str, capabilities: &mut Capabilities) {
+/// Whether it writes a table the statement cannot name, as a PRAGMA's may.
+fn module(module: &str, capabilities: &mut Capabilities) -> bool {
     let module = module.to_ascii_lowercase();
     if let Some(name) = module.strip_prefix("pragma_") {
         // A PRAGMA's table form takes an argument only where it says what to read
         // ([`ARGUMENT_PRAGMAS`]), which sets nothing.
-        pragma(name, false, capabilities);
-    } else if matches!(module.as_str(), "dbstat" | "sqlite_dbpage") {
+        return pragma(name, false, capabilities);
+    }
+    if matches!(module.as_str(), "dbstat" | "sqlite_dbpage") {
         capabilities.unknown_tables();
     }
+    false
 }
 
 /// The PRAGMAs that, read without a value, answer with a setting or the schema alone.
@@ -102,8 +136,8 @@ const ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "
 
 /// What a PRAGMA does, by its name and whether it is given a value, written as a command (`PRAGMA
 /// x`, `PRAGMA x = v`, `PRAGMA x(v)`) or read as a table (`pragma_x`, `pragma_x(v)`), which runs
-/// the command.
-fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) {
+/// the command; and whether it may write a table it cannot name.
+fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) -> bool {
     // A value sets something: on the connection (`foreign_keys`), or in the file (`user_version`,
     // `journal_mode`); one that says what to read is no setting.
     if value && !ARGUMENT_PRAGMAS.contains(&name) {
@@ -113,10 +147,12 @@ fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) {
     // A check reads every table's rows; any other PRAGMA but one of a setting or the schema may
     // also change the file (`optimize`, which may run ANALYZE, `wal_checkpoint`,
     // `incremental_vacuum`), with or without an argument.
+    let changes = !SCHEMA_PRAGMAS.contains(&name) && !CHECK_PRAGMAS.contains(&name);
     if !SCHEMA_PRAGMAS.contains(&name) {
         capabilities.unknown_tables();
-        capabilities.ddl |= !CHECK_PRAGMAS.contains(&name);
+        capabilities.ddl |= changes;
     }
+    changes
 }
 
 /// What a command (DDL, a PRAGMA, a transaction's control) does, by its first keyword, and for a
@@ -125,7 +161,9 @@ pub fn of_command(sql: &str, kind: &str, pragma: Option<&PragmaInfo>) -> Capabil
     let mut capabilities = Capabilities::default();
     match kind {
         "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => capabilities.transaction = true,
-        "pragma" => self::pragma(pragma.map_or("", |p| p.name.as_str()), pragma.is_some_and(|p| p.value), &mut capabilities),
+        "pragma" => {
+            self::pragma(pragma.map_or("", |p| p.name.as_str()), pragma.is_some_and(|p| p.value), &mut capabilities);
+        }
         // A plan: no rows of a table.
         "explain" => {}
         // A database file, attached to the connection or let go.

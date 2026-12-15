@@ -430,6 +430,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {table}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
     }
     let (cardinality, reason) = a.cardinality();
+    let (capabilities, reads) = crate::capabilities::of_statement(&t);
     let mut analysis = Analysis {
         kind: (!kind.is_empty()).then(|| StatementKind::of(&kind)),
         comment: None,
@@ -453,8 +454,9 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         unresolved: Vec::new(),
         structured: Vec::new(),
         errors: None,
-        capabilities: Some(crate::capabilities::of_statement(&t)),
-        read_only: false,
+        capabilities: Some(capabilities),
+        // A SELECT writes no row of its own on SQLite, which has no locking clause.
+        read_only: reads && !kind.is_empty() && StatementKind::of(&kind) == StatementKind::Select,
         notes: Vec::new(),
         tables: Some(tables(&t)),
         domains: Default::default(),
@@ -4733,7 +4735,7 @@ mod tests {
             assert!(t.error.is_none(), "{sql}: {:?}", t.error);
             let mut tables = tables(&t).read;
             tables.sort();
-            let named = match crate::capabilities::of_statement(&t).tables {
+            let named = match crate::capabilities::of_statement(&t).0.tables {
                 crate::types::CapabilityTables::Named(named) => named.into_keys().collect::<Vec<_>>(),
                 other => panic!("{other:?}"),
             };
@@ -5288,8 +5290,16 @@ mod tests {
     }
 
     /// What a statement may do, as the analysis says it, on a schema with an index, an FTS5 table
-    /// and its vocabulary, a dbstat table and a view.
+    /// and its vocabulary, an FTS4 table, a dbstat table and a view.
     fn capabilities_of(sql: &str, extras: &Extras) -> crate::types::Capabilities {
+        analysis_of(sql, extras).capabilities.unwrap()
+    }
+
+    fn read_only(sql: &str, extras: &Extras) -> bool {
+        analysis_of(sql, extras).read_only
+    }
+
+    fn analysis_of(sql: &str, extras: &Extras) -> Analysis {
         let schema = [
             "create table t (id integer primary key, name text, data text)",
             "create index t_name on t (name)",
@@ -5298,11 +5308,12 @@ mod tests {
             "create virtual table docs using fts5 (body)",
             "create virtual table words using fts5vocab (docs, row)",
             "create virtual table pages using dbstat",
+            "create virtual table notes using fts4 (body)",
         ]
         .map(String::from);
         let analysis = analyze_ddl(sql, &schema, extras).analysis;
         assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
-        analysis.capabilities.unwrap()
+        analysis
     }
 
     fn named(tables: &[(&str, crate::types::Access)]) -> crate::types::Capabilities {
@@ -5322,16 +5333,14 @@ mod tests {
 
     #[test]
     fn a_pragma_does_the_same_as_a_command_and_as_a_table() {
-        use crate::capabilities::only_reads;
         use crate::types::Access::Read;
         // PRAGMA optimize may run ANALYZE, which makes and writes sqlite_stat1; a check reads every
         // table and changes nothing.
         for (pragma, changes) in [("optimize", true), ("integrity_check", false), ("quick_check", false), ("foreign_key_check", false)] {
             let expected = any_table(changes, false, false);
             for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1"), format!("select count(*) as n from t, pragma_{pragma}"), format!("select * from pragma_{pragma}(1)")] {
-                let capabilities = capabilities_of(&sql, &Extras::default());
-                assert_eq!(capabilities, expected, "{sql}");
-                assert_eq!(only_reads(&capabilities), !changes, "{sql}");
+                assert_eq!(capabilities_of(&sql, &Extras::default()), expected, "{sql}");
+                assert_eq!(read_only(&sql, &Extras::default()), sql.starts_with("select") && !changes, "{sql}");
             }
         }
         // One that reads a setting or the schema reads no table's rows, with or without parentheses.
@@ -5362,18 +5371,28 @@ mod tests {
             ("select value from generate_series(1, 3)", vec![]),
             ("select uuid4() as id, vector_extract(vector('[1]')) as v", vec![]),
             ("select id from t where name regexp 'x'", vec![("t", Read)]),
-            // A FILTER's subquery, and an UPDATE's FROM, read their tables too.
+            // Functions SQLite does not mark innocuous, but which read only what they are given.
+            ("select snippet(notes) as s, offsets(notes) as o, matchinfo(notes) as m from notes where notes match 'x'", vec![("notes", Read)]),
+            ("select median(id) as m, percentile(id, 50) as p from t", vec![("t", Read)]),
+            // A FILTER's subquery, and an UPDATE's FROM below, read their tables too.
             ("select count(*) filter (where id in (select id from other)) as n from t", vec![("other", Read), ("t", Read)]),
         ] {
             assert_eq!(capabilities_of(sql, &none), named(&tables), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
         }
+        // FTS3's optimize() merges the table's index, a write through a SELECT.
+        assert_eq!(capabilities_of("select optimize(notes) as o from notes limit 1", &none), any_table(false, false, false));
+        assert!(!read_only("select optimize(notes) as o from notes limit 1", &none));
+        // An upsert's DO UPDATE reads what its subquery reads, which SQLite resolves after the INSERT.
+        assert_eq!(capabilities_of("insert into t (id, name) values (1, 'x') on conflict (id) do update set name = (select name from other) where t.id in (select id from names)", &none), named(&[("names", Read), ("other", Read), ("t", crate::types::Access::Write)]));
         let mut written = named(&[("other", Read), ("t", crate::types::Access::Write)]);
         assert_eq!(capabilities_of("update t set name = o.name from other o where o.id = t.id", &none), written, "update from");
         written.touch("names", Read);
         assert_eq!(capabilities_of("update t set name = n.name from names n", &none), written, "update from a view");
         // dbstat and sqlite_dbpage read every table's pages, by their module's own table or one of the schema.
-        for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage"] {
+        for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage", "select rtreecheck('boxes') as r"] {
             assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
         }
         // A write to a virtual table writes what its module keeps, which the statement does not name.
         for sql in ["insert into docs (body) values ('x')", "insert into docs (docs) values ('optimize')", "insert into sqlite_dbpage (pgno, data) values (1, x'00')"] {
@@ -5385,7 +5404,7 @@ mod tests {
     fn a_function_of_the_hosts_runs_code_the_engine_does_not_read() {
         let unread = || any_table(true, true, true);
         let registered = Extras { total: vec![TotalFunction { name: "slugify".into(), arity: 1, returns: Affinity::Text }], host: None };
-        assert!(!crate::capabilities::only_reads(&capabilities_of("select slugify(name) as s from t", &registered)));
+        assert!(!read_only("select slugify(name) as s from t", &registered));
         for sql in [
             "select slugify(name) as s from t",
             "select count(*) filter (where slugify(name) = 'x') as n from t",

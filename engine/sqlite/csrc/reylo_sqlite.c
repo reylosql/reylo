@@ -65,7 +65,9 @@ static Table *gVirtual[128];    /* the virtual tables it reads or writes, which 
 static int gnVirtual;
 static Table *gViews[128];      /* the views it reads, which gTables leaves out too */
 static int gnViews;
-static int gHostCall;           /* it calls a function the replay stubs for the host (statementAuth) */
+static int gHostCall;           /* it calls a function the replay stubs for the host (callSeen) */
+static char *gUnsafe[32];       /* the others it calls that SQLite does not mark innocuous (callSeen) */
+static int gnUnsafe;
 static int gDepth;              /* how many SELECTs the walker is inside */
 static int gFrames;             /* and how deep SQLite's code generator recurses to code the one it is in */
 static int gTooDeep;            /* it reached one nested past a bound selectJson holds them to */
@@ -655,6 +657,29 @@ static const char *onErrorName(int onError){
     case OE_Rollback: return "rollback"; case OE_Fail: return "fail"; default: return "default";
   }
 }
+/* The tables of the schema an upsert's DO UPDATE reads, which SQLite resolves as the UPDATE it
+** runs, after the INSERT's hook has written its expressions unresolved: a column's, and each FROM
+** item's of a subquery in it, through views too. */
+static int seenColumn(Walker *pWalker, Expr *p){
+  (void)pWalker;
+  if( p->op==TK_COLUMN && ExprUseYTab(p) ) tableSeen(p->y.pTab);
+  return WRC_Continue;
+}
+static int seenFrom(Walker *pWalker, Select *p){
+  int i;
+  (void)pWalker;
+  for(i=0; p->pSrc && i<p->pSrc->nSrc; i++) tableSeen(p->pSrc->a[i].pSTab);
+  return WRC_Continue;
+}
+static void tablesIn(ExprList *pList, Expr *pExpr){
+  Walker w;
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = seenColumn;
+  w.xSelectCallback = seenFrom;
+  sqlite3WalkExprList(&w, pList);
+  sqlite3WalkExpr(&w, pExpr);
+}
+
 /* Every ON CONFLICT clause of an upsert, in order: SQLite tries each against the conflict. */
 static void upsert(sqlite3_str *s, Upsert *pUpsert){
   int i;
@@ -712,7 +737,7 @@ static void updateHook(Parse *pParse, Table *pTab, ExprList *pChanges, Expr *pWh
   if( skipHook(pParse) ) return;
   /* An upsert's DO UPDATE, resolved as the UPDATE it runs once the INSERT's hook has written it. */
   if( gCaptured ){
-    if( pUpsert ){ exprListHeight(pChanges, 0); exprHeight(pWhere, 0); refuseTooDeep(pParse); }
+    if( pUpsert ){ exprListHeight(pChanges, 0); exprHeight(pWhere, 0); refuseTooDeep(pParse); tablesIn(pChanges, pWhere); }
     return;
   }
   gCaptured = 1;
@@ -1049,7 +1074,7 @@ static void installHooks(int on){
 }
 
 /* A host function's stand-in: the replay only prepares, so it is never called. Its code is the
-** host's, which the engine does not read (hostDefines). */
+** host's, which the engine does not read (callSeen). */
 static void hostFunctionStub(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   (void)argc; (void)argv;
   sqlite3_result_null(ctx);
@@ -1064,17 +1089,30 @@ static void knownFunctionStub(sqlite3_context *ctx, int argc, sqlite3_value **ar
 }
 static void knownFinalStub(sqlite3_context *ctx){ sqlite3_result_null(ctx); }
 
-/* Whether a function of this name is the host's: one the replay stubs for the host, which its
-** connection registers, its SQLite lists and this build lacks, or its schema calls, whose code may
-** reach anything. Every other function is this build's, SQLite's own (which omits
-** load_extension), or a known extension's stand-in. A name SQLite resolves to the host's for one
-** argument count counts for every count. */
-static int hostDefines(const char *zName){
+/* A function the statement calls, by its name, as SQLite's authorizer is asked of each, in a view
+** it reads too (statementAuth): whether it is the host's, a stub the replay makes for one the
+** host's connection registers, its SQLite lists and this build lacks, or its schema calls, whose
+** code may reach anything; or else, where SQLite does not mark it innocuous, which it does of a
+** function with side effects, its name. Every other is this build's, SQLite's own (which leaves
+** out load_extension), or a known extension's stand-in, and computes a value from its arguments.
+** One definition of the name for any argument count decides for every count. A call past the
+** last place for a name is taken as the host's, whose code may reach anything. */
+static void callSeen(const char *zName){
   FuncDef *p;
+  int unsafe = 0, i, n = sqlite3Strlen30(zName);
   for(p=(FuncDef*)sqlite3HashFind(&gDb->aFunc, zName); p; p=p->pNext){
-    if( p->xSFunc==hostFunctionStub ) return 1;
+    if( p->xSFunc==hostFunctionStub ){ gHostCall = 1; return; }
+    if( p->xSFunc!=knownFunctionStub && (p->funcFlags & SQLITE_FUNC_UNSAFE)!=0 ) unsafe = 1;
   }
-  return 0;
+  for(p=n ? sqlite3FunctionSearch(SQLITE_FUNC_HASH(sqlite3UpperToLower[(u8)zName[0]], n), zName) : 0; p; p=p->pNext){
+    if( (p->funcFlags & SQLITE_FUNC_UNSAFE)!=0 ) unsafe = 1;
+  }
+  if( !unsafe ) return;
+  for(i=0; i<gnUnsafe; i++) if( sqlite3StrICmp(gUnsafe[i], zName)==0 ) return;
+  if( gnUnsafe==(int)(sizeof(gUnsafe)/sizeof(gUnsafe[0])) ){ gHostCall = 1; return; }
+  gUnsafe[gnUnsafe] = sqlite3_mprintf("%s", zName);
+  for(i=0; gUnsafe[gnUnsafe] && gUnsafe[gnUnsafe][i]; i++) gUnsafe[gnUnsafe][i] = (char)sqlite3Tolower(gUnsafe[gnUnsafe][i]);
+  gnUnsafe++;
 }
 
 /* ---- libSQL's own SQL ------------------------------------------------------------------------ */
@@ -1648,11 +1686,11 @@ static int functionAuth(void *pArg, int code, const char *z1, const char *zFn, c
 
 /* SQLite asks this of everything the statement does as it is prepared: a PRAGMA's name, with its
 ** schema left off and its quotes, and whether it is given a value, `PRAGMA x = v` or `PRAGMA x(v)`,
-** are recorded as SQLite read them, and so is whether any function it calls, in a view it reads
-** too, is the host's (hostDefines); every function call is functionAuth's to answer, where the host
-** listed its SQLite's functions. */
+** are recorded as SQLite read them, and so is each function it calls, in a view it reads too
+** (callSeen); every function call is functionAuth's to answer, where the host listed its SQLite's
+** functions. */
 static int statementAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *zInside){
-  if( code==SQLITE_FUNCTION && z2 && hostDefines(z2) ) gHostCall = 1;
+  if( code==SQLITE_FUNCTION && z2 ) callSeen(z2);
   if( code==SQLITE_PRAGMA && gPragma==0 && z1 ){
     sqlite3_str *s = sqlite3_str_new(0);
     char *z, *c;
@@ -1725,8 +1763,8 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 ** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i]; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
 ** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
-** returning, ddlSelect, tables, virtualTables, views, hostCalls, triggers, pragma, columns, params, readonly, error,
-** schemaErrors }.
+** returning, ddlSelect, tables, virtualTables, views, hostCalls, unsafeCalls, triggers, pragma, columns, params,
+** readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
   const char *const *azDdl, int nDdl, const char *zSql, const char *zSent, const char *const *azFn, const int *aFnArg, int nFn,
@@ -1749,7 +1787,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gnViews = 0; gHostCall = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gnViews = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);
@@ -1817,6 +1855,9 @@ char *reylo_sqlite_analyze(
     key(out, "virtualTables"); virtualTables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "views"); views(out); sqlite3_str_appendchar(out, 1, ',');
     kv_bool(out, "hostCalls", gHostCall);
+    key(out, "unsafeCalls"); sqlite3_str_appendchar(out, 1, '[');
+    for(i=0; i<gnUnsafe; i++){ js(out, gUnsafe[i]); sqlite3_str_appendchar(out, 1, ','); }
+    closeArr(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "triggers"); sqlite3_str_appendall(out, gTriggers ? gTriggers : "[]"); sqlite3_str_appendchar(out, 1, ',');
     key(out, "pragma"); sqlite3_str_appendall(out, gPragma ? gPragma : "null"); sqlite3_str_appendchar(out, 1, ',');
   }
@@ -1831,6 +1872,8 @@ char *reylo_sqlite_analyze(
   sqlite3_free(gDeniedView); gDeniedView = 0;
   sqlite3_free(gDeniedFn); gDeniedFn = 0;
   sqlite3_free(gPragma); gPragma = 0;
+  for(i=0; i<gnUnsafe; i++) sqlite3_free(gUnsafe[i]);
+  gnUnsafe = 0;
   gHost = gExtra = 0; gnHost = gnExtra = 0;
   return sqlite3_str_finish(out);
 }
