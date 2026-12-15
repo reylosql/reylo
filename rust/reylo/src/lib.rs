@@ -76,7 +76,7 @@ pub mod __private {
         PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
     };
     #[cfg(feature = "mysql")]
-    pub use crate::mysql_types::{MySqlGeometry, MySqlVector};
+    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
     pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]

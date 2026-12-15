@@ -26,7 +26,7 @@ fn oid_array_compatible<T: Type<Postgres>>(ty: &PgTypeInfo, arr_oid: u32) -> boo
 fn name_compatible(ty: &PgTypeInfo, name: &str) -> bool {
     let ty = unwrap_domain(ty);
     let found = ty.name();
-    found == name || found.rsplit('.').next() == Some(name)
+    found == name || found.rsplit('.').next().map(|s| s.trim_matches('"')) == Some(name)
 }
 
 fn name_array_compatible<T: Type<Postgres>>(ty: &PgTypeInfo, name: &str, arr_name: &str) -> bool {

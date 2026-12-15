@@ -9,7 +9,8 @@ use reylo::Enum;
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
-    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
+    let pool = sqlx::PgPool::connect(&url).await?;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;
@@ -511,10 +512,20 @@ async fn main() -> Result<(), sqlx::Error> {
     .await?;
     assert_eq!((&ex_rows[0].span, &ex_rows[0].spans, &ex_rows[0].clock, &ex_rows[0].i2v, &ex_rows[0].oidv, &ex_rows[0].path, &ex_rows[0].cb), (&ex.span, &ex.spans, &ex.clock, &ex.i2v, &ex.oidv, &ex.path, &ex.cb));
 
-    // Case-insensitive `citext` equality (`"ada"` matches `"Ada"`).
+    // Case-insensitive `citext` equality (`"ada"` matches `"Ada"`), and schema-qualified bind/decode
+    // on a fresh connection with an empty `search_path`.
     let by_ci = find_extra_by_ci::Query { ci: "ada".into() }.run(&pool).await?;
     assert_eq!(by_ci.len(), 1);
     assert_eq!(by_ci[0].id, 1);
+    {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        let mut sp_tx = conn.begin().await?;
+        sqlx::query("set local search_path = ''").execute(&mut *sp_tx).await?;
+        let updated = set_extra_ci::Query { ci: "Grace".into(), id: 1 }.run(&mut *sp_tx).await?.expect("extras 1");
+        sp_tx.rollback().await?;
+        assert_eq!(updated.ci, "Grace");
+    }
 
     // Empty int2vector / oidvector decode cleanly; binary bind returns a clear error.
     let ev = empty_vectors::Query.run(&pool).await?;

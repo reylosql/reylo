@@ -1,12 +1,15 @@
 //! MySQL codecs for types sqlx does not map directly across 0.8 and 0.9: `GEOMETRY` (and its
 //! subtypes `POINT`, `LINESTRING`, `POLYGON`, …) as raw SRID-prefixed WKB bytes, and MySQL 9's
-//! `VECTOR` as `Vec<f32>` in little-endian IEEE 754 order.
+//! `VECTOR` as `Vec<f32>` (decoded from packed little-endian IEEE 754 bytes, bound as float-list
+//! text for the analyzer's `to_vector(?)` wrapper).
 
+use crate::__private::ArgumentBuffer;
 use crate::sqlx::encode::IsNull;
 use crate::sqlx::error::BoxDynError;
 use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
 use crate::sqlx::{Decode, Encode, Type, TypeInfo};
-use crate::__private::ArgumentBuffer;
+use std::fmt::Write as _;
+use std::marker::PhantomData;
 
 /// A MySQL spatial value (`GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, …), read and written as
 /// MySQL's SRID-prefixed WKB bytes.
@@ -40,14 +43,37 @@ impl<'q> Encode<'q, MySql> for MySqlGeometry {
     }
 }
 
-/// A MySQL 9 `VECTOR`, read and written as packed little-endian `f32` values.
+/// Marker trait implemented only under `reylo`'s `sqlx_0_9` feature so generated code naming
+/// `MySqlVector` fails to compile on `sqlx_0_8` even if generated standalone before switching
+/// features.
+#[diagnostic::on_unimplemented(
+    message = "MySQL VECTOR requires sqlx 0.9 (sqlx 0.8 rejects MySQL's 0xf2 column type)",
+    note = "upgrade to sqlx 0.9 (reylo's `sqlx_0_9` feature), or cast it in the statement (`cast(col as binary)`)"
+)]
+#[doc(hidden)]
+pub trait Sqlx09Only {}
+
+#[cfg(feature = "sqlx_0_9")]
+impl Sqlx09Only for () {}
+
+/// A MySQL 9 `VECTOR`: decoded from MySQL's packed little-endian `f32` bytes (`0xf2`) and bound
+/// as the float-list text (`"[1,2.5,-3]"`) that the analyzer's `to_vector(?)` wrapper reads.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct MySqlVector(pub Vec<f32>);
+pub struct MySqlVectorCodec<S = ()>(pub Vec<f32>, PhantomData<S>);
 
-impl Type<MySql> for MySqlVector {
+#[doc(hidden)]
+pub type MySqlVector = MySqlVectorCodec<()>;
+
+impl<S: Sqlx09Only> MySqlVectorCodec<S> {
+    pub fn new(values: Vec<f32>) -> Self {
+        Self(values, PhantomData)
+    }
+}
+
+impl<S: Sqlx09Only> Type<MySql> for MySqlVectorCodec<S> {
     fn type_info() -> MySqlTypeInfo {
-        <Vec<u8> as Type<MySql>>::type_info()
+        <str as Type<MySql>>::type_info()
     }
 
     fn compatible(ty: &MySqlTypeInfo) -> bool {
@@ -66,31 +92,36 @@ pub(crate) fn decode_mysql_vector(bytes: &[u8]) -> Result<Vec<f32>, BoxDynError>
     Ok(out)
 }
 
-pub(crate) fn encode_mysql_vector(values: &[f32]) -> Result<Vec<u8>, BoxDynError> {
-    let mut out = Vec::with_capacity(values.len() * 4);
-    for &v in values {
+pub(crate) fn encode_mysql_vector_text(values: &[f32]) -> Result<String, BoxDynError> {
+    let mut out = String::with_capacity(values.len() * 8 + 2);
+    out.push('[');
+    for (i, &v) in values.iter().enumerate() {
         if !v.is_finite() {
             return Err(format!("{v} is no MySQL VECTOR element: MySQL holds finite floats alone").into());
         }
-        out.extend_from_slice(&v.to_le_bytes());
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
     }
+    out.push(']');
     Ok(out)
 }
 
-impl<'r> Decode<'r, MySql> for MySqlVector {
+impl<'r, S: Sqlx09Only> Decode<'r, MySql> for MySqlVectorCodec<S> {
     fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(MySqlVector(decode_mysql_vector(<&'r [u8] as Decode<'r, MySql>>::decode(value)?)?))
+        Ok(MySqlVectorCodec(decode_mysql_vector(<&'r [u8] as Decode<'r, MySql>>::decode(value)?)?, PhantomData))
     }
 }
 
-impl<'q> Encode<'q, MySql> for MySqlVector {
+impl<'q, S: Sqlx09Only> Encode<'q, MySql> for MySqlVectorCodec<S> {
     fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, MySql>) -> Result<IsNull, BoxDynError> {
-        let bytes = encode_mysql_vector(&self.0)?;
-        <Vec<u8> as Encode<'q, MySql>>::encode(bytes, buf)
+        let text = encode_mysql_vector_text(&self.0)?;
+        <String as Encode<'q, MySql>>::encode(text, buf)
     }
 
     fn size_hint(&self) -> usize {
-        self.0.len() * 4 + 9
+        self.0.len() * 8 + 4
     }
 }
 
@@ -99,12 +130,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mysql_vector_round_trips_little_endian_f32_and_refuses_non_finite() {
-        let bytes = encode_mysql_vector(&[1.0, -2.5, 0.0]).unwrap();
-        assert_eq!(bytes.len(), 12);
-        assert_eq!(decode_mysql_vector(&bytes).unwrap(), vec![1.0, -2.5, 0.0]);
+    fn mysql_vector_decodes_le_f32_encodes_to_vector_text_and_refuses_non_finite() {
+        let mut raw = Vec::new();
+        for v in [1.0f32, -2.5, 0.0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(decode_mysql_vector(&raw).unwrap(), vec![1.0, -2.5, 0.0]);
         assert!(decode_mysql_vector(&[0, 1, 2]).is_err());
-        assert!(encode_mysql_vector(&[f32::NAN]).is_err());
-        assert!(encode_mysql_vector(&[f32::INFINITY]).is_err());
+
+        assert_eq!(encode_mysql_vector_text(&[1.0, 2.5, -3.0, -0.0]).unwrap(), "[1,2.5,-3,-0]");
+        assert_eq!(encode_mysql_vector_text(&[]).unwrap(), "[]");
+        assert!(encode_mysql_vector_text(&[f32::NAN]).is_err());
+        assert!(encode_mysql_vector_text(&[f32::INFINITY]).is_err());
+        assert!(encode_mysql_vector_text(&[f32::NEG_INFINITY]).is_err());
+
+        #[cfg(feature = "sqlx_0_9")]
+        {
+            assert_eq!(<MySqlVector as Type<MySql>>::type_info(), <str as Type<MySql>>::type_info());
+            let mut buf = Vec::new();
+            assert!(matches!(MySqlVector::new(vec![1.0, 2.5]).encode_by_ref(&mut buf).unwrap(), IsNull::No));
+            let mut expected = Vec::new();
+            assert!(matches!(<String as Encode<'_, MySql>>::encode("[1,2.5]".to_owned(), &mut expected).unwrap(), IsNull::No));
+            assert_eq!(buf, expected);
+        }
     }
 }

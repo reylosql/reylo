@@ -449,10 +449,15 @@ pub mod user_post_records {}
 #[reylo::query("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
 pub mod read_extra_rows {}
 
-/// Case-insensitive `citext` equality: binds via `PgCiText` so Postgres selects `citext_eq` rather
-/// than case-sensitive `texteq`.
+/// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
+/// `citext_eq` rather than case-sensitive `texteq`.
 #[reylo::query("select id from extras where ci = :ci")]
 pub mod find_extra_by_ci {}
+
+/// Schema-qualified `citext` write/read under an empty `search_path`: must resolve `public.citext`
+/// without relying on `search_path`.
+#[reylo::query("update public.extras set ci = :ci where id = :id returning ci")]
+pub mod set_extra_ci {}
 
 /// Empty `int2vector` / `oidvector` decode cleanly over binary, while binding an empty vector over
 /// binary returns an explicit error because PostgreSQL's binary receivers reject `nitems == 0`.

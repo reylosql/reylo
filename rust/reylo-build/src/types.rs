@@ -394,8 +394,8 @@ pub struct Types {
     enums: HashMap<String, EnumRef>,
     /// Each Postgres composite struct already written, by `(label, fields)` → `(stand_in, serializable)`.
     composites: HashMap<String, (Ident, bool)>,
-    /// Each custom Postgres range/multirange codec wrapper already written, by key → wrapper ident.
-    range_wrappers: HashMap<String, Ident>,
+    /// Each generated hidden Postgres codec wrapper already written, by key → wrapper ident.
+    codec_wrappers: HashMap<String, Ident>,
     named: Vec<Named>,
     /// Whether every type written so far has a serde form, so the row can derive `Serialize`.
     pub serialize: bool,
@@ -405,7 +405,7 @@ pub struct Types {
 
 impl Types {
     pub fn new(dialect: Dialect, options: Options, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        Types { dialect, options, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), range_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
+        Types { dialect, options, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -660,7 +660,11 @@ impl Types {
             // A list of values of another type than text: its base type's values.
             Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, label)?,
             Kind::String(_) if t.label.as_deref() == Some("char") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgChar))),
-            Kind::String(_) if name == "citext" => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgCiText))),
+            Kind::String(_) if name == "citext" => {
+                let sql_name = t.label.as_deref().unwrap_or("citext");
+                let wrapper = self.pg_citext_wrapper(sql_name);
+                (quote!(::std::string::String), simple_codec(quote!(#wrapper)))
+            }
             Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
             Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Uuid(_) => (self.uuid(label)?, Leaf::Plain),
@@ -866,7 +870,10 @@ impl Types {
                         format!("{label}: MySQL VECTOR requires sqlx 0.9 (sqlx 0.8 rejects MySQL's 0xf2 column type): upgrade to sqlx 0.9, or cast it in the statement (`cast({label} as binary)`)"),
                     ));
                 }
-                (quote!(::std::vec::Vec<f32>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlVector), ctor: quote!(::reylo::__private::MySqlVector) })
+                (
+                    quote!(::std::vec::Vec<f32>),
+                    Leaf::Codec { ty: quote!(::reylo::__private::MySqlVector), ctor: quote!(::reylo::__private::MySqlVector::new) },
+                )
             }
             // A BIT(1) is a truth value, and a wider BIT its bits, as sqlx reads them.
             Kind::Array(a) if name == "bit" => match a.size.as_ref().and_then(|s| s.exact) {
@@ -1256,13 +1263,63 @@ impl Types {
         })
     }
 
+    /// Emits a hidden codec wrapper for Postgres's `citext` extension type, preserving its
+    /// schema-qualified SQL name (e.g. `public.citext` or `ext.citext`) so scalar and array binds
+    /// resolve even when the extension schema is not on `search_path`.
+    fn pg_citext_wrapper(&mut self, sql_name: &str) -> Ident {
+        let key = format!("citext:{sql_name}");
+        if let Some(ident) = self.codec_wrappers.get(&key) {
+            return ident.clone();
+        }
+        let idx = self.codec_wrappers.len();
+        let ident = format_ident!("__ReyloCiText{idx}");
+        self.items.push(quote! {
+            #[doc(hidden)]
+            struct #ident(::std::string::String);
+            impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
+                fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                }
+                fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)
+                }
+            }
+            impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+                fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                }
+                fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::postgres::PgHasArrayType>::array_compatible(ty)
+                }
+            }
+            impl ::reylo::__private::PgBinary for #ident {
+                fn decode_pg_binary(bytes: &[u8], oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    <::reylo::__private::PgCiText as ::reylo::__private::PgBinary>::decode_pg_binary(bytes, oid).map(|v| #ident(v.0))
+                }
+            }
+            impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
+                fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres>>::decode(value).map(|v| #ident(v.0))
+                }
+            }
+            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
+                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
+                    buf.extend_from_slice(self.0.as_bytes());
+                    ::core::result::Result::Ok(::reylo::sqlx::encode::IsNull::No)
+                }
+            }
+        });
+        self.codec_wrappers.insert(key, ident.clone());
+        ident
+    }
+
     /// Emits a hidden codec wrapper for a user-defined Postgres range type, using
     /// `PgTypeInfo::with_name(sql_name)` and `PgBinary` / `Encode` for its subtype.
     fn pg_custom_range_wrapper(&mut self, sql_name: &str, sub: &Shape) -> Ident {
-        if let Some(ident) = self.range_wrappers.get(sql_name) {
+        if let Some(ident) = self.codec_wrappers.get(sql_name) {
             return ident.clone();
         }
-        let idx = self.range_wrappers.len();
+        let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloRange{idx}");
         let (_, written) = qualified(sql_name);
         let short = unquoted(written);
@@ -1344,7 +1401,7 @@ impl Types {
                 }
             }
         });
-        self.range_wrappers.insert(sql_name.to_string(), ident.clone());
+        self.codec_wrappers.insert(sql_name.to_string(), ident.clone());
         ident
     }
 
@@ -2780,16 +2837,20 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Geometry(GeometryType::default())).named("public.geography")), Ok(("::std::vec::Vec<u8>".into(), true)));
         assert_eq!(column_with(Dialect::Postgres, on, &Type::array(Slot::non_null(Type::single())).named("public.sparsevec")), Ok(("::std::string::String".into(), true)));
 
-        // Scalar `citext` and domains over `citext` bind through `PgCiText` (not `&str` / TEXT)
-        // so Postgres picks `citext_eq` rather than case-sensitive `texteq`.
-        let citext_domains = BTreeMap::from([("public.ci_email".into(), "public.citext".into())]);
+        // Scalar `citext` and domains over `citext` bind through a schema-qualified codec wrapper
+        // (not `&str` / TEXT) so Postgres picks `citext_eq` even when the extension schema is off
+        // `search_path`.
+        let citext_domains = BTreeMap::from([("public.ci_email".into(), "ext.citext".into())]);
         let mut types = Types::new(Dialect::Postgres, on, citext_domains, Span::call_site(), false);
-        let (ci_shape, ci_borrowed) = types.param(&Type::string().named("public.citext"), false, "ci").unwrap();
+        let (ci_shape, ci_borrowed) = types.param(&Type::string().named("ext.citext"), false, "ci").unwrap();
         let (dom_shape, dom_borrowed) = types.param(&Type::string().named("public.ci_email"), false, "email").unwrap();
         assert!(!ci_borrowed && !dom_borrowed);
         assert_eq!(normal(ci_shape.ty()), "::std::string::String");
-        assert!(normal(ci_shape.encode(quote!(&self.ci))).contains("::reylo::__private::PgCiText("));
-        assert!(normal(dom_shape.encode(quote!(&self.email))).contains("::reylo::__private::PgCiText("));
+        assert!(normal(ci_shape.encode(quote!(&self.ci))).contains("__ReyloCiText0("));
+        assert!(normal(dom_shape.encode(quote!(&self.email))).contains("__ReyloCiText0("));
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("with_name(\"ext.citext\")") && all.contains("array_of(\"ext.citext\")"), "{all}");
 
         // MySQL GEOMETRY and VECTOR (VECTOR works on sqlx 0.9, refused cleanly on sqlx 0.8)
         let mysql_vec = Type::array(Slot::non_null(Type::single())).named("vector");
