@@ -19,6 +19,12 @@ pub use reylo_macros::migrate;
 mod enums;
 mod exact;
 mod structured;
+#[cfg(feature = "postgres")]
+mod pg_binary;
+#[cfg(feature = "postgres")]
+mod pg_codecs;
+#[cfg(feature = "mysql")]
+mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 mod vector;
 #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
@@ -55,8 +61,22 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
+    #[cfg(feature = "postgres")]
+    pub use crate::structured::{
+        pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
+    };
     #[cfg(feature = "pgvector")]
     pub use crate::structured::pg_f16_vector;
+    #[cfg(feature = "postgres")]
+    pub use crate::pg_binary::{
+        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec,
+    };
+    #[cfg(feature = "postgres")]
+    pub use crate::pg_codecs::{
+        PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
+    };
+    #[cfg(feature = "mysql")]
+    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
     pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]

@@ -44,27 +44,49 @@ mod postgres {
 
     /// Days from 2000-01-01, as Postgres sends a `date`; `i32::MAX` and `i32::MIN` are its
     /// infinities.
-    pub(super) fn days(value: &PgValueRef<'_>) -> Result<i32, BoxDynError> {
-        let days = i32::from_be_bytes(value.as_bytes()?.try_into()?);
+    pub(crate) fn days_bytes(bytes: &[u8]) -> Result<i32, BoxDynError> {
+        let days = i32::from_be_bytes(bytes.try_into()?);
         finite(days == i32::MAX, days == i32::MIN)?;
         Ok(days)
     }
 
+    pub(super) fn days(value: &PgValueRef<'_>) -> Result<i32, BoxDynError> {
+        days_bytes(value.as_bytes()?)
+    }
+
     /// Microseconds from 2000-01-01 00:00:00, as Postgres sends a `timestamp` (and a `timestamptz`,
     /// in UTC); `i64::MAX` and `i64::MIN` are its infinities.
-    pub(super) fn micros(value: &PgValueRef<'_>) -> Result<i64, BoxDynError> {
-        let micros = i64::from_be_bytes(value.as_bytes()?.try_into()?);
+    pub(crate) fn micros_bytes(bytes: &[u8]) -> Result<i64, BoxDynError> {
+        let micros = i64::from_be_bytes(bytes.try_into()?);
         finite(micros == i64::MAX, micros == i64::MIN)?;
         Ok(micros)
     }
 
+    pub(super) fn micros(value: &PgValueRef<'_>) -> Result<i64, BoxDynError> {
+        micros_bytes(value.as_bytes()?)
+    }
+
     /// Microseconds from midnight, as Postgres sends a `time`, up to 24:00:00 itself.
-    pub(super) fn time_of_day(value: &PgValueRef<'_>) -> Result<i64, BoxDynError> {
-        let micros = i64::from_be_bytes(value.as_bytes()?.try_into()?);
-        if micros >= 86_400_000_000 {
+    pub(crate) fn time_of_day_bytes(bytes: &[u8]) -> Result<i64, BoxDynError> {
+        let micros = i64::from_be_bytes(bytes.try_into()?);
+        if !(0..86_400_000_000).contains(&micros) {
             return Err("24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it".into());
         }
         Ok(micros)
+    }
+
+    pub(super) fn time_of_day(value: &PgValueRef<'_>) -> Result<i64, BoxDynError> {
+        time_of_day_bytes(value.as_bytes()?)
+    }
+
+    /// Microseconds from midnight and offset in seconds west of UTC, as Postgres sends a `timetz`.
+    pub(crate) fn timetz_bytes(bytes: &[u8]) -> Result<(i64, i32), BoxDynError> {
+        if bytes.len() != 12 {
+            return Err(format!("expected 12 bytes for timetz, got {}", bytes.len()).into());
+        }
+        let micros = time_of_day_bytes(&bytes[..8])?;
+        let offset = i32::from_be_bytes(bytes[8..12].try_into()?);
+        Ok((micros, offset))
     }
 
     /// A value in text, which Postgres writes `infinity` and `24:00:00` in too.
@@ -85,7 +107,7 @@ mod postgres {
         }
     }
 
-    pub(super) fn out_of_range(ty: &str) -> BoxDynError {
+    pub(crate) fn out_of_range(ty: &str) -> BoxDynError {
         format!("the value is out of {ty}'s range: read the column as text (`x::text`) to keep it").into()
     }
 
@@ -109,16 +131,37 @@ mod postgres {
 }
 
 #[cfg(all(feature = "postgres", feature = "chrono"))]
-mod chrono {
-    use super::postgres::{days, exact, micros, out_of_range, text, time_of_day};
+pub(crate) mod chrono {
+    use super::postgres::{days, days_bytes, exact, micros, micros_bytes, out_of_range, text, time_of_day, time_of_day_bytes, timetz_bytes};
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
+    use crate::sqlx::postgres::types::PgTimeTz;
     use crate::sqlx::postgres::{PgValueFormat, PgValueRef, Postgres};
-    use ::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
+    use ::chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
     use crate::sqlx::Decode;
 
     fn epoch() -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2000, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).expect("2000-01-01 is a date")
+    }
+
+    pub(crate) fn decode_date(bytes: &[u8]) -> Result<NaiveDate, BoxDynError> {
+        epoch().date().checked_add_signed(TimeDelta::try_days(days_bytes(bytes)?.into()).ok_or_else(|| out_of_range("chrono"))?).ok_or_else(|| out_of_range("chrono"))
+    }
+
+    pub(crate) fn decode_datetime(bytes: &[u8]) -> Result<NaiveDateTime, BoxDynError> {
+        epoch().checked_add_signed(TimeDelta::microseconds(micros_bytes(bytes)?)).ok_or_else(|| out_of_range("chrono"))
+    }
+
+    pub(crate) fn decode_time(bytes: &[u8]) -> Result<NaiveTime, BoxDynError> {
+        let micros = time_of_day_bytes(bytes)?;
+        NaiveTime::from_num_seconds_from_midnight_opt((micros / 1_000_000) as u32, (micros % 1_000_000 * 1000) as u32).ok_or_else(|| out_of_range("chrono"))
+    }
+
+    pub(crate) fn decode_timetz(bytes: &[u8]) -> Result<PgTimeTz<NaiveTime, FixedOffset>, BoxDynError> {
+        let (micros, offset_secs) = timetz_bytes(bytes)?;
+        let time = NaiveTime::from_num_seconds_from_midnight_opt((micros / 1_000_000) as u32, (micros % 1_000_000 * 1000) as u32).ok_or_else(|| out_of_range("chrono"))?;
+        let offset = FixedOffset::west_opt(offset_secs).ok_or_else(|| out_of_range("chrono"))?;
+        Ok(PgTimeTz { time, offset })
     }
 
     fn date_time(value: &PgValueRef<'_>) -> Result<NaiveDateTime, BoxDynError> {
@@ -132,19 +175,44 @@ mod chrono {
         let micros = time_of_day(&value)?;
         NaiveTime::from_num_seconds_from_midnight_opt((micros / 1_000_000) as u32, (micros % 1_000_000 * 1000) as u32).ok_or_else(|| out_of_range("chrono"))?
     });
+    exact!(PgTimeTz<NaiveTime, FixedOffset>, |value| decode_timetz(value.as_bytes()?)?);
 }
 
 #[cfg(all(feature = "postgres", feature = "time"))]
-mod time {
-    use super::postgres::{days, exact, micros, out_of_range, text, time_of_day};
+pub(crate) mod time {
+    use super::postgres::{days, days_bytes, exact, micros, micros_bytes, out_of_range, text, time_of_day, time_of_day_bytes, timetz_bytes};
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
+    use crate::sqlx::postgres::types::PgTimeTz;
     use crate::sqlx::postgres::{PgValueFormat, PgValueRef, Postgres};
-    use ::time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};
+    use ::time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
     use crate::sqlx::Decode;
 
     fn epoch() -> PrimitiveDateTime {
         Date::from_calendar_date(2000, Month::January, 1).expect("2000-01-01 is a date").midnight()
+    }
+
+    pub(crate) fn decode_date(bytes: &[u8]) -> Result<Date, BoxDynError> {
+        epoch().date().checked_add(Duration::days(days_bytes(bytes)?.into())).ok_or_else(|| out_of_range("time"))
+    }
+
+    pub(crate) fn decode_datetime(bytes: &[u8]) -> Result<PrimitiveDateTime, BoxDynError> {
+        epoch().checked_add(Duration::microseconds(micros_bytes(bytes)?)).ok_or_else(|| out_of_range("time"))
+    }
+
+    pub(crate) fn decode_time(bytes: &[u8]) -> Result<Time, BoxDynError> {
+        let micros = time_of_day_bytes(bytes)?;
+        let (h, m, s, us) = (micros / 3_600_000_000, micros / 60_000_000 % 60, micros / 1_000_000 % 60, micros % 1_000_000);
+        Ok(Time::from_hms_micro(h as u8, m as u8, s as u8, us as u32)?)
+    }
+
+    pub(crate) fn decode_timetz(bytes: &[u8]) -> Result<PgTimeTz<Time, UtcOffset>, BoxDynError> {
+        let (micros, offset_secs) = timetz_bytes(bytes)?;
+        let (h, m, s, us) = (micros / 3_600_000_000, micros / 60_000_000 % 60, micros / 1_000_000 % 60, micros % 1_000_000);
+        let time = Time::from_hms_micro(h as u8, m as u8, s as u8, us as u32)?;
+        // Postgres stores seconds west of UTC; time::UtcOffset uses seconds east of UTC.
+        let offset = UtcOffset::from_whole_seconds(offset_secs.checked_neg().ok_or_else(|| out_of_range("time"))?).map_err(|_| out_of_range("time"))?;
+        Ok(PgTimeTz { time, offset })
     }
 
     fn date_time(value: &PgValueRef<'_>) -> Result<PrimitiveDateTime, BoxDynError> {
@@ -159,13 +227,14 @@ mod time {
         let (h, m, s, us) = (micros / 3_600_000_000, micros / 60_000_000 % 60, micros / 1_000_000 % 60, micros % 1_000_000);
         Time::from_hms_micro(h as u8, m as u8, s as u8, us as u32)?
     });
+    exact!(PgTimeTz<Time, UtcOffset>, |value| decode_timetz(value.as_bytes()?)?);
 }
 
 /// A Postgres `numeric` as a `rust_decimal::Decimal`, read from the value itself: one past the
 /// Decimal's 96 bits or 28 decimal places, NaN and the infinities are errors. sqlx 0.8's own decoder
 /// panics on the first.
 #[cfg(all(feature = "postgres", feature = "rust_decimal"))]
-mod decimal {
+pub(crate) mod decimal {
     use super::postgres::out_of_range;
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
@@ -196,7 +265,7 @@ mod decimal {
 
     /// The binary `numeric`: the count of its base-10000 digits, the weight of the first, its sign
     /// and its scale, each 16 bits, then the digits.
-    fn binary(bytes: &[u8]) -> Result<Decimal, BoxDynError> {
+    pub(crate) fn binary(bytes: &[u8]) -> Result<Decimal, BoxDynError> {
         let field = |at: usize| -> Result<u16, BoxDynError> { Ok(u16::from_be_bytes(bytes.get(at..at + 2).ok_or("a numeric shorter than its header")?.try_into()?)) };
         let (count, weight, sign, kept) = (usize::from(field(0)?), field(2)? as i16, field(4)?, u32::from(field(6)?));
         match sign {

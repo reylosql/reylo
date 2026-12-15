@@ -227,6 +227,8 @@ select @n::int + 1 as next, cast(@label as nvarchar(40)) as label
 
 Reylo writes `::int` as `cast(… as int)`. A `::text` cast maps to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`.
 
+When wider text or binary input could change the result type, `.run()` rejects oversized values instead of widening them. Calling `query["~standard"].query.encode()` refuses those queries even for short values because it passes only raw values. Use `.run()` or cast the parameter in SQL instead. Direct comparisons such as `where title = @x` still accept longer values. Cast to a `max` type for longer inputs, as in `datalength(cast(@x as nvarchar(max)) + N'x')`. Use `nvarchar(max)` or `varchar(max)` for text, and `varbinary(max)` for bytes. Untyped `openjson(@doc)` also needs an explicit cast, such as `openjson(cast(@doc as nvarchar(max)))`.
+
 ### Parameters that may be null
 
 A parameter accepts `null` in two places. Such a parameter is optional in `.run()`, and leaving it out passes `null`.

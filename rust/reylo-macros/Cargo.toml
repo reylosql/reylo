@@ -31,6 +31,7 @@ ipnetwork = []
 ipnet = []
 mac_address = []
 bit-vec = []
+sqlx_0_8 = []
 
 [dependencies]
 # The statement's analysis, and the module's items from it.

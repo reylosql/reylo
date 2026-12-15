@@ -226,6 +226,9 @@ create domain half_embedding as halfvec(2);
 create domain embedding as vector(2);
 create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
 insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8}', '{08:00:2b:01:02:03}', '{101}', '{"[1,2.5]"}', '{"[1,2]"}');
+create type tag_pair as (label varchar(30), rank int4);
+create table extra_types (id int primary key, clock timetz not null, span int4range not null, pair tag_pair not null, tsv tsvector not null, doc xml not null);
+insert into extra_types values (1, '09:30:00+02', '[1,5)', row('alpha', 7)::tag_pair, 'cat:1 dog:2'::tsvector, '<a/>');
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<EOF
@@ -257,6 +260,15 @@ mod set_domain_arrays {}
 
 #[reylo::query("insert into items :items::rows(id int4 not null, name text not null, status text not null, price numeric) returning id, name, price")]
 mod insert_items {}
+
+#[reylo::query("select clock, span, pair, tsv, doc from extra_types where id = 1")]
+mod get_extra_types {}
+
+#[reylo::query("update extra_types set clock = :clock, span = :span, pair = :pair, tsv = :tsv, doc = :doc where id = 1")]
+mod set_extra_types {}
+
+#[reylo::query("select '24:00:00+00'::timetz as t")]
+mod midnight_timetz {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -314,6 +326,11 @@ $(migrate_main PgPool)
     .run(&mut *tx)
     .await?;
     assert_eq!((added[0].id, added[0].name.as_str(), added[0].price.map(|d| d.to_string()).as_deref()), (10, "c", Some("9.99")));
+    // timetz, ranges, composites, tsvector and xml on sqlx 0.8 (plus 24:00:00 refusal).
+    let ex = get_extra_types::Query.run(&mut *tx).await?.expect("extra");
+    assert_eq!((ex.clock.time.to_string().as_str(), ex.pair.label.as_deref(), ex.pair.rank, ex.tsv.as_str(), ex.doc.as_str()), ("09:30:00", Some("alpha"), Some(7), "'cat':1 'dog':2", "<a/>"));
+    assert_eq!(set_extra_types::Query { clock: ex.clock.clone(), span: ex.span.clone(), pair: set_extra_types::TagPair { label: ex.pair.label.clone(), rank: ex.pair.rank }, tsv: ex.tsv.clone(), doc: ex.doc.clone() }.run(&mut *tx).await?, 1);
+    assert!(midnight_timetz::Query.run(&mut *tx).await.is_err());
     tx.rollback().await?;
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its Postgres queries and migrated a database");
     Ok(())
@@ -336,6 +353,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project
 cat > "$project/schema.sql" <<'EOF'
 create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null);
 insert into words values (1, 'Hello');
+create table spots (id int primary key, pin point not null);
+insert into spots values (1, ST_GeomFromText('POINT(1 2)'));
 EOF
 migrations "$project" 'varchar(20)'
 cat > "$project/src/main.rs" <<EOF
@@ -344,6 +363,12 @@ mod word {}
 
 #[reylo::query("insert into words :words::rows(id int not null, word varchar(20) not null)")]
 mod insert_words {}
+
+#[reylo::query("select pin from spots where id = 1")]
+mod get_spot {}
+
+#[reylo::query("update spots set pin = :pin where id = 1")]
+mod set_spot {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -355,6 +380,10 @@ $(migrate_main MySqlPool)
     let mut tx = pool.begin().await?;
     let added = insert_words::Query { words: vec![insert_words::Word { id: 2, word: "World".into() }] }.run(&mut *tx).await?;
     let stored: String = word::Query { id: 2 }.run(&mut *tx).await?.expect("world").word;
+    let pin: Vec<u8> = get_spot::Query.run(&mut *tx).await?.expect("spot").pin;
+    assert_eq!(pin.len(), 25);
+    assert_eq!(set_spot::Query { pin: pin.clone() }.run(&mut *tx).await?, 1);
+    assert_eq!(get_spot::Query.run(&mut *tx).await?.expect("spot").pin, pin);
     tx.rollback().await?;
     assert_eq!((added, stored.as_str()), (1, "World"));
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its MySQL queries and migrated a database");

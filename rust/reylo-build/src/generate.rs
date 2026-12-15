@@ -316,11 +316,15 @@ fn crate_options(package: &Path) -> Options {
     let Some(metadata) = cargo_metadata(&manifest) else { return Options::default() };
     let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(&manifest).ok();
     let Some(own) = metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same)) else { return Options::default() };
+    let building = std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
+    options_from_package(own, building)
+}
+
+fn options_from_package(own: &Value, building: bool) -> Options {
     let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"].as_str() == Some("reylo")).collect();
     let mut features: Vec<&str> = reylo.iter().flat_map(|d| d["features"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
-    let building = std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
+    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
     if building {
-        let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
         for (feature, enables) in own["features"].as_object().into_iter().flatten() {
             if std::env::var_os(format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_"))).is_none() {
                 continue;
@@ -329,6 +333,26 @@ fn crate_options(package: &Path) -> Options {
                 let Some((dep, name)) = enabled.split_once('/') else { continue };
                 if names.contains(&dep.trim_end_matches('?')) {
                     features.push(name);
+                }
+            }
+        }
+    } else if let Some(table) = own["features"].as_object() {
+        // Outside a build script (`reylo generate -g rust-sqlx`), Cargo's active feature env vars
+        // are absent; follow the crate's `default` feature transitively so features forwarded from
+        // `default` (such as `reylo/sqlx_0_8` or `reylo/chrono`) are seen too.
+        let mut stack = vec!["default"];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(feat) = stack.pop() {
+            if !seen.insert(feat) {
+                continue;
+            }
+            for enabled in table.get(feat).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                if let Some((dep, name)) = enabled.split_once('/') {
+                    if names.contains(&dep.trim_end_matches('?')) {
+                        features.push(name);
+                    }
+                } else if table.contains_key(enabled) {
+                    stack.push(enabled);
                 }
             }
         }
@@ -354,6 +378,7 @@ fn crate_options(package: &Path) -> Options {
         },
         mac_address: has("mac_address"),
         bit_vec: has("bit-vec"),
+        sqlx_0_8: has("sqlx_0_8"),
         decimals: if has("rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if has("bigdecimal") {
@@ -615,5 +640,23 @@ mod tests {
         std::fs::write(&path, format!("{OLD_MARK} from get_user.sql\n")).unwrap();
         assert_eq!(write(&path, &text).unwrap().changed, true);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_crate_options_follows_default_features_transitively() {
+        let pkg = serde_json::json!({
+            "dependencies": [
+                { "name": "reylo", "rename": "db_reylo", "features": ["mysql"] }
+            ],
+            "features": {
+                "default": ["legacy"],
+                "legacy": ["db_reylo?/sqlx_0_8", "db_reylo/chrono", "default"],
+                "extra": ["db_reylo/uuid"]
+            }
+        });
+        let opts = options_from_package(&pkg, false);
+        assert!(opts.sqlx_0_8);
+        assert_eq!(opts.dates, Some(Dates::Chrono));
+        assert!(!opts.uuid);
     }
 }

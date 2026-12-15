@@ -5,6 +5,7 @@ compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: 
 dates.sql: many (day: date, moment: datetimeoffset(offset)) -> { id: bigint }
 in_list.sql: many (a: int, b: int) -> { id: int }
 is_null.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
+lengths.sql: one (n: nvarchar(≤4000 units, UTF-16, ill-formed), v: varchar(≤8000 bytes, windows-1252), b: varbinary(≤8000), wide: nvarchar(UTF-16, ill-formed)) -> { n: int?, v: int?, b: int?, wide: bigint? }
 like.sql: many (pattern: nvarchar(≤4000 units, UTF-16, ill-formed)) -> { id: int }
 math.sql: many (amount: decimal(38,19)) -> { order_id: bigint, n: int }
 native.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }

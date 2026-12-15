@@ -115,10 +115,10 @@ In Rust, `#[reylo::query]` writes these types:
 | `json_object(…)`, `json_arrayagg(…)` | sqlx's `Json` of what it builds |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
-| `GEOMETRY` | not yet |
-| `VECTOR` | not yet |
+| `GEOMETRY` | `Vec<u8>` |
+| `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-A type that is not yet written fails to compile and says how to cast it. The decimal and date types are those of the features you turn on ([Install](/docs/rust#install)).
+The decimal and date types come from the [features you turn on](/docs/rust#install).
 
 </LanguagePanel>
 </LanguagePanels>

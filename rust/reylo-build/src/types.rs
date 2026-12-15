@@ -37,9 +37,10 @@ pub enum Leaf {
     /// field's type is made from them with `From` and gives them back with `.to_vec()`, which every
     /// release of the `pgvector` crate has, and a `Vec<f32>` too.
     Via(Codec),
-    /// A JSON value: sqlx's `Json` of its type, or a `serde_json::Value`. A field the crate declares for
-    /// a parameter of one takes any value serde writes.
-    Json,
+    /// A JSON value: `Some(inner)` for `sqlx::types::Json<inner>`, or `None` for
+    /// `serde_json::Value`. A field the crate declares for a parameter of one takes any value
+    /// serde writes.
+    Json(Option<TokenStream2>),
     /// A parameter bound through a wrapper of reylo's (`reylo::__private::PgCidr`) that declares the
     /// parameter's own type around the field's value, where sqlx would declare another that the server
     /// converts into it with a cast that changes the value.
@@ -47,6 +48,12 @@ pub enum Leaf {
     /// A structured parameter (`::row(…)` or `::rows(…)`): serialized to UTF-8 JSON text and bound
     /// as one parameter via `reylo::__private::json_text`.
     Structured { many: bool },
+    /// Decoded and bound through a tuple-struct codec wrapper `W(T)` (`W.0` is `T`): used for
+    /// Postgres ranges, multiranges, `"char"`, `xml`, `refcursor`, `jsonpath`, `macaddr8`,
+    /// `pg_lsn`, `tid`, `xid`, `cid`, `xid8`, `reg*`, `pg_snapshot`/`txid_snapshot`, `int2vector`,
+    /// `oidvector`, `tsvector`, `tsquery`, `ltxtquery`, `geometry`/`geography`, `sparsevec`, and
+    /// MySQL `GEOMETRY` and `VECTOR`.
+    Codec { ty: TokenStream2, ctor: TokenStream2 },
 }
 
 /// Which of pgvector's types a `Leaf::Via` is.
@@ -104,6 +111,7 @@ impl Shape {
             Shape::Leaf { ty, leaf: Leaf::Exact, .. } => quote!(::reylo::Exact<#ty>),
             Shape::Leaf { leaf: Leaf::Label, .. } => quote!(::std::string::String),
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => codec.wrapper(),
+            Shape::Leaf { leaf: Leaf::Codec { ty, .. }, .. } => ty.clone(),
             Shape::Leaf { ty, .. } => ty.clone(),
             Shape::Option(s) => {
                 let t = s.decode_ty();
@@ -162,7 +170,7 @@ impl Shape {
     /// Whether a value of the decode type is already the field's value.
     pub fn decoded_as_is(&self) -> bool {
         match self {
-            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Json | Leaf::Declared(_)),
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
         }
     }
@@ -176,6 +184,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf: Leaf::Exact, .. } => quote!(#v.0),
             Shape::Leaf { leaf: Leaf::Via(_), .. } => quote!(::core::convert::From::from(#v.0)),
+            Shape::Leaf { leaf: Leaf::Codec { .. }, .. } => quote!(#v.0),
             Shape::Leaf { ty, leaf: Leaf::Label, .. } => quote!(::reylo::__private::from_label::<#ty>(&#v, #column)?),
             Shape::Leaf { .. } => v,
             Shape::Option(s) => {
@@ -192,16 +201,7 @@ impl Shape {
     /// The value sqlx binds for `v`, a reference to the field's value: a list's value is bound as
     /// the text it is.
     pub fn encode(&self, v: TokenStream2) -> TokenStream2 {
-        self.encode_leaves(v, &|leaf, ty, v| match leaf {
-            Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(*#v)),
-            Leaf::Via(codec) => {
-                let wrapper = codec.wrapper();
-                quote!(#wrapper((#v).to_vec()))
-            }
-            Leaf::Declared(wrapper) => quote!(#wrapper(::core::clone::Clone::clone(#v))),
-            Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
-            _ => quote!(::core::clone::Clone::clone(#v)),
-        })
+        self.encode_leaves(v, &encode_leaf_default)
     }
 
     /// `v`, a reference to a value of this shape, with `f` given each value at the bottom by
@@ -235,6 +235,50 @@ impl Shape {
         }
     }
 
+    /// The type implementing `reylo::__private::PgBinary` used to decode a value of this shape
+    /// inside a Postgres binary composite record or range, and an expression converting `v` from
+    /// that type into `self.ty()`.
+    pub fn pg_binary(&self, v: TokenStream2) -> (TokenStream2, TokenStream2) {
+        match self {
+            Shape::Leaf { ty, leaf, enumeration } => match leaf {
+                Leaf::Codec { ty: w, .. } => (w.clone(), quote!(#v.0)),
+                Leaf::Via(codec) => (codec.wrapper(), quote!(::core::convert::From::from(#v.0))),
+                Leaf::Json(Some(inner)) => (quote!(::reylo::__private::PgBinaryJson<#inner>), quote!(::reylo::sqlx::types::Json(#v.0))),
+                _ if enumeration.is_some() => (quote!(::reylo::__private::PgBinaryEnum<#ty>), quote!(#v.0)),
+                _ => (ty.clone(), v),
+            },
+            Shape::Vec(inner) => match inner.as_ref() {
+                Shape::Option(el) => {
+                    let (el_ty, el_unwrap) = el.pg_binary(quote!(e));
+                    let mapped = if el_unwrap.to_string() == "e" {
+                        quote!(#v.0)
+                    } else {
+                        quote!(#v.0.into_iter().map(|opt| opt.map(|e| #el_unwrap)).collect::<::std::vec::Vec<_>>())
+                    };
+                    (quote!(::reylo::__private::PgBinaryOptArray<#el_ty>), mapped)
+                }
+                _ => {
+                    let (el_ty, el_unwrap) = inner.pg_binary(quote!(e));
+                    let mapped = if el_unwrap.to_string() == "e" {
+                        quote!(#v.0)
+                    } else {
+                        quote!(#v.0.into_iter().map(|e| #el_unwrap).collect::<::std::vec::Vec<_>>())
+                    };
+                    (quote!(::reylo::__private::PgBinaryArray<#el_ty>), mapped)
+                }
+            },
+            Shape::Option(inner) => {
+                let (inner_ty, inner_unwrap) = inner.pg_binary(quote!(o));
+                let mapped = if inner_unwrap.to_string() == "o" {
+                    v
+                } else {
+                    quote!(#v.map(|o| #inner_unwrap))
+                };
+                (inner_ty, mapped)
+            }
+        }
+    }
+
     /// The type at the bottom of `written`, a type the crate wrote for a value of this shape: the
     /// `X` of `Option<X>` where this is an `Option`, and of `Vec<X>` where it is a `Vec`.
     pub fn leaf_of(&self, written: &syn::Type, name: &str) -> syn::Result<syn::Type> {
@@ -243,6 +287,21 @@ impl Shape {
             Shape::Option(s) => s.leaf_of(&generic_arg(written, "Option", name, "may be null: write its type as `Option<…>`")?, name),
             Shape::Vec(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is an array: write its type as `Vec<…>`")?, name),
         }
+    }
+}
+
+/// Default encoding for a leaf value `v` (a reference to the field's value).
+fn encode_leaf_default(leaf: &Leaf, ty: &TokenStream2, v: TokenStream2) -> TokenStream2 {
+    match leaf {
+        Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(*#v)),
+        Leaf::Via(codec) => {
+            let wrapper = codec.wrapper();
+            quote!(#wrapper((#v).to_vec()))
+        }
+        Leaf::Declared(wrapper) => quote!(#wrapper(::core::clone::Clone::clone(#v))),
+        Leaf::Codec { ctor, .. } => quote!(#ctor(::core::clone::Clone::clone(#v))),
+        Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
+        _ => quote!(::core::clone::Clone::clone(#v)),
     }
 }
 
@@ -333,6 +392,10 @@ pub struct Types {
     shared_enums: Vec<SharedEnum>,
     /// Each enum already written, by its type (`type:public.mood`) or its values (`list:…`).
     enums: HashMap<String, EnumRef>,
+    /// Each Postgres composite struct already written, by `(label, fields)` → `(stand_in, serializable)`.
+    composites: HashMap<String, (Ident, bool)>,
+    /// Each generated hidden Postgres codec wrapper already written, by key → wrapper ident.
+    codec_wrappers: HashMap<String, Ident>,
     named: Vec<Named>,
     /// Whether every type written so far has a serde form, so the row can derive `Serialize`.
     pub serialize: bool,
@@ -342,7 +405,7 @@ pub struct Types {
 
 impl Types {
     pub fn new(dialect: Dialect, options: Options, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        Types { dialect, options, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
+        Types { dialect, options, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -422,9 +485,13 @@ impl Types {
     fn is_string(&self, t: &Type) -> bool {
         let t = &*self.based(t);
         match (&t.kind, self.dialect) {
+            // Postgres's single-byte internal `"char"` (OID 18) and `citext` bind through their
+            // own codecs (`PgChar`, `PgCiText`), not `TEXT`, so `"char"` keeps OID 18 and `citext`
+            // keeps case-insensitive operator resolution (`citext_eq` rather than `texteq`).
+            (Kind::String(_), Dialect::Postgres) if t.label.as_deref() == Some("char") || t.label.as_deref().map(bare) == Some("citext") => false,
             (Kind::String(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
-            (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_text_list(&e.ty),
+            (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_string(&e.ty),
             (Kind::Union(_), Dialect::Sqlite) => t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Text),
             _ => false,
         }
@@ -437,6 +504,19 @@ impl Types {
             if let Kind::Struct(s) = &t.kind {
                 let ident = self.row_struct(s, label, &[])?;
                 return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Plain, enumeration: None });
+            }
+        }
+        // Postgres composites, table rows, and anonymous `ROW(…)` records (everything `Kind::Struct`
+        // except pg_catalog's geometric types and unlabeled `::row(…)` structured parameters above).
+        if self.dialect == Dialect::Postgres && !matches!(t.label.as_deref(), Some("point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle")) {
+            match &t.kind {
+                Kind::Struct(s) => {
+                    let ident = self.pg_composite(t, s, label)?;
+                    return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Plain, enumeration: None });
+                }
+                Kind::Range(r) => return self.pg_range(t, &r.subtype, label),
+                Kind::Multirange(r) => return self.pg_multirange(&r.subtype, label, at),
+                _ => {}
             }
         }
         if let Kind::Array(a) = &t.kind {
@@ -455,25 +535,33 @@ impl Types {
         if at == Use::StructField {
             if let Kind::Json(j) = &t.kind {
                 let shape = match j.schema.as_ref().and_then(|s| self.schema_parts(s, label).transpose()).transpose()? {
-                    Some((ty, true)) => Shape::Option(Box::new(Shape::Leaf { ty, leaf: Leaf::Json, enumeration: None })),
-                    Some((ty, false)) => Shape::Leaf { ty, leaf: Leaf::Json, enumeration: None },
-                    None => Shape::Leaf { ty: quote!(::reylo::serde_json::Value), leaf: Leaf::Json, enumeration: None },
+                    Some((ty, true)) => Shape::Option(Box::new(Shape::Leaf { ty, leaf: Leaf::Json(None), enumeration: None })),
+                    Some((ty, false)) => Shape::Leaf { ty, leaf: Leaf::Json(None), enumeration: None },
+                    None => Shape::Leaf { ty: quote!(::reylo::serde_json::Value), leaf: Leaf::Json(None), enumeration: None },
                 };
                 return Ok(shape);
             }
         }
-        // pgvector's `vector` and `halfvec`, in whatever schema the extension was created in, read
-        // and bound through reylo's own codec.
+        // pgvector's `vector`, `halfvec` and `sparsevec`, in whatever schema the extension was
+        // created in, read and bound through reylo's own codecs.
         if self.dialect == Dialect::Postgres && matches!(t.kind, Kind::Array(_)) {
-            let codec = match t.label.as_deref().map(bare) {
-                Some("vector") => Some(Codec::Vector),
-                Some("halfvec") => Some(Codec::HalfVector),
-                _ => None,
-            };
-            if let Some(codec) = codec {
-                // Its serde support is a feature of the crate's own `pgvector`, which the row can't see.
-                self.serialize = false;
-                return Ok(Shape::Leaf { ty: self.pgvector(codec, label)?, leaf: Leaf::Via(codec), enumeration: None });
+            match t.label.as_deref().map(bare) {
+                Some("vector") => {
+                    self.serialize = false;
+                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::Vector, label)?, leaf: Leaf::Via(Codec::Vector), enumeration: None });
+                }
+                Some("halfvec") => {
+                    self.serialize = false;
+                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::HalfVector, label)?, leaf: Leaf::Via(Codec::HalfVector), enumeration: None });
+                }
+                Some("sparsevec") => {
+                    return Ok(Shape::Leaf {
+                        ty: quote!(::std::string::String),
+                        leaf: Leaf::Codec { ty: quote!(::reylo::__private::PgSparseVec), ctor: quote!(::reylo::__private::PgSparseVec) },
+                        enumeration: None,
+                    });
+                }
+                _ => {}
             }
         }
         if let Some(e) = t.list() {
@@ -489,18 +577,15 @@ impl Types {
                 return Ok(Shape::Leaf { ty: { let i = &reference.ident; quote!(#i) }, leaf: Leaf::Label, enumeration: Some(reference) });
             }
         }
-        let (ty, exact) = match self.dialect {
+        let (ty, leaf) = match self.dialect {
             Dialect::Postgres => self.postgres(t, label)?,
             Dialect::Sqlite => self.sqlite(t, label)?,
             Dialect::Mysql => self.mysql(t, label)?,
         };
-        let leaf = match at {
-            Use::Column if exact => Leaf::Exact,
-            // sqlx declares an `IpNetwork` or an `IpNet` an inet, which the server casts into a cidr
-            // by zeroing the bits past the prefix: bound as a cidr, a value with any set is refused.
-            Use::Param if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
-            _ if matches!(t.kind, Kind::Json(_)) => Leaf::Json,
-            _ => Leaf::Plain,
+        let leaf = match (at, leaf) {
+            (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
+            (Use::Param | Use::StructField, Leaf::Exact) => Leaf::Plain,
+            (_, other) => other,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })
     }
@@ -525,9 +610,11 @@ impl Types {
         }
     }
 
-    /// A Postgres type's Rust type, and whether it is decoded through `reylo::Exact`.
-    fn postgres(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, bool)> {
+    /// A Postgres type's Rust type, and how it is decoded and bound.
+    fn postgres(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
         let name = t.label.as_deref().map(bare).unwrap_or_default();
+        let codec = |ty: TokenStream2, ctor: TokenStream2| Leaf::Codec { ty, ctor };
+        let simple_codec = |path: TokenStream2| Leaf::Codec { ty: path.clone(), ctor: path };
         // A geometric type of `pg_catalog`, which the format labels bare, as sqlx's type for it: its
         // binary form is float8 values, read exactly. A type of the same name in another schema is
         // labelled with its schema, and is not one of these.
@@ -543,59 +630,169 @@ impl Types {
         };
         if let Some(ty) = geometric {
             self.serialize = false;
-            return Ok((quote!(::reylo::sqlx::postgres::types::#ty), false));
+            return Ok((quote!(::reylo::sqlx::postgres::types::#ty), Leaf::Plain));
         }
-        // The network addresses and bit strings of `pg_catalog`, labelled bare too, as the crate
-        // whose feature sqlx's support for the type is.
+        // The network addresses, MAC addresses and bit strings of `pg_catalog`, labelled bare too.
         match t.label.as_deref() {
-            Some("inet" | "cidr") => return Ok((self.network(label)?, false)),
-            Some("macaddr") => return Ok((self.mac_address(label)?, false)),
-            Some("bit" | "varbit") => return Ok((self.bit_vec(label)?, false)),
+            Some("inet" | "cidr") => return Ok((self.network(label)?, Leaf::Plain)),
+            Some("macaddr") => return Ok((self.mac_address(label)?, Leaf::Plain)),
+            Some("macaddr8") => return Ok((quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgMacAddr8)))),
+            Some("bit" | "varbit") => return Ok((self.bit_vec(label)?, Leaf::Plain)),
             _ => {}
         }
         Ok(match &t.kind {
-            Kind::Boolean(_) => (quote!(bool), false),
+            Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
             Kind::Integer(i) => match (i.bits, i.unsigned) {
-                (Some(8), false) => (quote!(i8), false),
-                (Some(16), false) => (quote!(i16), false),
-                (Some(32), false) => (quote!(i32), false),
-                (Some(64), false) => (quote!(i64), false),
+                (Some(8), false) => (quote!(i8), Leaf::Plain),
+                (Some(16), false) => (quote!(i16), Leaf::Plain),
+                (Some(32), false) => (quote!(i32), Leaf::Plain),
+                (Some(64), false) => (quote!(i64), Leaf::Plain),
                 (Some(32), true) if name == "oid" => {
                     self.serialize = false;
-                    (quote!(::reylo::sqlx::postgres::types::Oid), false)
+                    (quote!(::reylo::sqlx::postgres::types::Oid), Leaf::Plain)
                 }
                 _ => return Err(self.unsupported(label, t, "")),
             },
-            Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), false),
+            Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
             // Read through `reylo::Exact`: a numeric past a Decimal's range is an error, where sqlx
             // 0.8's own decoder panics.
-            Kind::Decimal(_) => (self.decimal(label)?, true),
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A list of values of another type than text: its base type's values.
             Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, label)?,
-            Kind::String(_) => (quote!(::std::string::String), false),
-            Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), false),
-            Kind::Uuid(_) => (self.uuid(label)?, false),
-            Kind::Json(j) => (self.json_column(j, label)?, false),
-            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, true),
-            Kind::Time(time) if !time.offset => (self.chrono_or_time(label, quote!(NaiveTime), quote!(Time))?, true),
-            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, true),
-            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, true),
+            Kind::String(_) if t.label.as_deref() == Some("char") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgChar))),
+            Kind::String(_) if name == "citext" => {
+                let sql_name = t.label.as_deref().unwrap_or("citext");
+                let wrapper = self.pg_citext_wrapper(sql_name);
+                (quote!(::std::string::String), simple_codec(quote!(#wrapper)))
+            }
+            Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
+            Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
+            Kind::Uuid(_) => (self.uuid(label)?, Leaf::Plain),
+            Kind::Json(j) => self.json_column(j, label)?,
+            Kind::Xml(_) => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgXml))),
+            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, Leaf::Exact),
+            Kind::Time(time) if !time.offset => (self.chrono_or_time(label, quote!(NaiveTime), quote!(Time))?, Leaf::Exact),
+            Kind::Time(_) => {
+                self.serialize = false;
+                let ty = match self.options.dates {
+                    Some(Dates::Chrono) => quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::chrono::NaiveTime, ::reylo::sqlx::types::chrono::FixedOffset>),
+                    Some(Dates::Time) => quote!(::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::time::Time, ::reylo::sqlx::types::time::UtcOffset>),
+                    None => return Err(syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's chrono or time feature"))),
+                };
+                (ty, Leaf::Exact)
+            }
+            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, Leaf::Exact),
+            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, Leaf::Exact),
             // Its months, days and microseconds, as the server sends them.
             Kind::Duration(_) => {
                 self.serialize = false;
-                (quote!(::reylo::sqlx::postgres::types::PgInterval), false)
+                (quote!(::reylo::sqlx::postgres::types::PgInterval), Leaf::Plain)
             }
-            Kind::Opaque if name == "money" => {
-                self.serialize = false;
-                (quote!(::reylo::sqlx::postgres::types::PgMoney), false)
-            }
-            // A function that returns nothing, as `pg_sleep`.
-            Kind::Opaque if t.label.as_deref() == Some("void") => (quote!(()), false),
             // hstore, in whatever schema the extension was created in: text keys, each value text or NULL.
             Kind::Map(_) if name == "hstore" => {
                 self.serialize = false;
-                (quote!(::reylo::sqlx::postgres::types::PgHstore), false)
+                (quote!(::reylo::sqlx::postgres::types::PgHstore), Leaf::Plain)
             }
+            // PostGIS geometry and geography as lossless EWKB bytes.
+            Kind::Geometry(_) if name == "geography" => (quote!(::std::vec::Vec<u8>), simple_codec(quote!(::reylo::__private::PgGeography))),
+            Kind::Geometry(_) => (quote!(::std::vec::Vec<u8>), simple_codec(quote!(::reylo::__private::PgGeometry))),
+            Kind::Opaque => match t.label.as_deref() {
+                Some("money") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::PgMoney), Leaf::Plain)
+                }
+                // A function that returns nothing, as `pg_sleep`.
+                Some("void") => (quote!(()), Leaf::Plain),
+                Some("refcursor") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgRefCursor))),
+                Some("jsonpath") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgJsonPath))),
+                Some("pg_lsn") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgLsn))),
+                Some("tid") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgTid))),
+                Some("xid") => (quote!(u32), codec(quote!(::reylo::__private::PgU32<28, 1011>), quote!(::reylo::__private::PgU32::<28, 1011>))),
+                Some("cid") => (quote!(u32), codec(quote!(::reylo::__private::PgU32<29, 1012>), quote!(::reylo::__private::PgU32::<29, 1012>))),
+                Some("xid8") => (quote!(u64), simple_codec(quote!(::reylo::__private::PgXid8))),
+                Some("pg_snapshot") => (quote!(::std::string::String), codec(quote!(::reylo::__private::PgSnapshot<5038, 5039>), quote!(::reylo::__private::PgSnapshot::<5038, 5039>))),
+                Some("txid_snapshot") => (quote!(::std::string::String), codec(quote!(::reylo::__private::PgSnapshot<2970, 2949>), quote!(::reylo::__private::PgSnapshot::<2970, 2949>))),
+                Some("int2vector") => (quote!(::std::vec::Vec<i16>), simple_codec(quote!(::reylo::__private::PgInt2Vector))),
+                Some("oidvector") => {
+                    self.serialize = false;
+                    (quote!(::std::vec::Vec<::reylo::sqlx::postgres::types::Oid>), simple_codec(quote!(::reylo::__private::PgOidVector)))
+                }
+                Some("tsvector") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgTsVector))),
+                Some("tsquery") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgTsQuery))),
+                Some("regproc") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<24, 1008>), quote!(::reylo::__private::PgRegOid::<24, 1008>)))
+                }
+                Some("regprocedure") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<2202, 2207>), quote!(::reylo::__private::PgRegOid::<2202, 2207>)))
+                }
+                Some("regoper") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<2203, 2208>), quote!(::reylo::__private::PgRegOid::<2203, 2208>)))
+                }
+                Some("regoperator") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<2204, 2209>), quote!(::reylo::__private::PgRegOid::<2204, 2209>)))
+                }
+                Some("regclass") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<2205, 2210>), quote!(::reylo::__private::PgRegOid::<2205, 2210>)))
+                }
+                Some("regtype") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<2206, 2211>), quote!(::reylo::__private::PgRegOid::<2206, 2211>)))
+                }
+                Some("regconfig") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<3734, 3735>), quote!(::reylo::__private::PgRegOid::<3734, 3735>)))
+                }
+                Some("regdictionary") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<3769, 3770>), quote!(::reylo::__private::PgRegOid::<3769, 3770>)))
+                }
+                Some("regnamespace") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<4089, 4090>), quote!(::reylo::__private::PgRegOid::<4089, 4090>)))
+                }
+                Some("regrole") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<4096, 4097>), quote!(::reylo::__private::PgRegOid::<4096, 4097>)))
+                }
+                Some("regcollation") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), codec(quote!(::reylo::__private::PgRegOid<4191, 4192>), quote!(::reylo::__private::PgRegOid::<4191, 4192>)))
+                }
+                Some("regdatabase") => {
+                    self.serialize = false;
+                    (quote!(::reylo::sqlx::postgres::types::Oid), simple_codec(quote!(::reylo::__private::PgRegDatabase)))
+                }
+                _ => match name {
+                    "ltree" => {
+                        self.serialize = false;
+                        (
+                            quote!(::reylo::sqlx::postgres::types::PgLTree),
+                            codec(quote!(::reylo::__private::PgDomainWrap<::reylo::sqlx::postgres::types::PgLTree>), quote!(::reylo::__private::PgDomainWrap)),
+                        )
+                    }
+                    "lquery" => {
+                        self.serialize = false;
+                        (
+                            quote!(::reylo::sqlx::postgres::types::PgLQuery),
+                            codec(quote!(::reylo::__private::PgDomainWrap<::reylo::sqlx::postgres::types::PgLQuery>), quote!(::reylo::__private::PgDomainWrap)),
+                        )
+                    }
+                    "ltxtquery" => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgLtxtQuery))),
+                    "cube" => {
+                        self.serialize = false;
+                        (
+                            quote!(::reylo::sqlx::postgres::types::PgCube),
+                            codec(quote!(::reylo::__private::PgDomainWrap<::reylo::sqlx::postgres::types::PgCube>), quote!(::reylo::__private::PgDomainWrap)),
+                        )
+                    }
+                    _ => return Err(self.unsupported(label, t, "cast it to text in the statement, as `x::text`")),
+                },
+            },
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "cast it to text in the statement, as `x::text`")),
         })
@@ -604,23 +801,23 @@ impl Types {
     /// A SQLite type's Rust type. A column that is not STRICT holds what its declared type's
     /// affinity stores, a union the engine names by the declared type; the Rust type is the one
     /// that declaration means, and a value of another storage class is refused when read.
-    fn sqlite(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, bool)> {
+    fn sqlite(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
         Ok(match &t.kind {
-            Kind::Boolean(_) => (quote!(bool), false),
+            Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
             // Every SQLite integer is 64 bits wide.
-            Kind::Integer(_) => (quote!(i64), false),
-            Kind::Float(_) => (quote!(f64), false),
-            Kind::String(_) => (quote!(::std::string::String), false),
+            Kind::Integer(_) => (quote!(i64), Leaf::Plain),
+            Kind::Float(_) => (quote!(f64), Leaf::Plain),
+            Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
             Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label)?,
-            Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
-            Kind::Json(j) => (self.json_column(j, label)?, false),
+            Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
+            Kind::Json(j) => self.json_column(j, label)?,
             Kind::Union(_) => match t.label.as_deref() {
-                Some(declared) if is_bool(declared) => (quote!(bool), false),
+                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Plain),
                 Some(declared) => match affinity(declared) {
-                    Affinity::Integer => (quote!(i64), false),
-                    Affinity::Real => (quote!(f64), false),
-                    Affinity::Text => (quote!(::std::string::String), false),
-                    Affinity::Blob => (quote!(::std::vec::Vec<u8>), false),
+                    Affinity::Integer => (quote!(i64), Leaf::Plain),
+                    Affinity::Real => (quote!(f64), Leaf::Plain),
+                    Affinity::Text => (quote!(::std::string::String), Leaf::Plain),
+                    Affinity::Blob => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
                     // A date or a time is stored as its text, which a cast to real would turn into a number.
                     Affinity::Numeric => {
                         let to = if is_date(declared) { "text" } else { "real" };
@@ -637,46 +834,61 @@ impl Types {
 
     /// A MySQL type's Rust type, as sqlx's MySQL driver decodes it on the session it opens, whose
     /// time zone is UTC, so a TIMESTAMP is an instant read exactly.
-    fn mysql(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, bool)> {
+    fn mysql(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
         let name = t.label.as_deref().unwrap_or_default();
         Ok(match &t.kind {
-            Kind::Boolean(_) => (quote!(bool), false),
+            Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
             // MySQL's BOOLEAN is a TINYINT(1), which can hold 5 and which every MySQL client reads as a truth value.
-            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), false),
+            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Plain),
             // A YEAR is 0 or 1901 to 2155, which sqlx reads only into an unsigned integer.
-            Kind::Integer(_) if name == "year" => (quote!(u16), false),
+            Kind::Integer(_) if name == "year" => (quote!(u16), Leaf::Plain),
             // sqlx reads an UNSIGNED column only into an unsigned integer, and a MEDIUMINT into 32 bits.
             Kind::Integer(i) => match (i.bits, i.unsigned) {
-                (Some(8), false) => (quote!(i8), false),
-                (Some(16), false) => (quote!(i16), false),
-                (Some(24 | 32), false) => (quote!(i32), false),
-                (Some(64), false) => (quote!(i64), false),
-                (Some(8), true) => (quote!(u8), false),
-                (Some(16), true) => (quote!(u16), false),
-                (Some(24 | 32), true) => (quote!(u32), false),
-                (Some(64), true) => (quote!(u64), false),
+                (Some(8), false) => (quote!(i8), Leaf::Plain),
+                (Some(16), false) => (quote!(i16), Leaf::Plain),
+                (Some(24 | 32), false) => (quote!(i32), Leaf::Plain),
+                (Some(64), false) => (quote!(i64), Leaf::Plain),
+                (Some(8), true) => (quote!(u8), Leaf::Plain),
+                (Some(16), true) => (quote!(u16), Leaf::Plain),
+                (Some(24 | 32), true) => (quote!(u32), Leaf::Plain),
+                (Some(64), true) => (quote!(u64), Leaf::Plain),
                 _ => return Err(self.unsupported(label, t, "")),
             },
-            Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), false),
-            Kind::Decimal(_) => (self.decimal(label)?, false),
+            Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
-            Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), true),
-            Kind::Array(_) if name == "set" => (quote!(::std::string::String), true),
-            Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
+            Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), Leaf::Exact),
+            Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
+            Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
+            // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2
+            // column type before any decoder runs; sqlx 0.9.1+ supports it.
+            Kind::Array(_) if name == "vector" => {
+                if self.options.sqlx_0_8 {
+                    return Err(syn::Error::new(
+                        self.span,
+                        format!("{label}: MySQL VECTOR requires sqlx 0.9 (sqlx 0.8 rejects MySQL's 0xf2 column type): upgrade to sqlx 0.9, or cast it in the statement (`cast({label} as binary)`)"),
+                    ));
+                }
+                (
+                    quote!(::std::vec::Vec<f32>),
+                    Leaf::Codec { ty: quote!(::reylo::__private::MySqlVector), ctor: quote!(::reylo::__private::MySqlVector::new) },
+                )
+            }
             // A BIT(1) is a truth value, and a wider BIT its bits, as sqlx reads them.
             Kind::Array(a) if name == "bit" => match a.size.as_ref().and_then(|s| s.exact) {
-                Some(1) => (quote!(bool), false),
-                _ => (quote!(u64), false),
+                Some(1) => (quote!(bool), Leaf::Plain),
+                _ => (quote!(u64), Leaf::Plain),
             },
-            Kind::Json(j) => (self.json_column(j, label)?, false),
-            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, false),
-            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, false),
-            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, false),
+            Kind::Geometry(_) => (quote!(::std::vec::Vec<u8>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlGeometry), ctor: quote!(::reylo::__private::MySqlGeometry) }),
+            Kind::Json(j) => self.json_column(j, label)?,
+            Kind::Date(_) => (self.chrono_or_time(label, quote!(NaiveDate), quote!(Date))?, Leaf::Plain),
+            Kind::DateTime(_) => (self.chrono_or_time(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime))?, Leaf::Plain),
+            Kind::Instant(_) => (self.chrono_or_time(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime))?, Leaf::Plain),
             // A TIME is a signed duration up to 838 hours.
             Kind::Duration(_) => {
                 self.serialize = false;
-                (quote!(::reylo::sqlx::mysql::types::MySqlTime), false)
+                (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
             }
             // MySQL's `:n + 1` is a BIGINT, a DOUBLE or a DECIMAL by what is bound.
             Kind::Union(_) => return Err(syn::Error::new(self.span, format!("{label} is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"))),
@@ -756,6 +968,441 @@ impl Types {
         let reference = EnumRef { ident, labels: values.to_vec() };
         self.enums.insert(key, reference.clone());
         reference
+    }
+
+    /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
+    /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, `Encode`, and `PgBinary`.
+    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
+        let key = format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default());
+        if let Some((ident, ser)) = self.composites.get(&key) {
+            self.serialize &= *ser;
+            return Ok(ident.clone());
+        }
+        if let Some(p) = s.patterns.first() {
+            return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
+        }
+        let parent_serialize = self.serialize;
+        self.serialize = true;
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut decl_fields = Vec::with_capacity(s.fields.len());
+        let mut bin_reads = Vec::with_capacity(s.fields.len());
+        let mut text_reads = Vec::with_capacity(s.fields.len());
+        let mut enc_writes = Vec::with_capacity(s.fields.len());
+        let mut init_fields = Vec::with_capacity(s.fields.len());
+        for (idx, f) in s.fields.iter().enumerate() {
+            let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s field {:?} is no Rust field name: rename it", f.name)))?;
+            if let Some(other) = seen.insert(field.to_string(), f.name.clone()) {
+                return Err(syn::Error::new(self.span, format!("{label}'s fields {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
+            }
+            let inner_shape = self.value(&f.ty, &f.name, Use::Column)?;
+            let shape = if f.nullable { Shape::Option(Box::new(inner_shape)) } else { inner_shape };
+            let field_ty = shape.ty();
+            let raw_key = &f.name;
+            decl_fields.push((raw_key.clone(), field.clone(), field_ty));
+
+            // Binary decoding through PgBinaryRecord
+            let local = format_ident!("__f_{idx}");
+            if let Shape::Option(inner) = &shape {
+                let (bin_ty, unwrap) = inner.pg_binary(quote!(v));
+                if unwrap.to_string() == "v" {
+                    bin_reads.push(quote!(let #local = rec.next_opt::<#bin_ty>()?;));
+                } else {
+                    bin_reads.push(quote!(let #local = rec.next_opt::<#bin_ty>()?.map(|v| #unwrap);));
+                }
+            } else {
+                let (bin_ty, unwrap) = shape.pg_binary(quote!(v));
+                if unwrap.to_string() == "v" {
+                    bin_reads.push(quote!(let #local = rec.next::<#bin_ty>()?;));
+                } else {
+                    bin_reads.push(quote!(let #local = { let v = rec.next::<#bin_ty>()?; #unwrap };));
+                }
+            }
+
+            // Text fallback decoding through sqlx's PgRecordDecoder
+            let decode_ty = shape.decode_ty();
+            if shape.decoded_as_is() {
+                text_reads.push(quote!(let #local = dec.try_decode::<#decode_ty>()?;));
+            } else {
+                let decoded = shape.decode(quote!(raw), &f.name);
+                text_reads.push(quote!(let #local = { let raw = dec.try_decode::<#decode_ty>()?; #decoded };));
+            }
+
+            // Encoding through sqlx's PgRecordEncoder, preserving exact attribute OIDs where
+            // Postgres's `record_recv` rejects a widened wire OID (`varchar`, `bpchar`, `name`,
+            // `cidr`, `varbit`, `json`, or a domain).
+            let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
+            enc_writes.push(quote!(enc.encode(#enc_val)?;));
+            init_fields.push(quote!(#field: #local));
+        }
+        let comp_serialize = self.serialize;
+        self.serialize = parent_serialize && comp_serialize;
+
+        // A subquery whole-row is labeled `"record"` (anonymous, OID 2249); named composites and
+        // table rows carry their schema-qualified SQL name.
+        let named_sql = t.label.as_deref().filter(|&n| n != "record");
+        let (base, mut fallback) = match named_sql {
+            Some(sql_name) => {
+                let (schema, short) = qualified(sql_name);
+                let (schema, short) = (unquoted(schema), unquoted(short));
+                let base = names::type_name(&short);
+                let fb = if schema.is_empty() { format!("{base}Record") } else { format!("{}{base}", names::type_name(&schema)) };
+                (base, fb)
+            }
+            None => {
+                let base = names::type_name(label);
+                (base.clone(), format!("{base}Record"))
+            }
+        };
+        if self.named.iter().any(|n| n.fallback == fallback) {
+            let mut n = 2usize;
+            while self.named.iter().any(|item| item.fallback == format!("{fallback}{n}")) {
+                n += 1;
+            }
+            fallback = format!("{fallback}{n}");
+        }
+        let ident = self.name(base, fallback);
+        let field_count = s.fields.len();
+        let fields_tokens: Vec<TokenStream2> = decl_fields
+            .iter()
+            .map(|(key, field, ty)| {
+                if comp_serialize {
+                    quote!(#[serde(rename = #key)] pub #field: #ty)
+                } else {
+                    quote!(pub #field: #ty)
+                }
+            })
+            .collect();
+        let serialize_derive = comp_serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
+
+        let type_impls = match named_sql {
+            Some(sql_name) => {
+                let (_, written) = qualified(sql_name);
+                let short = unquoted(written);
+                quote! {
+                    impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
+                        fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                            ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                        }
+                        fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                            let ty = ::reylo::__private::unwrap_domain(ty);
+                            let found = ::reylo::sqlx::TypeInfo::name(ty);
+                            found == #short || found == #written || found == #sql_name
+                        }
+                    }
+                    impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+                        fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                            ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                        }
+                        fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                            match ::reylo::__private::unwrap_domain(ty).kind() {
+                                ::reylo::sqlx::postgres::PgTypeKind::Array(element) => <Self as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(element),
+                                _ => false,
+                            }
+                        }
+                    }
+                }
+            }
+            None => quote! {
+                impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
+                    fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                        ::reylo::sqlx::postgres::PgTypeInfo::with_oid(::reylo::sqlx::postgres::types::Oid(2249))
+                    }
+                    fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                        let ty = ::reylo::__private::unwrap_domain(ty);
+                        ty.oid() == ::core::option::Option::Some(::reylo::sqlx::postgres::types::Oid(2249))
+                            || ::core::matches!(ty.kind(), ::reylo::sqlx::postgres::PgTypeKind::Composite(_))
+                    }
+                }
+                impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+                    fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                        ::reylo::sqlx::postgres::PgTypeInfo::with_oid(::reylo::sqlx::postgres::types::Oid(2287))
+                    }
+                    fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                        let ty = ::reylo::__private::unwrap_domain(ty);
+                        ty.oid() == ::core::option::Option::Some(::reylo::sqlx::postgres::types::Oid(2287))
+                            || ::core::matches!(ty.kind(), ::reylo::sqlx::postgres::PgTypeKind::Array(element) if <Self as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(element))
+                    }
+                }
+            },
+        };
+
+        self.items.push(quote! {
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+            #serialize_derive
+            pub struct #ident { #(#fields_tokens,)* }
+            #type_impls
+            impl ::reylo::__private::PgBinary for #ident {
+                #[allow(unused_mut, unused_variables)]
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    let mut rec = ::reylo::__private::PgBinaryRecord::new(bytes, #field_count)?;
+                    #(#bin_reads)*
+                    ::core::result::Result::Ok(#ident { #(#init_fields,)* })
+                }
+            }
+            impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
+                #[allow(unused_mut, unused_variables)]
+                fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    match value.format() {
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Text => {
+                            let mut dec = ::reylo::sqlx::postgres::types::PgRecordDecoder::new(value)?;
+                            #(#text_reads)*
+                            ::core::result::Result::Ok(#ident { #(#init_fields,)* })
+                        }
+                    }
+                }
+            }
+            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
+                #[allow(unused_mut)]
+                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
+                    let mut enc = ::reylo::sqlx::postgres::types::PgRecordEncoder::new(buf);
+                    #(#enc_writes)*
+                    enc.finish();
+                    ::core::result::Result::Ok(::reylo::sqlx::encode::IsNull::No)
+                }
+            }
+        });
+        self.composites.insert(key, (ident.clone(), comp_serialize));
+        Ok(ident)
+    }
+
+    /// Encodes one attribute of a Postgres composite struct for `PgRecordEncoder`, preserving the
+    /// exact attribute OID when it differs from the Rust type's default `Type::type_info()`
+    /// (`varchar`, `bpchar`, `name`, `cidr`, `varbit`, `json`, or a scalar domain).
+    fn pg_composite_encode_field(&self, raw_ty: &Type, shape: &Shape, val: TokenStream2) -> TokenStream2 {
+        let domain_name = raw_ty.label.as_deref().filter(|n| self.domains.contains_key(*n));
+        let base_ty = self.based(raw_ty);
+        // Inspect the innermost element's label (for both scalars and plain arrays).
+        let leaf_ty = match &base_ty.kind {
+            Kind::Array(a) if self.plain_array(&base_ty) => self.based(&a.element.ty),
+            _ => base_ty.clone(),
+        };
+        let encoded = match leaf_ty.label.as_deref() {
+            Some("varchar") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<1043, 1015, _>(#inner))
+            }),
+            Some("bpchar") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<1042, 1014, _>(#inner))
+            }),
+            Some("name") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<19, 1003, _>(#inner))
+            }),
+            Some("varbit") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<1562, 1563, _>(#inner))
+            }),
+            Some("cidr") => shape.encode_leaves(val, &|_, _, v| {
+                quote!(::reylo::__private::PgCidr(::core::clone::Clone::clone(#v)))
+            }),
+            Some("json") => shape.encode_leaves(val, &|leaf, _, v| match leaf {
+                Leaf::Json(Some(_)) => quote!(::reylo::__private::PgJsonRaw(&(#v).0)),
+                _ => quote!(::reylo::__private::PgJsonRaw(#v)),
+            }),
+            _ => shape.encode(val),
+        };
+        if let Some(name) = domain_name {
+            if !(matches!(base_ty.kind, Kind::Array(_)) && self.plain_array(&base_ty)) {
+                return quote!(::reylo::__private::PgNamedEncode { value: #encoded, name: #name });
+            }
+        }
+        encoded
+    }
+
+    /// A Postgres range type (`int4range`, `daterange`, … or any user-defined `CREATE TYPE … AS RANGE`)
+    /// as `sqlx::postgres::types::PgRange<T>`.
+    fn pg_range(&mut self, t: &Type, subtype: &Type, label: &str) -> syn::Result<Shape> {
+        self.serialize = false;
+        let sub = self.value(subtype, label, Use::Column)?;
+        let sub_ty = sub.ty();
+        let range_ty = quote!(::reylo::sqlx::postgres::types::PgRange<#sub_ty>);
+        if matches!(t.label.as_deref(), Some("int4range" | "int8range" | "numrange" | "daterange" | "tsrange" | "tstzrange")) {
+            return Ok(Shape::Leaf {
+                ty: range_ty,
+                leaf: Leaf::Codec {
+                    ty: quote!(::reylo::__private::PgRangeCodec<#sub_ty>),
+                    ctor: quote!(::reylo::__private::PgRangeCodec),
+                },
+                enumeration: None,
+            });
+        }
+        let sql_name = t.label.as_deref().unwrap_or("range");
+        let wrapper = self.pg_custom_range_wrapper(sql_name, &sub);
+        Ok(Shape::Leaf {
+            ty: range_ty,
+            leaf: Leaf::Codec { ty: quote!(#wrapper), ctor: quote!(#wrapper) },
+            enumeration: None,
+        })
+    }
+
+    /// A Postgres multirange (`int4multirange`, `datemultirange`, …).
+    ///
+    /// sqlx's Postgres type resolver rejects `pg_type.typtype = 'm'` (109) when preparing any
+    /// statement whose result columns or bound parameters carry a multirange OID, so direct
+    /// multirange columns and parameters are refused at compile time with the SQL workarounds.
+    /// Inside a `::row(…)` / `::rows(…)` structured parameter, the bound parameter is JSON text
+    /// (OID 25), so a multirange member works directly as `Vec<PgRange<T>>`.
+    fn pg_multirange(&mut self, subtype: &Type, label: &str, at: Use) -> syn::Result<Shape> {
+        if at != Use::StructField {
+            return Err(syn::Error::new(
+                self.span,
+                format!(
+                    "{label}: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `{label}::text`) or unnest it into a range array (as `array(select unnest({label}))`)"
+                ),
+            ));
+        }
+        self.serialize = false;
+        let sub = self.value(subtype, label, Use::Column)?;
+        let sub_ty = sub.ty();
+        Ok(Shape::Leaf {
+            ty: quote!(::std::vec::Vec<::reylo::sqlx::postgres::types::PgRange<#sub_ty>>),
+            leaf: Leaf::Plain,
+            enumeration: None,
+        })
+    }
+
+    /// Emits a hidden codec wrapper for Postgres's `citext` extension type, preserving its
+    /// schema-qualified SQL name (e.g. `public.citext` or `ext.citext`) so scalar and array binds
+    /// resolve even when the extension schema is not on `search_path`.
+    fn pg_citext_wrapper(&mut self, sql_name: &str) -> Ident {
+        let key = format!("citext:{sql_name}");
+        if let Some(ident) = self.codec_wrappers.get(&key) {
+            return ident.clone();
+        }
+        let idx = self.codec_wrappers.len();
+        let ident = format_ident!("__ReyloCiText{idx}");
+        self.items.push(quote! {
+            #[doc(hidden)]
+            struct #ident(::std::string::String);
+            impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
+                fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                }
+                fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)
+                }
+            }
+            impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+                fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                }
+                fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::postgres::PgHasArrayType>::array_compatible(ty)
+                }
+            }
+            impl ::reylo::__private::PgBinary for #ident {
+                fn decode_pg_binary(bytes: &[u8], oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    <::reylo::__private::PgCiText as ::reylo::__private::PgBinary>::decode_pg_binary(bytes, oid).map(|v| #ident(v.0))
+                }
+            }
+            impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
+                fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    <::reylo::__private::PgCiText as ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres>>::decode(value).map(|v| #ident(v.0))
+                }
+            }
+            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
+                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
+                    buf.extend_from_slice(self.0.as_bytes());
+                    ::core::result::Result::Ok(::reylo::sqlx::encode::IsNull::No)
+                }
+            }
+        });
+        self.codec_wrappers.insert(key, ident.clone());
+        ident
+    }
+
+    /// Emits a hidden codec wrapper for a user-defined Postgres range type, using
+    /// `PgTypeInfo::with_name(sql_name)` and `PgBinary` / `Encode` for its subtype.
+    fn pg_custom_range_wrapper(&mut self, sql_name: &str, sub: &Shape) -> Ident {
+        if let Some(ident) = self.codec_wrappers.get(sql_name) {
+            return ident.clone();
+        }
+        let idx = self.codec_wrappers.len();
+        let ident = format_ident!("__ReyloRange{idx}");
+        let (_, written) = qualified(sql_name);
+        let short = unquoted(written);
+        let sub_ty = sub.ty();
+        let (sub_bin, sub_unwrap) = sub.pg_binary(quote!(v));
+        let map_range_dec = if sub_unwrap.to_string() == "v" {
+            quote!(r)
+        } else {
+            quote!(::reylo::sqlx::postgres::types::PgRange {
+                start: match r.start {
+                    ::core::ops::Bound::Included(v) => ::core::ops::Bound::Included(#sub_unwrap),
+                    ::core::ops::Bound::Excluded(v) => ::core::ops::Bound::Excluded(#sub_unwrap),
+                    ::core::ops::Bound::Unbounded => ::core::ops::Bound::Unbounded,
+                },
+                end: match r.end {
+                    ::core::ops::Bound::Included(v) => ::core::ops::Bound::Included(#sub_unwrap),
+                    ::core::ops::Bound::Excluded(v) => ::core::ops::Bound::Excluded(#sub_unwrap),
+                    ::core::ops::Bound::Unbounded => ::core::ops::Bound::Unbounded,
+                },
+            })
+        };
+        let sub_enc = sub.encode(quote!(v));
+        let map_range_enc = quote!(::reylo::sqlx::postgres::types::PgRange {
+            start: match &r.start {
+                ::core::ops::Bound::Included(v) => ::core::ops::Bound::Included(#sub_enc),
+                ::core::ops::Bound::Excluded(v) => ::core::ops::Bound::Excluded(#sub_enc),
+                ::core::ops::Bound::Unbounded => ::core::ops::Bound::Unbounded,
+            },
+            end: match &r.end {
+                ::core::ops::Bound::Included(v) => ::core::ops::Bound::Included(#sub_enc),
+                ::core::ops::Bound::Excluded(v) => ::core::ops::Bound::Excluded(#sub_enc),
+                ::core::ops::Bound::Unbounded => ::core::ops::Bound::Unbounded,
+            },
+        });
+        let inner_ty = quote!(::reylo::sqlx::postgres::types::PgRange<#sub_ty>);
+        self.items.push(quote! {
+            #[doc(hidden)]
+            struct #ident(#inner_ty);
+            impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
+                fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                }
+                fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    let ty = ::reylo::__private::unwrap_domain(ty);
+                    let found = ::reylo::sqlx::TypeInfo::name(ty);
+                    found == #short || found == #written || found == #sql_name
+                }
+            }
+            impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+                fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
+                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                }
+                fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                    match ::reylo::__private::unwrap_domain(ty).kind() {
+                        ::reylo::sqlx::postgres::PgTypeKind::Array(element) => <Self as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(element),
+                        _ => false,
+                    }
+                }
+            }
+            impl ::reylo::__private::PgBinary for #ident {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    let r = ::reylo::__private::decode_pg_range::<#sub_bin>(bytes)?;
+                    ::core::result::Result::Ok(#ident(#map_range_dec))
+                }
+            }
+            impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
+                fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
+                    match value.format() {
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Text => ::core::result::Result::Err("custom range text decoding is not supported: prepared binary queries are required".into()),
+                    }
+                }
+            }
+            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
+                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
+                    let r = &self.0;
+                    let mapped = #map_range_enc;
+                    ::reylo::__private::encode_pg_range(&mapped, buf)
+                }
+            }
+        });
+        self.codec_wrappers.insert(sql_name.to_string(), ident.clone());
+        ident
     }
 
     /// A `::row(…)` or `::rows(…)` parameter's struct: one field per member of `s`, with `rename`
@@ -884,15 +1531,29 @@ impl Types {
                         _ => {}
                     }
                 }
+                if matches!(t.kind, Kind::Multirange(_)) {
+                    return Some("::reylo::__private::pg_multirange_wire");
+                }
+                if matches!(t.kind, Kind::Geometry(_)) {
+                    return Some("::reylo::__private::pg_hex_wire");
+                }
                 if matches!(t.label.as_deref(), Some("point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" | "inet" | "cidr" | "bit" | "varbit")) {
                     return Some("::reylo::__private::pg_wire");
                 }
                 let name = t.label.as_deref().map(bare).unwrap_or_default();
+                if matches!(t.kind, Kind::Opaque) {
+                    if name == "int2vector" {
+                        return Some("::reylo::__private::pg_int2vector_wire");
+                    }
+                    if name == "oidvector" {
+                        return Some("::reylo::__private::pg_oidvector_wire");
+                    }
+                }
                 let needs = match &t.kind {
                     Kind::Bytes(_) => name.is_empty() || name == "bytea",
-                    Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) => true,
+                    Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Range(_) => true,
                     Kind::Integer(i) => i.bits == Some(32) && i.unsigned && name == "oid",
-                    Kind::Opaque => name == "money",
+                    Kind::Opaque => matches!(name, "money" | "ltree" | "lquery" | "cube" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regclass" | "regtype" | "regconfig" | "regdictionary" | "regnamespace" | "regrole" | "regcollation" | "regdatabase"),
                     Kind::Map(_) => name == "hstore",
                     _ => false,
                 };
@@ -921,14 +1582,14 @@ impl Types {
 
     /// A JSON column: the values its JSON Schema admits, the JSON a statement built as its database
     /// writes it or what a CHECK holds it to, else any JSON.
-    fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &str) -> syn::Result<TokenStream2> {
+    fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
         let ty = match &j.schema {
             Some(schema) => self.schema_value(schema, label)?,
             None => None,
         };
         Ok(match ty {
-            Some(ty) => quote!(::reylo::sqlx::types::Json<#ty>),
-            None => quote!(::reylo::serde_json::Value),
+            Some(ty) => (quote!(::reylo::sqlx::types::Json<#ty>), Leaf::Json(Some(ty))),
+            None => (quote!(::reylo::serde_json::Value), Leaf::Json(None)),
         })
     }
 
@@ -1641,15 +2302,22 @@ mod tests {
         let point = || Type::structure(vec![reylo_engine_core::types::Field::new("x", Type::double(), false), reylo_engine_core::types::Field::new("y", Type::double(), false)]);
         assert_eq!(column(Dialect::Postgres, point().named("point")), Ok(("::reylo::sqlx::postgres::types::PgPoint".into(), false)));
         assert_eq!(column(Dialect::Postgres, Type::array(reylo_engine_core::types::Slot::non_null(point().named("point"))).named("polygon")), Ok(("::reylo::sqlx::postgres::types::PgPolygon".into(), false)));
-        // A composite type a schema names `point` is no geometric type.
-        assert!(column(Dialect::Postgres, point().named("public.point")).unwrap_err().contains("no Rust type for public.point"));
+        // A composite type a schema names `point` is a generated composite struct, not `PgPoint`.
+        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&point().named("public.point"), false, "c").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(finished.named(shape.ty()).to_string(), "Point");
+        assert!(finished.items.iter().any(|i| i.to_string().contains("PgTypeInfo :: with_name (\"public.point\")")));
         assert_eq!(column(Dialect::Postgres, Type::opaque("void")), Ok(("()".into(), true)));
         let map = |label: &str| {
             use reylo_engine_core::types::{MapType, Slot};
             Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::string())), value: Box::new(Slot::nullable(Type::string())), size: None })).named(label)
         };
         assert_eq!(column(Dialect::Postgres, map("extensions.hstore")), Ok(("::reylo::sqlx::postgres::types::PgHstore".into(), false)));
-        assert!(column(Dialect::Postgres, Type::opaque("public.ltree")).unwrap_err().contains("no Rust type for public.ltree"));
+        // Extension types with a binary format (`ltree`, `lquery`, `ltxtquery`, `cube`) are mapped;
+        // ones with no Postgres binary `typsend` (`seg`) ask to be cast to text.
+        assert_eq!(column(Dialect::Postgres, Type::opaque("public.ltree")), Ok(("::reylo::sqlx::postgres::types::PgLTree".into(), false)));
+        assert!(column(Dialect::Postgres, Type::opaque("public.seg")).unwrap_err().contains("no Rust type for public.seg"));
     }
 
     /// Inside a document Postgres writes a geometric type, an oid and a type with no cast to JSON as
@@ -1815,8 +2483,8 @@ mod tests {
         let on = Options { mac_address: true, bit_vec: true, ..Options::default() };
         assert_eq!(column_with(Dialect::Postgres, on, &macaddr), Ok(("::reylo::sqlx::types::mac_address::MacAddress".into(), true)));
         assert!(column(Dialect::Postgres, macaddr).unwrap_err().contains("is a MAC address: enable reylo's mac_address feature"));
-        // sqlx reads no macaddr8.
-        assert!(column_with(Dialect::Postgres, on, &Type::bytes().named("macaddr8")).unwrap_err().contains("no Rust type for macaddr8 yet: cast it to text"));
+        // macaddr8 maps to String through PgMacAddr8 without needing mac_address.
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::bytes().named("macaddr8")), Ok(("::std::string::String".into(), true)));
         let bits = |label: &str| Type::array(Slot::non_null(Type::boolean())).named(label);
         for label in ["bit", "varbit"] {
             assert_eq!(column_with(Dialect::Postgres, on, &bits(label)), Ok(("::reylo::sqlx::types::BitVec".into(), false)));
@@ -1907,6 +2575,7 @@ mod tests {
             networks: Some(Networks::IpNet),
             mac_address: true,
             bit_vec: true,
+            sqlx_0_8: false,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 
@@ -2069,5 +2738,126 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"status\")]pubstatus:Status"), "{all}");
         assert!(all.contains("pubenumStatus{New,Gone,}"), "{all}");
         assert_eq!(parse_mysql_enum_labels(r#"enum('a\%b', 'c\_d', 'it''s')"#), Some(vec![r"a\%b".into(), r"c\_d".into(), "it's".into()]));
+    }
+
+    #[test]
+    fn postgres_timetz_ranges_multiranges_composites_and_all_codecs_map_cleanly() {
+        use reylo_engine_core::types::{Field, GeometryType, RangeType, Slot, TimeType, XmlType};
+        let on = Options {
+            dates: Some(Dates::Chrono),
+            uuid: true,
+            decimals: Some(Decimals::RustDecimal),
+            pgvector: true,
+            networks: Some(Networks::IpNet),
+            mac_address: true,
+            bit_vec: true,
+            sqlx_0_8: false,
+        };
+        let normal = |t: TokenStream2| t.to_string().replace(' ', "");
+
+        // timetz with chrono and time
+        let timetz = Type::new(Kind::Time(TimeType { offset: true, ..Default::default() })).named("timetz");
+        assert_eq!(
+            column_with(Dialect::Postgres, on, &timetz),
+            Ok(("::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::chrono::NaiveTime,::reylo::sqlx::types::chrono::FixedOffset>".into(), false))
+        );
+        let time_opt = Options { dates: Some(Dates::Time), ..Options::default() };
+        assert_eq!(
+            column_with(Dialect::Postgres, time_opt, &timetz),
+            Ok(("::reylo::sqlx::postgres::types::PgTimeTz<::reylo::sqlx::types::time::Time,::reylo::sqlx::types::time::UtcOffset>".into(), false))
+        );
+
+        // Built-in range works; direct multirange column is refused because sqlx rejects typtype = 'm',
+        // while a multirange member inside ::rows(...) works via JSON text + pg_multirange_wire.
+        let int4range = Type::new(Kind::Range(RangeType { subtype: Box::new(Type::integer(32).named("int4")) })).named("int4range");
+        let int4mr = Type::new(Kind::Multirange(RangeType { subtype: Box::new(Type::integer(32).named("int4")) })).named("int4multirange");
+        assert_eq!(column_with(Dialect::Postgres, on, &int4range), Ok(("::reylo::sqlx::postgres::types::PgRange<i32>".into(), false)));
+        assert!(column_with(Dialect::Postgres, on, &int4mr).unwrap_err().contains("pg_type.typtype = 'm'"));
+
+        let mr_rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("spans", int4mr, false)])));
+        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        types.param(&mr_rows, false, "rows").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("#[serde(rename=\"spans\",serialize_with=\"::reylo::__private::pg_multirange_wire\")]pubspans:::std::vec::Vec<::reylo::sqlx::postgres::types::PgRange<i32>>"), "{all}");
+
+        // Custom range emits hidden codec wrapper; custom multirange column is refused clearly.
+        let floatrange = Type::new(Kind::Range(RangeType { subtype: Box::new(Type::double().named("float8")) })).named("public.floatrange");
+        let floatmr = Type::new(Kind::Multirange(RangeType { subtype: Box::new(Type::double().named("float8")) })).named("public.floatmultirange");
+        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let r_shape = types.column(&floatrange, false, "r").unwrap();
+        assert!(types.column(&floatmr, false, "mr").err().unwrap().to_string().contains("pg_type.typtype = 'm'"));
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(normal(finished.named(r_shape.ty())), "::reylo::sqlx::postgres::types::PgRange<f64>");
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("struct__ReyloRange0") && all.contains("with_name(\"public.floatrange\")"), "{all}");
+
+        // Named composite + anonymous subquery `record` composite + exact OID encoding for varchar/json/domain
+        let named_comp = Type::structure(vec![
+            Field::new("street", Type::string().named("varchar"), false),
+            Field::new("meta", Type::json().named("json"), true),
+            Field::new("email", Type::string().named("public.email"), false),
+        ])
+        .named("public.address");
+        let anon_record = Type::structure(vec![Field::new("id", Type::integer(32).named("int4"), false)]).named("record");
+        let domains = BTreeMap::from([("public.email".into(), "text".into())]);
+        let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
+        let c1 = types.column(&named_comp, false, "addr").unwrap();
+        let c2 = types.column(&anon_record, false, "buyer").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(normal(finished.named(c1.ty())), "Address");
+        assert_eq!(normal(finished.named(c2.ty())), "Buyer");
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("PgOidEncode::<1043,1015,_>"), "{all}");
+        assert!(all.contains("PgJsonRaw"), "{all}");
+        assert!(all.contains("PgNamedEncode") && all.contains("name:\"public.email\""), "{all}");
+        assert!(all.contains("with_oid(::reylo::sqlx::postgres::types::Oid(2249))"), "{all}");
+
+        // Scalar, vector, full-text, extension & spatial Postgres codecs
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Xml(XmlType { fragment: true, schemas: None })).named("xml")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::string().named("char")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::string().named("public.citext")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("tsvector")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("tsquery")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("jsonpath")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("pg_lsn")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("tid")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("xid")), Ok(("u32".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("cid")), Ok(("u32".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("xid8")), Ok(("u64".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("regclass")), Ok(("::reylo::sqlx::postgres::types::Oid".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("regdatabase")), Ok(("::reylo::sqlx::postgres::types::Oid".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("pg_snapshot")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("int2vector")), Ok(("::std::vec::Vec<i16>".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("oidvector")), Ok(("::std::vec::Vec<::reylo::sqlx::postgres::types::Oid>".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("public.lquery")), Ok(("::reylo::sqlx::postgres::types::PgLQuery".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("public.ltxtquery")), Ok(("::std::string::String".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::opaque("public.cube")), Ok(("::reylo::sqlx::postgres::types::PgCube".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Geometry(GeometryType::default())).named("public.geometry")), Ok(("::std::vec::Vec<u8>".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Geometry(GeometryType::default())).named("public.geography")), Ok(("::std::vec::Vec<u8>".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::array(Slot::non_null(Type::single())).named("public.sparsevec")), Ok(("::std::string::String".into(), true)));
+
+        // Scalar `citext` and domains over `citext` bind through a schema-qualified codec wrapper
+        // (not `&str` / TEXT) so Postgres picks `citext_eq` even when the extension schema is off
+        // `search_path`.
+        let citext_domains = BTreeMap::from([("public.ci_email".into(), "ext.citext".into())]);
+        let mut types = Types::new(Dialect::Postgres, on, citext_domains, Span::call_site(), false);
+        let (ci_shape, ci_borrowed) = types.param(&Type::string().named("ext.citext"), false, "ci").unwrap();
+        let (dom_shape, dom_borrowed) = types.param(&Type::string().named("public.ci_email"), false, "email").unwrap();
+        assert!(!ci_borrowed && !dom_borrowed);
+        assert_eq!(normal(ci_shape.ty()), "::std::string::String");
+        assert!(normal(ci_shape.encode(quote!(&self.ci))).contains("__ReyloCiText0("));
+        assert!(normal(dom_shape.encode(quote!(&self.email))).contains("__ReyloCiText0("));
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("with_name(\"ext.citext\")") && all.contains("array_of(\"ext.citext\")"), "{all}");
+
+        // MySQL GEOMETRY and VECTOR (VECTOR works on sqlx 0.9, refused cleanly on sqlx 0.8)
+        let mysql_vec = Type::array(Slot::non_null(Type::single())).named("vector");
+        assert_eq!(column_with(Dialect::Mysql, on, &Type::new(Kind::Geometry(GeometryType::default())).named("point")), Ok(("::std::vec::Vec<u8>".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, on, &mysql_vec), Ok(("::std::vec::Vec<f32>".into(), true)));
+        let on_08 = Options { sqlx_0_8: true, ..on };
+        let err = column_with(Dialect::Mysql, on_08, &mysql_vec).unwrap_err();
+        assert!(err.contains("sqlx 0.9") && err.contains("0xf2"), "{err}");
     }
 }

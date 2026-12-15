@@ -408,3 +408,65 @@ pub mod insert_custom_users {
         pub users: Vec<crate::queries::CustomUserRow>,
     }
 }
+
+/// All remaining Postgres types: timetz, built-in & custom ranges, composites, domains,
+/// full-text, catalog vectors, contrib extensions (`citext`, `ltree`, `cube`, `earth`), and `sparsevec`.
+/// Multiranges are read via `array(select unnest(col))` because sqlx rejects `typtype = 'm'`.
+#[reylo::query("select clock, span, array(select unnest(spans)) as spans, dates, pos, fr, addr, vaddr, addrs, ch, doc, jp, mac8, lsn, i2v, oidv, tsv, tsq, ci, cis, path, lq, ltx, cb, loc, sv from extras where id = :id")]
+pub mod get_extras {}
+
+#[reylo::query("update extras set clock = :clock, span = :span, dates = :dates, pos = :pos, fr = :fr, addr = :addr, vaddr = :vaddr, addrs = :addrs, ch = :ch, doc = :doc, jp = :jp, mac8 = :mac8, lsn = :lsn, i2v = :i2v, oidv = :oidv, tsv = :tsv, tsq = :tsq, ci = :ci, cis = :cis, path = :path, lq = :lq, ltx = :ltx, cb = :cb, loc = :loc, sv = :sv where id = :id")]
+pub mod set_extras {}
+
+/// System & transaction metadata types: tid, xid, cid, xid8, regclass, regtype, regnamespace,
+/// pg_snapshot, txid_snapshot, and refcursor.
+#[reylo::query("select ctid as tid, xmin as xid, cmin as cid, pg_current_xact_id() as xid8, 'users'::regclass as rel, 'int4'::regtype as typ, 'public'::regnamespace as ns, pg_current_snapshot() as snap, txid_current_snapshot() as tsnap, 'cur1'::refcursor as cur from users where id = 1")]
+pub mod get_sys_types {}
+
+/// Parameter round-trip for system/catalog types.
+#[reylo::query("select :tid::tid as tid, :xid::xid as xid, :xid8::xid8 as xid8, :rel::regclass as rel, :snap::pg_snapshot as snap, :cur::refcursor as cur")]
+pub mod echo_sys_types {}
+
+/// `timetz` 24:00:00 and `'empty'::int4range` are refused rather than silently corrupted.
+#[reylo::query("select '24:00:00+00'::timetz as t")]
+pub mod midnight_timetz {}
+
+#[reylo::query("select 'empty'::int4range as r")]
+pub mod empty_range {}
+
+/// Table whole-row, subquery whole-row (`record`), and array of subquery whole-rows (`_record`).
+#[reylo::query("select u from users u where u.id = :id")]
+pub mod whole_user {}
+
+#[reylo::query("select q as summary from (select id, name, mood from users where id = :id) q")]
+pub mod subquery_row {}
+
+#[reylo::query("select u.id, array(select q from (select id, title from posts where author_id = u.id order by id) q) as posts from users u order by u.id")]
+pub mod user_post_records {}
+
+/// Structured `::rows(…)` with ranges, multiranges (bound via JSON text and unnested back),
+/// timetz, int2vector, oidvector, ltree and cube.
+#[reylo::query("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
+pub mod read_extra_rows {}
+
+/// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
+/// `citext_eq` rather than case-sensitive `texteq`.
+#[reylo::query("select id from extras where ci = :ci")]
+pub mod find_extra_by_ci {}
+
+/// Schema-qualified `citext` write/read under an empty `search_path`: must resolve `public.citext`
+/// without relying on `search_path`.
+#[reylo::query("update public.extras set ci = :ci where id = :id returning ci")]
+pub mod set_extra_ci {}
+
+/// Empty `int2vector` / `oidvector` decode cleanly over binary, while binding an empty vector over
+/// binary returns an explicit error because PostgreSQL's binary receivers reject `nitems == 0`.
+#[reylo::query("select ''::int2vector as i2v, ''::oidvector as oidv")]
+pub mod empty_vectors {}
+
+#[reylo::query("select :i2v::int2vector as i2v")]
+pub mod echo_int2vector {}
+
+/// `tsvector` with repeated positions normalizes to the highest weight per position.
+#[reylo::query("select :tsv::tsvector as tsv")]
+pub mod echo_tsvector {}

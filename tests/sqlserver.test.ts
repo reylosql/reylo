@@ -136,6 +136,15 @@ test("SQL Server: an int, smallint or tinyint parameter takes a whole number or 
   assert.equal(sqlserver.encode(int("bigint"), "int8", 3.5, "id"), 3.5);
 });
 
+test("SQL Server: a fixed-width parameter that affects the result cannot switch to a variable-width declaration", async () => {
+  const request = { input: assert.fail, query: assert.fail, batch: assert.fail };
+  for (const [label, value, target] of [["char", "abcd", "varchar"], ["nchar", "😀😀", "nvarchar"], ["binary", new Uint8Array(4), "varbinary"]] as const) {
+    const type = { kind: label === "binary" ? "bytes" : "string", label, size: { exact: 3 } };
+    const query = { inputs: { x: { type, bindLength: 3 } }, libraries: { mssql: {} } };
+    await assert.rejects(sqlserver.run(request as never, query as never, { names: ["x"], values: [value], text: "", marks: undefined }), new RegExp(`${label}\\(3\\).*${target}\\(max\\)`));
+  }
+});
+
 test("SQL Server: each parameter is bound as the server typed it, and comes back as written", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_params", SCHEMA, { decimalAsString: true });
   try {
@@ -163,6 +172,9 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
       assert.deepEqual(plain(await decimals.run(db.pool, { id: 3 })), { amount: "-99999999.9999", zoned: "2026-01-02T03:04:05.123-07:00" });
     }
     // A decimal a double holds is bound on any tedious; one it doesn't, only where tedious writes it exactly.
+    // Both the decimal check and the statement need buffered rows, even on a streaming pool.
+    db.pool.config.stream = true;
+    db.pool.config.arrayRowMode = true;
     const wide = await built(root, "wide", "select cast(cast(:d as decimal(38, 10)) as nvarchar(50)) as d");
     assert.deepEqual(await wide.run(db.pool, { d: "12.5" }), { d: "12.5000000000" });
     if (exact) assert.deepEqual(await wide.run(db.pool, { d: "1234567890123456789.0123456789" }), { d: "1234567890123456789.0123456789" });
@@ -199,6 +211,120 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
   }
 });
 
+test("SQL Server: a longer parameter cannot change the result's type, even in a batch that writes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_lengths", SCHEMA);
+  try {
+    const root = project(db.url);
+    const sql = "select datalength(:x + N'x') as bytes";
+    const cast = "select datalength(cast(:x as nvarchar(max)) + N'x') as bytes";
+    const out = await declarations(root, { "bounded.sql": sql, "wide.sql": cast });
+    assert.equal(types(out["bounded.sql"]!).row, "{ bytes: number | null }");
+    assert.equal(types(out["wide.sql"]!).row, "{ bytes: bigint | null }");
+    const bounded = await built(root, "bounded", sql);
+    const wide = await built(root, "wide", cast);
+    const x = "😀".repeat(2000);
+    assert.deepEqual(await bounded.run(db.pool, { x }), { bytes: 8000 });
+    await assert.rejects(bounded.run(db.pool, { x: x + "y" }), /Parameter "x".*nvarchar\(4000\).*nvarchar\(max\)/);
+    assert.deepEqual(await wide.run(db.pool, { x: x + "y" }), { bytes: 8004n });
+    const local = await built(root, "local", "declare @p_01 int = 1; " + sql + " where @p_01 = 1");
+    await assert.rejects(local.run(db.pool, { x: x + "y" }), /nvarchar\(4000\)/);
+    const conditional = await built(root, "conditional", "if :x = N'a' select 1 as n else select 2 as n");
+    assert.deepEqual(plain(await conditional.run(db.pool, { x: x + "y" })), [{ n: 2 }]);
+    assert.throws(() => bounded["~standard"].query.encode({ x: "abc" }), /SQL Server declaration.*\.run\(\)/);
+    assert.deepEqual(wide["~standard"].query.encode({ x: x + "y" }), [x + "y"]);
+    const stream = (async function* () { yield "x"; })();
+    await assert.rejects(bounded.run(db.pool, { x: stream }), /string with a known length/);
+    const repeated = await built(root, "repeated", "select cast(:id as int) as id, cast(:x as nvarchar(4000)) as shown, datalength(:x + N'x') as bytes");
+    const request = db.pool.request();
+    await assert.rejects(repeated.run(request, { id: 1, x: x + "y" }), /nvarchar\(4000\)/);
+    assert.deepEqual(Object.keys(request.parameters), []);
+    const write = await built(root, "write", "delete from t where id = 1; " + sql);
+    await assert.rejects(write.run(db.pool, { x: x + "y" }), /nvarchar\(4000\)/);
+    assert.equal((await db.pool.request().query("select count(*) as n from t where id = 1")).recordset[0].n, 1);
+    const text = await built(root, "text", "select datalength(:x + 'x') as bytes");
+    assert.deepEqual(await text.run(db.pool, { x: "a".repeat(8000) }), { bytes: 8000 });
+    await assert.rejects(text.run(db.pool, { x: "a".repeat(8001) }), /varchar\(8000\).*varchar\(max\)/);
+    const binary = await built(root, "binary", "select datalength(:x + 0x01) as bytes");
+    assert.deepEqual(await binary.run(db.pool, { x: new Uint8Array(8000) }), { bytes: 8000 });
+    await assert.rejects(binary.run(db.pool, { x: new Uint8Array(8001) }), /varbinary\(8000\).*varbinary\(max\)/);
+    const streamed = Object.assign(Buffer.from([1]), { async *[Symbol.asyncIterator]() { yield Buffer.from([2]); } });
+    await assert.rejects(binary.run(db.pool, { x: streamed }), /Uint8Array with a known length/);
+    const custom = Object.assign(Buffer.from([0, 1, 2]).subarray(1), { valueOf: () => stream });
+    assert.deepEqual(await binary.run(db.pool, { x: custom }), { bytes: 3 });
+    const lookup = await built(root, "lookup", "select id from t where title = :x");
+    assert.deepEqual(await lookup.run(db.pool, { x: x + "y" }), []);
+    const alias = await built(root, "alias", "select q.bytes from (select 'bytes' = datalength(:x + N'x')) q");
+    await assert.rejects(alias.run(db.pool, { x: x + "y" }), /nvarchar\(4000\)/);
+    const pattern = " from t where title like N'%' + :term + N'%'";
+    const search = await built(root, "search", "select id" + pattern);
+    assert.deepEqual(search["~standard"].query.encode({ term: "llo" }), ["llo"]);
+    assert.deepEqual(plain(await search.run(db.pool, { term: "llo" })), [{ id: 1 }]);
+    const projected = await built(root, "projected", "select datalength(:term + N'x') as bytes" + pattern);
+    assert.throws(() => projected["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    await assert.rejects(projected.run(db.pool, { term: x + "y" }), /nvarchar\(4000\)/);
+    // A variable OPENJSON path does not make either filter affect the result type.
+    const start = "declare @path nvarchar(20) = N'$.items'; select ";
+    const from = " from t cross apply openjson(N'{\"items\":[1]}', @path) j ";
+    const filtered = await built(root, "filtered", start + "t.id" + from + "where t.title = :term and t.label = :label");
+    const filters = { term: ROW_1.title, label: ROW_1.label };
+    assert.deepEqual(filtered["~standard"].query.encode(filters), [filters.term, filters.label]);
+    assert.deepEqual(plain(await filtered.run(db.pool, filters)), [{ id: 1 }]);
+    // UNICODE returns int for either declaration, with or without a separate filter.
+    const code = start + "unicode(:term + N'x') as code" + from;
+    const stable = await built(root, "stable", code);
+    assert.deepEqual(stable["~standard"].query.encode({ term: "a" }), ["a"]);
+    const narrowed = await built(root, "narrowed", code + "where t.title = :title");
+    assert.deepEqual(narrowed["~standard"].query.encode({ term: "a", title: ROW_1.title }), ["a", ROW_1.title]);
+    assert.deepEqual(plain(await narrowed.run(db.pool, { term: "a".repeat(4001), title: ROW_1.title })), [{ code: 97 }]);
+    const independent = await built(root, "independent", "select unicode(:term + N'x') as code, (select 1 as id for json path) as doc");
+    assert.deepEqual(independent["~standard"].query.encode({ term: "a" }), ["a"]);
+    // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
+    const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
+    assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /SQL Server declaration/);
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
+    assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
+    assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /SQL Server declaration/);
+    const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
+    await assert.rejects(mixed.run(db.pool, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: varchar parameters count bytes in the database's code page", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  for (const [collation, letter, limit] of [["French_CI_AS", "é", 8000], ["Cyrillic_General_100_CI_AS", "Ж", 8000], ["Japanese_CI_AS", "あ", 4000], ["Latin1_General_100_CI_AS_SC_UTF8", "é", 4000]] as const) {
+    const db = await sqlserverDatabase("reylo_sqlserver_bytes", undefined, {}, collation);
+    try {
+      const text = await built(project(db.url), "bytes", "select datalength(:x + 'x') as bytes");
+      assert.deepEqual(await text.run(db.pool, { x: letter.repeat(limit) }), { bytes: 8000 });
+      const request = db.pool.request();
+      await assert.rejects(text.run(request, { x: letter.repeat(limit + 1) }), /varchar\(8000\).*varchar\(max\)/);
+      assert.deepEqual(Object.keys(request.parameters), []);
+      if (collation === "Japanese_CI_AS") {
+        await db.pool.request().query("create table log_entries (id int)");
+        const write = await built(project(db.url), "write", "insert into log_entries values (1); select datalength(:x + 'x') as bytes");
+        const controller = new AbortController();
+        const pending = write.run(request, { x: letter.repeat(3000) }, { signal: controller.signal });
+        controller.abort();
+        await assert.rejects(pending, (e) => e === controller.signal.reason);
+        assert.deepEqual(Object.keys(request.parameters), []);
+        assert.equal((await db.pool.request().query("select count(*) as n from log_entries")).recordset[0].n, 0);
+        // A new probe would inherit streaming even when the caller's request opted out.
+        db.pool.config.stream = true;
+        request.stream = false;
+        request.arrayRowMode = false;
+        const pair = await built(project(db.url), "pair", "select datalength(:a + 'x') as a, datalength(:b + 'x') as b");
+        assert.deepEqual(await pair.run(request, { a: letter.repeat(3000), b: "ｱ".repeat(7999) }), { a: 6001, b: 8000 });
+        assert.equal(request.arrayRowMode, false);
+        assert.equal(db.pool.config.stream, true);
+      }
+    } finally {
+      await db.drop();
+    }
+  }
+});
+
 test("SQL Server: the JSON for json and json_object build is typed as what they write, and .run() returns it parsed, a decimal as its digits", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_json", SCHEMA, { decimalAsString: true });
   try {
@@ -221,7 +347,7 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
 });
 
 test("SQL Server: a batch is typed by its result statement, with its own variables, and an exec by its procedure's first result set", { skip: sqlserverLive, timeout: 120_000 }, async () => {
-  const db = await sqlserverDatabase("reylo_sqlserver_batches", `${SCHEMA}\nGO\ncreate procedure dbo.flags @min int as select id, flag from t where id >= @min order by id;`, { decimalAsString: true });
+  const db = await sqlserverDatabase("reylo_sqlserver_batches", `${SCHEMA}\nGO\ncreate procedure dbo.flags @min int as select id, flag from t where id >= @min order by id;\nGO\ncreate procedure dbo.by_title @title nvarchar(40) as select id from t where title = @title;`, { decimalAsString: true });
   try {
     const root = project(db.url);
     const batch = "declare @from int = @start + 1, @to int = 100\ndeclare @seen table (id int not null)\ninsert into @seen (id) select id from t where id >= @from\nselect id, flag from t where id = @from and id in (select id from @seen) and id < @to";
@@ -235,6 +361,8 @@ test("SQL Server: a batch is typed by its result statement, with its own variabl
     assert.match(out["proc.sql"]!, /"many"/);
     const b = await built(root, "batch", batch);
     assert.deepEqual(plain(await b.run(db.pool, { start: 0 })), { id: 1, flag: true });
+    const byTitle = await built(root, "byTitle", "exec dbo.by_title :title");
+    assert.deepEqual(byTitle["~standard"].query.encode({ title: "hello" }), ["hello"]);
     const e = await built(root, "proc", "exec dbo.flags @min = @min");
     assert.deepEqual(plain(await e.run(db.pool, { min: 2 })), [{ id: 2, flag: false }]);
   } finally {
@@ -257,6 +385,7 @@ test("SQL Server: a parameter cast to nullable(…) and read into a variable tak
     assert.deepEqual(plain(await q.run(db.pool, { email: null })), [{ id: 1 }, { id: 2 }, { id: 3 }]);
     assert.deepEqual(plain(await q.run(db.pool, {})), [{ id: 1 }, { id: 2 }, { id: 3 }]);
     const b = await built(root, "bare", bare);
+    assert.deepEqual(b["~standard"].query.encode({ email: "ada@example.com" }), ["ada@example.com"]);
     await assert.rejects(b.run(db.pool, { email: null }), /Parameter "email" is null/);
   } finally {
     await db.drop();
@@ -272,6 +401,11 @@ test("SQL Server: a statement the server refuses is a diagnostic at its place, a
     assert.match(out["two.sql"]!.diagnostics[0]!.messageText, /Reylo types a batch's first result set, and a typed \.sql file returns one/);
     assert.match(out["go.sql"]!.diagnostics[0]!.messageText, /leave it out/);
     assert.match(out["temp.sql"]!.diagnostics[0]!.messageText, /use a table variable/);
+    const json = await transform(root, { "json.sql": "select * from openjson(@doc)", "path.sql": "declare @path nvarchar(20) = N'$.items'; select value from openjson(@doc, @path)" });
+    assert.equal(json["path.sql"]!.diagnostics[0]!.messageText, json["json.sql"]!.diagnostics[0]!.messageText);
+    assert.equal(json["json.sql"]!.diagnostics[0]!.messageText, "SQL Server cannot tell the type of @doc in openjson: cast it to nvarchar(max), as in openjson(cast(@doc as nvarchar(max))).");
+    const items = await built(root, "items", "select value from openjson(cast(@doc as nvarchar(max)))");
+    assert.deepEqual(plain(await items.run(db.pool, { doc: "[1]" })), [{ value: "1" }]);
     const insert = await built(root, "dupe", "insert into t (id, flag) values (:id, 0)");
     await assert.rejects(insert.run(db.pool, { id: 1 }), (e: any) => e.name === "RequestError" && e.number === 2627);
     const { error } = await insert.try(db.pool, { id: 1 });

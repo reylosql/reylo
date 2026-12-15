@@ -125,6 +125,9 @@ pub struct Options {
     pub networks: Option<Networks>,
     pub mac_address: bool,
     pub bit_vec: bool,
+    /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
+    /// `VECTOR` column type is rejected before any decoder runs.
+    pub sqlx_0_8: bool,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -664,7 +667,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json => {
+        types::Leaf::Json(_) => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::sqlx::types::Json<T>;
@@ -681,6 +684,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                     type Bound = #wrapper<#ty>;
                     fn bound(&self) -> Self::Bound {
                         #wrapper(::core::convert::Into::into(::core::clone::Clone::clone(self)))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Codec { ty: wrapper_ty, ctor: wrapper_ctor } => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #wrapper_ty;
+                    fn bound(&self) -> Self::Bound {
+                        #wrapper_ctor(::core::convert::Into::into(::core::clone::Clone::clone(self)))
                     }
                 }
             };

@@ -583,6 +583,9 @@ fn module_inputs(m: &ModuleInput<'_>) -> Map<String, Value> {
             if let Some(cast) = p.get("cast").filter(|v| !v.is_null()) {
                 obj.insert("cast".into(), cast.clone());
             }
+            if let Some(length) = p.get("bind_length").filter(|v| !v.is_null()) {
+                obj.insert("bindLength".into(), length.clone());
+            }
             if let Some(members) = p.get("members").filter(|v| !v.is_null()) {
                 obj.insert("members".into(), members.clone());
             }
