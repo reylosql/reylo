@@ -892,16 +892,24 @@ mod tests {
         }
         let after = replays(&held);
         assert_eq!(after.built - before.built, 2, "A and B, each built once");
-        // As many schemas again as may be kept: each is built, the oldest kept is closed to make
-        // room for it, and no connection outlives its replay.
-        for i in 0..after.bound {
-            assert!(run(&ddl(&[&format!("create table turn_{i} (z)")]), &format!("select z from turn_{i}")).error.is_none());
+        // As many schemas again as may be kept: each is built, the replay used longest ago is
+        // closed to make room for it, and no connection outlives its replay.
+        let turns: Vec<Vec<String>> = (0..after.bound).map(|i| ddl(&[&format!("create table turn_{i} (z)")])).collect();
+        let turn = |i: usize| run(&turns[i], &format!("select z from turn_{i}"));
+        for i in 0..turns.len() {
+            assert!(turn(i).error.is_none());
             let now = replays(&held);
             assert!(now.kept <= now.bound && now.kept == now.open, "{} kept, {} open, {} at most", now.kept, now.open, now.bound);
         }
-        assert_eq!(replays(&held).built - after.built, after.bound);
+        let full = replays(&held);
+        assert_eq!((full.kept, full.built - after.built), (full.bound, full.bound), "each built, and as many kept as may be");
+        // The first is used again, so A, closed by now, is built again in the place of the second.
+        assert!(turn(0).error.is_none());
         assert!(run(&a, "select x from turn_a").error.is_none());
-        assert_eq!(replays(&held).built - after.built, after.bound + 1, "A was closed, and is built again");
+        assert!(turn(0).error.is_none());
+        assert_eq!(replays(&held).built - full.built, 1, "A built again, and the first kept");
+        assert!(turn(1).error.is_none());
+        assert_eq!(replays(&held).built - full.built, 2, "the second closed");
     }
 
     #[test]
@@ -932,17 +940,25 @@ mod tests {
         let joined = ddl(&["create table by_t (a)\u{1}create table by_u (b)"]);
         assert_eq!(error(run(&steps, "select b from by_u", &[], None)), "");
         assert_eq!(error(run(&joined, "select b from by_u", &[], None)), "no such table: by_u");
+        // As many steps either way, split at different places.
+        let late = ddl(&["create table by_p (a)", "create table by_q (b)\u{1}create table by_r (c)"]);
+        let early = ddl(&["create table by_p (a)\u{1}create table by_q (b)", "create table by_r (c)"]);
+        assert_eq!(error(run(&late, "select a from by_p", &[], None)), "");
+        assert_eq!(error(run(&early, "select a from by_p", &[], None)), "no such table: by_p");
         // Two functions of the host's, and one whose name holds both.
         let t = ddl(&["create table by_v (c)"]);
         assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f", 1), ("by_g", 2)], None)), "");
         assert_eq!(error(run(&t, "select by_g(1, 2)", &[("by_f/1\u{2}by_g", 2)], None)), "no such function: by_g");
-        // A function's argument count, and the kind of one the host's SQLite lists.
+        // A function's argument count, and the argument count and kind of one the host's SQLite lists.
         assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 1)], None)), "");
         assert_eq!(error(run(&t, "select by_h(1)", &[("by_h", 2)], None)), "wrong number of arguments to function by_h()");
         let aggregate = |kind: char| run(&t, "select by_k(c) from by_v", &[], Some(&[("by_k", 1, kind)][..])).statement.unwrap().aggregate;
         assert!(aggregate('a'));
         assert!(!aggregate('s'));
         assert!(aggregate('a'));
+        let listed = |arity: i32| error(run(&t, "select by_k(c) from by_v", &[], Some(&[("by_k", arity, 'a')][..])));
+        assert_eq!(listed(1), "");
+        assert_eq!(listed(2), "wrong number of arguments to function by_k()");
     }
 
     #[test]
@@ -974,12 +990,24 @@ mod tests {
             (&["CREATE VIRTUAL TABLE first_box using rtree(id, x0, x1)", "CREATE TABLE \"first_box_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)", "CREATE TABLE \"first_box_node\"(nodeno INTEGER PRIMARY KEY,data)", "CREATE TABLE \"first_box_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)"], "insert into first_box values (?1, ?2, ?3)", "first_box"),
             (&["CREATE VIRTUAL TABLE first_ft4 using fts4(body)", "CREATE TABLE 'first_ft4_content'(docid INTEGER PRIMARY KEY, 'c0body')", "CREATE TABLE 'first_ft4_segments'(blockid INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE 'first_ft4_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))", "CREATE TABLE 'first_ft4_docsize'(docid INTEGER PRIMARY KEY, size BLOB)", "CREATE TABLE 'first_ft4_stat'(id INTEGER PRIMARY KEY, value BLOB)"], "insert into first_ft4(body) values (?1)", "first_ft4"),
         ];
+        // What a statement reads and writes, which the module's own SQL would stand in for.
+        let reading = |t: &Tree| {
+            let mut tables: Vec<&String> = t.tables.keys().collect();
+            tables.sort();
+            format!("{:?} {:?} {:?} {:?} {tables:?}", t.dml.as_ref().map(|d| (&d.kind, &d.table)), t.statement.as_ref().map(|s| s.from.iter().map(|f| &f.table).collect::<Vec<_>>()), names(t), t.pragma.as_ref().map(|p| &p.name))
+        };
+        let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (steps, sql, table) in schemas {
             let schema: Vec<String> = steps.iter().chain([&missing]).map(|s| s.to_string()).collect();
-            let t = analyze(&schema, sql, sql, &[], None).unwrap();
-            assert_eq!(t.schema_errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["no such module: vec0"]);
-            assert_eq!(t.dml.as_ref().map(|d| d.table.as_str()), Some(table), "{sql}");
-            assert!(t.pragma.is_none(), "{sql}: {:?}", t.pragma);
+            // On a replay built for it, then on the same replay kept.
+            let built = replays(&held).built;
+            let fresh = analyze_held(&held, &schema, sql, sql, &[], None).unwrap();
+            let kept = analyze_held(&held, &schema, sql, sql, &[], None).unwrap();
+            assert_eq!(replays(&held).built, built + 1);
+            assert_eq!(fresh.schema_errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["no such module: vec0"]);
+            assert_eq!(fresh.dml.as_ref().map(|d| d.table.as_str()), Some(table), "{sql}");
+            assert!(fresh.pragma.is_none(), "{sql}: {:?}", fresh.pragma);
+            assert_eq!(reading(&fresh), reading(&kept), "{sql}");
         }
     }
 
