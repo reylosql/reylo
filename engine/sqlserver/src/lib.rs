@@ -13,6 +13,7 @@
 pub mod api;
 pub mod batch;
 pub mod cardinality;
+pub mod grouping;
 pub mod host;
 pub mod json;
 pub mod nulls;

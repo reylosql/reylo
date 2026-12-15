@@ -173,6 +173,7 @@ Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
 - **A key**: `where id = @id` on a primary key or a unique key returns at most one row. A key SQL Server converts to compare doesn't count. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`.
 - **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
 - **An aggregate** with no `group by` returns exactly one row. A `having` or `offset` clause, or a `top` that can be 0, lowers it to at most one.
+- **A rollup or cube**: `group by rollup (…)` or `cube (…)` returns any number of rows even on a key lookup, because SQL Server adds total rows. Queries with `grouping sets`, `with rollup`, or `group by all` also return any number of rows. A plain `group by` on a key lookup still returns at most one row. A `top 1` or `fetch next 1 rows only` still limits `rollup (…)` or `cube (…)` to at most one.
 - **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update`, a `delete`, or a `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
 
 Inserting one row with `output` returns that single row:

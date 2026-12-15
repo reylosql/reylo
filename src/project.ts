@@ -21,6 +21,7 @@ import { type Engine, MissingEngine } from "./engine.ts";
 import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 import { driverNames } from "./installed-drivers.ts";
+import { observe, type BuildInputs } from "./build-inputs.ts";
 
 export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
@@ -529,7 +530,7 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
  * the `.sql` file the project is for when a caller resolves it from the file's package (default
  * `projectDir`), is where a project file below the manifest is looked for.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
   const file = findProjectFile(projectDir, env);
   const root = projectRoot(projectDir, env);
@@ -538,6 +539,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   let error: string | undefined;
   let text: string | undefined;
   if (file) {
+    observe(options.inputs, file);
     try {
       text = readFileSync(file, "utf8");
     } catch (e) {
@@ -564,6 +566,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
+  for (const path of envFiles) observe(options.inputs, path);
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
     if (env[name] !== undefined) return { value: env[name]!, source: `${name} in the environment` };
@@ -621,7 +624,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
         for (const path of [...envFiles].reverse()) Object.assign(shellEnv, readEnvFile(path));
-        for (const [name, value] of Object.entries({ ...process.env, ...env })) if (value !== undefined) shellEnv[name] = value;
+        for (const [name, value] of Object.entries(options.inputs ? env : { ...process.env, ...env })) if (value !== undefined) shellEnv[name] = value;
         const encoded = inUserinfo(parts);
         const build = (fresh: boolean): { url: string } | { error: string } => {
           let built = "";

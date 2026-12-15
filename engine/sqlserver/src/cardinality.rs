@@ -5,8 +5,12 @@
 //!   it reads; at most one with a WHERE, a HAVING, an OFFSET or FETCH, or a TOP other than a
 //!   number of at least 1, any of which can leave none.
 //! - `TOP 1` or `FETCH NEXT 1 ROWS ONLY`, without `WITH TIES` or `PERCENT`, returns at most one.
+//! - A SELECT whose GROUP BY is a ROLLUP, a CUBE, GROUPING SETS or ALL returns many, whatever its
+//!   WHERE: a row it reads counts in its own group and again in each total over it
+//!   ([`crate::grouping`]).
 //! - A SELECT, UPDATE or DELETE of one table whose WHERE holds a column of each column of one of its
-//!   unique keys equal to a value returns at most one row: a key of an index that is unique, not
+//!   unique keys equal to a value returns at most one row, as does such a SELECT under a plain
+//!   GROUP BY, which returns no more rows than it reads: a key of an index that is unique, not
 //!   filtered and not disabled ([`UNIQUE_KEYS`]), compared with a value SQL Server converts to the
 //!   column's type rather than the other way round. A column converted to the value's type
 //!   compares as its conversion does, which can make two keys equal: `'01'` and `'1'` both equal
@@ -22,9 +26,10 @@
 
 use crate::host::{as_str, Host, Lazy};
 use crate::api::Scope;
+use crate::grouping::Grouping;
 use reylo_engine_core::types::Cardinality;
 use serde_json::{json, Value};
-use sqlparser::ast::{BinaryOperator, Expr, FromTable, GroupByExpr, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
+use sqlparser::ast::{BinaryOperator, Expr, FromTable, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
 
 /// The columns of each unique index of the table `@P1` names, in key order: an index that is
 /// unique, not filtered (a filtered one holds only its filter's rows to it), not disabled and not
@@ -60,17 +65,18 @@ pub struct Keys {
     pub ignores_duplicates: bool,
 }
 
-/// The names of the statement's common table expressions, lowercased.
+/// The names of the statement's common table expressions.
 fn ctes(statement: &Statement) -> Vec<String> {
     match statement {
-        Statement::Query(q) => q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.to_ascii_lowercase()).collect()).unwrap_or_default(),
+        Statement::Query(q) => q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.clone()).collect()).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-/// Whether a table's name is one of the statement's common table expressions.
+/// Whether a table's name is one of the statement's common table expressions, as the statement
+/// writes it: bare, in brackets or in double quotes.
 fn is_cte(statement: &Statement, name: &sqlparser::ast::ObjectName) -> bool {
-    name.0.len() == 1 && name.0.last().is_some_and(|p| ctes(statement).contains(&p.to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()))
+    crate::sqlserver::names_cte(&ctes(statement), &name.to_string())
 }
 
 /// The one table a lookup reads or writes, with the name its columns are qualified by.
@@ -78,6 +84,10 @@ fn lookup_table(statement: &Statement) -> Option<(&TableFactor, Option<&Expr>)> 
     match statement {
         Statement::Query(q) => {
             let s = lone_select(q)?;
+            // A SELECT its form bounds reads no key.
+            if by_form(s).is_some() {
+                return None;
+            }
             let [TableWithJoins { relation, joins }] = s.from.as_slice() else { return None };
             joins.is_empty().then_some((relation, s.selection.as_ref()))
         }
@@ -162,37 +172,48 @@ fn query(q: &Query, statement: &Statement, keys: Option<&Keys>, variables: &[(St
     if s.into.is_some() {
         return (Cardinality::None, None);
     }
-    let first = |c: Cardinality| -> Cardinality {
-        match c {
-            // TOP 1 or FETCH NEXT 1 bounds whatever the rest returns.
-            Cardinality::Many if top_one(s) || fetch_one(q) => Cardinality::AtMostOne,
-            // One row, unless a TOP, an OFFSET or a FETCH leaves none.
-            Cardinality::One if top_may_leave_none(s) || q.limit_clause.is_some() || q.fetch.is_some() => Cardinality::AtMostOne,
-            c => c,
-        }
+    let (c, reason) = match by_form(s) {
+        Some(c) => (c, None),
+        None => lookup(statement, keys, variables),
     };
-    if s.from.is_empty() {
-        return (first(if s.selection.is_some() || s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }), None);
-    }
-    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty());
-    if !grouped && s.projection.iter().any(|item| match item {
-        sqlparser::ast::SelectItem::UnnamedExpr(e) | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => aggregates(e),
-        _ => false,
-    }) {
-        return (first(if s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }), None);
-    }
-    let (c, reason) = lookup(statement, keys, variables);
-    (first(c), reason)
+    (limited(q, s, c), reason)
 }
 
-/// Whether a query returns at most one row on its face, whatever its keys: no `FROM`, an aggregate
-/// with no `GROUP BY`, or `TOP 1` or `FETCH NEXT 1 ROWS ONLY`.
-pub(crate) fn at_most_one_row(q: &Query, s: &Select) -> bool {
-    if s.from.is_empty() || top_one(s) || fetch_one(q) {
-        return true;
+/// How many rows a SELECT returns by its form, whatever its keys: one with no FROM, at most one
+/// where a WHERE or a HAVING can leave none; one as an aggregate with no GROUP BY, at most one with
+/// a HAVING; and many under ROLLUP, CUBE, GROUPING SETS or ALL, where a row it reads counts in its
+/// own group and again in each total over it ([`crate::grouping`]). `None` where its keys bound
+/// it: a plain GROUP BY returns no more rows than it reads.
+fn by_form(s: &Select) -> Option<Cardinality> {
+    match crate::grouping::of(s) {
+        Grouping::Sets => Some(Cardinality::Many),
+        Grouping::None if s.from.is_empty() => Some(if s.selection.is_some() || s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }),
+        Grouping::None if lists_aggregate(s) => Some(if s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }),
+        Grouping::None | Grouping::Plain => None,
     }
-    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty());
-    !grouped && s.projection.iter().any(|item| match item {
+}
+
+/// A cardinality under the query's TOP, OFFSET and FETCH: `TOP 1` or `FETCH NEXT 1 ROWS ONLY`
+/// bounds whatever the rest returns, and one row is at most one where a TOP, an OFFSET or a FETCH
+/// can leave none.
+fn limited(q: &Query, s: &Select, c: Cardinality) -> Cardinality {
+    match c {
+        Cardinality::Many if top_one(s) || fetch_one(q) => Cardinality::AtMostOne,
+        Cardinality::One if top_may_leave_none(s) || q.limit_clause.is_some() || q.fetch.is_some() => Cardinality::AtMostOne,
+        c => c,
+    }
+}
+
+/// Whether a query returns at most one row on its face, whatever its keys: by its form
+/// ([`by_form`]), or by `TOP 1` or `FETCH NEXT 1 ROWS ONLY`.
+pub(crate) fn at_most_one_row(q: &Query, s: &Select) -> bool {
+    matches!(limited(q, s, by_form(s).unwrap_or(Cardinality::Many)), Cardinality::One | Cardinality::AtMostOne)
+}
+
+/// Whether the select list calls an aggregate, which with no GROUP BY makes one row of every row
+/// it reads.
+fn lists_aggregate(s: &Select) -> bool {
+    s.projection.iter().any(|item| match item {
         sqlparser::ast::SelectItem::UnnamedExpr(e) | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => aggregates(e),
         _ => false,
     })
@@ -450,8 +471,32 @@ mod tests {
         assert_eq!(card("select a from t where id = @p_1 or id = 2", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t join u on u.t_id = t.id where t.id = @p_1", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t where ID = @p_1", &[&["id"]]), Cardinality::Many);
-        // A common table expression named like the table is not the table.
-        assert_eq!(card("with t as (select id from t cross join (values (1), (2)) x (n)) select id from t where id = @p_1", &[&["id"]]), Cardinality::Many);
+        // A common table expression named like the table is not the table, however its name is quoted.
+        for name in ["t", "[t]", "\"T\""] {
+            let sql = format!("with t as (select id from dbo.t cross join (values (1), (2)) x (n)) select id from {name} where id = @p_1");
+            assert_eq!(card(&sql, &[&["id"]]), Cardinality::Many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_grouping_into_sets_counts_a_row_in_each_total_over_it() {
+        // A row the key finds is its own group's row and the total's: two rows.
+        for sql in ["select id, count(*) as n from t where id = @p_1 group by rollup (id)", "select id, count(*) as n from t where id = @p_1 group by cube(id)", "select id, count(*) as n from t where id = @p_1 group by a, rollup(id)", "select count(*) as n from t group by rollup(a)"] {
+            assert_eq!(card(sql, &[&["id"]]), Cardinality::Many, "{sql}");
+        }
+        // TOP 1 and FETCH NEXT 1 still bound them, and a plain GROUP BY returns no more rows than it reads.
+        assert_eq!(card("select top 1 id, count(*) as n from t where id = @p_1 group by rollup(id)", &[&["id"]]), Cardinality::AtMostOne);
+        assert_eq!(card("select id, count(*) as n from t group by rollup(id) order by id offset 0 rows fetch next 1 rows only", &[&["id"]]), Cardinality::AtMostOne);
+        assert_eq!(card("select id, count(*) as n from t where id = @p_1 group by id", &[&["id"]]), Cardinality::AtMostOne);
+        assert_eq!(card("select a, count(*) as n from t where id = @p_1 group by a having count(*) > 1", &[&["id"]]), Cardinality::AtMostOne);
+        // The rule a `for json` subquery's `without_array_wrapper` reads.
+        let face = |sql: &str| {
+            let Statement::Query(q) = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap() else { panic!() };
+            let SetExpr::Select(s) = q.body.as_ref() else { panic!() };
+            at_most_one_row(&q, s)
+        };
+        assert!(face("select count(*) as n from t") && face("select 1 as a") && face("select top 1 a, count(*) as n from t group by rollup(a)"));
+        assert!(!face("select count(*) as n from t group by rollup(a)") && !face("select count(*) as n from t group by a"));
     }
 
     #[test]

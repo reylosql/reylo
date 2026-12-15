@@ -1220,7 +1220,7 @@ getUser.readOnly;
 
 A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
-When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting preserve the original flag. A count drops sorts, even across chained calls, but keeps filters.
+When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
 
 ### `.bindClient()`
 

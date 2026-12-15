@@ -228,7 +228,7 @@ test(".extend() watches the statement with its clauses: their parameters, cardin
   const db = new DatabaseSync(":memory:");
   const page = squares.extend(limit(2));
   assert.deepEqual(await collect(page.watch(pollClient(db), { below: 4 }, { times: 1 })), [[{ n: 1 }, { n: 4 }]]);
-  const counted = squares.extend(orderBy`n`).extend(count());
+  const counted = count(squares.extend(orderBy`n`));
   assert.deepEqual(await collect(counted.watch(pollClient(db), { below: 5 }, { times: 1 })), [5]);
   const q = counted["~standard"].query;
   assert.equal(q.cardinality, "one");
@@ -243,14 +243,14 @@ test("a poller cannot replay a filter or sort, including through bound watches",
   const poll = pollClient(new DatabaseSync(":memory:"));
   const evens = squares.extend(where`${squares.$n} % 2 = ${0}`);
   assert.throws(() => evens.watch(poll), /only reads/);
-  assert.throws(() => evens.extend(count()).bindClient(poll).watch(), /only reads/);
+  assert.throws(() => count(evens).bindClient(poll).watch(), /only reads/);
   assert.throws(() => squares.extend(orderBy`random()`).bindParams().watch(poll), /only reads/);
 });
 
 test("Kyber's own watch can enforce read-only execution of a filter on a read-only base", () => {
   const subscribe = (query: StandardQueryV1<unknown, unknown, "postgres">) => query;
   const client = { watch: subscribe, "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe } } } as const;
-  const filtered = unordered.extend(where`${unordered.$id} > ${1}`, count());
+  const filtered = count(unordered.extend(where`${unordered.$id} > ${1}`));
   assert.equal(filtered.readOnly, false);
   assert.equal(filtered.watch(client), filtered);
   assert.throws(() => filtered.watch({ ...client, watch: () => {} }), /only reads/);
@@ -301,7 +301,7 @@ async function types(db: DatabaseSync) {
   // @ts-expect-error no .watch() on a client that watches nothing
   squares.bindClient(db).watch();
   // A count is one row, which the keyed client watches as a value.
-  const counted: Live<number> = await unordered.extend(count()).watch(diff, { owner: "ada" }, { onChanged: (n) => n.toFixed() });
+  const counted: Live<number> = await count(unordered).watch(diff, { owner: "ada" }, { onChanged: (n) => n.toFixed() });
   // A query that may return a list or one row is a list to a client that refuses an unordered one.
   const either = null! as Query<{}, { id: number }, Cardinality, "postgres">;
   // @ts-expect-error its cardinality is not known, so it may be an unordered list

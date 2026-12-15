@@ -3,11 +3,65 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import reylo from "../src/vite.ts";
 import { tooling } from "../src/tooling-loader.ts";
 import { DatabaseSync } from "node:sqlite";
 import { closeSessions } from "./helpers.ts";
+
+test("a plugin instance refuses concurrent bounded builds", async () => {
+  const plugin = reylo();
+  const first = { getModuleIds: () => [] };
+  const second = { getModuleIds: () => [] };
+  plugin.buildStart.call(first);
+  let refused: Error | undefined;
+  try { plugin.buildStart.call(second); } catch (error) { refused = error as Error; }
+  assert.match(refused?.message ?? "", /cannot run concurrent builds/);
+  await plugin.buildEnd.handler.call(second, refused);
+  plugin.closeBundle.call(second, refused);
+  assert.throws(() => plugin.buildStart.call(second), /already ended/);
+  const third = { getModuleIds: () => [] };
+  assert.throws(() => plugin.buildStart.call(third), /cannot run concurrent builds/);
+  await plugin.buildEnd.handler.call(first);
+  plugin.buildStart.call(third);
+  await plugin.buildEnd.handler.call(third);
+});
+
+test("a Rolldown watcher starts a fresh build after interrupted hooks", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-watch-restart-"));
+  const id = join(root, "q.sql");
+  writeFileSync(id, "select 1");
+  const builds: unknown[] = [];
+  t.mock.method(await tooling(), "bundledModule", async (...args: Parameters<typeof import("../src/loader.ts").bundledModule>) => {
+    builds.push(args[3]);
+    return { code: "", entry: id, watched: [], missing: [], directories: [] };
+  });
+  const plugin = reylo();
+  const context = { data: {}, meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile() {}, warn: assert.fail, getModuleIds: () => [id] };
+  try {
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    // A preceding hook failed, so neither buildEnd nor watchChange reached this plugin.
+    plugin.closeBundle.call(context);
+    plugin.buildStart.call(context);
+    await plugin.load.handler.call(context, id);
+    assert.notEqual(builds[0], builds[1]);
+    plugin.closeWatcher.call(context);
+    const next = { ...context, data: {} };
+    plugin.buildStart.call(next);
+    await plugin.buildEnd.handler.call(next);
+  } finally {
+    plugin.closeWatcher.call(context);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a closed Rollup watcher cannot start a late graph", () => {
+  const plugin = reylo();
+  const context = { getModuleIds: () => [] };
+  plugin.closeWatcher.call(context);
+  assert.throws(() => plugin.buildStart.call(context), /already ended/);
+});
 
 test("Rolldown observes the first directory change but not ordinary files in the workspace", async t => {
   const root = mkdtempSync(join(tmpdir(), "reylo-members-"));
@@ -28,8 +82,9 @@ test("Rolldown observes the first directory change but not ordinary files in the
   try {
     await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
     files.delete(id);
-    assert.equal(files.size, 1);
-    const signal = [...files][0]!;
+    assert.equal(files.size, 2);
+    assert.ok([...files].some((file) => basename(file).startsWith("build-")));
+    const signal = [...files].find((file) => !basename(file).startsWith("build-"))!;
     const read = () => readFileSync(signal, "utf8");
     const change = async (update: () => void) => {
       const before = read();
@@ -57,6 +112,10 @@ test("Rolldown's missing input watches stay local to the package that reads them
   const root = mkdtempSync(join(tmpdir(), "reylo-rolldown-"));
   const plugin = reylo();
   plugin.configResolved({ root });
+  let files = new Set<string>();
+  let live = [join(root, "a", "q.sql"), join(root, "b", "q.sql")];
+  const context = { meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file: string) => files.add(file), warn: assert.fail, getModuleIds: () => live };
+  plugin.buildStart.call(context);
   const load = async (name: string) => {
     const dir = join(root, name);
     mkdirSync(dir);
@@ -65,8 +124,8 @@ test("Rolldown's missing input watches stay local to the package that reads them
     new DatabaseSync(join(dir, "db.sqlite")).close();
     const id = join(dir, "q.sql");
     writeFileSync(id, "select 1 as one");
-    const files = new Set<string>();
-    await plugin.load.handler.call({ meta: { watchMode: true, rolldownVersion: "1" }, addWatchFile: (file) => files.add(file), warn: assert.fail }, id);
+    files = new Set<string>();
+    await plugin.load.handler.call(context, id);
     return files;
   };
   try {
@@ -74,14 +133,17 @@ test("Rolldown's missing input watches stay local to the package that reads them
     const b = await load("b");
     const size = (file: string) => statSync(file, { throwIfNoEntry: false })?.size;
     const before = new Map([...a, ...b].map((file) => [file, size(file)]));
+    await plugin.buildEnd.handler.call(context);
     writeFileSync(join(root, "a", ".env.local"), "DATABASE_URL=file:./other.db\n");
     const changed = (file: string) => size(file) !== before.get(file);
     for (const deadline = Date.now() + 5000; ![...a].some(changed); await sleep(50)) {
       if (Date.now() > deadline) assert.fail("no rebuild in a");
     }
     assert.deepEqual([...b].filter(changed), []);
-    await plugin.buildEnd.handler.call({ getModuleIds: () => [join(root, "b", "q.sql")] });
-    plugin.buildStart();
+    plugin.buildStart.call(context);
+    live = [join(root, "b", "q.sql")];
+    await plugin.buildEnd.handler.call(context);
+    plugin.buildStart.call(context);
     assert.ok([...a].some((file) => size(file) === undefined));
     assert.deepEqual([...b].filter(changed), []);
   } finally {

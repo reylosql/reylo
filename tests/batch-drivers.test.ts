@@ -73,8 +73,8 @@ test("batch() on @libsql/client runs one transaction, a read one where every sta
   assert.deepEqual(seen, ["write", "write", "read"]);
   const users = defineQuery<{}, { id: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select id from users", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, readOnly: true });
   const sorted = users.extend(orderBy`id`);
-  assert.deepEqual(await batch(client, [sorted.extend(count()).bindParams()]), [2]);
-  assert.deepEqual(await batch(client, [sorted.extend(where`id > 1`, count()).bindParams()]), [1]);
+  assert.deepEqual(await batch(client, [count(sorted).bindParams()]), [2]);
+  assert.deepEqual(await batch(client, [count(sorted.extend(where`id > 1`)).bindParams()]), [1]);
   assert.deepEqual(seen.slice(3), ["read", "write"]);
   // On a Transaction, the batch runs in it, and goes when it rolls back.
   const tx = await client.transaction("write");

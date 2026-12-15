@@ -121,8 +121,8 @@ fn level(from: &[TableWithJoins], group_by: &GroupByExpr, outer: Vec<(String, Ve
         }
     }
     let group_by = match group_by {
-        GroupByExpr::Expressions(e, _) if !e.is_empty() => format!(" GROUP BY {}", e.iter().map(Expr::to_string).collect::<Vec<_>>().join(", ")),
-        _ => String::new(),
+        GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
+        g => format!(" {g}"),
     };
     Level { from: from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", "), names, group_by, outer }
 }

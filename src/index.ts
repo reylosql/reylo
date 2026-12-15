@@ -5,7 +5,7 @@ import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
-import { errorsAt, MODULE } from "./query-internals.ts";
+import { COUNTED, errorsAt, MODULE } from "./query-internals.ts";
 import { watcherOf, type StandardWatchV1 } from "./standard-watch.ts";
 import type { Structured } from "./rows.ts";
 import { lastOfEach, type RowBuilder } from "./row.ts";
@@ -23,9 +23,9 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { CLAUSE, columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
+import { CLAUSE, columnsOf, countClause, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
-export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
+export { limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
 
 export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
@@ -166,14 +166,14 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   trySync(client: SyncClientFor<D>, ...args: SyncArgs<Params>): TryResult<Materialize<Row, C>, E>;
   /**
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
-   * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
-   * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
-   * takes a query on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages or locks its
-   * rows itself.
+   * The statement runs as its file writes it, inside a query that filters, sorts or pages its rows,
+   * so the new query has this one's parameters and row; `count(query)` counts them. It takes a query
+   * on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages
+   * or locks its rows itself.
    *
    * @preview A new release may change it.
    */
-  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? Cs : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
+  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<Row>, ...Clause<Row>[]] : never) : never): this;
   /**
    * Watches the statement on a client that keeps a query's result live (Standard Watch,
    * `~standard.watch`): the parameters as `.run()` takes them, then the client's own options, and
@@ -252,8 +252,27 @@ export function batch<const T extends readonly Batchable<any, any, Cardinality, 
   }
 }
 
-/** What a query with clauses returns, by its last clause: one number after a count, each where it may be either. */
-type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
+/**
+ * Counts the rows a query returns, as a query of one number: `await count(posts.extend(where\`…\`)).run(db, params)`.
+ * The count keeps the query's filters and leaves out its sorts, which change no count. It takes a
+ * query on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that pages
+ * them: count the query before `limit()` and `offset()`.
+ *
+ * @preview A new release may change it.
+ */
+export function count<Params, Row, D extends "postgres" | "mysql" | "sqlite", E>(query: Query<Params, Row, "many", D, E>): Query<Params, number, "one", D, E> {
+  // A clause given beside the query, as a count was once given beside its clauses, would count no
+  // filter at all. Any other argument is a callback's, as `queries.map(count)` passes an index.
+  for (let i = 1; i < arguments.length; i++) {
+    if (isClause(arguments[i])) throw new TypeError("count() takes the query alone, with its clauses given to .extend() first: count(posts.extend(where`…`)).");
+  }
+  // The query's own copy of reylo builds the count, from the clause handed to it, so that a bundle
+  // holds the SQL writer only where it imports count().
+  const counted = (query as { readonly [COUNTED]?: (clause: Clause) => Query<Params, number, "one", D, E> } | null | undefined)?.[COUNTED];
+  if (typeof counted === "function") return counted(countClause());
+  if (query !== null && typeof query === "object" && MODULE in query) throw new TypeError("count() takes a query built by this version of reylo or a later one, and this query's copy of reylo is older: install one version of reylo.");
+  throw new TypeError("count() takes a query and counts the rows it returns: count(posts), or count(posts.extend(where`…`)).");
+}
 
 /**
  * A query's columns, each as `$` and its name, for a filter or a sort: those of a row of named
@@ -473,7 +492,21 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   return queryOf<Params, Row, C, D>(module);
 }
 
-/** The query object of a module: `define`'s, and one with clauses. */
+/**
+ * The module of `module` with `clauses`, or the count around it. A count returns a column of its own,
+ * read by the process's reader of its kind, which the count installs; a column no installed reader
+ * reads is refused rather than read as its text. A clause returns the columns the query was defined with.
+ */
+function withClauses<D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]): QueryModule<D> {
+  const extended = extendModule(module, clauses);
+  if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
+    for (const clause of clauses) if (clause[CLAUSE].readers) installReaders(clause[CLAUSE].readers);
+    checkReaders(extended.columns, installedReaders(), extended.source);
+  }
+  return extended;
+}
+
+/** The query object of a module: `define`'s, one with clauses, and a count. */
 function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   const { dialect, runtime } = module;
   const cardinality = (module.cardinality ?? "many") as C;
@@ -537,17 +570,10 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }) as Query<Params, Row, C, D>["trySync"],
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
-      if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      // A count returns a column of its own, read by the process's reader of its kind, which the
-      // clause installs, whichever clause's assembler wrote the query; a column no installed reader
-      // reads is refused rather than read as its text, as an older copy of reylo's count would be.
-      // Every other clause returns the columns the query was defined with.
-      const extended = extendModule(module, clauses);
-      if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
-        for (const clause of clauses) if (clause[CLAUSE].readers) installReaders(clause[CLAUSE].readers);
-        checkReaders(extended.columns, installedReaders(), extended.source);
-      }
-      return queryOf(extended);
+      if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit and offset from "reylo".`);
+      // An earlier copy of reylo's count() was a clause, which counted its query from inside `.extend()`.
+      if (clauses.some((clause) => clause[CLAUSE].stage === "count")) throw new TypeError(`${where}.extend() takes no count: count() takes the query it counts, as count(posts.extend(where\`…\`)).`);
+      return queryOf(withClauses(module, clauses));
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
@@ -689,5 +715,11 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   }
   // A stream may come from another bundle, with different ParameterError and DecodeError classes.
   Object.defineProperty(query, MODULE, { value: Object.assign(module, { named }) });
+  Object.defineProperty(query, COUNTED, {
+    value: (clause: unknown) => {
+      if (!isClause(clause) || clause[CLAUSE].stage !== "count") throw new TypeError(`${where}A query's count takes the clause of count() from "reylo".`);
+      return queryOf(withClauses(module, [clause]));
+    },
+  });
   return query as Query<Params, Row, C, D> & QueryColumns<Row>;
 }

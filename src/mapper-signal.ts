@@ -9,6 +9,30 @@ const SLOTS = 16;
 const active = new Map<string, number>();
 let rotor = randomInt(SLOTS);
 
+/**
+ * A directory as TypeScript's watcher names it. TypeScript watches a file's real directory and, in
+ * build mode, matches the events it reports against the name the file was given, so a signal is
+ * written by its real name or never seen. The real path is TypeScript's own (its osvfs Realpath): on
+ * Windows the final path of the open directory, with no 8.3 short name, a subst drive's own volume and
+ * links and junctions followed, as `realpathSync.native` gives it; elsewhere links followed. A network
+ * path, which TypeScript never reads, stays as written, and so does a local one that resolves to one
+ * (a mapped drive), as TypeScript keeps it.
+ */
+export function watchedPath(dir: string): string {
+  if (isNetworkPath(dir)) return dir;
+  try {
+    const real = process.platform === "win32" ? realpathSync.native(dir) : realpathSync(dir);
+    return isNetworkPath(real) ? dir : real;
+  } catch {
+    return dir;
+  }
+}
+
+/** Whether Windows may reach a path over the network, as TypeScript tells (UNC, device and object paths, either separator): TypeScript reads and watches no such path. */
+export function isNetworkPath(path: string): boolean {
+  return /^[\\/][\\/]/.test(path) || /^[\\/]\?\?(?:[\\/]|$)/.test(path);
+}
+
 /** The record needs a new sibling and a rename, not just a writable signal file. */
 export function recordWritable(record: string): boolean {
   try { accessSync(record, constants.W_OK); } catch (error) {
@@ -75,7 +99,7 @@ function openRegular(path: string, create: boolean): number {
 /** Acquire a reusable signal without resetting a path another compiler watches. */
 export function mapperSignal(prefix: string, key: string, prepare?: () => void) {
   if (!prepare) mkdirSync(dirname(prefix), { recursive: true });
-  prefix = join(realpathSync(dirname(prefix)), basename(prefix));
+  prefix = join(watchedPath(dirname(prefix)), basename(prefix));
   rotor = (rotor + randomInt(1, SLOTS)) % SLOTS;
   let hash = rotor;
   for (const char of key) hash = (hash * 33 + char.charCodeAt(0)) >>> 0;
@@ -121,7 +145,7 @@ export function mapperSignal(prefix: string, key: string, prepare?: () => void) 
 export function localMapperSignal(record: string, key: string, temp = tmpdir()) {
   const user = String(process.getuid?.() ?? process.env.USERNAME ?? "user");
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-  const parent = realpathSync(temp);
+  const parent = watchedPath(temp);
   const name = `reylo-mapper-${hash(user).slice(0, 16)}`;
   for (let bank = 0; bank < SLOTS; bank++) {
     try {

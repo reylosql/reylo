@@ -648,7 +648,7 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
 /// name of one part, bare, in brackets or in double quotes, compared without case.
-fn names_cte(ctes: &[String], name: &str) -> bool {
+pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
     let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
         Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
         _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
@@ -729,6 +729,27 @@ mod tests {
         assert_eq!((a.columns[0].nullable, a.columns[1].nullable), (false, true));
         assert_eq!(a.kind, Some(StatementKind::Select));
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_rollup_over_a_key_returns_its_row_and_the_total() {
+        let customers = |sql: &str| {
+            analyzed(sql, &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            })
+        };
+        for sql in ["select id, count(*) as n from dbo.customers where id = 1 group by rollup(id)", "select id, count(*) as n from dbo.customers where id = 1 group by cube(id)"] {
+            let a = customers(sql);
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+            assert_eq!(a.cardinality, Cardinality::Many, "{sql}");
+        }
+        assert_eq!(customers("select id, count(*) as n from dbo.customers where id = 1 group by id").cardinality, Cardinality::AtMostOne);
     }
 
     #[test]
