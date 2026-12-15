@@ -15,7 +15,7 @@ import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import type { WorkspaceListing, workspaceWatch } from "./installed-drivers.ts";
-import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { canonical, listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
 
 type WorkspaceWatch = ReturnType<typeof workspaceWatch>;
 
@@ -28,19 +28,6 @@ type VitestContext = {
 /** Whether `id` is a module the plugin makes: a `.sql` file's, or reylo's placeholder, filled with the project's migrations. A Vite id may carry a query (`?v=…`), which no file's path holds. */
 function makes(id: string): boolean {
   return id.endsWith(".sql") || isPlaceholder(id.replace(/\?.*$/, ""));
-}
-
-/** A directory's path as the file system names it, since a watcher may name it another way than the project's root does (on Windows, by its short 8.3 name or with another drive letter's case). A directory not made yet is named through its nearest existing ancestor, so that its name holds once it is made. */
-function canonical(path: string): string {
-  const rest: string[] = [];
-  for (let at = resolve(path); ; at = dirname(at)) {
-    try {
-      return join(realpathSync.native(at), ...rest);
-    } catch {
-      if (dirname(at) === at) return resolve(path);
-      rest.unshift(basename(at));
-    }
-  }
 }
 
 // A selector may itself be a symlink. Its name must be the same before and after it exists.

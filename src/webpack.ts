@@ -1,6 +1,5 @@
 // A webpack-style loader, for webpack 5, Rspack and Next.js with Turbopack, which take loaders
-// (not plugins) for a file type. Turbopack takes the same function as `reylo/turbopack`
-// (`src/turbopack.ts`), so that each host's config names its own host:
+// (not plugins) for a file type. `reylo/turbopack` scopes its watches to the build root:
 //   webpack / Rspack:  import { rule } from "reylo/webpack"; module.rules: [rule()]
 //   Turbopack:         turbopack: { rules: { "*.sql": { loaders: ["reylo/turbopack"], as: "*.js" } } }
 // Besides a `.sql` file, it fills reylo's placeholder module with the project's migrations, which
