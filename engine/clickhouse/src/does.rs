@@ -217,7 +217,9 @@ fn listed<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
 /// `(kind, …)` of five more texts each. `None` where there is nothing to ask.
 fn catalog(reached: &Reached, named: &BTreeSet<String>, written: Option<&Written>) -> Option<String> {
     let functions: BTreeSet<&String> = reached.calls.iter().map(|(name, _)| name).filter(|name| !OWN_SYNTAX.contains(&name.as_str())).collect();
-    let tables: BTreeSet<&String> = reached.tables.iter().chain(named).collect();
+    // A name with what the server writes of FINAL after it is asked by both readings ([`reach`]).
+    let bare: Vec<String> = reached.tables.iter().filter_map(|name| name.rsplit_once(", final: ").map(|(bare, _)| bare.to_string())).collect();
+    let tables: BTreeSet<&String> = reached.tables.iter().chain(named).chain(&bare).collect();
     let functions_of_tables: BTreeSet<&String> = reached.table_functions.iter().collect();
     let mut parts = Vec::new();
     if !functions.is_empty() {
