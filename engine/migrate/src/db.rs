@@ -2430,7 +2430,8 @@ fn creates_as(texts: &[&str], role: &str) -> bool {
         let mut selected = false;
         crate::sql::split_statements(sql, Dialect::Postgres).iter().any(|s| {
             let head = crate::sql::head(s, 1);
-            if selected && matches!(head.as_str(), "CREATE" | "IMPORT") {
+            // A procedure or prepared statement can create objects too.
+            if selected && matches!(head.as_str(), "CREATE" | "IMPORT" | "DO" | "CALL" | "EXECUTE") {
                 return true;
             }
             if !matches!(head.as_str(), "SET" | "RESET") && !selected {

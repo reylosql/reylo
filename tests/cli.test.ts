@@ -494,8 +494,22 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   migrate("new", "price");
   migrate("dev");
   const price = readdirSync(dir).find(f => f.endsWith("_price.sql"))!;
+  // A second deployment begins with pgcrypto already installed.
+  const other = await postgresDatabase("reylo_compare_provisioned", "create extension pgcrypto");
+  t.after(other.drop);
+  const deploy = () => {
+    const run = reylo(root, ["migrate", "deploy", "--url", other.url], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err + run.out);
+  };
+  deploy();
   writeFileSync(join(root, "digest.sql"), "select public.digest('data'::text, 'sha256'::text)");
   writeFileSync(join(root, "store.sql"), "select public.hstore('a'::text, 'b'::text)");
+  const preinstalled = (migration = price) => {
+    const run = reylo(root, ["analyze", "digest.sql", "store.sql", "--url", other.url, "--migration", migration], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err || run.out);
+    assert.deepEqual(JSON.parse(run.out), { checked: 2, changes: [], unchecked: [] });
+  };
+  preinstalled();
   const compare = () => {
     const run = reylo(root, ["analyze", "digest.sql", "store.sql", "--url", url, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
     assert.equal(run.status, 1, run.err || run.out);
@@ -512,8 +526,24 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   const hash = readdirSync(dir).find(f => f.endsWith("_hash.sql"))!;
   assert.match(readFileSync(join(dir, hash), "utf8"), /create extension if not exists pgcrypto/i);
   assert.deepEqual(compare(), before);
+  preinstalled(hash);
   migrate("dev");
   assert.deepEqual(compare(), before);
+  deploy();
+  preinstalled();
+  preinstalled(hash);
+  const installed = reylo(root, ["analyze", "digest.sql", "--url", url, "--migration", hash], { env: { REYLO_NO_CACHE: "1" } });
+  assert.equal(installed.status, 1, installed.err || installed.out);
+  const [digest] = JSON.parse(installed.out).unchecked;
+  assert.match(digest.before[0].message, /digest/);
+  assert.deepEqual(digest.after, []);
+  for (const fingerprint of ["unrelated", null]) {
+    await other.sql`update __reylo_migrations set fingerprint = ${fingerprint}`;
+    const unknown = reylo(root, ["analyze", "digest.sql", "--url", other.url, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(unknown.status, 2, unknown.out || unknown.err);
+    assert.match(unknown.err, /pgcrypto.*fingerprint/i);
+    assert.equal(unknown.out, "");
+  }
   // The live extension and IF NOT EXISTS alone can't say when it arrived.
   const reader = new URL(url);
   reader.username = `reylo_compare_history_${process.pid}`;
@@ -591,6 +621,10 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
   assert.equal(conflict.status, 2);
   assert.match(conflict.err, /shadow_url.*role/i);
   assert.equal(conflict.out, "");
+  writeFileSync(init, `grant create on schema public to ${previous}; set local role ${previous}; do $$ begin create table items (id int); end $$`);
+  const procedural = compare(builder.href);
+  assert.equal(procedural.status, 2);
+  assert.match(procedural.err, /shadow_url.*role/i);
   writeFileSync(init, "create table items (id int)");
   await sql.unsafe(`alter default privileges for role ${login} grant select on tables to ${reader}`);
   for (const shadow of shadows) {
