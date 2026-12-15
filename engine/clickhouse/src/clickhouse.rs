@@ -63,7 +63,7 @@
 
 use crate::api::{Analysis, Column, Diagnostic, Param, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::tree::{Flow, Item, Operands, Pick};
+use crate::tree::{Flow, Item, Operands, Pick, Tree};
 use crate::types::{self, Arg, Named};
 use reylo_engine_core::analysis::{self, ResultTarget};
 use reylo_engine_core::api::DbError;
@@ -847,10 +847,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
-    if crate::tree::setting(&parsed_lines, "additional_table_filters") == Some(true) {
+    let parsed_tree = Tree::read(&parsed_lines, &[]);
+    if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
         return refuse(vec![whole(sql, "The statement sets additional_table_filters, which the type check reads every table as empty with, since a scalar subquery's type follows the rows a table holds: set it in the user's profile instead.", 10, None)]);
     }
-    let tables = crate::tree::tables(&parsed_lines);
+    let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
     let emptied = |names: &[&String]| {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
@@ -931,16 +932,17 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // A limit a parameter gives is the caller's: the tree shows it folded from the value it was
     // read with, which is no number the statement fixes.
     let lines: Vec<&str> = tree.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
+    let shown = Tree::read(&lines, &[]);
     // What a result in rows cannot carry, or a setting of the statement's own would write otherwise,
     // where the tree shows each SETTINGS clause the statement has.
-    if ast.as_ref().is_ok_and(|ast| crate::tree::clauses(&lines).is_some_and(|shown| shown < set_clauses(ast))) {
+    if ast.as_ref().is_ok_and(|ast| shown.as_ref().is_some_and(|tree| tree.clauses() < set_clauses(ast))) {
         return refuse(vec![whole(sql, HIDDEN, 10, None)]);
     }
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
     // A tree the server doesn't show proves nothing.
-    let proven = crate::tree::rows(&lines).and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
+    let proven = shown.as_ref().map(Tree::rows).unwrap_or_default().and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
     let proven = match valued {
         Some(valued) => proven.and(valued?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows_with_values(&node_lines(&rows)))),
         None => proven,
@@ -967,7 +969,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.cardinality_reason = reason.map(String::from);
     typed.read_only = true;
     // ClickHouse names a column with no alias by its expression's text, which is no name to rely on.
-    let items = parsed.as_ref().ok().and_then(|rows| crate::tree::items(&node_lines(rows)));
+    let items = parsed_tree.as_ref().and_then(Tree::items);
     let targets = targets(sql, &typed.columns, items);
     analysis::names(sql, Dialect::Clickhouse, &mut typed, Some(&targets), &|_| None);
     // A name ClickHouse makes of an expression holds each constant in it, a parameter's value too,
@@ -1623,8 +1625,10 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             Err(_) if !computed.is_empty() && !whole => None,
             Err(_) => return None,
         };
+        // One reading of the tree answers each question of it below.
+        let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &placeholder_types));
         // Each stand-in is told by the comment that numbers its placeholder.
-        let told = lines.as_ref().and_then(|lines| crate::tree::flows(lines, &placeholder_types, &held_by_select));
+        let told = shown.as_ref().and_then(|tree| tree.flows(&held_by_select));
         let flows: Vec<Flow> = if computed.is_empty() {
             told?
         } else {
@@ -1635,16 +1639,16 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
                 None => vec![held; rows.len()],
             }
         };
-        let converted = match (whole, &lines) {
-            (true, Some(lines)) => Some(crate::tree::conversions(lines).filter(|converted| converted.len() == rows.len())?),
+        let converted = match (whole, &shown) {
+            (true, Some(tree)) => Some(tree.conversions().filter(|converted| converted.len() == rows.len())?),
             (true, None) => return None,
             (false, _) => None,
         };
-        let chosen = lines.as_ref().map(|lines| crate::tree::choices(lines)).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
-        let computed_from = lines.as_ref().map(|lines| crate::tree::operands(lines, &placeholder_types)).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
+        let chosen = shown.as_ref().map(Tree::choices).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
+        let computed_from = shown.as_ref().map(Tree::operands).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
         // What its SETTINGS set the settings that change what a conversion gives to, where its tree says.
-        let hidden = lines.as_ref().zip(ast.as_ref().ok()).is_some_and(|(lines, ast)| crate::tree::clauses(lines).is_some_and(|shown| shown < set_clauses(ast)));
-        let set = (!hidden).then(|| SETTINGS_READ.map(|name| lines.as_ref().and_then(|lines| crate::tree::setting(lines, name))));
+        let hidden = shown.as_ref().zip(ast.as_ref().ok()).is_some_and(|(tree, ast)| tree.clauses() < set_clauses(ast));
+        let set = (!hidden).then(|| SETTINGS_READ.map(|name| shown.as_ref().map(|tree| tree.setting(name))));
         (flows.len() == rows.len()).then(|| (rows.iter().zip(flows).zip(chosen).zip(computed_from).map(|(((row, flow), choices), operands)| Told { ty: text(row, 1), flow, operands, choices }).collect(), converted, set))
     };
     // Why the server's answer says nothing, where it does not.
