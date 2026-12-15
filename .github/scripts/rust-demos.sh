@@ -144,7 +144,7 @@ refuses vector_as_integers 'update items set embedding = :near where id = 1' 'ne
 refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(pgvector::)?HalfVector`'
 refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' 'the parameter `near` is [a-z_."]*halfvec, and takes a `pgvector::HalfVector` or its text, not `(std::vec::)?Vec<f32>`'
 refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' 'the parameter `near` is [a-z_."]*halfvec, and takes .*, not `(pgvector::)?Vector`'
-refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `(crate::queries::)?CustomUserRow`'
+refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `((crate::)?queries::)?CustomUserRow`'
 # On MySQL, `?` optional defaults in `::rows(…)` require per-call SQL rewriting and are refused clearly.
 mysql_main=rust/demo-mysql/src/main.rs
 cp "$mysql_main" "${RUNNER_TEMP:-/tmp}/mysql-main.rs"
