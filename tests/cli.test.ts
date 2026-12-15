@@ -397,7 +397,6 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
     create role ${login} login createdb;
     create role ${owner};
     grant ${owner} to ${login};
-    alter role ${login} in database ${target.pathname.slice(1)} set search_path = "$user", public;
   `);
   const root = project();
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -420,9 +419,20 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
     assert.deepEqual(changes.map((c: { file: string }) => c.file), ["owner.sql"]);
     assert.equal(changes[0].columns[0].after.name, "price");
   };
-  check();
-  writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
-  check();
+  const config = join(root, ".reylo.yaml");
+  const checkPath = async (schema: string) => {
+    await sql.unsafe(`alter role ${login} in database ${target.pathname.slice(1)} set search_path = ${schema}, public`);
+    check();
+    writeFileSync(config, "shadow_url: ${SHADOW_URL}\n");
+    check();
+    rmSync(config);
+  };
+  await checkPath('"$user"');
+  // Neither name is visible on the live database. The migration runs as
+  // the role that owns its schema in the replayed history.
+  await sql.unsafe(`create schema ${login}; create schema ${owner}`);
+  await checkPath('"$user"');
+  await checkPath(owner);
 });
 
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {

@@ -2372,11 +2372,10 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 #[cfg(feature = "cli")]
 const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
-/// Omit inaccessible schemas owned by others. Only a substitute role
-/// needs a fixed name for `"$user"`: when the project login runs the
-/// migrations, Postgres resolves it again after each SET ROLE.
+/// A substitute role needs the project's name for `"$user"` and must
+/// omit inaccessible schemas owned by others.
 #[cfg(feature = "cli")]
-async fn pg_shadow_path(target: &mut Db, startup: &Row, replay_as: &str) -> Result<String, Error> {
+async fn pg_substitute_path(target: &mut Db, startup: &Row) -> Result<String, Error> {
     let Db::Postgres(client, _) = target else { return Err(Error::new("a Postgres shadow needs a direct connection".into())) };
     let role = startup.text("actor");
     let mut quoted = false;
@@ -2396,7 +2395,7 @@ async fn pg_shadow_path(target: &mut Db, startup: &Row, replay_as: &str) -> Resu
         };
         let user = name == "$user";
         names.push(if user { role.to_string() } else { name });
-        values.push(if user && replay_as != role { ident(role) } else { entry.to_string() });
+        values.push(if user { ident(role) } else { entry.to_string() });
     }
     let hidden = client
         .query(
@@ -2520,7 +2519,7 @@ impl Server {
                     // With the same role, Postgres resolves the original path
                     // against the grants at each step, not the live ones.
                     let value = if shadow_url.is_some() && maintenance.text("actor") != path.text("actor") {
-                        pg_shadow_path(target, path, maintenance.text("actor")).await?
+                        pg_substitute_path(target, path).await?
                     } else {
                         path.text("path").to_string()
                     };
@@ -2753,8 +2752,9 @@ impl Server {
             }
             let login = ident(role.text("login"));
             let actor = ident(role.text("actor"));
-            let path = pg_shadow_path(target, role, role.text("actor")).await?;
-            shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[&path]).await?;
+            // As in a direct replay, let Postgres resolve the original path
+            // after each change of role or grants, not against today's schemas.
+            shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[role.text("path")]).await?;
             shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
             shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
             if !shadow.db.rows(identity).await?.first().is_some_and(|r| r.text("actor") == role.text("actor") && r.text("login") == role.text("login")) {
