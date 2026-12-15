@@ -107,6 +107,12 @@ mod tests {
         crate::batch::parse(sql).is_some_and(|s| only_reads(&s))
     }
 
+    /// That the parser reads the batch, and the walk finds it does more than read.
+    fn more(sql: &str) {
+        let statements = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it"));
+        assert!(!only_reads(&statements), "{sql}");
+    }
+
     #[test]
     fn a_select_and_its_variables_only_read() {
         for sql in [
@@ -137,7 +143,7 @@ mod tests {
             "with x as (select 1 as a) select a into t2 from x union all select 2 union all select 3",
             "(select a into t2 from t) union all select a from u",
         ] {
-            assert!(!reads(sql), "{sql}");
+            more(sql);
         }
     }
 
@@ -155,7 +161,7 @@ mod tests {
                 format!("select id from users ({hint})"),
                 format!("select id from users with ({})", hint.to_uppercase()),
             ] {
-                assert!(!reads(&sql), "{sql}");
+                more(&sql);
             }
         }
     }
@@ -174,7 +180,7 @@ mod tests {
             "set language us_english; select 1 as a",
             "declare c cursor for select id from users; select 1 as a",
         ] {
-            assert!(!reads(sql), "{sql}");
+            more(sql);
         }
     }
 
@@ -186,7 +192,7 @@ mod tests {
             "select id from lnk.app.dbo.users",
             "raiserror('x', 10, 1) with log; select 1 as a",
         ] {
-            assert!(!reads(sql), "{sql}");
+            more(sql);
         }
     }
 
