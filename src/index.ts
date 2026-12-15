@@ -620,7 +620,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     return given;
   }
   function carriesSignal(a: unknown): boolean {
-    return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
+    return isSignal(a) || (a !== null && typeof a === "object" && (Object.hasOwn(a, "signal") || Object.hasOwn(a, "savepoint")));
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, published on the tracing channel as one
   // call each (src/trace.ts).

@@ -519,6 +519,9 @@ export class SavepointError extends Error {
 
 let savepoints = 0;
 
+/** The savepoint calls of each connection, in turn: the last one's end, which the next waits for. */
+const inTurn = new WeakMap<object, Promise<void>>();
+
 /**
  * `run`, the statement, inside a savepoint on `client` (`{ savepoint: true }`): released where it
  * succeeds, rolled back to and released where it fails, so the transaction carries on either way and
@@ -526,12 +529,49 @@ let savepoints = 0;
  * statement that failed in it, caught or not, so there the statement runs in the transaction's own
  * `savepoint()`. Every other client gets the statements themselves, by the path the statement takes.
  * Postgres refuses a savepoint outside a transaction, so a pool, whose every statement runs on its
- * own, is refused. Each savepoint has a name of its own, so that two calls never release or roll back
- * each other's.
+ * own, is refused. A connection's savepoints are a stack, so where an app starts several calls at once
+ * on one transaction (`Promise.all`), each waits for the one before it to end: a rollback would undo
+ * every statement sent since its savepoint, another call's included. A statement sent without the
+ * option meanwhile is undone with it, which no queue of Reylo's can prevent.
  */
-export async function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
+export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
   const c = unwrapped(query, client);
-  if (typeof c.savepoint === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function") return c.savepoint((sp: AnyClient) => run(sp));
+  const before = inTurn.get(c) ?? Promise.resolve();
+  const turn = before.then(() => savepointed(query, client, c, run));
+  const ended = turn.then(
+    () => {},
+    () => {},
+  );
+  inTurn.set(c, ended);
+  void ended.then(() => {
+    if (inTurn.get(c) === ended) inTurn.delete(c);
+  });
+  return turn;
+}
+
+async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
+  if (typeof c.savepoint === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function") {
+    // postgres.js's savepoint() rejects with the statement's error once it has rolled back to it, and
+    // with its own where the savepoint, the rollback or the release failed: those are never the statement's.
+    let entered = false;
+    let failed: { error: unknown } | undefined;
+    try {
+      return await c.savepoint(async (sp: AnyClient) => {
+        entered = true;
+        try {
+          return await run(sp);
+        } catch (error) {
+          failed = { error };
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (failed && error === failed.error) throw error;
+      if (!entered) throw new SavepointError(`The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
+      if (failed) throw new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(failed.error)}) failed too: ${messageOf(error)}`, { cause: error });
+      throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
+    }
+  }
   const name = `reylo_${++savepoints}`;
   const send = (text: string) => execute(client as never, { dialect: query.dialect, runtime: query.runtime, drivers: query.drivers, sql: text, text, params: [], order: [], marks: [], columns: [], cardinality: "none", readOnly: false, source: query.source });
   try {

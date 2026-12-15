@@ -347,6 +347,26 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
     assert.equal(await count.run(sql), transactions.length);
     await lite.transaction((tx: PostgresClient) => invite(tx, 8));
     assert.equal(await count.run(lite), 1);
+    // Calls started at once on one transaction take their savepoints in turn: a rollback undoes
+    // every statement since its savepoint, so one inside another's would undo that one's write.
+    const members = defineQuery<{ team: number }, number, "one", "postgres">({ dialect: "postgres", ...handWritten("select count(*)::int as n from members where team = :team", "postgres"), cardinality: "one", value: true });
+    const many = async (tx: PostgresClient, team: number) => {
+      await add.run(tx, { team, member: 1 });
+      const results = await Promise.all([1, 2, 3, 1, 4, 5].map((member) => add.try(tx, { team, member }, { savepoint: true })));
+      assert.deepEqual(results.map((r) => r.error?.code ?? "added"), ["23505", "added", "added", "23505", "added", "added"]);
+    };
+    await client.query("begin");
+    await many(client, 20);
+    await client.query("commit");
+    await sql.begin((tx: PostgresClient) => many(tx, 21));
+    for (const team of [20, 21]) assert.equal(await members.run(sql, { team }), 5);
+    // A savepoint the transaction can't take, as one an earlier error aborted, is never the statement's error.
+    for (const [label, begin] of [["pg", (f: (tx: PostgresClient) => Promise<void>) => client.query("begin").then(() => f(client)).finally(() => client.query("rollback"))], ["postgres.js", (f: (tx: PostgresClient) => Promise<void>) => sql.begin(f).catch(() => {})]] as const) {
+      await begin(async (tx) => {
+        assert.ok((await add.try(tx, { team: 1, member: 1 })).error);
+        await assert.rejects(add.try(tx, { team: 1, member: 2 }, { savepoint: true }), { name: "SavepointError", message: /^The savepoint before the statement failed: current transaction is aborted/ }, label);
+      });
+    }
     // Outside a transaction there is no savepoint to take: a pool runs each statement on its own.
     for (const [label, db] of [["pg's Pool", pool], ["postgres.js's sql", sql], ["a Knex instance", knex], ["a pg Client outside a transaction", client]] as const) {
       for (const method of ["try", "run"] as const) {
