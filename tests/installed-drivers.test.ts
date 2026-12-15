@@ -98,6 +98,37 @@ test("a build checks the workspace membership its modules read", async (t) => {
   });
 });
 
+test("workspace snapshots ignore directories excluded from discovery", async (t) => {
+  for (const name of ["node_modules", "dist", "build", "out", "target", "coverage", ".hidden"]) await t.test(name, () => {
+    const root = pkg({ workspaces: ["packages/**"] });
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app"));
+    const excluded = join(app, name);
+    try {
+      const build = {}, inputs: BuildInputs = new Map();
+      installedDrivers("postgres", app, { build, inputs, membership: true });
+      assert.ok(accept(build, inputs));
+      pkg({ name: "ignored", dependencies: { postgres: "*" } }, {}, excluded);
+      assert.ok(finishBuild(build));
+      rmSync(excluded, { recursive: true, force: true });
+      assert.ok(finishBuild(build));
+      pkg({ name: "included", dependencies: { postgres: "*" } }, {}, join(app, "included"));
+      assert.equal(finishBuild(build), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test("a literal workspace prefix inside build output is ignored", () => {
+  const root = pkg({ workspaces: ["packages/app", "packages/app/dist/nested"] });
+  const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app"));
+  const build = {}, inputs: BuildInputs = new Map();
+  try {
+    installedDrivers("postgres", app, { build, inputs, membership: true });
+    assert.ok(accept(build, inputs));
+    pkg({ name: "ignored", dependencies: { postgres: "*" } }, {}, join(app, "dist", "nested"));
+    assert.ok(finishBuild(build));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a manifest changed between workspace discovery and dependency traversal is reread", async (t) => {
   const root = pkg({ workspaces: ["packages/*"] });
   const app = pkg({ dependencies: { pg: "*", db: "workspace:*" } }, {}, join(root, "packages", "app"));

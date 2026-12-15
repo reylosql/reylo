@@ -17,7 +17,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
-import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { listedChildren, stamp, workspaceDirectory, type FileStamp } from "./file-stamp.ts";
 import { observeMembership, observeVersion, type BuildInputs } from "./build-inputs.ts";
 
 /**
@@ -475,9 +475,6 @@ function clean(glob: string): string {
   return glob.replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
-/** Directories a workspace's packages never sit in: dependencies and build output. */
-const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
-
 /** Like a directory entry, without following symbolic links. */
 function isDirectory(path: string): boolean {
   try {
@@ -494,7 +491,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
   const heads = patterns.map((parts) => parts[0]!);
   let names: string[];
   if (heads.every((head) => !/[*?]/.test(head))) {
-    names = [...new Set(heads)].filter((name) => {
+    names = [...new Set(heads)].filter(workspaceDirectory).filter((name) => {
       const path = join(dir, name);
       const present = isDirectory(path);
       files.prefixes.set(path, present);
@@ -508,7 +505,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       // stat a listed entry even if it's a dangling symlink: its target can appear elsewhere.
       // A filesystem can fold non-ASCII names differently from JavaScript (e.g. package.jſon).
       if (!entries.some((e) => /[^\x00-\x7f]|^package\.json$/i.test(e.name))) files.absentFromListing.add(join(dir, "package.json"));
-      names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+      names = entries.filter((e) => e.isDirectory() && workspaceDirectory(e.name)).map((e) => e.name);
       const listing = files.listings.get(dir);
       if (listing) listing.children = JSON.stringify(names.toSorted());
     } catch {
@@ -516,7 +513,6 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
     }
   }
   return names.flatMap((name) => {
-    if (SKIPPED.has(name) || name.startsWith(".")) return [];
     const rest = heads.includes("**") ? [["**"]] : patterns
       .filter((parts) => parts.length > 1 && (parts[0] === "*" || matchesGlob(name, parts[0]!)))
       .map((parts) => parts.slice(1));
