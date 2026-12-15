@@ -648,7 +648,7 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
 /// name of one part, bare, in brackets or in double quotes, compared without case.
-fn names_cte(ctes: &[String], name: &str) -> bool {
+pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
     let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
         Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
         _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {

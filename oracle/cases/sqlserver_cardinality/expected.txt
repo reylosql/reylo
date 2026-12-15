@@ -3,6 +3,7 @@ by_composite.sql: at_most_one (order_id: bigint, n: int) -> { qty: smallint }
 by_key.sql: at_most_one (id: int) -> { id: int, email: nvarchar(≤200 units, UTF-16, ill-formed) }
 by_unique.sql: at_most_one (email: nvarchar(≤200 units, UTF-16, ill-formed)) -> { id: int }
 cte.sql: many () -> { email: nvarchar(≤200 units, UTF-16, ill-formed), last: datetimeoffset(offset)? }
+cte_quoted.sql: many (id: int) -> { id: int }
 cube_composite.sql: many (order_id: bigint, n: int) -> { order_id: bigint?, n: int?, q: int? }
 cube_key.sql: many (id: int) -> { id: int?, n: int }
 delete_output.sql: many (order_id: bigint) -> { order_id: bigint, n: int }

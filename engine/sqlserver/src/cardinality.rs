@@ -65,17 +65,18 @@ pub struct Keys {
     pub ignores_duplicates: bool,
 }
 
-/// The names of the statement's common table expressions, lowercased.
+/// The names of the statement's common table expressions.
 fn ctes(statement: &Statement) -> Vec<String> {
     match statement {
-        Statement::Query(q) => q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.to_ascii_lowercase()).collect()).unwrap_or_default(),
+        Statement::Query(q) => q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.clone()).collect()).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-/// Whether a table's name is one of the statement's common table expressions.
+/// Whether a table's name is one of the statement's common table expressions, as the statement
+/// writes it: bare, in brackets or in double quotes.
 fn is_cte(statement: &Statement, name: &sqlparser::ast::ObjectName) -> bool {
-    name.0.len() == 1 && name.0.last().is_some_and(|p| ctes(statement).contains(&p.to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()))
+    crate::sqlserver::names_cte(&ctes(statement), &name.to_string())
 }
 
 /// The one table a lookup reads or writes, with the name its columns are qualified by.
@@ -470,8 +471,11 @@ mod tests {
         assert_eq!(card("select a from t where id = @p_1 or id = 2", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t join u on u.t_id = t.id where t.id = @p_1", &[&["id"]]), Cardinality::Many);
         assert_eq!(card("select a from t where ID = @p_1", &[&["id"]]), Cardinality::Many);
-        // A common table expression named like the table is not the table.
-        assert_eq!(card("with t as (select id from t cross join (values (1), (2)) x (n)) select id from t where id = @p_1", &[&["id"]]), Cardinality::Many);
+        // A common table expression named like the table is not the table, however its name is quoted.
+        for name in ["t", "[t]", "\"T\""] {
+            let sql = format!("with t as (select id from dbo.t cross join (values (1), (2)) x (n)) select id from {name} where id = @p_1");
+            assert_eq!(card(&sql, &[&["id"]]), Cardinality::Many, "{sql}");
+        }
     }
 
     #[test]
