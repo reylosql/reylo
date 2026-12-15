@@ -8,10 +8,8 @@
 //!   with dots (`[author.name]`) nests its last part in objects named by the others. A column
 //!   whose value is NULL is left out of its object unless `include_null_values`, which writes it
 //!   as `null`. `without_array_wrapper` writes the object alone, which is JSON only where the
-//!   subquery returns at most one row, as one that aggregates its own rows does, but not one whose
-//!   aggregate is a query's around it ([`crate::levels`]); `root('r')` wraps the whole in
-//!   `{"r": …}`. Over no rows the subquery is NULL, which `isnull(…, '[]')` turns into an empty
-//!   array.
+//!   subquery returns at most one row, and `root('r')` wraps the whole in `{"r": …}`. Over no
+//!   rows the subquery is NULL, which `isnull(…, '[]')` turns into an empty array.
 //! - Inside it, a column that is itself a `for json` subquery, a `json_object` or `json_array`, or
 //!   `json_query(…)` of one, is written as the JSON it holds; any other text as a string.
 //! - `for json auto` is read as `path` where its `FROM` is one table and no name has a dot; with
@@ -25,7 +23,7 @@
 use crate::levels::Levels;
 use crate::sqlserver::Described1;
 use reylo_engine_core::types::{Field, Kind, Slot, TupleType, Type};
-use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value};
+use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableWithJoins, Value};
 
 /// How many probes one statement may cost; past it its JSON is left untyped rather than turning
 /// one describe into dozens.
@@ -104,7 +102,7 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
         return Plan { columns: vec![None; columns.len()], widths, probes: Vec::new() };
     }
     // A probe reads the statement's `with` queries as the statement does.
-    let with = crate::levels::with(statement);
+    let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
     Plan { columns, widths, probes: b.probes.iter().map(|(l, values)| format!("{with}{}", probe_sql(l, values))).collect() }
 }
 
@@ -117,27 +115,12 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 
 /// A `SELECT`'s scope, from its `FROM` and `GROUP BY`.
 fn level(from: &[TableWithJoins], group_by: &GroupByExpr, outer: Vec<(String, Vec<String>)>) -> Level {
-    let mut names = Vec::new();
-    for t in from {
-        names.push(table_name(&t.relation));
-        for j in &t.joins {
-            names.push(table_name(&j.relation));
-        }
-    }
+    let names = crate::levels::names(from).iter().map(|n| n.to_ascii_lowercase()).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
     Level { from: from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", "), names, group_by, outer }
-}
-
-/// The name a `FROM` item gives its rows: its alias, else its table's last name.
-fn table_name(t: &TableFactor) -> String {
-    match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } => a.name.value.to_ascii_lowercase(),
-        TableFactor::Table { name, .. } => name.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()).unwrap_or_default(),
-        _ => String::new(),
-    }
 }
 
 /// The probe of a level's values: them, over its `FROM` and grouped as it is, and over the `FROM`s
@@ -348,11 +331,10 @@ fn unwrapped(q: &Query) -> bool {
     matches!(q.for_clause, Some(ForClause::Json { without_array_wrapper: true, .. }))
 }
 
-/// Whether a subquery returns at most one row on its face: `top 1`, an aggregate of its own with no
-/// `GROUP BY`, or no `FROM`.
+/// Whether a subquery returns at most one row on its face ([`crate::cardinality::on_face`]).
 fn one_row(q: &Query, levels: &Levels) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
-    crate::cardinality::at_most_one_row(q, s, levels)
+    crate::cardinality::on_face(q, s, levels) != reylo_engine_core::types::Cardinality::Many
 }
 
 /// A string literal's text, as a key or an empty document is written.
@@ -496,17 +478,19 @@ mod tests {
 
     #[test]
     fn an_aggregate_of_the_query_around_returns_no_one_object() {
-        let unwrapped = |sql: &str, levels: &Levels| plan(&Parser::parse_sql(&MsSqlDialect {}, &format!("select ({sql} for json path, without_array_wrapper) as doc from users u")).unwrap().pop().unwrap(), levels).columns.pop().unwrap();
-        let text = Levels::text();
-        // Its own aggregates: one row, one object.
-        assert!(matches!(unwrapped("select count(*) as n, max(p.at) as last from posts p where p.user_id = u.id", &text), Some(Json::Object { .. })));
+        // The server refusing the subquery's aggregates in its WHERE as `refuses` says.
+        let unwrapped = |sql: &str, refuses: bool| {
+            let statement = Parser::parse_sql(&MsSqlDialect {}, &format!("select ({sql} for json path, without_array_wrapper) as doc from users u")).unwrap().pop().unwrap();
+            plan(&statement, &Levels::new(Some(&statement), |_| Some(refuses))).columns.pop().unwrap()
+        };
+        // Its own aggregates: one row, one object, whatever the server says.
+        assert!(matches!(unwrapped("select count(*) as n, max(p.at) as last from posts p where p.user_id = u.id", false), Some(Json::Object { .. })));
         // The query around's: a row per post, an object each, no one document.
-        assert_eq!(unwrapped("select count(u.id) as n from posts p where p.user_id = u.id", &text), None);
+        assert_eq!(unwrapped("select count(u.id) as n from posts p where p.user_id = u.id", false), None);
         // A bare column only the server places: in the subquery's FROM, or not.
         let sum = "select sum(score) as total from posts where user_id = u.id";
-        assert_eq!(unwrapped(sum, &text), None);
-        assert!(matches!(unwrapped(sum, &Levels::new(|probe| Some(probe == "SELECT sum(score) FROM posts"))), Some(Json::Object { .. })));
-        assert_eq!(unwrapped("select max(name) as m from posts", &Levels::new(|probe| Some(probe != "SELECT max(name) FROM posts"))), None);
+        assert!(matches!(unwrapped(sum, true), Some(Json::Object { .. })));
+        assert_eq!(unwrapped(sum, false), None);
     }
 
     #[test]

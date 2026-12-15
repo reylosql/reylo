@@ -3,8 +3,8 @@
 //!
 //! - A SELECT with no FROM returns one row, and an aggregate with no GROUP BY one, however many rows
 //!   it reads; at most one with a WHERE, a HAVING, an OFFSET or FETCH, or a TOP other than a
-//!   number of at least 1, any of which can leave none. In a subquery, an aggregate that reads a
-//!   column of a query around it is that query's ([`crate::levels`]), and returns no row of its own.
+//!   number of at least 1, any of which can leave none. In a subquery, an aggregate may be a query's
+//!   around it ([`crate::levels`]).
 //! - `TOP 1` or `FETCH NEXT 1 ROWS ONLY`, without `WITH TIES` or `PERCENT`, returns at most one.
 //! - A SELECT whose GROUP BY is a ROLLUP, a CUBE, GROUPING SETS or ALL returns many, whatever its
 //!   WHERE: a row it reads counts in its own group and again in each total over it
@@ -207,10 +207,10 @@ fn limited(q: &Query, s: &Select, c: Cardinality) -> Cardinality {
     }
 }
 
-/// Whether a subquery returns at most one row on its face, whatever its keys: by its form
-/// ([`by_form`]), its aggregates placed by `levels`, or by `TOP 1` or `FETCH NEXT 1 ROWS ONLY`.
-pub(crate) fn at_most_one_row(q: &Query, s: &Select, levels: &Levels) -> bool {
-    matches!(limited(q, s, by_form(s, Level::Subquery(levels)).unwrap_or(Cardinality::Many)), Cardinality::One | Cardinality::AtMostOne)
+/// How many rows a subquery returns on its face, whatever its keys: by its form ([`by_form`]), its
+/// aggregates placed by `levels`, and its TOP, OFFSET and FETCH.
+pub(crate) fn on_face(q: &Query, s: &Select, levels: &Levels) -> Cardinality {
+    limited(q, s, by_form(s, Level::Subquery(levels)).unwrap_or(Cardinality::Many))
 }
 
 fn is_one(e: &Expr) -> bool {
@@ -458,7 +458,7 @@ mod tests {
         let face = |sql: &str| {
             let Statement::Query(q) = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap() else { panic!() };
             let SetExpr::Select(s) = q.body.as_ref() else { panic!() };
-            at_most_one_row(&q, s, &Levels::text())
+            on_face(&q, s, &Levels::text()) != Cardinality::Many
         };
         assert!(face("select count(*) as n from t") && face("select 1 as a") && face("select top 1 a, count(*) as n from t group by rollup(a)"));
         assert!(!face("select count(*) as n from t group by rollup(a)") && !face("select count(*) as n from t group by a"));

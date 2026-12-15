@@ -157,12 +157,11 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let described = describe(&rewritten.sql);
     let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
-    // Whose a subquery's aggregates are, where its text cannot tell: whether the server compiles
-    // them over the subquery's FROM alone.
-    let with = parsed.map(crate::levels::with).unwrap_or_default();
-    let levels = crate::levels::Levels::new(|probe| {
-        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{with}{probe}")), declared.clone()], Scope::Statement)?;
-        Some(rows.is_ok_and(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))))
+    // Whose a subquery's aggregates are, where its text cannot tell: whether the server refuses
+    // them in the subquery's WHERE as no outer reference's, with error 147.
+    let levels = crate::levels::Levels::new(parsed, |asked| {
+        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{asked}")), declared.clone()], Scope::Statement)?;
+        Some(rows.is_ok_and(|rows| rows.iter().any(|r| int(r.get(13)) == 147)))
     });
     let mut plan = parsed.map(|s| crate::nulls::plan(s, &levels)).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {

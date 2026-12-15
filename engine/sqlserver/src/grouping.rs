@@ -53,9 +53,9 @@ pub fn of(s: &Select, level: Level) -> Grouping {
     }
 }
 
-/// The aggregates the select list calls outside a window. A function named with its schema is the
-/// user's own (`dbo.max`), never an aggregate. An item that holds a subquery is left out: the visit
-/// reaches into it, and an aggregate there may be the subquery's.
+/// The aggregates the select list calls outside a window, by their built-in names
+/// ([`crate::nulls::name_of`]). An item that holds a subquery is left out: the visit reaches into
+/// it, and an aggregate there may be the subquery's.
 fn aggregates(s: &Select) -> Vec<Function> {
     const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct"];
     let mut found = Vec::new();
@@ -66,8 +66,7 @@ fn aggregates(s: &Select) -> Vec<Function> {
         }
         let _ = sqlparser::ast::visit_expressions(e, |e| {
             if let Expr::Function(f) = e {
-                let name = if f.name.0.len() == 1 { f.name.0[0].to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase() } else { String::new() };
-                if f.over.is_none() && AGGREGATES.contains(&name.as_str()) {
+                if f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str()) {
                     found.push(f.clone());
                 }
             }

@@ -10,9 +10,8 @@
 //! - and where the WHERE's top-level conjuncts filter out its NULLs (`x = …`, `x is not null`,
 //!   `x like …`, `x in (…)`, `x between …`);
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
-//!   are never NULL, and so is a scalar subquery of one count of its own, which returns one row: one
-//!   whose count is a query's around it ([`crate::levels`]) returns a row per row it reads, none
-//!   where it reads none; `isnull(a, b)` is not where either is not, `coalesce(…)` where one argument is
+//!   are never NULL, and so is a scalar subquery of one count that returns one row, which one whose
+//!   count is a query's around it does not ([`crate::levels`]); `isnull(a, b)` is not where either is not, `coalesce(…)` where one argument is
 //!   not, `iif(c, a, b)` and a `case` with an `else` where every result is not;
 //! - a cast, arithmetic and a string function that is NULL only on a NULL argument (`upper`,
 //!   `substring`, `dateadd`, …) are not where their arguments are not. SQL Server raises an error,
@@ -28,6 +27,7 @@
 
 use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
+use reylo_engine_core::types::Cardinality;
 use sqlparser::ast::{BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement, UnaryOperator, Value, WindowType};
 use std::collections::HashSet;
 
@@ -64,7 +64,8 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 
 /// The probe of a statement whose list the rules read: its FROM and WHERE selecting each column
 /// the list's expressions read where a rule looks at it. Reading the list asks `levels` where its
-/// subqueries' aggregates belong, beside the probe.
+/// subqueries' aggregates belong, beside the probe, which is why it reads the list even where no
+/// probe comes of it: [`never_null`] reads the same subqueries once every answer is in.
 pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Some((q, s)) = lone_select(statement) else { return Plan::default() };
     let g = crate::grouping::of(s, Level::Statement);
@@ -192,7 +193,7 @@ const AGGREGATES: &[&str] = &["sum", "avg", "min", "max", "string_agg"];
 
 /// A built-in function's name, lowercased. T-SQL calls a user's scalar function by its schema too
 /// (`dbo.upper(…)`), so a name with a schema is none of the built-ins these rules know.
-fn name_of(f: &Function) -> String {
+pub(crate) fn name_of(f: &Function) -> String {
     match f.name.0.as_slice() {
         [only] => only.to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase(),
         _ => String::new(),
@@ -244,17 +245,15 @@ fn never_null_by(e: &Expr, g: Grouping, levels: &Levels, column: &mut dyn FnMut(
     }
 }
 
-/// Whether a scalar subquery is a count of its own rows with no `GROUP BY`, `HAVING`, `TOP`,
-/// `OFFSET` or `FETCH`: it returns exactly one row, and a count is never NULL.
+/// Whether a scalar subquery is one count that returns exactly one row on its face
+/// ([`crate::cardinality::on_face`]): a count is never NULL.
 fn one_count(q: &Query, levels: &Levels) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
-    if s.projection.len() != 1 || crate::grouping::of(s, Level::Subquery(levels)) != Grouping::Whole || s.having.is_some() || s.top.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || q.for_clause.is_some() {
-        return false;
-    }
-    match &s.projection[0] {
-        SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. } => matches!(name_of(f).as_str(), "count" | "count_big") && f.over.is_none() && f.filter.is_none(),
+    let count = match s.projection.as_slice() {
+        [SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. }] => matches!(name_of(f).as_str(), "count" | "count_big") && f.over.is_none() && f.filter.is_none(),
         _ => false,
-    }
+    };
+    count && q.for_clause.is_none() && crate::cardinality::on_face(q, s, levels) == Cardinality::One
 }
 
 fn function(f: &Function, g: Grouping, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
@@ -351,8 +350,8 @@ mod tests {
         let s = parse("select c.id, (select count(*) from orders o where o.customer_id = c.id) as a, (select count(c.id) from orders o where o.customer_id = c.id) as b, (select count(o.id) from orders o where o.customer_id = c.id) as d, (select count(amount) from orders where customer_id = c.id) as e from customers c group by c.id");
         let text = Levels::text();
         assert_eq!(never_null(Some(&s), &plan(&s, &text), Some(&[false]), 5, &text)[1..], [true, false, true, false]);
-        // The server finds `amount` in the subquery's own FROM.
-        let server = Levels::new(|probe| Some(probe == "SELECT count(amount) FROM orders"));
+        // The server refuses `count(amount)` in its subquery's WHERE: it counts the subquery's rows.
+        let server = Levels::new(Some(&s), |asked| Some(asked.contains("WHERE count(amount) IS NULL")));
         assert_eq!(never_null(Some(&s), &plan(&s, &server), Some(&[false]), 5, &server)[1..], [true, false, true, true]);
     }
 
