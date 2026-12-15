@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -290,8 +290,11 @@ const MAIN = [
   ``,
 ].join("\n");
 
+const projectsTemp = realpathSync(mkdtempSync(join(tmpdir(), "reylo-project-fixtures-")));
+after(() => rmSync(projectsTemp, { recursive: true, force: true }));
+
 function tree(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-projects-")));
+  const root = realpathSync(mkdtempSync(join(projectsTemp, "project-")));
   const files: Record<string, string> = {
     "package.json": `{ "type": "module" }`,
     ".env": "DATABASE_URL=file:./app.db\n",
@@ -391,14 +394,15 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
   }
 });
 
-for (const warm of [false, true]) test(`a ${warm ? "warm selector" : "cold config"} tsc watch settles after a single project change`, async () => {
+for (const mode of ["cold config", "cold missing cache", "warm selector"] as const) test(`a ${mode} tsc watch settles after a single project change`, async () => {
+  const warm = mode === "warm selector";
   const root = tree();
   rmSync(join(root, "svc/.reylo.yaml"));
   if (warm) {
     mkdirSync(join(root, "svc/reylo/migrations"), { recursive: true });
     assert.deepEqual(tsc(root), []);
     rmSync(join(root, "svc/go.mod"));
-  }
+  } else if (mode === "cold config") mkdirSync(join(root, "svc/reylo/.cache"), { recursive: true });
   writeFileSync(join(root, "main.ts"), MAIN.replace("export const b: string", "export const b: number"));
   const { default: getExePath } = await import(pathToFileURL(join(ROOT, "node_modules/typescript/lib/getExePath.js")).href);
   const compiler = getExePath({ fs, module, path, url });
@@ -414,7 +418,8 @@ for (const warm of [false, true]) test(`a ${warm ? "warm selector" : "cold confi
       if (child.exitCode !== null || Date.now() >= deadline) assert.fail(`watch did not report ${pattern}: ${history}`);
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    output = "";
+    const match = pattern.exec(output)!;
+    output = output.slice(match.index + match[0].length);
   };
   try {
     await until(/Found 0 errors/);
@@ -427,7 +432,17 @@ for (const warm of [false, true]) test(`a ${warm ? "warm selector" : "cold confi
     };
     const before = signals();
     if (warm) assert.ok(Object.keys(before).length > 0, history);
+    const unrelated = mkdtempSync(join(tmpdir(), "reylo-unrelated-"));
+    rmSync(unrelated, { recursive: true, force: true });
     await new Promise((resolve) => setTimeout(resolve, 2500));
+    if (mode === "cold missing cache" && /File change detected|Starting incremental compilation/.test(output)) {
+      // Creating this project's cache also creates the watched migrations parent.
+      assert.match(output, /\[watch\].*svc[\\/]reylo(?:\r?\n|$)/);
+      assert.equal((output.match(/Starting incremental compilation/g) ?? []).length, 1, history);
+      assert.match(output, /Found 1 error/);
+      output = "";
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+    }
     assert.doesNotMatch(output, /File change detected|Starting incremental compilation/, history);
     if (warm) assert.deepEqual(signals(), before, history);
   } finally {
