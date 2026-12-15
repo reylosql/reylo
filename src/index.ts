@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, inSavepoint, isSignal, optionsOf, refuseSync, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -142,9 +142,10 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
    * After them, `{ signal }` cancels the statement: it rejects with `signal.reason`, unless the
-   * database finished the statement first.
+   * database finished the statement first. On Postgres, `{ savepoint: true }` runs it in a savepoint
+   * of the transaction it is given, so the transaction carries on where it fails.
    */
-  run(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<Materialize<Row, C>>;
+  run(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
@@ -158,7 +159,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Reylo cannot run on, a value Reylo refuses, and a statement `{ signal }` cancelled, which rejects
    * with `signal.reason`.
    */
-  try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
+  try(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /**
@@ -280,7 +281,7 @@ export type WatchArgs<Params, Options> = {} extends Params
   : [params: Params, ...StandardWatchV1.OptionsArg<Options>];
 
 /** The parameters argument, then the options (`{ signal }`): the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
-export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
+export type RunArgs<Params, D extends Dialect = Dialect> = {} extends Params ? [params?: Params, options?: RunOptions<D>] : [params: Params, options?: RunOptions<D>];
 
 export type QueryDefinition = {
   dialect: Dialect;
@@ -491,7 +492,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       query: standardQuery(module, (rows) => materialize(rows as Row[])) as ReturnType<typeof standardQuery<D, Materialize<Row, C>>> & { readonly cardinality: C },
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
-    run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
+    run: ((client: ClientFor<D>, params?: Params, options?: RunOptions<D>) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
     runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
       argumentsOf(".runSync()", params, rest, false);
       const values = (params ?? {}) as Record<string, unknown>;
@@ -506,7 +507,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       const tracing = listening();
       return tracing ? tracing.traceSync(runOnce, trace(client, values, true)) : runOnce();
     }) as Query<Params, Row, C, D>["runSync"],
-    try: ((client: ClientFor<D>, params?: Params, options?: RunOptions) =>
+    try: ((client: ClientFor<D>, params?: Params, options?: RunOptions<D>) =>
       call(client, params, options).then(
         (value) => ({ value }),
         async (error) => {
@@ -552,7 +553,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
           } catch (error) {
             return Promise.reject(error);
           }
-          return run(client, params ?? ({} as Params), undefined);
+          return run(client, params ?? ({} as Params), undefined, false);
         },
         { watch: (params?: Params, options?: unknown) => watchOn(client, params, options) },
       )) as Query<Params, Row, C, D>["bindClient"],
@@ -588,26 +589,26 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     return watch.subscribe(query as never, params, options);
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, `.run()` and `.try()` with the options after the parameters.
-  function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
-    let signal: AbortSignal | undefined;
+  function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions<D> | undefined): Promise<Materialize<Row, C>> {
+    let given: ReturnType<typeof optionsOf>;
     try {
-      signal = argumentsOf(".run()", params, [options], true);
+      given = argumentsOf(".run()", params, [options], true);
     } catch (error) {
       return Promise.reject(error);
     }
-    return run(client, params ?? ({} as Params), signal);
+    return run(client, params ?? ({} as Params), given.signal, given.savepoint);
   }
   // What follows the client in every way to run the statement: the parameters, then the options,
   // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
   // parameters, rather than run a statement nothing can cancel as though it could be. The function
   // `.bindClient()` returns is also a callback (`inputs.map(q.bindClient(db))`), so it refuses only an argument
   // that carries a signal, and lets a caller's index and array through.
-  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): ReturnType<typeof optionsOf> {
     const options = rest[0];
     if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
       throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
     }
-    const signal = takesOptions ? signalOf(options) : undefined;
+    const given = takesOptions ? optionsOf(options, dialect) : { signal: undefined, savepoint: false };
     // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
     if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
       throw new TypeError(
@@ -616,18 +617,18 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
           : `${where}The statement takes no parameter named signal, and ${method} takes no signal: only .run() and .try() do.`,
       );
     }
-    return signal;
+    return given;
   }
   function carriesSignal(a: unknown): boolean {
     return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
-  function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined): Promise<Materialize<Row, C>> {
+  function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, savepoint: boolean): Promise<Materialize<Row, C>> {
     const tracing = listening();
-    if (!tracing) return runOnce(client, params, signal);
+    if (!tracing) return runOnce(client, params, signal, savepoint);
     const context = trace(client, params as Record<string, unknown>, false);
-    return tracing.tracePromise(() => runOnce(client, params, signal, context), context);
+    return tracing.tracePromise(() => runOnce(client, params, signal, savepoint, context), context);
   }
   function trace(client: unknown, params: Record<string, unknown>, sync: boolean): QueryTrace {
     return { query: query as unknown as QueryTrace["query"], client, params, sync };
@@ -635,10 +636,11 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   // A synchronous client answers before run returns, but its rows and its error still come
   // back through the promise, so run means the same on every client.
   // A signal already aborted sends nothing (src/execute.ts, `takeSignal`, for one that aborts later).
-  function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, context?: QueryTrace): Promise<Materialize<Row, C>> {
+  function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, savepoint: boolean, context?: QueryTrace): Promise<Materialize<Row, C>> {
     try {
       if (signal?.aborted) return Promise.reject(signal.reason);
-      const rows = execute(client, module, params as Record<string, unknown>, signal);
+      const statement = (c: ClientFor<D>) => execute(c, module, params as Record<string, unknown>, signal);
+      const rows = savepoint ? inSavepoint(module, client as never, statement as never) as Promise<unknown[]> : statement(client);
       return Array.isArray(rows)
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(

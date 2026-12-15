@@ -300,6 +300,84 @@ test("Postgres: try reads each constraint, the syntax error's position and a fun
   }
 });
 
+test("Postgres: { savepoint: true } leaves the transaction usable after the error try returns or run throws, on every client that holds one, and refuses a pool", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_savepoint");
+  const sql = own.sql;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  const pool = new pg.Pool({ connectionString: own.url, max: 2 });
+  const postgres3 = driver("postgres-3")(own.url, { max: 1, onnotice: () => {} });
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  const knex = driver("knex")({ client: "pg", connection: own.url, pool: { min: 0, max: 1 } });
+  await client.connect();
+  const setup = "create table members (team int, member int, primary key (team, member)); create table activity (team int, member int)";
+  try {
+    await sql.unsafe(setup);
+    await lite.exec(setup);
+    const add = defineQuery<{ team: number; member: number }, never, "none", "postgres">({ dialect: "postgres", ...handWritten("insert into members (team, member) values (:team, :member)", "postgres"), cardinality: "none" });
+    const record = defineQuery<{ team: number; member: number }, never, "none", "postgres">({ dialect: "postgres", ...handWritten("insert into activity (team, member) values (:team, :member)", "postgres"), cardinality: "none" });
+    const count = defineQuery<{}, number, "one", "postgres">({ dialect: "postgres", sql: "select count(*)::int as n from activity", params: [], cardinality: "one", value: true });
+    // One invite: a duplicate member is an outcome the transaction carries on after.
+    const invite = async (tx: PostgresClient, team: number) => {
+      assert.deepEqual(await add.try(tx, { team, member: 1 }, { savepoint: true }), { value: undefined });
+      const again = await add.try(tx, { team, member: 1 }, { savepoint: true });
+      assert.equal(again.error?.code, "23505");
+      assert.equal(again.error?.constraint, "members_pkey");
+      await assert.rejects(add.run(tx, { team, member: 1 }, { savepoint: true }), (e: any) => (e.code ?? e.errno) === "23505" || e.cause?.code === "23505");
+      await record.run(tx, { team, member: 1 });
+    };
+    const transactions: [string, () => Promise<unknown>][] = [
+      ["pg", async () => {
+        await client.query("begin");
+        await invite(client, 1);
+        await client.query("commit");
+      }],
+      // postgres.js rejects begin() with any statement that failed in the transaction, unless it failed in a savepoint().
+      ["postgres.js 4", () => sql.begin((tx: PostgresClient) => invite(tx, 2))],
+      ["postgres.js 3", () => postgres3.begin((tx: PostgresClient) => invite(tx, 3))],
+      ["postgres.js, in a savepoint of its own", () => sql.begin((tx: any) => tx.savepoint((sp: PostgresClient) => invite(sp, 4)))],
+      ["Drizzle over postgres.js", () => driver("drizzle-orm/postgres-js").drizzle({ client: sql }).transaction((tx: PostgresClient) => invite(tx, 5))],
+      ["Drizzle over pg", () => driver("drizzle-orm/node-postgres").drizzle({ client: pool }).transaction((tx: PostgresClient) => invite(tx, 6))],
+      ["Knex over pg", () => knex.transaction((trx: PostgresClient) => invite(trx, 7))],
+    ];
+    for (const [label, run] of transactions) {
+      await run().catch((error) => assert.fail(`${label}: ${error.stack}`));
+    }
+    assert.equal(await count.run(sql), transactions.length);
+    await lite.transaction((tx: PostgresClient) => invite(tx, 8));
+    assert.equal(await count.run(lite), 1);
+    // Outside a transaction there is no savepoint to take: a pool runs each statement on its own.
+    for (const [label, db] of [["pg's Pool", pool], ["postgres.js's sql", sql], ["a Knex instance", knex], ["a pg Client outside a transaction", client]] as const) {
+      for (const method of ["try", "run"] as const) {
+        await assert.rejects((add[method] as Function)(db, { team: 9, member: 1 }, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, `${label}: ${method}`);
+      }
+    }
+    assert.equal(await count.run(sql), transactions.length);
+  } finally {
+    await client.end();
+    await pool.end();
+    await postgres3.end();
+    await knex.destroy();
+    await lite.close();
+    await own.drop();
+  }
+});
+
+test("the option savepoint is Postgres's alone, and takes a boolean", async () => {
+  const pg = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "none" });
+  const my = defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", sql: "select 1", params: [], cardinality: "none" });
+  const lite = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "none" });
+  const never = pgPool(async () => assert.fail("nothing is sent"));
+  // @ts-expect-error MySQL keeps its transaction open after an error, and takes no savepoint option.
+  await assert.rejects(my.try({} as MysqlClient, {}, { savepoint: true }), /The option savepoint is Postgres's alone: on mysql, an error leaves its transaction open\./);
+  // @ts-expect-error SQLite's neither.
+  await assert.rejects(lite.run(new DatabaseSync(":memory:"), {}, { savepoint: true }), /The option savepoint is Postgres's alone/);
+  // @ts-expect-error A boolean.
+  await assert.rejects(pg.try(never, {}, { savepoint: "yes" }), /The option savepoint takes a boolean; got string\./);
+  await assert.rejects(pg.run(never, {}, { other: true } as never), /The options after the parameters take signal and savepoint; got "other"\./);
+});
+
 test("MySQL: try reads each constraint and a signal's own number, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const mysql = createRequire(join(DRIVERS, "mysql2", "package.json"))("mysql2/promise");
   const mariadb = createRequire(join(DRIVERS, "mariadb", "package.json"))("mariadb");

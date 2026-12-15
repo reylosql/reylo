@@ -399,8 +399,21 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters. */
-export type RunOptions = {
+/** What `.run()` and `.try()` take after the parameters: `savepoint` on Postgres alone. */
+export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : {});
+
+/** Postgres's option: an error there aborts its transaction, where every other database's leaves it open. */
+export type SavepointOption = {
+  /**
+   * Runs the statement in a savepoint of the transaction it is given, and rolls back to it where the
+   * statement fails, so the transaction carries on after an error `.try()` returns or `.run()`
+   * throws. A client outside a transaction, as a pool, is refused.
+   */
+  readonly savepoint?: boolean | undefined;
+};
+
+/** The option every database takes. */
+export type SignalOption = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
@@ -481,13 +494,73 @@ function cancellation(error: unknown, signal: AbortSignal): boolean {
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {
-  if (options === undefined) return undefined;
-  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
-  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
-  const { signal } = options as RunOptions;
-  if (signal === undefined || isSignal(signal)) return signal;
-  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  return optionsOf(options, undefined).signal;
 }
+
+/** A call's options (`RunOptions`) for a statement of `dialect`, refused where they are anything else; `savepoint` is Postgres's alone. */
+export function optionsOf(options: unknown, dialect: Dialect | undefined): { signal: AbortSignal | undefined; savepoint: boolean } {
+  if (options === undefined) return { signal: undefined, savepoint: false };
+  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
+  for (const key of Object.keys(options)) {
+    if (key === "signal" || (key === "savepoint" && dialect === "postgres")) continue;
+    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone: on ${dialect}, an error leaves its transaction open.`);
+    throw new TypeError(`The options after the parameters take ${dialect === "postgres" ? "signal and savepoint" : "signal alone"}; got ${JSON.stringify(key)}.`);
+  }
+  const { signal, savepoint } = options as SignalOption & SavepointOption;
+  if (signal !== undefined && !isSignal(signal)) throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  if (savepoint !== undefined && typeof savepoint !== "boolean") throw new TypeError(`The option savepoint takes a boolean; got ${savepoint === null ? "null" : typeof savepoint}.`);
+  return { signal, savepoint: savepoint === true };
+}
+
+/** An error about the savepoint `{ savepoint: true }` runs a statement in, never the statement's own: `.try()` throws it, and reads no database's error from its cause. */
+export class SavepointError extends Error {
+  override name = "SavepointError";
+}
+
+let savepoints = 0;
+
+/**
+ * `run`, the statement, inside a savepoint on `client` (`{ savepoint: true }`): released where it
+ * succeeds, rolled back to and released where it fails, so the transaction carries on either way and
+ * the call ends as the statement did. A postgres.js transaction rejects its `begin()` with any
+ * statement that failed in it, caught or not, so there the statement runs in the transaction's own
+ * `savepoint()`. Every other client gets the statements themselves, by the path the statement takes.
+ * Postgres refuses a savepoint outside a transaction, so a pool, whose every statement runs on its
+ * own, is refused. Each savepoint has a name of its own, so that two calls never release or roll back
+ * each other's.
+ */
+export async function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
+  const c = unwrapped(query, client);
+  if (typeof c.savepoint === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function") return c.savepoint((sp: AnyClient) => run(sp));
+  const name = `reylo_${++savepoints}`;
+  const send = (text: string) => execute(client as never, { dialect: query.dialect, runtime: query.runtime, drivers: query.drivers, sql: text, text, params: [], order: [], marks: [], columns: [], cardinality: "none", readOnly: false, source: query.source });
+  try {
+    await send(`savepoint ${name}`);
+  } catch (error) {
+    const outside = ((await query.runtime.readError(error)) as { code?: unknown } | undefined)?.code === "25P01";
+    throw new SavepointError(outside ? `{ savepoint: true } needs a transaction: pass the client of one, never a pool.` : `The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
+  }
+  let result: T;
+  try {
+    result = await run(client);
+  } catch (error) {
+    try {
+      await send(`rollback to savepoint ${name}`);
+      await send(`release savepoint ${name}`);
+    } catch (failed) {
+      throw new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(error)}) failed too: ${messageOf(failed)}`, { cause: failed });
+    }
+    throw error;
+  }
+  try {
+    await send(`release savepoint ${name}`);
+  } catch (error) {
+    throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
+  }
+  return result;
+}
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
 
