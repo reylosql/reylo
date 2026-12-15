@@ -74,6 +74,8 @@ function tree(): { root: string; outside: string; remove: () => void } {
 type Host = {
   /** Waits until the host reports exactly `errors` (messages, in any order); a compiler says after how many compiles. */
   settle(errors: string[]): Promise<number | void>;
+  /** How many changes the host has taken in so far: compiles started, or notifications the editor sent. */
+  taken(): number;
   close(): Promise<void>;
 };
 
@@ -120,6 +122,7 @@ async function tscWatch(root: string, build = false): Promise<Compiler> {
       await new Promise((resolve) => setTimeout(resolve, 2500));
       assert.doesNotMatch(output, /File change detected|Starting incremental compilation/, history);
     },
+    taken: () => history.match(/File change detected/g)?.length ?? 0,
     async close() {
       // The compiler starts the mapper, which starts the engine. On Windows a direct kill leaves
       // those descendants holding the test database open.
@@ -166,8 +169,10 @@ async function editor(root: string, files: () => string[]): Promise<Host> {
     if (pattern.endsWith("/**/*")) return file.startsWith(canonical(pattern.slice(0, -"/**/*".length)) + "/");
     return !/[*?[{]/.test(pattern) && file === canonical(pattern);
   });
-  // What each file held when the editor last looked; undefined where it was absent.
+  // What each file held when the editor last looked; undefined where it was absent. The editor looks
+  // every 50 ms, as a watcher reports a change while nothing else happens, and counts what it sent.
   const seen = new Map<string, string | undefined>();
+  let notified = 0;
   const look = () => {
     const changes: { uri: string; type: number }[] = [];
     for (const file of files()) {
@@ -178,23 +183,27 @@ async function editor(root: string, files: () => string[]): Promise<Host> {
       if (before === text || !watched(canonical(file))) continue;
       changes.push({ uri: pathToFileURL(file).href, type: before === undefined ? 1 : text === undefined ? 3 : 2 });
     }
-    if (changes.length) lsp.notify("workspace/didChangeWatchedFiles", { changes });
+    if (changes.length) { lsp.notify("workspace/didChangeWatchedFiles", { changes }); notified++; }
   };
   look();
+  const watcher = setInterval(look, 50);
   let last: string[] = [];
   return {
     async settle(errors) {
       const want = JSON.stringify([...errors].sort());
       for (const deadline = Date.now() + DEADLINE; Date.now() < deadline; ) {
         look();
+        // A request the server failed resolves to nothing (`languageServer`), which is no report of no errors.
         const report = await lsp.request("textDocument/diagnostic", { textDocument: { uri } });
-        last = (report?.items ?? []).map((d: { message: string }) => d.message);
+        if (!Array.isArray(report?.items)) { last = [`no report: ${JSON.stringify(report)}`]; continue; }
+        last = report.items.map((d: { message: string }) => d.message);
         if (JSON.stringify([...last].sort()) === want) return;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
       assert.fail(`the language server did not report ${want}, but ${JSON.stringify(last)}`);
     },
-    close: () => lsp.close(),
+    taken: () => notified,
+    close: () => { clearInterval(watcher); return lsp.close(); },
   };
 }
 
@@ -327,19 +336,27 @@ for (const [name, open] of Object.entries(hosts)) {
       await host.settle([]);
       // An env file outside the tsconfig's directory, which only the mapper watches, with gaps up to
       // past the signal's first write (1 s); then svc's own .env, which TypeScript watches once the
-      // first reopen names it; then the root's, which it watches from the start.
+      // first reopen names it; then the root's, which it watches from the start. In each, one round's
+      // second edit waits until the host has taken in the first (a compile started, the editor's
+      // notification sent), so that it lands while the first is being opened again.
       const rounds = [
-        [join(outside, "svc.env"), "svc", "other", B, [0, 250, 900, 1000, 1100]],
-        [join(root, "svc/.env"), "svc", "other", B, [0, 600]],
-        [join(root, ".env"), "app", "svc/svc", A, [0, 600]],
+        [join(outside, "svc.env"), "svc", "other", B, [0, 250, 900, 1000, 1100, "taken"]],
+        [join(root, "svc/.env"), "svc", "other", B, [0, 600, "taken"]],
+        [join(root, ".env"), "app", "svc/svc", A, [0, 600, "taken"]],
       ] as const;
       for (const [file, own, other, error, gaps] of rounds) {
         if (file.endsWith(join("svc", ".env"))) { writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n"); await host.settle([]); }
         let wrong = false;
         for (const gap of gaps) {
           // The first edit changes no type; the second does, or undoes the round before.
+          const taken = host.taken();
           writeFileSync(file, `DATABASE_URL=file:./${wrong ? other : own}.db\n# ${gap}\n`);
-          await new Promise((resolve) => setTimeout(resolve, gap));
+          if (gap === "taken") {
+            for (let i = 0; host.taken() === taken; i++) {
+              assert.ok(i < DEADLINE / 20, `${name} took in no change after the first edit to ${file}`);
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+          } else await new Promise((resolve) => setTimeout(resolve, gap));
           wrong = !wrong;
           writeFileSync(file, `DATABASE_URL=file:./${wrong ? other : own}.db\n`);
           await host.settle(wrong ? [error] : []);
