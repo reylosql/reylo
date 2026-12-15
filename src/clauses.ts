@@ -253,7 +253,10 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // names: the SQL it writes is a stand-in, which the placeholder replaces once the text is whole, so
   // that each placeholder's mark is its own and never a `?` or a `$1` inside a column's name.
   const taken = new Set(base.order);
-  const bind = (v: unknown, kind: Kind, name: string, type?: EngineType, codec?: Plan): string => {
+  // The cast written around each bound value's placeholder, in the order they stand in the text.
+  const casts: (readonly [string, string] | undefined)[] = [];
+  const bind = (v: unknown, kind: Kind, name: string, type?: EngineType, codec?: Plan, cast?: readonly [string, string]): string => {
+    casts.push(cast);
     let bound = `with.${name}`;
     for (let n = 2; taken.has(bound); n++) bound = `with.${name}.${n}`;
     taken.add(bound);
@@ -294,8 +297,8 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       // is a codec's type (a Temporal value, a decimal library's) names its type, and binds as a
       // parameter of that type takes it, through the codecs' run time its module passes.
       else {
-        const binding = query.codecRuntime?.bindingOf(v, dialect);
-        if (typeof binding === "object") out += bind(v, binding.kind, `${stage}.${i + 1}`, binding.type, binding.plan);
+        const binding = query.codecRuntime?.bindingOf?.(v, dialect);
+        if (typeof binding === "object") out += bind(v, binding.kind, `${stage}.${i + 1}`, binding.type, binding.plan, binding.cast);
         else {
           const what = binding ?? unbindable(v, dialect);
           if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value, and a value of a type js.codecs gives (a Temporal value, a decimal library's) where the query returns or takes one and its database has a column of that type. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
@@ -332,15 +335,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   if (limited) text += ` limit ${bind(rows(limited[CLAUSE].n, "limit()"), "int", "limit")}`;
   else if (offsetted && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
   if (offsetted) text += ` offset ${bind(rows(offsetted[CLAUSE].n, "offset()"), "int", "offset")}`;
-  // Each stand-in as the dialect's placeholder, its mark at its place in the text, which a driver
-  // that takes the statement in pieces or writes values into it reads.
+  // Each stand-in as the dialect's placeholder, inside the cast its value takes, its mark at its
+  // place in the text, which a driver that takes the statement in pieces or writes values into it reads.
   const head = opening.length + inner.length;
   let written = text.slice(0, head);
   for (const [i, piece] of text.slice(head).split(STAND_IN).entries()) {
     if (i > 0) {
       const placeholder = dialect === "postgres" ? `$${++next}` : "?";
+      const [before, after] = casts[i - 1] ?? ["", ""];
+      written += before;
       marks.push([written.length, written.length + placeholder.length]);
-      written += placeholder;
+      written += placeholder + after;
     }
     written += piece;
   }

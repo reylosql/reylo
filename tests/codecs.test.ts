@@ -299,17 +299,21 @@ test("a value whose class is a codec's type names its codec, and binds as a para
     [new Address4("10.0.0.0/8"), "inet:ip-address"],
   ];
   const kinds: Partial<Record<Codec, string>> = { date: "date", time: "text", datetime: "timestamp", instant: "timestamptz", duration: "interval", "vector:float32": "vector", "vector:float16": "vector", "inet:ip-address": "text" };
-  for (const [v, codec] of samples) assert.deepEqual(codecRuntime.bindingOf(v, "postgres"), { plan: codec, type: CLASS_TYPES[codec]!.postgres, kind: kinds[codec] ?? "decimal" }, codec);
+  const names: Partial<Record<Codec, string>> = { date: "date", time: "time", datetime: "timestamp", instant: "timestamptz", duration: "interval", "vector:float32": "vector", "vector:float16": "halfvec", "inet:ip-address": "inet" };
+  for (const [v, codec] of samples) assert.deepEqual(codecRuntime.bindingOf(v, "postgres"), { plan: codec, type: CLASS_TYPES[codec]!.postgres, kind: kinds[codec] ?? "decimal", cast: ["", `::${names[codec] ?? "numeric"}`] }, codec);
+  // MySQL casts to its own types, and reads a VECTOR's text with to_vector, as a statement's own parameter takes it.
+  const mysqlCast = (v: unknown) => (codecRuntime.bindingOf(v, "mysql") as { cast: readonly string[] }).cast.join("?");
+  assert.deepEqual([Temporal.PlainDate.from("2026-10-20"), Temporal.PlainDateTime.from("2026-10-20T10:00"), Temporal.Duration.from("PT1H"), new Decimal("1.5"), new Float32Array([1])].map(mysqlCast), ["cast(? as date)", "cast(? as datetime(6))", "?", "?", "to_vector(?)"]);
   // MySQL keeps no instant, time of day or network address, and SQLite no column of any of these types: the value is named for the error.
   assert.equal(codecRuntime.bindingOf(Temporal.Instant.from("2026-10-20T10:00:00Z"), "mysql"), "a Temporal.Instant");
   assert.equal(codecRuntime.bindingOf(new Address4("10.0.0.0/8"), "mysql"), "a network address from ip-address");
   assert.equal(codecRuntime.bindingOf(new Decimal("1.5"), "sqlite"), "a Decimal from decimal.js");
-  assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql, kind: "text" });
+  assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql, kind: "text", cast: ["", ""] });
   // What no codec's class is binds as it is or is refused as it is.
   for (const v of ["2026-10-20", 1.5, 1n, null, {}, new Date(0), [1, 2], Uint8Array.of(1)]) assert.equal(codecRuntime.bindingOf(v, "postgres"), undefined);
   // A Postgres array of one codec's values, at any depth and with nulls, is an array of its type; one that mixes them is named.
   const day = Temporal.PlainDate.from("2026-10-20");
-  assert.deepEqual(codecRuntime.bindingOf([[day, null], [day, day]], "postgres"), { plan: { array: "date" }, type: { kind: "array", element: { nullable: true, type: CLASS_TYPES.date!.postgres } }, kind: "date[]" });
+  assert.deepEqual(codecRuntime.bindingOf([[day, null], [day, day]], "postgres"), { plan: { array: "date" }, type: { kind: "array", element: { nullable: true, type: CLASS_TYPES.date!.postgres } }, kind: "date[]", cast: ["", "::date[]"] });
   assert.equal(codecRuntime.bindingOf([day, "2026-10-20"], "postgres"), "an array holding values of more than one type");
   assert.equal(codecRuntime.bindingOf([day, Temporal.Instant.from("2026-10-20T10:00:00Z")], "postgres"), "an array holding values of more than one type");
   assert.equal(codecRuntime.bindingOf([day], "mysql"), "an array");

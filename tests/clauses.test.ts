@@ -541,6 +541,14 @@ test("Postgres: a clause binds a value of a codec's type as a parameter of that 
     // What .run() returns filters as it is.
     assert.deepEqual(await ids(where`${q.$starts_at} = ${rows[1]!.starts_at}`, where`${q.$day} = ${rows[1]!.day}`, where`${q.$local} = ${rows[1]!.local}`, where`${q.$span} = ${rows[1]!.span}`, where`${q.$price} = ${rows[1]!.price}`), [2]);
     assert.deepEqual(await ids(where`${q.$starts_at} >= ${Temporal.Instant.from("2026-03-01T00:00:00Z")}`), [2, 3]);
+    // The value is read as the type its class is: an instant beside a date compares as an instant, never cut to its day.
+    const noon = Temporal.Instant.from("2026-06-01T12:00:00Z");
+    assert.match(q.extend(where`${q.$day} < ${noon}`).sql, /reylo_query\."day" < \$1::timestamptz\)$/);
+    assert.deepEqual(await ids(where`${q.$day} < ${noon}`), [1, 2]);
+    // A type Postgres doesn't compare with a date is the database's to refuse, as with a statement's own parameter.
+    await assert.rejects(q.extend(where`${q.$day} = ${Temporal.Duration.from("PT1H")}`).run(db), /operator does not exist: date = interval/);
+    // An array takes no null element, as a statement's own array parameter of its type.
+    await assert.rejects(q.extend(where`${q.$day} = any(${[Temporal.PlainDate.from("2026-01-01"), null]})`).run(db), /is an array whose elements may not be null/);
     // A year past 9999 is written as Postgres reads it, which the value's own text is not.
     assert.deepEqual(await ids(where`${q.$starts_at} = ${Temporal.Instant.from("+010000-01-01T00:00:00Z")}`), [3]);
     assert.deepEqual(await ids(where`${q.$day} = any(${[Temporal.PlainDate.from("2026-01-01"), Temporal.PlainDate.from("+010000-01-01")]}::date[])`), [1, 3]);
@@ -573,6 +581,10 @@ test("MySQL: a clause binds a value of a codec's type as a parameter of that typ
     assert.deepEqual(await ids(where`${q.$starts_at} = ${rows[1]!.starts_at}`, where`${q.$day} = ${rows[1]!.day}`, where`${q.$local} = ${rows[1]!.local}`, where`${q.$span} = ${rows[1]!.span}`, where`${q.$price} = ${rows[1]!.price}`), [2]);
     assert.deepEqual(await ids(where`${q.$day} >= ${Temporal.PlainDate.from("2026-03-01")}`), [2, 3]);
     assert.deepEqual(await ids(where`${q.$local} < ${Temporal.PlainDateTime.from("2026-06-01T12:00")}`), [1]);
+    // A date and time beside a DATE compares as a DATETIME, never cut to its day.
+    const noon = Temporal.PlainDateTime.from("2026-06-01T12:00");
+    assert.match(q.extend(where`${q.$day} < ${noon}`).sql, /reylo_query\.`day` < cast\(\? as datetime\(6\)\)\)$/);
+    assert.deepEqual(await ids(where`${q.$day} < ${noon}`), [1, 2]);
     // MySQL's TIME holds a duration, written in hours.
     assert.deepEqual(await ids(where`${q.$span} > ${Temporal.Duration.from("P1DT1H")}`), [2]);
     assert.deepEqual(await ids(where`${q.$span} < ${Temporal.Duration.from({ minutes: -60 })}`), [3]);

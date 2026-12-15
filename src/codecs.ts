@@ -693,13 +693,13 @@ function classCodec(v: unknown): Codec | undefined {
  * binds as an array of that type. Undefined where `v` holds no such value; where it holds one
  * `dialect` has no column of, or an array mixes one with other values, what it is, for an error.
  */
-function bindingOf(v: unknown, dialect: Dialect): { readonly plan: Plan; readonly type: EngineType; readonly kind: string } | string | undefined {
+function bindingOf(v: unknown, dialect: Dialect): Binding | string | undefined {
   if (!Array.isArray(v)) {
     const codec = classCodec(v);
     if (codec === undefined) return undefined;
     const what = `a ${VECTOR_CLASS[codec] ?? (TEMPORAL[codec] ? `Temporal.${TEMPORAL[codec]}` : codec.startsWith("decimal:") ? `${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}` : "network address from ip-address")}`;
     const type = CLASS_TYPES[codec]?.[dialect];
-    return type === undefined ? what : { plan: codec, type, kind: columnKind(type, dialect) };
+    return type === undefined ? what : { plan: codec, type, kind: columnKind(type, dialect), cast: castTo(codec, type, dialect) };
   }
   // The codecs of an array's values at every level, null ones left out.
   const codecs = new Set<Codec | undefined>();
@@ -711,7 +711,29 @@ function bindingOf(v: unknown, dialect: Dialect): { readonly plan: Plan; readonl
   const element = bindingOf(v.flat(Infinity).find((e) => e != null), dialect);
   if (typeof element !== "object") return element;
   const type: EngineType = { kind: "array", element: { nullable: true, type: element.type } };
-  return { plan: { array: codec! }, type, kind: columnKind(type, dialect) };
+  return { plan: { array: codec! }, type, kind: columnKind(type, dialect), cast: ["", `${element.cast[1]}[]`] };
+}
+
+/**
+ * A value bound where no statement gives it a type: its plan, the type and kind of a parameter of
+ * its codec, and the SQL written on each side of its placeholder, a cast to that type, so that the
+ * database reads the value as the type its class is rather than as whatever the SQL around it
+ * takes (an instant beside a `date` would otherwise be cut to its day). The database then compares
+ * it as it compares the two types.
+ */
+export type Binding = { readonly plan: Plan; readonly type: EngineType; readonly kind: string; readonly cast: readonly [string, string] };
+
+/**
+ * The cast of a placeholder to a codec's type: Postgres's by the type's name, MySQL's `CAST` to
+ * its own type and the `to_vector` a statement's own VECTOR parameter takes. A MySQL decimal takes
+ * none, since MySQL has no cast to a decimal of every precision, and a placeholder beside a decimal
+ * is read as one; nor does a MySQL duration, since a prepared statement reads the text bound into
+ * `cast(? as time)` as 00:00:00 where the duration is positive (MySQL 8.4).
+ */
+function castTo(codec: Codec, type: EngineType, dialect: Dialect): readonly [string, string] {
+  if (dialect === "postgres") return ["", `::${bareName(type)}`];
+  if (codec === "vector:float32") return ["to_vector(", ")"];
+  return codec === "date" || codec === "datetime" ? ["cast(", ` as ${codec === "date" ? "date" : "datetime(6)"})`] : ["", ""];
 }
 
 export type CodecRuntime = typeof codecRuntime;
