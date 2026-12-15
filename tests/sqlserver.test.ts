@@ -172,6 +172,9 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
       assert.deepEqual(plain(await decimals.run(db.pool, { id: 3 })), { amount: "-99999999.9999", zoned: "2026-01-02T03:04:05.123-07:00" });
     }
     // A decimal a double holds is bound on any tedious; one it doesn't, only where tedious writes it exactly.
+    // Both the decimal check and the statement need buffered rows, even on a streaming pool.
+    db.pool.config.stream = true;
+    db.pool.config.arrayRowMode = true;
     const wide = await built(root, "wide", "select cast(cast(:d as decimal(38, 10)) as nvarchar(50)) as d");
     assert.deepEqual(await wide.run(db.pool, { d: "12.5" }), { d: "12.5000000000" });
     if (exact) assert.deepEqual(await wide.run(db.pool, { d: "1234567890123456789.0123456789" }), { d: "1234567890123456789.0123456789" });
@@ -307,8 +310,14 @@ test("SQL Server: varchar parameters count bytes in the database's code page", {
         await assert.rejects(pending, (e) => e === controller.signal.reason);
         assert.deepEqual(Object.keys(request.parameters), []);
         assert.equal((await db.pool.request().query("select count(*) as n from log_entries")).recordset[0].n, 0);
+        // A new probe would inherit streaming even when the caller's request opted out.
+        db.pool.config.stream = true;
+        request.stream = false;
+        request.arrayRowMode = false;
         const pair = await built(project(db.url), "pair", "select datalength(:a + 'x') as a, datalength(:b + 'x') as b");
         assert.deepEqual(await pair.run(request, { a: letter.repeat(3000), b: "ｱ".repeat(7999) }), { a: 6001, b: 8000 });
+        assert.equal(request.arrayRowMode, false);
+        assert.equal(db.pool.config.stream, true);
       }
     } finally {
       await db.drop();

@@ -48,6 +48,19 @@ function requestOf(c: AnyClient): AnyClient | undefined {
   return undefined;
 }
 
+/** Both .run() and its checks read buffered rows by position, regardless of the pool's defaults. */
+async function buffered(request: AnyClient, text: string) {
+  const { stream, arrayRowMode } = request;
+  request.stream = false;
+  request.arrayRowMode = true;
+  try {
+    return await request.query(text);
+  } finally {
+    request.stream = stream;
+    request.arrayRowMode = arrayRowMode;
+  }
+}
+
 /** The pool's settings, through a transaction's or a request's `parent`. */
 function optionsOf(c: AnyClient): { useUTC?: boolean; decimalAsString?: boolean } | undefined {
   let at: AnyClient | undefined = c;
@@ -333,9 +346,9 @@ function writesExactDecimals(c: AnyClient): Promise<boolean> {
   let known = exactDecimals.get(pool);
   if (!known) {
     known = Promise.resolve()
-      .then(() => on.request().query("select cast(1.5 as decimal(2, 1)) as d"))
+      .then(() => buffered(on.request(), "select cast(1.5 as decimal(2, 1)) as d"))
       .then(
-        (result) => typeof result?.recordset?.[0]?.d === "string",
+        (result) => typeof result?.recordset?.[0]?.[0] === "string",
         () => {
           exactDecimals.delete(pool);
           return false;
@@ -389,13 +402,12 @@ async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, 
   const lengths: number[] = [];
   if (uncertain.length && types?.VarChar && typeof request.parent?.request === "function") {
     const probe = request.parent.request();
-    probe.arrayRowMode = true;
     const varchar = types.VarChar(maxLength(types));
     const columns = uncertain.map((i) => {
       probe.input(`p_${i + 1}`, varchar, values[i]);
       return `convert(int, datalength(@p_${i + 1}))`;
     });
-    const row = (await probe.query(`select ${columns.join(", ")}`)).recordset?.[0];
+    const row = (await buffered(probe, `select ${columns.join(", ")}`)).recordset?.[0];
     if (signal?.aborted) throw signal.reason;
     uncertain.forEach((i, j) => {
       if (Number.isInteger(row?.[j]) && row[j] >= 0) lengths[i] = row[j];
@@ -415,8 +427,7 @@ async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, 
     if (sqlType === undefined) request.input(`p_${i + 1}`, value);
     else request.input(`p_${i + 1}`, sqlType, value);
   });
-  request.arrayRowMode = true;
-  const result = await request.query(text);
+  const result = await buffered(request, text);
   // The type is the batch's first result set's: one a procedure sends after it has no type here.
   const sets: number = result?.recordsets?.length ?? 0;
   if (sets > 1) throw new TypeError(`${query.source ?? "The statement"} returned ${sets} result sets, and Reylo types a batch's first alone: return the others from files of their own.`);
