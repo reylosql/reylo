@@ -10,6 +10,7 @@ one_row_count_source.sql: many () -> { n: int4? }
 one_row_literal_source.sql: many () -> { id: int4?, label: text(¬NUL)? }
 one_row_values_source.sql: many () -> { id: int4?, label: text(¬NUL)? }
 param_source.sql: many (id: int4, name: text(¬NUL)) -> { action: text(¬NUL), cur: text(¬NUL), given: text(¬NUL) }
+partial_params.sql: many (edited: jsonb, added: jsonb) -> { doc: jsonb object }
 self.sql: many () -> { prev: text(¬NUL)?, cur: text(¬NUL) }
 star.sql: many () -> { id: int4?, name: text(¬NUL)?, label: text(¬NUL)?, id: int4?, name: text(¬NUL)?, nick: text(¬NUL)? } !! reylo14: Columns 1 and 4 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 2 and 5 are both named "name", and a row keeps only the last of them. Give one of them another name with `as`.
 star_source.sql: many () -> { id: int4?, name: text(¬NUL)?, label: text(¬NUL)?, id: int4?, name: text(¬NUL)?, nick: text(¬NUL)? } !! reylo14: Columns 1 and 4 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 2 and 5 are both named "name", and a row keeps only the last of them. Give one of them another name with `as`.

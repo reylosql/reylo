@@ -70,7 +70,8 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
-    /// Where each parameter of `filled` and `selected` stands, as the byte offset of its `$n`.
+    /// Byte offsets of parameters converted by assignment, including those
+    /// assigned to a field or subscript rather than the whole column.
     pub written_at: Vec<usize>,
     /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
     /// data-modifying WITH included: it reaches the rows of the relation's children of plain
@@ -279,10 +280,11 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
             enum Write { Update, Insert, Select }
             let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
-            let mut write = |val: &Value, column: Filled, kind: Write| {
+            let mut write = |val: &Value, column: Option<Filled>, kind: Write| {
                 let Some(n) = direct_param_number(val) else { return };
-                let entry = (n, relation.to_string(), column);
                 written_at.extend(param_location(val));
+                let Some(column) = column else { return };
+                let entry = (n, relation.to_string(), column);
                 if bare_param_number(val).is_some() {
                     bare.push(entry.clone());
                 }
@@ -569,7 +571,7 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
 
 /// Where each parameter stands whose place converts its value to a type of its own, as the byte
 /// offset of its `$n`: one directly under a cast (`$1::int`, `cast($1 as int)`), and one written
-/// whole to a column, which takes the column's type, as a MERGE action's SET and VALUES do too.
+/// by assignment, which takes the destination's type, even for a field or subscript.
 /// Each is the type the server gives a parameter used there alone. `None` where the statement
 /// does not parse.
 pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
@@ -815,9 +817,16 @@ fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
     }
 }
 
+/// A field or subscript assignment takes the part's type, not the column's
+/// CHECK constraints, nullability or key. Its position still counts.
+fn whole_column(target: &Value) -> Option<Filled> {
+    if target.get("indirection").and_then(Value::as_array).is_some_and(|items| !items.is_empty()) { return None }
+    Some(Filled::Name(target.get("name")?.as_str()?.to_string()))
+}
+
 /// SET (a, b) = ($1, $2) has a target per column, each the `colno`th
 /// element of the row. A subquery's column is no value written whole.
-fn set_values(targets: Option<&Value>, mut write: impl FnMut(&Value, Filled)) {
+fn set_values(targets: Option<&Value>, mut write: impl FnMut(&Value, Option<Filled>)) {
     for target in targets.and_then(Value::as_array).into_iter().flatten() {
         let Some(rt) = target.pointer("/node/ResTarget") else { continue };
         let val = match rt.pointer("/val/node/MultiAssignRef") {
@@ -827,23 +836,24 @@ fn set_values(targets: Option<&Value>, mut write: impl FnMut(&Value, Filled)) {
             }),
             None => rt.get("val"),
         };
-        if let (Some(name), Some(val)) = (rt.get("name").and_then(Value::as_str), val) {
-            write(val, Filled::Name(name.to_string()));
+        if let Some(val) = val {
+            write(val, whole_column(rt));
         }
     }
 }
 
 /// A VALUES row or the target list of the SELECT feeding an INSERT.
-fn insert_values(columns: Option<&Value>, values: Option<&Value>, mut write: impl FnMut(&Value, Filled)) {
+fn insert_values(columns: Option<&Value>, values: Option<&Value>, mut write: impl FnMut(&Value, Option<Filled>)) {
     let columns = columns.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     for (i, item) in values.and_then(Value::as_array).into_iter().flatten().enumerate() {
         let val = item.pointer("/node/ResTarget/val").unwrap_or(item);
         if spreads(val) { break }
-        if columns.is_empty() {
-            write(val, Filled::Position(i));
-        } else if let Some(name) = columns.get(i).and_then(|c| c.pointer("/node/ResTarget/name")).and_then(Value::as_str) {
-            write(val, Filled::Name(name.to_string()));
-        }
+        let column = if columns.is_empty() {
+            Some(Filled::Position(i))
+        } else {
+            columns.get(i).and_then(|c| whole_column(c.pointer("/node/ResTarget")?))
+        };
+        write(val, column);
     }
 }
 
@@ -959,6 +969,24 @@ mod tests {
         let a = analyze("UPDATE app.notes SET a = $1 WHERE id = $2").unwrap();
         assert_eq!(a.bare, vec![(1, "app.notes".to_string(), Name("a".into()))]);
         assert_eq!(a.write_set, ["app.notes"]);
+    }
+
+    #[test]
+    fn field_and_subscript_assignments_convert_but_do_not_fill_the_column() {
+        for sql in [
+            "UPDATE t SET doc['key'] = $1, pair.x = $2",
+            "UPDATE t SET (doc['key'], pair.x) = ($1, $2)",
+            "INSERT INTO t (doc['key'], pair.x) VALUES ($1, $2)",
+            "INSERT INTO t (doc['key'], pair.x) SELECT $1, $2",
+            "INSERT INTO t DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET doc['key'] = $1, pair.x = $2",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET doc['key'] = $1 WHEN NOT MATCHED THEN INSERT (pair.x) VALUES ($2)",
+        ] {
+            let a = analyze(sql).unwrap();
+            assert!(a.filled.is_empty() && a.bare.is_empty() && a.selected.is_empty() && a.inherited_fills.is_empty(), "{sql}");
+            assert_eq!(converted_at(sql).unwrap(), sql.match_indices('$').map(|(i, _)| i).collect::<Vec<_>>(), "{sql}");
+        }
+        let a = analyze("INSERT INTO t (doc['key'], author) VALUES ($1, $2)").unwrap();
+        assert_eq!(a.bare, [(2, "t".to_string(), Filled::Name("author".to_string()))]);
     }
 
     #[test]
