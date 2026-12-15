@@ -146,6 +146,8 @@ Commands:
     --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed
                            against that shadow
+    --no-drift-check       Don't check the database for changes outside its
+                           migrations, for one shared with another app
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
   release                  Free this database from an interrupted run (Aurora
@@ -318,6 +320,7 @@ fn migration_settings(project: &Project, cwd: &Path, url: String, schema: Schema
         embedded: None,
         exclude: project.config.migrate.exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
+        drift_check: true,
     })
 }
 
@@ -453,7 +456,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     // db reset --force must not seem to have overridden anything.
     let takes: &[&str] = match command {
         "db push" => &["watch", "force"],
-        "migrate deploy" => &["dry-run"],
+        "migrate deploy" => &["dry-run", "no-drift-check"],
         "migrate new" => &["blocking", "strict-checks", "no-strict-checks"],
         _ => &[],
     };
@@ -567,6 +570,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         _ => SchemaRead::Never,
     };
     let opts = settings(parsed, schema)?;
+    let opts = Options { drift_check: !has("no-drift-check"), ..opts };
     check_sessions(&opts)?;
     // The home directory is no project's (project.rs), so nothing makes one there.
     if matches!(command, "migrate init" | "migrate history pull") && project::is_home(&opts.root, &environment()) {

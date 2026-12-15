@@ -7,8 +7,9 @@
 //! The calls, every text UTF-8 JSON in the module's memory, written where `reylo_alloc` gave room:
 //! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status" | "release", "dialect":
 //!   "postgres" | "mysql" | "sqlite", "turso" (a SQLite connection on Turso's own engine), "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
-//!   `oldLock` true where the lock's name before 0.8.0 is beside the files, and `exclude` the project
-//!   file's `migrate.exclude`. `release` takes no files:
+//!   `oldLock` true where the lock's name before 0.8.0 is beside the files, `exclude` the project
+//!   file's `migrate.exclude`, and `driftCheck` false for a deploy that doesn't compare the database
+//!   (`reylo migrate deploy --no-drift-check`). `release` takes no files:
 //!   it puts back a session a run that stopped partway left, out of any transaction, without its lock.
 //! - `reylo_poll(handle) -> 0 | 1`: 0 where it waits on the request `reylo_request` gives, 1 where it
 //!   has finished and `reylo_result` gives its outcome.
@@ -214,6 +215,7 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command, bool), String>
         root: PathBuf::new(),
         exclude,
         strict_checks: true,
+        drift_check: request["driftCheck"].as_bool().unwrap_or(true),
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
     Ok((options, dialect, command, dialect == Dialect::Sqlite && request["turso"].as_bool().unwrap_or(false)))

@@ -373,3 +373,38 @@ pub mod users_by_moods {
         pub moods: crate::queries::Moods,
     }
 }
+
+/// Bulk insert via `::rows(…)`: mixed present/omitted `?` defaults, nullable fields and Postgres enums.
+#[reylo::query("insert into users :users::rows(id int4 not null, name text not null, nickname text, mood mood, balance? numeric(10, 2) not null) returning id, name, nickname, mood, balance")]
+pub mod insert_users {}
+
+/// Bulk insert with `?` array and CHECK-constrained defaults.
+#[reylo::query("insert into posts :posts::rows(author_id int4 not null, title text not null, tags? text[] not null, status? text not null) returning id, title, tags, status")]
+pub mod insert_posts {}
+
+/// `::rows(…)` in FROM position, named `rows` (avoiding `Row` collision), with bytea, non-finite float,
+/// geometric point, timestamptz and typed jsonb.
+#[reylo::query(r#"select r.id, r.raw, r.score, r.pin, r.when_at, r.meta from :rows::rows(id int4 not null, raw bytea not null, score float8 not null, pin point not null, when_at timestamptz not null, meta jsonb('{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"],"additionalProperties":false}') not null) as r order by r.id"#)]
+pub mod read_rows {}
+
+/// Single-row `::row(…)` in FROM position.
+#[reylo::query("select u.id, u.name from :user::row(id int4 not null, name text not null) as u")]
+pub mod read_user_row {}
+
+/// `pgvector::Vector` inside `::rows(…)`, serialized through the module's vector wire helper.
+#[reylo::query("select v.id, v.emb from :vectors::rows(id int4 not null, emb vector(3) not null) as v order by v.id")]
+pub mod read_vec_rows {}
+
+/// A `::rows(…)` parameter whose struct is supplied by the crate itself.
+#[derive(serde::Serialize)]
+pub struct CustomUserRow {
+    pub id: i32,
+    pub name: String,
+}
+
+#[reylo::query("insert into users :users::rows(id int4 not null, name text not null) returning id, name")]
+pub mod insert_custom_users {
+    pub struct Params {
+        pub users: Vec<crate::queries::CustomUserRow>,
+    }
+}

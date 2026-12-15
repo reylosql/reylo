@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -18,6 +18,37 @@ function tree(files: Record<string, string>): string {
   }
   return root;
 }
+
+test("ownership watches present manifests until the last one is removed", () => {
+  const root = tree({ "package.json": "{}", ".reylo.yaml": "{}", "queries/q.sql": "select 1" });
+  const names = () => ownershipCandidates(join(root, "queries"), {}, false).filter((file) => dirname(file) === root && MANIFESTS.includes(basename(file) as typeof MANIFESTS[number]));
+  try {
+    assert.deepEqual(names(), [join(root, "package.json")]);
+    writeFileSync(join(root, "go.mod"), "module example.com/app\n");
+    assert.deepEqual(names(), [join(root, "package.json"), join(root, "go.mod")]);
+    rmSync(join(root, "package.json"));
+    assert.deepEqual(names(), [join(root, "package.json"), join(root, "go.mod")]);
+    const discovery = ownershipCandidates(join(root, "queries"), {}, true);
+    assert.ok(MANIFESTS.every((name) => discovery.includes(join(root, name))));
+    rmSync(join(root, "go.mod"));
+    assert.deepEqual(names(), MANIFESTS.map((name) => join(root, name)));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an ancestor's project file becomes a candidate when its manifest appears", () => {
+  const root = tree({ "app/package.json": "{}" });
+  const app = join(root, "app");
+  const config = join(root, ".reylo.yaml");
+  const manifest = join(root, "go.mod");
+  try {
+    assert.ok(!ownershipCandidates(app, {}).includes(config));
+    assert.ok(ownershipCandidates(app, {}).includes(manifest));
+    writeFileSync(config, "{}\n");
+    assert.ok(!ownershipCandidates(app, {}).includes(config));
+    writeFileSync(manifest, "module example.com/root\n");
+    assert.ok(ownershipCandidates(app, {}).includes(config));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("the type check's URL is DATABASE_URL or direct_url as written, whatever PG variables the environment or the env files set", async () => {
   const e = await engine("postgres");

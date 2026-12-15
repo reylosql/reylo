@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
+keywords = ["sql", "sqlx", "postgres", "mysql", "sqlite"]
+categories = ["database"]
 description = "SQL typed by Reylo's engine at compile time, run on sqlx: #[reylo::query(\"…\")] mod name {} on Postgres, MySQL and SQLite."
 
 [dependencies]
@@ -19,7 +22,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # of sqlx's default features.
 sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
 # cardinality allows none of, and `.stream()` hands them on as they arrive.
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }

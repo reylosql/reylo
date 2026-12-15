@@ -82,8 +82,9 @@ impl Session {
     }
 
     /// The tables the statement reads every row of where an index could narrow the read
-    /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
-    /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls
+    /// ([`crate::scans::sqlite`]), from the programs SQLite compiles for its rewritten text (its
+    /// own, and one for each trigger it fires and each foreign key action it takes), which `explain`
+    /// lists without running them. A statement the SQLite here won't compile (one that calls
     /// a function only the app's driver has) is unchecked, with SQLite's error.
     pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
@@ -123,8 +124,13 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
     let ops = explain
         .query_map(nulls(&explain), |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The plans of the programs its triggers and foreign key actions run follow its own, in
+    // `explain`'s order, for the columns of their automatic indexes.
+    db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP, true)?;
     let mut plan = db.prepare(&format!("explain query plan {sql}"))?;
-    let details: Vec<String> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
+    // A row that opens a trigger's plan may have no detail.
+    let details: Vec<Option<String>> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
+    let details: Vec<String> = details.into_iter().flatten().collect();
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     Ok(crate::scans::sqlite(&ops, &crate::scans::sqlite_automatic(&details), &scan_catalog(db, &opened)?))
 }
@@ -597,6 +603,88 @@ mod tests {
         // A UNIQUE that aborts deletes nothing.
         assert_eq!(reached("abort", "unique"), (vec!["p".to_string()], false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_tables_triggers_and_foreign_key_actions_read_whole_are_found_in_their_own_programs() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table orgs (id integer primary key, name text not null) strict;
+             create table users (id integer primary key, org_id integer not null references orgs on delete cascade, email text not null) strict;
+             create table invoices (id integer primary key, org_id integer references orgs on delete set null on update cascade, cents integer not null) strict;
+             create table projects (id integer primary key, org_id integer not null references orgs on delete cascade) strict;
+             create index projects_org on projects (org_id);
+             create table audit (id integer primary key, org_name text not null, at text) strict;
+             create table notes (id integer primary key, body text) strict;
+             create view org_names as select id, name from orgs;
+             create trigger orgs_renamed after update of name on orgs begin update audit set at = 'renamed' where org_name = old.name; end;
+             create trigger orgs_created before insert on orgs begin delete from audit where org_name = new.name; end;
+             create trigger org_names_renamed instead of update on org_names begin update orgs set name = new.name where id = old.id; end;
+             create trigger users_gone after delete on users begin delete from notes where body = old.email; end;",
+        )
+        .unwrap();
+        let read_on = |db: &Db, sql: &str| {
+            let mut found: Vec<String> = sqlite_scans(db, sql).unwrap().iter().map(|s| format!("{}{}: {}", s.table, if s.join { " (join)" } else { "" }, s.columns.join(", "))).collect();
+            found.sort();
+            found
+        };
+        let read = |sql: &str| read_on(&db, sql);
+        // Each child's foreign key, which the delete counts and acts on (cascade, set null) in programs
+        // of their own, and the trigger the cascade into users fires; projects' is indexed. The
+        // statement finds orgs by its rowid.
+        assert_eq!(read("delete from orgs where id = ?1"), ["invoices: org_id", "notes: body", "users: org_id"]);
+        // A key that changes is counted in each child, by the old key and by the new, which is one
+        // finding a child, and cascades into invoices.
+        assert_eq!(read("update orgs set id = ?1 where id = ?2"), ["invoices: org_id", "users: org_id"]);
+        // An `after` and a `before` trigger, and an `instead of` trigger on a view, whose update
+        // fires the `after` trigger. An insert that writes more than one row (its trigger's, or a
+        // second row) has a loop for the children a new key repairs, which never runs where
+        // nothing in the statement breaks a key.
+        assert_eq!(read("update orgs set name = ?1 where id = ?2"), ["audit: org_name"]);
+        assert_eq!(read("insert into orgs (name) values (?1)"), ["audit: org_name"]);
+        assert_eq!(read("insert into orgs (name) values (?1), (?2)"), ["audit: org_name"]);
+        assert_eq!(read("update org_names set name = ?1 where id = ?2"), ["audit: org_name"]);
+        assert_eq!(read("delete from users where id = ?1"), ["notes: body"]);
+        // An index on each column serves every one of them.
+        db.execute_batch("create index users_org on users (org_id); create index invoices_org on invoices (org_id); create index audit_name on audit (org_name); create index notes_body on notes (body);").unwrap();
+        for sql in ["delete from orgs where id = ?1", "update orgs set id = ?1 where id = ?2", "update orgs set name = ?1 where id = ?2", "insert into orgs (name) values (?1)", "update org_names set name = ?1 where id = ?2", "delete from users where id = ?1"] {
+            assert_eq!(read(sql), Vec::<String>::new(), "{sql}");
+        }
+        // A key of two text columns, a deferred one, one to its own table, a trigger of three
+        // statements, which reads `old` and `new` into registers its earlier statements wrote, and
+        // one of two joins.
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table teams (slug text primary key, region text not null, unique (slug, region)) strict;
+             create table members (id integer primary key, slug text not null, region text not null, foreign key (slug, region) references teams (slug, region) on delete cascade) strict;
+             create table tags (id integer primary key, team text references teams deferrable initially deferred) strict;
+             create table a (id integer primary key, x text, y text) strict;
+             create table b (id integer primary key, x text) strict;
+             create table nodes (id integer primary key, parent_id integer references nodes) strict;
+             create table people (id integer primary key, email text, phone text) strict;
+             create table lookup (id integer primary key, by_email text, by_phone text, v text) strict;
+             create table hits (id integer primary key, v text) strict;
+             create table other (id integer primary key, handle text) strict;
+             create trigger people_checked before insert on people begin insert into hits (v) select p.email from people p join (select distinct handle from other) o on o.handle = p.email where p.id > 0; end;
+             create trigger people_added after insert on people begin insert into hits (v) select l.v from people p join lookup l on l.by_email = p.email; insert into hits (v) select l.v from people p join lookup l on l.by_phone = p.phone; end;
+             create trigger teams_moved after update of region on teams begin update a set y = 'z' where x = old.slug; delete from b where x = old.region; delete from a where y = new.slug; end;",
+        )
+        .unwrap();
+        // The delete's own check joins members to the team's row, and the cascade filters the
+        // same rows by the key it is passed: one finding. The deferred key is checked too.
+        assert_eq!(read_on(&db, "delete from teams where slug = ?1"), ["members (join): slug, region", "tags (join): team"]);
+        // A new team ends a deferred violation a tag written before it left. A second row makes
+        // the insert look for the members a new key repairs, which no row of it breaks.
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2)"), ["tags: team"]);
+        assert_eq!(read_on(&db, "insert into teams (slug, region) values (?1, ?2), (?3, ?4)"), ["tags: team"]);
+        // A new region changes members' key, not tags', and the trigger filters by `old` and `new`.
+        assert_eq!(read_on(&db, "update teams set region = ?1 where slug = ?2"), ["a: x", "a: y", "b: x", "members (join): slug, region"]);
+        // A row written before its parent, in one statement, breaks the key until the parent's row
+        // comes, which looks for the children it repairs.
+        assert_eq!(read_on(&db, "insert into nodes values (?1, ?2), (?3, ?4)"), ["nodes: parent_id"]);
+        // A trigger's joins that SQLite builds an automatic index for, each on its own columns,
+        // after another trigger's automatic index of a subquery's rows, which is no table's.
+        assert_eq!(read_on(&db, "insert into people (email, phone) values (?1, ?2)"), ["lookup (join): by_email", "lookup (join): by_phone"]);
     }
 
     #[test]

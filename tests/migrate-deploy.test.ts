@@ -48,6 +48,8 @@ test("await migrate() runs reylo migrate deploy, resolves to what it ran, and re
     const changed = new DatabaseSync(join(root, "prod.sqlite"));
     changed.exec("alter table users add column hotfix integer");
     await assert.rejects(migrate({ url: "file:./prod.sqlite" }), /^Error: reylo migrate deploy refused: This database was changed outside its migrations\n  \+ column users\.hotfix integer\n  If a migration makes this change/);
+    // Told not to check for drift, as on a database another app shares, the same deploy goes ahead.
+    assert.deepEqual(await migrate({ url: "file:./prod.sqlite", driftCheck: false }), []);
     changed.exec("alter table users drop column hotfix");
     changed.close();
     // A migration that fails on this database rolls back, and rejects with what to run next.

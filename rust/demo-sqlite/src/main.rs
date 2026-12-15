@@ -35,6 +35,14 @@ mod set_nickname {}
 #[reylo::query("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
 
+/// Bulk insert via `::rows(…)` with `?` defaults, blob (via `unhex`), bool and real infinities.
+#[reylo::query("insert into users :users::rows(id integer not null, name text not null, nickname text, score? real not null, active? boolean not null, avatar blob) returning id, name, nickname, score, active, avatar")]
+mod insert_users {}
+
+/// Single-row `::row(…)` in FROM position.
+#[reylo::query("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
+mod read_user_row {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
@@ -75,5 +83,22 @@ async fn main() -> Result<(), sqlx::Error> {
     let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
     assert_eq!(titles, ["hello", "again"]);
     println!("9. twice        {titles:?}");
+
+    let mut tx = pool.begin().await?;
+    let inserted = insert_users::Query {
+        users: vec![
+            insert_users::User { id: 10, name: "grace".into(), nickname: None, score: None, active: None, avatar: Some(vec![0x00, 0xff]) },
+            insert_users::User { id: 11, name: "linus".into(), nickname: Some("torvalds".into()), score: Some(f64::INFINITY), active: Some(false), avatar: None },
+        ],
+    }
+    .run(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    assert_eq!((inserted[0].id, inserted[0].score, inserted[0].active, inserted[0].avatar.as_deref()), (10, 0.0, true, Some(&[0x00, 0xff][..])));
+    assert_eq!((inserted[1].id, inserted[1].nickname.as_deref(), inserted[1].score, inserted[1].active, inserted[1].avatar.as_deref()), (11, Some("torvalds"), f64::INFINITY, false, None));
+
+    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
+    assert_eq!((single.id, single.name.as_str()), (7, "ada"));
+    println!("10. ::rows      {} inserted, {single:?}", inserted.len());
     Ok(())
 }

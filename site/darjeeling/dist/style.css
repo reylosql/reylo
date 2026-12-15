@@ -366,6 +366,18 @@ html .prose {
   mask-image: none;
 }
 
+/* Centered dot separating grouped sections on the TOC's vertical rail (`separator: true` or `[toc-sep]`). */
+.dk-toc-sep {
+  display: block;
+  height: 22px;
+  line-height: 0;
+  pointer-events: none;
+}
+
+.dk-toc-sep circle {
+  fill: color-mix(in oklab, var(--color-fd-foreground) 18%, transparent);
+}
+
 /* A code token in the table of contents (and in its popover below xl) is a chip, like inline code
    in the text but on a fainter wash, so the list stays quieter than the page. Fumadocs gives each
    entry the `prose` class, which would otherwise paint the text's own wash and colour here. The

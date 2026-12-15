@@ -189,4 +189,35 @@ mod tests {
         let item: syn::Item = syn::parse_quote!(type T = ::core::option::Option<::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>>;);
         assert_eq!(unparse(vec![item]), "type T = Option<chrono::DateTime<chrono::Utc>>;\n");
     }
+
+    #[test]
+    fn structured_parameters_show_their_row_struct_under_query() {
+        let analysis = serde_json::json!({
+            "columns": [{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" }, "nullable": false }],
+            "cardinality": "many",
+            "params": [{
+                "name": "events",
+                "type": {
+                    "kind": "array",
+                    "element": {
+                        "type": {
+                            "kind": "struct",
+                            "fields": [
+                                { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+                                { "name": "at", "type": { "kind": "instant", "label": "timestamptz" } },
+                                { "name": "status", "type": { "kind": "string", "label": "text" }, "optional": true }
+                            ]
+                        }
+                    }
+                }
+            }],
+            "rewritten": { "sql": "select 1", "order": ["events"] }
+        });
+        let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
+        assert!(got.params.starts_with("Query { events: Vec<Event> }"), "{}", got.params);
+        assert!(got.params.contains("pub struct Event"), "{}", got.params);
+        assert!(got.params.contains("pub at: chrono::DateTime<chrono::Utc>"), "{}", got.params);
+        assert!(got.params.contains("pub status: Option<String>"), "{}", got.params);
+        assert!(!got.params.contains("serde"), "{}", got.params);
+    }
 }

@@ -18,6 +18,7 @@ pub use reylo_macros::migrate;
 
 mod enums;
 mod exact;
+mod structured;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 mod vector;
 #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
@@ -53,6 +54,9 @@ pub mod __private {
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
     pub use futures_core::stream::BoxStream;
+    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
+    #[cfg(feature = "pgvector")]
+    pub use crate::structured::pg_f16_vector;
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
     pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
@@ -176,7 +180,7 @@ pub mod __private {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
     }
 
-    /// Whether two texts are the same, in a constant: a module `reylo generate rust-sqlx` wrote
+    /// Whether two texts are the same, in a constant: a module `reylo generate -g rust-sqlx` wrote
     /// holds this check of its `.sql` file against the text it was written from. A carriage return
     /// before a line feed is passed over, so a checkout that writes lines as CRLF, as git does on
     /// Windows, reads as the text the module was written from.

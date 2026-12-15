@@ -144,4 +144,15 @@ refuses vector_as_integers 'update items set embedding = :near where id = 1' 'ne
 refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(pgvector::)?HalfVector`'
 refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' 'the parameter `near` is [a-z_."]*halfvec, and takes a `pgvector::HalfVector` or its text, not `(std::vec::)?Vec<f32>`'
 refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' 'the parameter `near` is [a-z_."]*halfvec, and takes .*, not `(pgvector::)?Vector`'
+refuses rows_as_scalar 'insert into users :users::rows(id int4 not null, name text not null)' 'users: crate::queries::CustomUserRow' 'the parameter `users` is a list of rows, and takes a `Vec` of values serde writes, not `((crate::)?queries::)?CustomUserRow`'
+# On MySQL, `?` optional defaults in `::rows(…)` require per-call SQL rewriting and are refused clearly.
+mysql_main=rust/demo-mysql/src/main.rs
+cp "$mysql_main" "${RUNNER_TEMP:-/tmp}/mysql-main.rs"
+printf '\n#[reylo::query("insert into users :u::rows(id bigint unsigned not null, name varchar(50) not null, status? enum(\x27new\x27, \x27gone\x27) not null)")]\nmod mysql_optional_default {}\n' >> "$mysql_main"
+refused=0
+DATABASE_URL="$mysql/rust_demo" cargo check -q -p demo-mysql --features live 2> "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || refused=$?
+mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"
+cat "${RUNNER_TEMP:-/tmp}/mysql_opt.log"
+[ "$refused" -ne 0 ] || { echo '::error::demo-mysql compiled with ? optional default in ::rows'; exit 1; }
+grep -q 'on MySQL needs the statement written again for each call' "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || { echo '::error::mysql_optional_default failed for another reason'; exit 1; }
 echo '::endgroup::'

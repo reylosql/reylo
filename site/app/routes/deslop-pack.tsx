@@ -1,6 +1,13 @@
 import type { Route } from 'darjeeling/route';
+import newsreaderItalicLatin from '../../assets/fonts/newsreader-italic-latin.woff2?url';
+import newsreaderLatin from '../../assets/fonts/newsreader-latin.woff2?url';
 import { DeslopPackPage } from '@/components/deslop-pack-page';
 import { siteUrl } from '@/lib/layout.shared';
+
+export const links: Route.LinksFunction = () => [
+  { rel: 'preload', href: newsreaderLatin, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' },
+  { rel: 'preload', href: newsreaderItalicLatin, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' },
+];
 
 export async function loader({ params }: Route.LoaderArgs) {
   const slug = params.slug ?? '';
