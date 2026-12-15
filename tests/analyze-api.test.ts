@@ -164,13 +164,21 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create sequence dom_ids;
     create domain dom_id as int8 default nextval('dom_ids');
     create table dommed (id dom_id, note text);
+    create table domless (id dom_id default 1, note text);
+    create schema auth;
+    create function auth.email() returns text stable language sql as 'select ''x''::text';
+    create table slots (id int8 primary key, remaining int8 not null);
+    create table bookings (slot_id int8 not null);
+    alter table bookings enable row level security;
+    create policy booked on bookings for insert with check ((select remaining > 0 from slots s where s.id = slot_id for update));
+    create view document as select table_to_xml('audit', true, false, '') as d;
     create view open_jobs as select id from jobs where not done for update;
     create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
     create view audited_jobs as select id, audited() as a from jobs;
     create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -197,6 +205,10 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "select ('tickets'::regclass).nextval",
       "select txid_current()",
       "select * into jobs_copy from jobs union all select * from jobs",
+      "insert into domless (note) values (:note)",
+      "select u.email from users u",
+      "insert into bookings (slot_id) values (:slot::int8)",
+      "select d from document",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -235,10 +247,17 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(stamped!.capabilities, unread);
     assert.deepEqual(jobs!.capabilities, { tables: { "public.jobs": "read" } });
     assert.deepEqual(called!.capabilities, { tables: "unknown" });
-    assert.deepEqual(xid!.capabilities, { tables: {}, external: true });
+    assert.deepEqual(xid!.capabilities, { tables: {} });
     // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
     assert.equal(into!.kind, "other");
     assert.deepEqual(into!.capabilities, unread);
+    assert.deepEqual(domless!.capabilities, { tables: { "public.domless": "write" } });
+    // A column is no call of a function of its name that takes no row, as auth.email() is.
+    assert.deepEqual(qualified!.capabilities, { tables: { "public.users": "read" } });
+    // A write runs the WITH CHECK of the policies of its table, which here locks the slot it reads.
+    assert.deepEqual(booked!.capabilities, { tables: { "public.bookings": "write", "public.slots": "readlock" } });
+    // A view that runs a query of a table it names in text may run anything.
+    assert.deepEqual(document!.capabilities, unread);
   } finally {
     await db.drop();
   }

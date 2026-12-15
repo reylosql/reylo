@@ -101,6 +101,7 @@ const KINDS: [string, RegExp][] = [
   ["ARBITERS_QUERY", /NOT i\.indisexclusion/],
   ["COLUMNS_QUERY", /'S'::pg_catalog/],
   ["FUNCTIONS_QUERY", /bool_or\(p\.proretset\)/],
+  ["FIELD_FUNCTIONS_QUERY", /bool_or\(CASE WHEN b\.typtype/],
   ["BODIES_QUERY", /pg_function_is_visible/],
   ["SET_RETURNING_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.proretset/],
   ["SET_RETURNING_ATTRIBUTES_QUERY", /WHERE p\.proretset AND p\.pronargs/],

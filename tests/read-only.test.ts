@@ -63,7 +63,15 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
     create view locking_inside as select id from t where id in (select id from t for share);
     create table lock_guarded (id int primary key);
     alter table lock_guarded enable row level security;
-    create policy lock_guard on lock_guarded using (exists (select 1 from t for update));`);
+    create policy lock_guard on lock_guarded using (exists (select 1 from t for update));
+    create schema other;
+    create function other.name() returns text language sql as 'select ''x''::text';
+    create function name(text, text) returns text language sql as 'select $1';
+    create function nanoid() returns text language sql as 'select ''x''::text';
+    create table keyed (id text primary key default nanoid());
+    create view xid_view as select txid_current() as x;
+    create view document_view as select table_to_xml('writing_view', true, false, '') as d;
+    create view default_view as select next_or() as n;`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -109,6 +117,7 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       ["select id from guarded tablesample system (100)", false],
       ["with writing_view as (select * from writing_view) select id from writing_view", false],
       ["with a as (select id from writing_view), writing_view as (select 1 as id) select id from a", false],
+      ["with writing_view as (select id from t) select id from writing_view", true],
       ["select (select max(id) from plain_view) limit (select count(*) from t)", true],
       // A field selection calls a function of its name where the row has no such column.
       ["select t.touch from t", false],
@@ -116,10 +125,15 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       ["select (p.home).stamp from people p", false],
       ["select t.label, t.name from t", true],
       ["select ('s'::regclass).nextval", false],
+      // A column is no call of a function that takes no row.
+      ["select t.name, t.id from t where t.name = 'x'", true],
+      // A read runs no column's default.
+      ["select k.id from keyed k", true],
       // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
       ["select * into t3 from t union all select * from t", false],
       // An argument a call leaves out runs its default.
       ["select next_or()", false],
+      ["select n from default_view", false],
       // A view or a policy that locks the rows it reads.
       ["select id from locking_view", false],
       ["select id from locking_inside", false],
@@ -127,6 +141,9 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       // Assigns the transaction an ID, though labelled stable.
       ["select txid_current()", false],
       ["select pg_current_xact_id()", false],
+      ["select x from xid_view", false],
+      // Runs a query of the table it names, whatever that calls.
+      ["select d from document_view", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {

@@ -116,7 +116,7 @@ pub const TABLES_QUERY: &str = concat!(
       SELECT ", catalog!("pg_attrdef"), ", ad.oid FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
       UNION SELECT ", catalog!("pg_type"), ", t.oid FROM pg_catalog.pg_attribute a JOIN defaulted x ON a.attrelid OPERATOR(pg_catalog.=) x.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefaultbin IS NOT NULL), \
+        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT a.atthasdef AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefaultbin IS NOT NULL), \
     reached(oid, access) AS ( \
       SELECT w.oid, 2 FROM w \
       UNION ALL SELECT d.refobjid, 2 FROM defaults x \
@@ -236,12 +236,9 @@ const SESSION: &[&str] = &[
 /// The server's functions that reach past the connection and the data: other sessions, the
 /// server's state and settings, replication, and its files.
 const EXTERNAL: &[&str] = &[
-    // Each gives the transaction an ID from the server's counter where it has none, though labelled
-    // stable: the counter every session shares moves on, and a standby refuses it.
-    "txid_current",
-    "pg_current_xact_id",
     "pg_notify",
     "pg_logical_emit_message",
+    "pg_export_snapshot",
     "pg_cancel_backend",
     "pg_terminate_backend",
     "pg_reload_conf",
@@ -396,7 +393,8 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         return Some(());
     };
     // A function that runs SQL it is given as text, which may do anything.
-    let Some(request) = errors::request(sql) else {
+    let calls = errors::calls(&parsed, host)?;
+    let Some(request) = errors::request(&parsed, &calls) else {
         unread(capabilities);
         return Some(());
     };
@@ -425,14 +423,14 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
             capabilities.external = true;
         }
     }
-    let mut called: HashSet<&str> = parsed.calls().into_iter().collect();
-    // A volatile function a view or a policy calls, read from its stored expression: a user's is
-    // code the engine does not read.
+    let mut called: HashSet<&str> = calls.iter().map(String::as_str).collect();
+    // A function a view, a policy or an argument's default calls, read from its stored expression:
+    // a user's volatile one is code the engine does not read.
     for row in opened.iter().filter(|row| row.first().and_then(Value::as_str) == Some("runs")) {
         match (row.get(1).and_then(Value::as_str), row.get(2).and_then(Value::as_str)) {
             (Some(name), Some(_)) => {
-                // Inside a view, a sequence's name is not the statement's to read.
-                if SEQUENCE_WRITES.contains(&name) || SEQUENCE_READS.contains(&name) {
+                // Inside a view, a sequence's name, or the SQL it gives, is not the statement's to read.
+                if SEQUENCE_WRITES.contains(&name) || SEQUENCE_READS.contains(&name) || errors::runs_sql(name) {
                     unread(capabilities);
                 }
                 called.insert(name);
@@ -542,18 +540,6 @@ fn builtin(name: &str, capabilities: &mut Capabilities) {
         capabilities.touch("pg_catalog.pg_largeobject", Access::Read);
         capabilities.touch("pg_catalog.pg_largeobject_metadata", Access::Read);
     }
-}
-
-/// Whether a server's function of this name does more than read rows, whatever its label: what
-/// [`builtin`] says it does beyond them, or a write of a sequence.
-pub(crate) fn has_effect(name: &str) -> bool {
-    let mut done = Capabilities::default();
-    builtin(name, &mut done);
-    let writes = match &done.tables {
-        reylo_engine_core::types::CapabilityTables::Named(tables) => tables.values().any(|access| *access != Access::Read),
-        reylo_engine_core::types::CapabilityTables::Unknown(_) => true,
-    };
-    done.ddl || done.session || done.external || writes || SEQUENCE_WRITES.contains(&name)
 }
 
 /// Code the engine does not read, which may touch any table, change what the database defines or

@@ -627,9 +627,30 @@ pub const SET_RETURNING_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_c
 pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
     JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\"";
 
+/// Whether one argument can call the function `p`, as `(x).f` and `t.f` do.
+macro_rules! takes_one_argument {
+    () => {
+        "p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2"
+    };
+}
+
 /// Every set-returning function one argument can call, as `(x).f` and `t.f` do.
-pub const SET_RETURNING_ATTRIBUTES_QUERY: &str = "SELECT DISTINCT p.proname::pg_catalog.text FROM pg_catalog.pg_proc p \
-    WHERE p.proretset AND p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2";
+pub const SET_RETURNING_ATTRIBUTES_QUERY: &str = concat!("SELECT DISTINCT p.proname::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proretset AND ", takes_one_argument!());
+
+/// `$1` is `text[]` of the names a field selection writes: `(proname, takes a row)` for each a
+/// function has that one argument can call, as `(x).f` does. It takes a row, as `t.f` gives it,
+/// where its first parameter is `record`, a polymorphic type or a composite one, or a domain over
+/// one, which has no column of the name: where it has, `t.f` is that column.
+pub const FIELD_FUNCTIONS_QUERY: &str = concat!(
+    "SELECT p.proname::pg_catalog.text, pg_catalog.bool_or(CASE \
+        WHEN b.typtype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" THEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) b.typrelid AND a.attname OPERATOR(pg_catalog.=) p.proname AND NOT a.attisdropped) \
+        ELSE b.typtype OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" AND b.typname OPERATOR(pg_catalog.=) ANY ('{record,any,anyelement,anynonarray,anycompatible,anycompatiblenonarray}'::pg_catalog.name[]) END) \
+      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[0] \
+      JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE t.oid END \
+      WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) AND ",
+    takes_one_argument!(),
+    " GROUP BY p.proname"
+);
 
 /// The answers the proofs have given while one public proof runs ([`answering`]), by what each was
 /// asked. A statement nested in another is asked about from every level around it, by several

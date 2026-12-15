@@ -4,7 +4,7 @@
 //! each constraint error may name.
 
 use crate::analyze;
-use crate::cardinality::{names, relation_named};
+use crate::cardinality::{names, relation_named, FIELD_FUNCTIONS_QUERY, FUNCTIONS_QUERY};
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::errors::Errors;
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 const IMPLICIT_OPERATORS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 
 /// The server's functions that run SQL they are given as text, which may call anything.
-const RUNS_SQL: [&str; 14] = [
+const RUNS_SQL: [&str; 16] = [
     "query_to_xml",
     "query_to_xmlschema",
     "query_to_xml_and_xmlschema",
@@ -31,6 +31,8 @@ const RUNS_SQL: [&str; 14] = [
     "database_to_xml",
     "database_to_xmlschema",
     "database_to_xml_and_xmlschema",
+    "ts_stat",
+    "ts_rewrite",
 ];
 
 /// The oid of the system catalog `$name`, as `pg_depend` names a class.
@@ -41,6 +43,13 @@ macro_rules! catalog {
 }
 
 use crate::pgtypes::array_in;
+
+/// A join of each stored expression `t.tree` to `m.found`, the oid of each function it calls.
+macro_rules! calls_of {
+    () => {
+        "CROSS JOIN LATERAL pg_catalog.regexp_matches(t.tree, ':(?:funcid|opfuncid|aggfnoid|winfnoid) ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found)"
+    };
+}
 
 /// The name of the relation of oid `$oid`, as text.
 macro_rules! relname {
@@ -80,12 +89,14 @@ macro_rules! relname {
 /// A server newer than 19 may raise a code the run time's list lacks (its list is 19's). An `open` row's last column is
 /// `reads` where what it finds cannot write ([`read_only`]): a type's input and output, or a function
 /// that is not volatile. One row `('present', oid)` for
-/// each type of a user's present, which [`OPERATORS_QUERY`] takes. The stored expressions a read
-/// runs are those of the views and the policies it reaches, and the argument defaults of each function
-/// of a name in `$3`, which Postgres puts in place of an argument a call leaves out. One row `('runs',
-/// name, 'built in' or NULL)` for each volatile function, or aggregate over one, that one of them
-/// calls, read from the stored expression, since `pg_depend` records nothing for a built-in and every
-/// aggregate is labelled immutable ([`read_only`]); one `('calls', name)` for each function of
+/// each type of a user's present, which [`OPERATORS_QUERY`] takes. The stored expressions the
+/// statement runs (`trees`) are those of the views and the policies it reaches, a written relation's
+/// `WITH CHECK` among them, and the argument defaults of each function of a name in `$3` and of each
+/// one of them calls in turn, which Postgres puts in place of an argument a call leaves out as it
+/// plans. One row `('runs', name, 'built in' or NULL, 'stable' or NULL)` for each function they call
+/// that is volatile, an aggregate over one included, or that is the server's own and stable, read
+/// from the stored expression, since `pg_depend` records nothing for a built-in and every aggregate is labelled
+/// immutable ([`read_only`]); one `('calls', name)` for each function of
 /// a user's or an extension's not labelled volatile that one calls, whose body may still be
 /// ([`reached_functions`]); and one `('locks')` where one locks the rows it reads (`FOR UPDATE`,
 /// `FOR SHARE`, at any level of it), as the statement's own locking clause would. A materialized view is a stored relation: what its definition calls
@@ -150,10 +161,11 @@ pub const ERRORS_QUERY: &str = concat!(
     trees(tree) AS ( \
       SELECT q.ev_action::pg_catalog.text FROM r JOIN pg_catalog.pg_rewrite q ON q.ev_class OPERATOR(pg_catalog.=) r.oid JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class \
         WHERE q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
-      UNION ALL SELECT y.polqual::pg_catalog.text FROM r JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) r.oid \
-      UNION ALL SELECT p.proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) AND p.proargdefaults IS NOT NULL), \
-    reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM trees t \
-      CROSS JOIN LATERAL pg_catalog.regexp_matches(t.tree, ':(?:funcid|opfuncid|aggfnoid|winfnoid) ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found)) \
+      UNION SELECT y.polqual::pg_catalog.text FROM r JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) r.oid \
+      UNION SELECT y.polwithcheck::pg_catalog.text FROM w JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) w.oid \
+      UNION SELECT p.proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) AND p.proargdefaults IS NOT NULL \
+      UNION SELECT p.proargdefaults::pg_catalog.text FROM trees t ", calls_of!(), " JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid WHERE p.proargdefaults IS NOT NULL), \
+    reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM trees t ", calls_of!(), ") \
     SELECT 'open'::pg_catalog.text, 'a server newer than 19'::pg_catalog.text, NULL::pg_catalog.text, NULL::pg_catalog.text \
       WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.>=) '200000'::pg_catalog.numeric \
     UNION ALL SELECT 'open', 'trigger', g.tgname::pg_catalog.text, NULL FROM pg_catalog.pg_trigger g JOIN w ON g.tgrelid OPERATOR(pg_catalog.=) w.oid \
@@ -173,7 +185,7 @@ pub const ERRORS_QUERY: &str = concat!(
         AND d.refobjid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND ( \
         (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_type"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT dom.oid FROM dom)) \
         OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " \
-          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT ad.oid FROM pg_catalog.pg_attrdef ad JOIN rel ON ad.adrelid OPERATOR(pg_catalog.=) rel.oid)) \
+          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT ad.oid FROM pg_catalog.pg_attrdef ad JOIN w ON ad.adrelid OPERATOR(pg_catalog.=) w.oid)) \
         OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_constraint"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT cons.oid FROM cons)) \
         OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w \
           UNION SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid)) \
@@ -231,9 +243,11 @@ pub const ERRORS_QUERY: &str = concat!(
         WHERE k.contype OPERATOR(pg_catalog.=) 'x'::pg_catalog.\"char\" \
     ) AS k(code, field, name) WHERE k.name IS NOT NULL \
     UNION ALL SELECT 'present', pg_catalog.textin(pg_catalog.oidout(p.oid)), NULL, NULL FROM present p WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
-    UNION ALL SELECT DISTINCT 'runs', p.proname::pg_catalog.text, CASE WHEN p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid THEN 'built in'::pg_catalog.text END, NULL FROM reached \
+    UNION ALL SELECT DISTINCT 'runs', p.proname::pg_catalog.text, CASE WHEN p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid THEN 'built in'::pg_catalog.text END, \
+        CASE WHEN p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" THEN 'stable'::pg_catalog.text END FROM reached \
       JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
-      WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
+      WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
+        OR (p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" AND p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
         ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
     UNION ALL SELECT DISTINCT 'calls', p.proname::pg_catalog.text, NULL, NULL FROM reached \
@@ -280,10 +294,34 @@ pub(crate) struct Request {
     operators: Vec<String>,
 }
 
-pub(crate) fn request(rewritten: &str) -> Option<Request> {
-    let parsed = analyze::analyze(rewritten).ok()?;
-    let called = parsed.calls();
-    if called.iter().any(|f| RUNS_SQL.contains(f) || *f == "ts_stat" || *f == "ts_rewrite") {
+/// Every name the statement calls a function by: those it calls, and each a field selection writes
+/// that the catalog has a function for, which `t.f` calls on the row and `(x).f` on the value
+/// ([`crate::cardinality::FIELD_FUNCTIONS_QUERY`]). A field is taken for a call even where the value
+/// has one of the name, since its type is the server's to say.
+pub(crate) fn calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>> {
+    let fields = parsed.row_fields.iter().chain(&parsed.fields);
+    let mut calls = parsed.functions.clone();
+    match host.query_each(FIELD_FUNCTIONS_QUERY, fields.clone().map(|f| vec![json!([f])]), Scope::Statement)? {
+        Ok(rows) => {
+            let called = |f: &str, on_row: bool| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(f) && (!on_row || row.get(1).and_then(reylo_engine_core::host::as_bool) == Some(true)));
+            calls.extend(parsed.row_fields.iter().filter(|f| called(f, true)).cloned());
+            calls.extend(parsed.fields.iter().filter(|f| called(f, false)).cloned());
+        }
+        Err(_) => calls.extend(fields.cloned()),
+    }
+    calls.sort_unstable();
+    calls.dedup();
+    Some(calls)
+}
+
+/// Whether the server's function of this name runs SQL it is given as text.
+pub(crate) fn runs_sql(name: &str) -> bool {
+    RUNS_SQL.contains(&name)
+}
+
+/// `called` is what [`calls`] says the statement calls.
+pub(crate) fn request(parsed: &analyze::Analysis, called: &[String]) -> Option<Request> {
+    if called.iter().any(|f| runs_sql(f)) {
         return None;
     }
     let none: &[&str] = &[];
@@ -294,7 +332,7 @@ pub(crate) fn request(rewritten: &str) -> Option<Request> {
     let mut each = vec![ask(none, none, none, none)];
     each.extend(names(&parsed.write_set).into_iter().map(|t| ask(&[t], none, none, none)));
     each.extend(names(&parsed.named).into_iter().map(|t| ask(none, &[t], none, none)));
-    each.extend(called.into_iter().map(|f| ask(none, none, &[f], none)));
+    each.extend(names(called).into_iter().map(|f| ask(none, none, &[f], none)));
     each.extend(names(&parsed.types).into_iter().map(|t| ask(none, none, none, &[t])));
     // In a fixed order: the parse gives the tables in none, and a need is named by what it asks.
     each.sort_by_key(|ask| serde_json::to_string(ask).unwrap_or_default());
@@ -310,10 +348,19 @@ pub(crate) fn request(rewritten: &str) -> Option<Request> {
 /// Asks [`ERRORS_QUERY`] in the statement's first round, beside its other needs, since it waits on
 /// nothing but the parse: asked only once the analysis is done, it would take a round of its own.
 pub fn prefetch(rewritten: &str, host: &Host) {
-    if let Some(request) = request(rewritten) {
+    let Ok(parsed) = analyze::analyze(rewritten) else { return };
+    // The calls a field selection makes are known a round later, and the analysis takes another.
+    let called = calls(&parsed, host).unwrap_or_else(|| parsed.functions.clone());
+    if let Some(request) = request(&parsed, &called) {
         let _ = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
         let _ = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
+        let _ = functions(&called, host);
     }
+}
+
+/// [`crate::cardinality::FUNCTIONS_QUERY`]'s rows for the functions a statement calls.
+fn functions(called: &[String], host: &Host) -> Lazy<Result<Vec<Vec<Value>>, reylo_engine_core::api::DbError>> {
+    host.query_each(FUNCTIONS_QUERY, called.iter().map(|f| vec![json!([f])]), Scope::Statement)
 }
 
 /// [`ERRORS_QUERY`]'s rows for a statement, with those of [`OPERATORS_QUERY`] among them: `Some(None)`
@@ -340,32 +387,39 @@ pub fn errors(analysis: &Analysis, host: &Host) -> Lazy<Option<Errors>> {
     if analysis.kind.is_none() {
         return Some(None);
     }
-    let Some(request) = request(&analysis.rewritten.sql) else { return Some(None) };
+    let Ok(parsed) = analyze::analyze(&analysis.rewritten.sql) else { return Some(None) };
+    let Some(request) = request(&parsed, &calls(&parsed, host)?) else { return Some(None) };
     Some(catalog_rows(request, host)?.and_then(|rows| narrowed(&rows)))
 }
 
 /// The volatile built-ins that write nothing, only answering anew for each call.
 const VOLATILE_READS: &[&str] = &["random", "random_normal", "gen_random_uuid", "uuidv4", "uuidv7", "clock_timestamp", "timeofday"];
 
+/// The stable built-ins that write: each gives the transaction an ID where it has none, which the
+/// server's counter spends, the transaction's commit records and a standby refuses.
+const STABLE_WRITES: &[&str] = &["txid_current", "pg_current_xact_id"];
+
 /// Whether the engine finds nothing in the statement that could write: a SELECT with no data-modifying WITH query,
-/// no locking clause and no `INTO`, which calls nothing volatile by name, what a built-in that
-/// writes must be (`nextval`, `set_config`, `pg_advisory_lock`), reaches no view or policy that does,
-/// and sets off nothing else of a user's or an extension's that is: a default, an operator or a
-/// cast. A function is taken at its label, as Postgres asks of whoever writes one: one labelled
-/// `stable` or `immutable` that calls a volatile function goes unseen. A type's input and output
-/// write nothing.
+/// no locking clause and no `INTO`, which calls nothing volatile, what a built-in that writes must
+/// be (`nextval`, `set_config`, `pg_advisory_lock`) but for [`STABLE_WRITES`], reaches no view, policy or
+/// argument's default that does or that locks, and sets off nothing else of a user's or an
+/// extension's that is: an operator or a cast. A function is taken at its label, as Postgres asks
+/// of whoever writes one: one labelled `stable` or `immutable` that calls a volatile function goes
+/// unseen. A type's input and output write nothing.
 pub fn read_only(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     if !analysis.diagnostics.is_empty() {
         return Some(false);
     }
-    only_reads(&analysis.rewritten.sql, VOLATILE_READS, host)
+    let quiet = |f: &str, stable: bool| if stable { !STABLE_WRITES.contains(&f) } else { VOLATILE_READS.contains(&f) };
+    only_reads(&analysis.rewritten.sql, &quiet, host)
 }
 
 /// The functions of a user's or an extension's, not labelled volatile, that a view or a policy a
 /// read of `sql` reaches calls, read from their stored expressions ([`ERRORS_QUERY`]'s `calls`
 /// rows): `Some(None)` where `sql` cannot be read so.
 pub(crate) fn reached_functions(sql: &str, host: &Host) -> Lazy<Option<Vec<String>>> {
-    let Some(request) = request(sql) else { return Some(None) };
+    let Ok(parsed) = analyze::analyze(sql) else { return Some(None) };
+    let Some(request) = request(&parsed, &calls(&parsed, host)?) else { return Some(None) };
     let Some(rows) = catalog_rows(request, host)? else { return Some(None) };
     Some(Some(rows.iter().filter(|row| row.first().and_then(Value::as_str) == Some("calls")).filter_map(|row| row.get(1).and_then(Value::as_str).map(String::from)).collect()))
 }
@@ -374,42 +428,40 @@ pub(crate) fn reached_functions(sql: &str, host: &Host) -> Lazy<Option<Vec<Strin
 /// the built-ins that answer anew for each call count here, since a function that calls
 /// `clock_timestamp()` is rightly volatile.
 pub fn calls_nothing_volatile(body: &str, host: &Host) -> Lazy<bool> {
-    only_reads(body, &[], host)
+    only_reads(body, &|_, stable| stable, host)
 }
 
-fn only_reads(sql: &str, volatile_reads: &[&str], host: &Host) -> Lazy<bool> {
+/// `quiet` says whether the server's function of a name, labelled stable or immutable where the flag
+/// is set and volatile where not, only reads.
+fn only_reads(sql: &str, quiet: &dyn Fn(&str, bool) -> bool, host: &Host) -> Lazy<bool> {
     // A SELECT with no write anywhere: `SELECT … INTO`, which creates a table, is a command the
     // analysis does not read.
     let Ok(parsed) = analyze::analyze(sql) else { return Some(false) };
     if parsed.kind != analyze::StatementKind::Query || parsed.has_locking {
         return Some(false);
     }
-    let called = parsed.calls();
-    // One of the server's functions that does more than read rows, whatever its label: what the
-    // statement may do says so too ([`crate::capabilities`]).
-    if called.iter().any(|f| crate::capabilities::has_effect(f)) {
-        return Some(false);
-    }
-    let Some(request) = request(sql) else { return Some(false) };
-    let rows = catalog_rows(request, host);
-    let functions = host.query_each(crate::cardinality::FUNCTIONS_QUERY, called.iter().map(|f| vec![json!([f])]), Scope::Statement);
+    let called = calls(&parsed, host)?;
+    let Some(request) = request(&parsed, &called) else { return Some(false) };
+    let (rows, functions) = (catalog_rows(request, host), functions(&called, host));
     let (rows, functions) = (rows?, functions?);
     let (Some(rows), Ok(functions)) = (rows, functions) else { return Some(false) };
-    let tagged = |row: &&Vec<Value>, tag: &str| row.first().and_then(Value::as_str) == Some(tag);
-    let text = |row: &Vec<Value>, k: usize| row.get(k).and_then(Value::as_str).map(str::to_string);
-    let reads = rows.iter().filter(|row| tagged(row, "open")).all(|row| text(row, 3).as_deref() == Some("reads"));
-    let reach_nothing = rows.iter().filter(|row| tagged(row, "runs")).all(|row| text(row, 2).as_deref() == Some("built in") && text(row, 1).is_some_and(|f| volatile_reads.contains(&f.as_str())));
-    // A user's function of a name in VOLATILE_READS may be the one called.
-    let a_users = |f: &str| rows.iter().filter(|row| tagged(row, "open")).any(|row| text(row, 1).as_deref() == Some("function") && text(row, 2).as_deref() == Some(f));
-    // Each function it calls is in the catalog, and nothing it may call is volatile: a name a field
-    // selection writes is a column's or a field's where no function has it.
-    let not_volatile = called.iter().all(|f| {
-        let volatile = functions.iter().find(|row| row.first().and_then(Value::as_str) == Some(*f)).map(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false));
-        (volatile_reads.contains(f) && !a_users(f)) || volatile.map_or(!parsed.functions.iter().any(|n| n == f), |volatile| !volatile)
+    let text = |row: &[Value], k: usize| row.get(k).and_then(Value::as_str).map(str::to_string);
+    // A user's function of a built-in's name may be the one called.
+    let a_users = |f: &str| rows.iter().any(|row| text(row, 0).as_deref() == Some("open") && text(row, 1).as_deref() == Some("function") && text(row, 2).as_deref() == Some(f));
+    let reached = rows.iter().all(|row| match text(row, 0).as_deref() {
+        Some("open") => text(row, 3).as_deref() == Some("reads"),
+        Some("runs") => text(row, 2).is_some() && text(row, 1).is_some_and(|f| !runs_sql(&f) && quiet(&f, text(row, 3).is_some())),
+        Some("locks") => false,
+        _ => true,
     });
-    // A view or a policy it reaches that locks the rows it reads.
-    let locks = rows.iter().any(|row| tagged(&row, "locks"));
-    Some(reads && reach_nothing && not_volatile && !locks)
+    // Each function it calls is in the catalog, and reads alone.
+    let called = called.iter().all(|f| {
+        functions.iter().find(|row| text(row, 0).as_deref() == Some(f.as_str())).is_some_and(|row| {
+            let volatile = row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false);
+            quiet(f, !volatile) && !(volatile && a_users(f))
+        })
+    });
+    Some(reached && called)
 }
 
 /// What [`ERRORS_QUERY`]'s rows say: nothing where one opens the statement.
@@ -425,6 +477,8 @@ fn narrowed(rows: &[Vec<Value>]) -> Option<Errors> {
             }
             // A type of a user's the statement's objects hold, which [`OPERATORS_QUERY`] reads.
             Some("present") => {}
+            // SQL given as text may call anything, as it does where the statement runs it itself.
+            Some("runs") if text(row, 1).is_some_and(|f| runs_sql(&f)) => return None,
             // What [`read_only`] and [`reached_functions`] read: a built-in's errors are the
             // server's own, a user's function a view or a policy calls opens a row of its own, and
             // a lock names nothing.
@@ -444,9 +498,13 @@ mod tests {
         let sql = "with p as (select o.id from orders o join users u on u.id = o.user_id join items i on i.order_id = o.id) \
             select p.id, lower(u.name), abs(r.n) from p left join users u on true left join reviews r on r.id = p.id \
             where r.n > 1 and u.name like 'a%'";
-        let first = request(sql).unwrap();
+        let asked = || {
+            let parsed = analyze::analyze(sql).unwrap();
+            request(&parsed, &parsed.functions).unwrap()
+        };
+        let first = asked();
         for _ in 0..32 {
-            let again = request(sql).unwrap();
+            let again = asked();
             assert_eq!((again.each, again.operators), (first.each.clone(), first.operators.clone()));
         }
         for table in ["items", "orders", "reviews", "users"] {
