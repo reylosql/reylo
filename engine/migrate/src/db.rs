@@ -1019,19 +1019,47 @@ impl Db {
         if self.dialect() != Dialect::Mysql {
             return self.exec(sql).await;
         }
-        let mut locked = false;
+        self.mysql_script(sql).await.map_err(|ran| match ran {
+            Ran::Waited(e) | Ran::Failed(e) | Ran::Partly(e) | Ran::Broke(e, _) => e,
+        })
+    }
+
+    /// Runs a script as [`Db::script`] does, telling how a failure leaves the session on MySQL: as the
+    /// script found it ([`Ran::Failed`]), or not, since an earlier statement of it ran or the session's
+    /// mode couldn't be set back after a statement, whether that ran or not ([`Ran::Partly`]). Elsewhere
+    /// a failure is `Failed`.
+    pub(crate) async fn script_ran(&mut self, sql: &str) -> Result<(), Ran> {
+        match self.dialect() {
+            Dialect::Mysql => self.mysql_script(unmarked(sql)).await,
+            _ => self.script(sql).await.map_err(Ran::Failed),
+        }
+    }
+
+    async fn mysql_script(&mut self, sql: &str) -> Result<(), Ran> {
+        let (mut locked, mut changed) = (false, false);
+        let failed = |changed: bool, e: Error| if changed { Ran::Partly(e) } else { Ran::Failed(e) };
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
-            let restore = if crate::sql::alters_table(&statement) { self.make_strict().await? } else { None };
+            let restore = match crate::sql::alters_table(&statement) {
+                true => self.make_strict().await.map_err(|e| failed(changed, e))?,
+                false => None,
+            };
             let ran = self.exec_each(&statement.text).await;
             // The session's own mode is set back whether the change ran or failed.
             let back = match restore {
                 Some(mode) => self.restore_mode(&mode).await,
                 None => Ok(()),
             };
-            if let Err(e) = ran.and(back) {
+            let failure = match (ran, back) {
+                (Ok(()), Ok(())) => None,
+                (Err(e), Ok(())) => Some(failed(changed, e)),
+                // A mode left as the change set it leaves the session another, the change in place or not.
+                (Ok(()), Err(e)) | (Err(e), Err(_)) => Some(Ran::Partly(e)),
+            };
+            if let Some(failure) = failure {
                 self.unlock(locked).await;
-                return Err(e);
+                return Err(failure);
             }
+            changed = true;
             locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
         }
         Ok(())
