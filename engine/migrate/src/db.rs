@@ -2647,19 +2647,7 @@ impl Server {
     /// A new, empty scratch database beside the target.
     pub async fn shadow(&mut self) -> Result<Shadow, Error> {
         match self {
-            Server::Postgres { .. } => {
-                let mut shadow = self.pg_shadow(None).await?;
-                // pg_cron, where the target has it, refuses the shadow's own name.
-                if self.copies_pg_cron() && shadow.db.rows("select 1 from pg_extension where extname = 'pg_cron'").await.is_ok_and(|r| r.is_empty()) {
-                    let (mut named, renamed) = self.name_for_pg_cron(shadow).await?;
-                    if renamed == Ok(true) {
-                        let _ = named.db.exec("create extension if not exists pg_cron").await;
-                        named = self.unname_for_pg_cron(named).await?;
-                    }
-                    shadow = named;
-                }
-                Ok(shadow)
-            }
+            Server::Postgres { .. } => self.fresh_pg_shadow(&[]).await,
             Server::Mysql { admin, url, defaults } => {
                 let name = random_name();
                 admin.query_drop(format!("select get_lock('{name}', 0)")).await.map_err(mysql_error)?;
@@ -2753,10 +2741,60 @@ impl Server {
         }
     }
 
+    /// A comparison must start with the installed extension versions,
+    /// not the shadow server's defaults. With the same URL only
+    /// non-default versions need a fresh shadow.
+    pub(crate) async fn comparison_shadow(&mut self, target: &mut Db, target_url: &str) -> Result<Option<Shadow>, Error> {
+        let Server::Postgres { extensions, leave, url, .. } = self else { return Ok(None) };
+        let copied = |name: &str| !leave.contains(&name.to_lowercase());
+        let mut versions = Vec::new();
+        if extensions.iter().any(|(name, _)| copied(name)) {
+            versions = target.rows("select e.extname as name, e.extversion as version, a.default_version
+                from pg_catalog.pg_extension e left join pg_catalog.pg_available_extensions a on a.name = e.extname
+                where e.extname <> 'plpgsql'").await?;
+            versions.retain(|r| copied(r.text("name")) && (url != target_url || r.text("version") != r.text("default_version")));
+        }
+        match self.project_shadow(target, target_url, &versions).await? {
+            None if !versions.is_empty() => self.fresh_pg_shadow(&versions).await.map(Some),
+            shadow => Ok(shadow),
+        }
+    }
+
+    async fn fresh_pg_shadow(&mut self, versions: &[Row]) -> Result<Shadow, Error> {
+        let mut shadow = self.pg_shadow(None, versions).await?;
+        // pg_cron, where the target has it, refuses the shadow's own name.
+        if self.copies_pg_cron() && shadow.db.rows("select 1 from pg_extension where extname = 'pg_cron'").await.is_ok_and(|r| r.is_empty()) {
+            let (mut named, renamed) = self.name_for_pg_cron(shadow).await?;
+            if renamed == Ok(true) {
+                let _ = named.db.exec(&format!("create extension if not exists pg_cron{}", extension_version(versions, "pg_cron"))).await;
+                named = self.unname_for_pg_cron(named).await?;
+            }
+            shadow = named;
+        }
+        // Ordinary setup can omit an extension that isn't available.
+        // A comparison cannot silently substitute another version.
+        if !versions.is_empty() {
+            let installed = shadow.db.rows("select extname as name, extversion as version from pg_catalog.pg_extension").await;
+            let verified = installed.and_then(|rows| {
+                for v in versions {
+                    if !rows.iter().any(|r| r.text("name") == v.text("name") && r.text("version") == v.text("version")) {
+                        return Err(Error::new(format!("Couldn't reproduce {} version {} on the shadow database.", v.text("name"), v.text("version"))));
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = verified {
+                self.drop_shadow(shadow).await;
+                return Err(e);
+            }
+        }
+        Ok(shadow)
+    }
+
     /// A superuser bypasses schema grants. A role the project can switch
     /// to must keep its own grants, even in procedural SQL. In either case
     /// the builder creates the shadow but the project login runs the SQL.
-    pub(crate) async fn comparison_shadow(&mut self, target: &mut Db, target_url: &str) -> Result<Option<Shadow>, Error> {
+    async fn project_shadow(&mut self, target: &mut Db, target_url: &str, versions: &[Row]) -> Result<Option<Shadow>, Error> {
         let Server::Postgres { admin, url, privileges, copy_privileges, .. } = self else { return Ok(None) };
         if url == target_url {
             return Ok(None);
@@ -2769,21 +2807,20 @@ impl Server {
         let builder = creator.first().ok_or_else(|| Error::new("couldn't identify the shadow login".into()))?;
         let superuser = builder.text("superuser") == "on";
         let mut inherits = false;
-        let mut owner_usage = false;
         if !superuser {
-            // schema_grants leaves the owner's grants to the owner. In a
-            // new database pg_database_owner can be a different login.
             let selectable = format!("select pg_catalog.pg_has_role(current_user, oid, 'USAGE') as inherits,
-                exists (select from pg_catalog.pg_namespace n,
-                    pg_catalog.aclexplode(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) x
-                    where n.nspname = 'public' and pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE')
-                      and x.grantee = n.nspowner and x.privilege_type = 'USAGE') as owner_usage
+                exists (select from pg_catalog.pg_namespace n where n.nspname = 'public'
+                    and pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE')) as owns_public
                 from pg_catalog.pg_roles where rolname = {} and rolname <> current_user and
                 pg_catalog.pg_has_role(session_user, oid, case when pg_catalog.current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)", literal(builder.text("actor")));
             let membership = target.rows(&selectable).await?;
             let Some(member) = membership.first() else { return Ok(None) };
             inherits = member.flag("inherits");
-            owner_usage = member.flag("owner_usage");
+            // A direct grant cannot stand in for ownership: it would
+            // survive a revoke from pg_database_owner during replay.
+            if !inherits && member.flag("owns_public") {
+                return Err(Error::new("The shadow login can't preserve ownership of the public schema. Omit shadow_url or use a superuser on this server.".into()));
+            }
         }
         // Give each role its own defaults. An ordinary builder may not
         // set the project's, so install those as the project itself.
@@ -2798,7 +2835,7 @@ impl Server {
                 *privileges = default_privileges_of(others);
             }
         }
-        let mut shadow = self.pg_shadow(None).await?;
+        let mut shadow = self.fresh_pg_shadow(versions).await?;
         let prepared = async {
             // The random database just created must be on the target's
             // server. A role of the same name elsewhere isn't this role.
@@ -2820,8 +2857,7 @@ impl Server {
                 if !inherits {
                     // Don't turn USAGE through PUBLIC or a group into a
                     // direct grant that would outlive a revoke.
-                    let rights = if owner_usage { "create, usage" } else { "create" };
-                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor} with grant option; grant {rights} on schema public to {actor} with grant option")).await?;
+                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor} with grant option; grant create on schema public to {actor} with grant option")).await?;
                 }
                 shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
                 for grant in &project_defaults {
@@ -2857,7 +2893,7 @@ impl Server {
     /// cache, which already holds what a new shadow is given (its encoding, locale and default
     /// privileges) but not its database settings, which a copy does not take. The lock named after
     /// it is held until it is dropped; a copy that fails releases it.
-    pub(crate) async fn pg_shadow(&mut self, template: Option<&str>) -> Result<Shadow, Error> {
+    pub(crate) async fn pg_shadow(&mut self, template: Option<&str>, versions: &[Row]) -> Result<Shadow, Error> {
         let Server::Postgres { admin, url, create, locale, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, copy_schema_grants, platform_privileges, platform_schema_grants, publication, began_extensions, .. } = self else {
             return Err(Error::new("not a Postgres server".into()));
         };
@@ -2953,14 +2989,15 @@ impl Server {
             let began = |e: &str| began_extensions.iter().flatten().any(|b| b.eq_ignore_ascii_case(e));
             let begun = |e: &str, s: &str| began_extensions.is_some() && crate::catalog::PLATFORM_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)) && (s == "extensions" || began(e));
             let copied: Vec<&(String, String)> = extensions.iter().filter(|(e, s)| !leave.contains(&e.to_lowercase()) && !owned.extensions.iter().any(|(o, _)| o == e) && !begun(e, s)).collect();
+            let install = |name: &str, schema: &str| format!("create extension if not exists {} with schema {}{}", ident(name), ident(schema), extension_version(versions, name));
             for e in began_extensions.iter().flatten().filter(|e| !leave.contains(&e.to_lowercase())) {
                 let _ = db.exec("create schema if not exists extensions").await;
-                let _ = db.exec(&format!("create extension if not exists {} with schema extensions", ident(e))).await;
+                let _ = db.exec(&install(e, "extensions")).await;
             }
             let platform_schema = |schema: &str| environment.iter().chain(owned.statements.iter()).any(|st| st.trim_start().to_ascii_lowercase().starts_with(&format!("create schema {}", schema.to_ascii_lowercase())));
             for (extension, schema) in copied.iter().filter(|(_, s)| !platform_schema(s)) {
                 let _ = db.exec(&format!("create schema if not exists {}", ident(schema))).await;
-                let _ = db.exec(&format!("create extension if not exists {} with schema {}", ident(extension), ident(schema))).await;
+                let _ = db.exec(&install(extension, schema)).await;
             }
             for (_, schema) in owned.extensions.iter().filter(|(e, s)| owned.role.is_some() && !leave.contains(&e.to_lowercase()) && !platform_schema(s) && s != "pg_catalog") {
                 let _ = db.exec(&format!("create schema if not exists {}", ident(schema))).await;
@@ -2978,13 +3015,13 @@ impl Server {
                 // connected and given to the role.
                 let after = owned.statements.iter().position(|st| !st.to_ascii_lowercase().starts_with("create schema ")).unwrap_or(owned.statements.len());
                 let mut statements = owned.statements[..after].to_vec();
-                statements.extend(owned_extensions.iter().map(|(e, s)| format!("create extension if not exists {} with schema {}", ident(e), ident(s))));
+                statements.extend(owned_extensions.iter().map(|(e, s)| install(e, s)));
                 statements.extend(owned.statements[after..].iter().cloned());
                 make_as(admin, &mut db, &name, role, &statements, &["USAGE", "CREATE"]).await;
                 let superuser = db.rows("select rolsuper::text as s from pg_roles where rolname = current_user").await.ok().is_some_and(|r| r.first().is_some_and(|r| r.text("s") == "true"));
                 for (extension, schema) in owned_extensions.iter().filter(|_| superuser) {
                     let missing = db.rows(&format!("select 1 from pg_extension where extname = {}", literal(extension))).await.is_ok_and(|r| r.is_empty());
-                    if missing && db.exec(&format!("create extension if not exists {} with schema {}", ident(extension), ident(schema))).await.is_ok() {
+                    if missing && db.exec(&install(extension, schema)).await.is_ok() {
                         let given = format!("update pg_catalog.pg_extension set extowner = {}::regrole where extname = {}", literal(&ident(role)), literal(extension));
                         if db.exec(&given).await.is_err() {
                             let _ = db.exec(&format!("drop extension if exists {}", ident(extension))).await;
@@ -2993,7 +3030,7 @@ impl Server {
                 }
             }
             for (extension, schema) in copied.iter().filter(|(_, s)| platform_schema(s)) {
-                let _ = db.exec(&format!("create extension if not exists {} with schema {}", ident(extension), ident(schema))).await;
+                let _ = db.exec(&install(extension, schema)).await;
             }
             if *publication {
                 let _ = db.exec(&format!("create publication {}", ident(crate::catalog::PLATFORM_PUBLICATION))).await;
@@ -3468,6 +3505,11 @@ async fn pg_wait_closed(admin: &tokio_postgres::Client, name: &str) {
             _ => return,
         }
     }
+}
+
+#[cfg(feature = "cli")]
+fn extension_version(versions: &[Row], name: &str) -> String {
+    versions.iter().find(|r| r.text("name") == name).map(|r| format!(" version {}", literal(r.text("version")))).unwrap_or_default()
 }
 
 /// The default privileges of the database `target` is connected to, as the statements that make

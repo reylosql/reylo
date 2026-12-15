@@ -4908,29 +4908,35 @@ fn extensions_begun_without(texts: &[&str]) -> Vec<String> {
 }
 
 /// What a statement does to an extension: creates it whether or not the database has it already,
-/// creates it only where it hasn't, drops it, or moves it out of `extensions`, where Supabase makes
-/// its own. Another change to it says nothing of where it began, and is none.
+/// creates it only where it hasn't, drops it, moves it out of `extensions` (where Supabase makes
+/// its own), or updates its version.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Touch {
     Created,
     CreatedIfMissing,
     Dropped,
     MovedOut,
+    Updated,
 }
 
-/// Each extension's first statement in `texts`, in their order: by name, a word's lowercase.
+/// Each extension's first statement that bears on whether it began installed.
 fn extension_first_touches(texts: &[&str]) -> Vec<(String, Touch)> {
+    let mut seen = BTreeSet::new();
+    extension_touches(texts).into_iter().filter(|(name, touch)| *touch != Touch::Updated && seen.insert(name.clone())).collect()
+}
+
+/// Extension statements in file order, including updates after a create.
+fn extension_touches(texts: &[&str]) -> Vec<(String, Touch)> {
     use crate::sql::TokenKind;
     let name = |t: &crate::sql::Token| match t.kind {
         TokenKind::Word => Some(t.text.to_lowercase()),
         TokenKind::Quoted => Some(quoted_name(&t.text)),
         _ => None,
     };
-    let mut first: Vec<(String, Touch)> = Vec::new();
+    let mut touched = Vec::new();
     for text in texts {
         let tokens = crate::sql::tokenize(text, Dialect::Postgres);
         for k in 0..tokens.len() {
-            let mut touched: Vec<(String, Touch)> = Vec::new();
             match (tokens[k].upper().as_str(), tokens.get(k + 1).map(|t| t.upper())) {
                 ("CREATE", Some(e)) if e == "EXTENSION" => {
                     let conditional = tokens.get(k + 2).is_some_and(|t| t.upper() == "IF");
@@ -4939,6 +4945,11 @@ fn extension_first_touches(texts: &[&str]) -> Vec<(String, Touch)> {
                     }
                 }
                 ("ALTER", Some(e)) if e == "EXTENSION" => {
+                    if tokens.get(k + 3).is_some_and(|t| t.upper() == "UPDATE") {
+                        if let Some(n) = tokens.get(k + 2).and_then(name) {
+                            touched.push((n, Touch::Updated));
+                        }
+                    }
                     let set_schema = tokens.get(k + 3).is_some_and(|t| t.upper() == "SET") && tokens.get(k + 4).is_some_and(|t| t.upper() == "SCHEMA");
                     if let (Some(n), true, Some(to)) = (tokens.get(k + 2).and_then(name), set_schema, tokens.get(k + 5).and_then(name)) {
                         if to != "extensions" {
@@ -4960,14 +4971,9 @@ fn extension_first_touches(texts: &[&str]) -> Vec<(String, Touch)> {
                 }
                 _ => {}
             }
-            for (n, touch) in touched {
-                if !first.iter().any(|(f, _)| *f == n) {
-                    first.push((n, touch));
-                }
-            }
         }
     }
-    first
+    touched
 }
 
 /// Which of Supabase's own extensions a Supabase database has now, in `extensions`, by name.
@@ -5433,10 +5439,15 @@ async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, fil
     // even when both endpoints follow a conditional install.
     let mut seen = BTreeSet::new();
     let mut conditional = BTreeSet::new();
+    let mut updates = BTreeSet::new();
     let mut limit = replay.len();
     for (i, file) in files.iter().enumerate() {
-        for (name, touch) in extension_first_touches(&[&file.sql]) {
+        for (name, touch) in extension_touches(&[&file.sql]) {
             let name = name.to_lowercase();
+            if touch == Touch::Updated {
+                updates.insert(name);
+                continue;
+            }
             if !seen.insert(name.clone()) || file.name == INIT || crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
                 continue;
             }
@@ -5450,16 +5461,26 @@ async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, fil
             }
         }
     }
-    if conditional.is_empty() {
+    leave.retain(|name| !conditional.contains(name));
+    updates.retain(|name| !leave.contains(name) && server.extension_schema(name).is_some());
+    if conditional.is_empty() && updates.is_empty() {
         return Ok(ExtensionBaselines::known(leave));
     }
-    leave.retain(|name| !conditional.contains(name));
     let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
     let applied: Vec<_> = rows.iter().filter(|r| r.applied).map(|r| r.sql.as_str()).collect();
     let mut unknown = Vec::new();
-    for (name, touch) in extension_first_touches(&applied) {
+    let mut first = BTreeSet::new();
+    for (name, touch) in extension_touches(&applied) {
         let name = name.to_lowercase();
-        if conditional.contains(&name) {
+        if touch == Touch::Updated {
+            // A fingerprint records the extension's schema but not its version.
+            // After an upgrade the target can no longer supply the old version.
+            if updates.contains(&name) {
+                return Err(Error::new(format!("Can't tell which version of {name} was installed before the upgrade. Compare against a database that hasn't applied it yet.")));
+            }
+            continue;
+        }
+        if conditional.contains(&name) && first.insert(name.clone()) {
             match touch {
                 Touch::Created => leave.push(name),
                 Touch::CreatedIfMissing => unknown.push(name),

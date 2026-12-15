@@ -88,8 +88,8 @@ impl<'s> Shadows<'s> {
         self.lanes.len() - 1
     }
 
-    /// When the project login takes over a shadow, neither read nor
-    /// write the builder's cached migration prefixes.
+    /// A fresh shadow with a different login or pinned extension versions
+    /// must neither read nor write the builder's cached migration prefixes.
     pub(crate) async fn comparison_lane(&mut self, target: &mut Db) -> Result<usize, Error> {
         let l = self.lane();
         if let Some(shadow) = self.server.comparison_shadow(target, &self.url).await? {

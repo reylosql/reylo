@@ -477,6 +477,37 @@ test("analyze leaves a later Postgres extension out of both earlier endpoints", 
   assert.deepEqual(compare("20261213000000_hash"), []);
 });
 
+test("analyze starts a pending extension upgrade at the installed version", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_upgrade", "create extension pg_trgm version '1.3'");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table items (id int)");
+  const upgrade = "20261212000000_upgrade";
+  writeFileSync(join(dir, upgrade + ".sql"), "alter extension pg_trgm update to '1.6'");
+  const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+  const compare = () => run("analyze", "--sql", "select strict_word_similarity('a', 'b')", "--migration", upgrade);
+  const version = async () => (await sql`select extversion from pg_extension where extname = 'pg_trgm'`)[0].extversion;
+  const pending = compare();
+  assert.equal(pending.status, 1, pending.err || pending.out);
+  const [query] = JSON.parse(pending.out).unchecked;
+  assert.match(query.before[0].message, /strict_word_similarity/);
+  assert.deepEqual(query.after, []);
+  assert.equal(await version(), "1.3");
+  const deployed = run("migrate", "deploy");
+  assert.equal(deployed.status, 0, deployed.err || deployed.out);
+  assert.equal(await version(), "1.6");
+  const applied = compare();
+  assert.equal(applied.status, 2, applied.err || applied.out);
+  assert.match(applied.err, /version.*pg_trgm/i);
+  assert.equal(applied.out, "");
+  // An explicit starting version in the files needs no guess from the live one.
+  writeFileSync(join(dir, "init.sql"), "create extension pg_trgm version '1.3'; create table items (id int)");
+  assert.deepEqual(compare(), pending);
+});
+
 test("analyze keeps the same extension baseline after applying a generated Postgres migration", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_generated", "create extension hstore; create table items (id int)");
   t.after(drop);
@@ -804,9 +835,17 @@ for (const scoped of [false, true]) {
       await sql.unsafe(`alter database ${database} owner to ${login}; revoke usage on schema public from public`);
       const [access] = await sql`select has_schema_privilege(${login}, 'public', 'USAGE') as allowed`;
       assert.equal(access.allowed, true);
-      const owner = reylo(root, ["analyze", "--sql", "select * from public.items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
-      assert.equal(owner.status, 0, owner.err || owner.out);
-      assert.equal(JSON.parse(owner.out).changes[0]?.columns[0].after.name, "price", owner.out);
+      writeFileSync(join(dir, "20261212000000_price.sql"), "revoke usage on schema public from public, pg_database_owner; alter table items add price int");
+      const compare = (builderUrl: string) => reylo(root, ["analyze", "--sql", "select * from local_schema.items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: builderUrl, REYLO_NO_CACHE: "1" } });
+      for (const builderUrl of [target.href, url]) {
+        const owner = compare(builderUrl);
+        assert.equal(owner.status, 0, owner.err || owner.out);
+        assert.equal(JSON.parse(owner.out).changes[0]?.columns[0].after.name, "price", owner.out);
+      }
+      const refused = compare(shadow.href);
+      assert.equal(refused.status, 2, refused.out || refused.err);
+      assert.match(refused.err, /ownership.*shadow_url/i);
+      assert.equal(refused.out, "");
     }
   });
 }

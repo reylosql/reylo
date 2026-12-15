@@ -318,7 +318,7 @@ impl Cache {
                 if !held {
                     return None;
                 }
-                let shadow = server.pg_shadow(Some(&name)).await;
+                let shadow = server.pg_shadow(Some(&name), &[]).await;
                 if let Server::Postgres { admin, .. } = server {
                     // Its use marked now, while no run may drop it, so that the server's limit keeps
                     // it for the rest of this run ([`BUSY_MS`]), not only once the run finishes.
