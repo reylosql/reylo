@@ -239,7 +239,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let (cardinality, reason) = match (parsed, found, &read) {
         (Some(statement), Some(f), _) => {
-            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), &f.variables);
+            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), crate::cardinality::Names { params: &rewritten.order, variables: &f.variables });
             match cardinality {
                 // A result that may not come is at most one row where its statement returns one.
                 Cardinality::One if !f.sure => (Cardinality::AtMostOne, Some("the statement that returns the row may not run, as in a branch of an if".into())),

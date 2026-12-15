@@ -50,7 +50,7 @@ pub fn columns(statement: &Statement, host: &Host) -> Lazy<Columns> {
 }
 
 /// The parameter a rewritten placeholder names (`@p_2` is the second parameter).
-fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
+pub(crate) fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
     match e {
         Expr::Nested(inner) => param(inner, order),
         Expr::Identifier(i) if i.quote_style.is_none() => {
