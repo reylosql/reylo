@@ -743,13 +743,17 @@ pub struct Reached {
 /// What the tree the server resolves a statement to runs ([`Reached`]), its subqueries' and the
 /// folded constants' included: a constant the server folded keeps what it computed it from under
 /// it, a scalar subquery's query among them. `None` where the lines are no tree, or hold a name
-/// the server did not resolve. A line's name or alias is the statement's, so a call is each
-/// function a line names, and an alias that writes one more only adds a call: the server writes
-/// its own fields after the alias.
+/// the server did not resolve.
+///
+/// A name, an alias and a setting's text are the statement's, written as they are, a line break
+/// in one included, so what one writes may read as a line or a field of the server's. Every line
+/// is read, then, a query's column names too, and every function a line names is a call: what a
+/// name writes only adds to what the statement runs, since the server begins each node on a line
+/// of its own and writes its own fields after an alias.
 pub fn reached(lines: &[&str]) -> Option<Reached> {
     let tree = Tree::read(lines, &[])?;
     let mut out = Reached::default();
-    for i in (0..tree.nodes.len()).filter(|&i| !tree.names[i]) {
+    for i in 0..tree.nodes.len() {
         let text = tree.nodes[i].1;
         // A node's kind, before its id: a section's line, as `TABLE EXPRESSION`, has none.
         match text.split_once(" id: ").map(|(kind, _)| kind) {
@@ -766,17 +770,17 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
                     }
                 }
             }
-            // The server writes what modifies the table after its name, opening with whether it
-            // reads it with FINAL.
+            // The server gives the table an alias of its own before its name, and writes what
+            // modifies it after, opening with whether it reads it with FINAL.
             Some("TABLE") => {
-                let name = text.rsplit_once(", table_name: ")?.1;
+                let name = text.split_once(", table_name: ")?.1;
                 let name = name.rsplit_once(", final: ").map_or(name, |(name, _)| name);
                 if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
                     out.tables.push(name.to_string());
                 }
             }
             Some("TABLE_FUNCTION") => {
-                let name = text.rsplit_once(", table_function_name: ")?.1;
+                let name = text.split_once(", table_function_name: ")?.1;
                 if !out.table_functions.iter().any(|seen| seen == name) {
                     out.table_functions.push(name.to_string());
                 }

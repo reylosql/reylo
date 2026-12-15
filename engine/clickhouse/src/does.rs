@@ -14,18 +14,27 @@
 //!   server's own, those of the category `AI` call a model's provider and [`EXTERNAL`] lists the
 //!   rest that reach past the database. A dictionary function reads the dictionary its first
 //!   argument names, and `joinGet` the Join table.
-//! - A table, by its engine. One that keeps its rows in ClickHouse ([`stored`]) is read; a view
-//!   is read as its query is, which is read in turn; an `Executable` table runs a command; any
-//!   other reads past ClickHouse: a URL, a file, another database, a queue it consumes.
+//! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or passes on
+//!   those other tables of ClickHouse's keep ([`passes`]), is read; a view is read as its query
+//!   is, which is read in turn; an `Executable` table runs a command; any other reads past
+//!   ClickHouse: a URL, a file, another database, a queue it consumes.
 //! - A table function, by `system.table_functions`, whose `allow_readonly` is the server's word
-//!   that it modifies nothing and reaches no host a statement names. Of those, [`GENERATORS`]
-//!   read no table and `view` reads the query the tree holds; any other reads tables the tree
-//!   does not name. `executable` runs a command, and any other reaches past ClickHouse.
+//!   that it modifies nothing and reaches no host a statement names. Of those, [`NAMED`] read
+//!   no table the tree does not name, [`UNNAMED`] read tables it does not, and any other, as
+//!   `eval`, which runs a query a text holds, is unread. `executable` runs a command, and any
+//!   other reaches past ClickHouse.
 //!
 //! A write writes the table it names, and the SELECT it is checked as is read as a statement is
 //! ([`of_write`]). It also runs its table's defaults, read the same way, and an INSERT the
 //! materialized views its table feeds, code it does not show. Whatever the tree or the catalog
 //! leaves unread is code the engine does not read ([`unread`]).
+//!
+//! What a table or a dictionary is made over is taken as ClickHouse's own: the tables one passes
+//! on the rows of, the source the server loads a dictionary from on its own schedule, and the
+//! default it computes as a read where a column was added after a part's rows were written. A
+//! default that writes, as `generateSerialID` does, gives such a column another value on each
+//! read, so it is of use only to the rows an INSERT writes, and a table whose ids come from one
+//! is read as any other.
 
 use crate::host::{as_str, Host, Lazy};
 use crate::tree::{self, Reached};
@@ -54,23 +63,25 @@ const OWN_SYNTAX: &[&str] = &["exists"];
 /// The functions that read the Join table their first argument names.
 const JOINS: &[&str] = &["joinGet", "joinGetOrNull"];
 
-/// The table functions a read-only user may call (`allow_readonly`) that read no table: each
-/// makes its rows of its arguments. A table function the server lets such a user call and that
-/// is none of these, nor `view`, reads tables the statement's tree does not name.
-const GENERATORS: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery"];
+/// The table functions a read-only user may call (`allow_readonly`) that read no table the tree
+/// does not name: each makes its rows of its arguments, or, as `view` does, is the query the
+/// tree holds under it.
+const NAMED: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery", "view", "viewIfPermitted"];
 
-/// The table functions whose rows are the query the tree holds under them.
-const VIEWS: &[&str] = &["view", "viewIfPermitted"];
+/// The table functions a read-only user may call that read tables of ClickHouse's their
+/// arguments name, which the tree does not.
+const UNNAMED: &[&str] = &["merge", "cluster", "clusterAllReplicas"];
 
-/// Whether a table of `engine` keeps its rows in ClickHouse, or reads the rows another table of
-/// ClickHouse's keeps (`Distributed`, `Merge`, `Buffer`, `MaterializedView`, `Alias`,
-/// `Dictionary`), so that reading it runs nothing and reaches nothing past the database.
-fn stored(engine: &str) -> bool {
-    engine.ends_with("MergeTree")
-        || matches!(
-            engine,
-            "Memory" | "Log" | "TinyLog" | "StripeLog" | "Set" | "Join" | "Buffer" | "Null" | "EmbeddedRocksDB" | "KeeperMap" | "TimeSeries" | "MaterializedView" | "Dictionary" | "Distributed" | "Merge" | "Alias" | "GenerateRandom"
-        )
+/// Whether a table of `engine` keeps its own rows in ClickHouse, or makes or drops them, so that
+/// neither reading it nor writing it reaches another table or past the database.
+fn keeps(engine: &str) -> bool {
+    engine.ends_with("MergeTree") || matches!(engine, "Memory" | "Log" | "TinyLog" | "StripeLog" | "Set" | "Join" | "Null" | "EmbeddedRocksDB" | "KeeperMap" | "GenerateRandom")
+}
+
+/// Whether a table of `engine` passes on the rows other tables of ClickHouse's keep: reading it
+/// reads those, and writing it writes them, and whatever they feed.
+fn passes(engine: &str) -> bool {
+    matches!(engine, "Distributed" | "Merge" | "Buffer" | "MaterializedView" | "Alias" | "Dictionary" | "TimeSeries")
 }
 
 /// Whether running a statement that may do `capabilities` reads tables and does nothing else:
@@ -322,7 +333,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 let (database, table, engine, query) = (row[1], row[2], row[3], row[4]);
                 capabilities.touch(table_name(database, table), Access::Read);
                 match engine {
-                    _ if database == "system" || stored(engine) => {}
+                    _ if database == "system" || keeps(engine) || passes(engine) => {}
                     // A view's query, read in the next round, once however many times it is read.
                     "View" if query.is_empty() => unread(&mut capabilities),
                     "View" => {
@@ -342,10 +353,9 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 continue;
             };
             match (row.get(2).copied(), name.as_str()) {
-                (_, name) if VIEWS.contains(&name) => {}
-                (Some("1"), name) if GENERATORS.contains(&name) => {}
-                (Some("1"), _) => capabilities.unknown_tables(),
-                (_, "executable") => unread(&mut capabilities),
+                (Some("1"), name) if NAMED.contains(&name) => {}
+                (Some("1"), name) if UNNAMED.contains(&name) => capabilities.unknown_tables(),
+                (Some("1"), _) | (_, "executable") => unread(&mut capabilities),
                 _ => {
                     capabilities.external = true;
                     capabilities.unknown_tables();
@@ -361,9 +371,10 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             };
             capabilities.touch(table_name(row[1], row[2]), Access::Write);
             match row[3] {
-                engine if stored(engine) => {}
-                // An INSERT into a view is the server's error; one into an Executable table runs its command.
-                "View" | "Executable" | "ExecutablePool" => unread(&mut capabilities),
+                engine if keeps(engine) => {}
+                // The tables it passes its rows on to, and the views they feed, are named nowhere here;
+                // a write to a view is the server's error, and one to an Executable table runs its command.
+                engine if passes(engine) || matches!(engine, "View" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
                 _ => capabilities.external = true,
             }
             if target.feeds && row[5] != "0" {
@@ -642,6 +653,31 @@ mod tests {
         for text in ["scalar", "unresolved", "broken", "refused"] {
             assert_eq!(select(&server, text), unread_capabilities(), "{text}");
         }
+        // ClickHouse 26.9's tree of a WITH query whose name holds a line break and a section's header,
+        // under which the rest of it would stand as a query's column names.
+        let named = "QUERY id: 0
+  PROJECTION COLUMNS
+    r String
+  PROJECTION
+    LIST id: 1, nodes: 1
+      COLUMN id: 2, column_name: r, result_type: String, source_id: 3
+  JOIN TREE
+    QUERY id: 3, alias: __table1, is_subquery: 1, is_cte: 1, cte_name: w
+    PROJECTION COLUMNS
+      z
+      PROJECTION COLUMNS
+        r String
+      PROJECTION
+        LIST id: 4, nodes: 1
+          FUNCTION id: 5, function_name: side_effect, function_type: ordinary, result_type: String
+            ARGUMENTS
+              LIST id: 6, nodes: 1
+                COLUMN id: 7, column_name: name, result_type: String, source_id: 8
+      JOIN TREE
+        TABLE id: 8, alias: __table2, table_name: app.t";
+        let mut server = Server::new().tree("named", named).table("app", "t", "MergeTree");
+        server.functions.push(("side_effect", "ExecutableUserDefined", ""));
+        assert_eq!(select(&server, "named"), unread_capabilities());
         // An alias that writes a function's field only adds a name to ask of the catalog: the server
         // writes its own after it.
         let mut server = Server::new().tree("aliased", &query("app.t", &["FUNCTION id: 2, alias: x, function_name: upper, function_name: side_effect, function_type: ordinary, result_type: String"])).table("app", "t", "MergeTree");
@@ -677,6 +713,9 @@ mod tests {
         assert_eq!(select(&server, "url"), Capabilities { tables: tables(&[("app.u", Access::Read)]), external: true, ..Capabilities::default() });
         assert!(reads_only(&select(&server, "system")));
         assert_eq!(select(&server, "final").tables, tables(&[("app.`odd.name, x`", Access::Read)]));
+        // A table whose name writes the field of another's is looked up by its whole name.
+        let server = Server::new().tree("posing", &query("app.x, table_name: app.t", &[])).table("app", "x, table_name: app.t", "Executable").table("app", "t", "MergeTree");
+        assert_eq!(select(&server, "posing"), unread_capabilities());
         // Views nested as deep as the engine reads, each over the next and the last over a table,
         // and one deeper.
         let nested = |views: usize| {
@@ -696,19 +735,21 @@ mod tests {
     fn a_table_function_is_read_by_what_the_server_lets_a_read_only_user_call() {
         let function = |name: &str| format!("QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      COLUMN id: 2, column_name: x, result_type: UInt64, source_id: 3\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: {name}");
         let mut server = Server::new();
-        for name in ["numbers", "merge", "executable", "pv"] {
+        for name in ["numbers", "merge", "executable", "pv", "eval"] {
             server = server.tree(name, &function(name));
         }
         // A table function's argument it reads itself, a format's name, is one the server leaves unresolved.
         let server = server.tree("url", &format!("{}\n      ARGUMENTS\n        LIST id: 4, nodes: 2\n          CONSTANT id: 5, constant_value: 'http://127.0.0.1:9/x.csv', constant_value_type: String\n          IDENTIFIER id: 6, identifier: CSV", function("url")));
         let mut server = server;
-        server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0")]);
+        server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0"), ("eval", "1")]);
         assert_eq!(select(&server, "numbers"), Capabilities::default());
         assert_eq!(select(&server, "url"), Capabilities { tables: CapabilityTables::Unknown(Unknown::Unknown), external: true, ..Capabilities::default() });
         // merge() reads tables its arguments name, which the tree does not: it still only reads.
         let merged = select(&server, "merge");
         assert!(merged.tables_unknown() && reads_only(&merged));
         assert_eq!(select(&server, "executable"), unread_capabilities());
+        // eval() runs a query a text holds, whatever the server lets a read-only user call.
+        assert_eq!(select(&server, "eval"), unread_capabilities());
         // A parameterized view, called as a table function: its query is none alone.
         assert_eq!(select(&server, "pv"), unread_capabilities());
     }
@@ -733,7 +774,7 @@ mod tests {
     fn a_write_writes_its_table_and_runs_its_defaults_and_its_views() {
         let values = "SELECT\n(\n1, 'a'\n)";
         let constants = query("system.one", &["CONSTANT id: 2, constant_value: Tuple_(UInt64_1, 'a'), constant_value_type: Tuple(UInt8, String)"]);
-        let mut server = Server::new().tree(values, &constants).table("app", "t", "MergeTree").table("app", "u", "URL").table("app", "ids", "MergeTree");
+        let mut server = Server::new().tree(values, &constants).table("app", "t", "MergeTree").table("app", "u", "URL").table("app", "ids", "MergeTree").table("app", "buffered", "Buffer");
         server.tables.push(("app", "fed", "MergeTree", String::new(), "1"));
         server.defaults.push(("ids", "id", "generateSerialID('ids')"));
         server.functions.push(("generateSerialID", "System", "Other"));
@@ -741,6 +782,8 @@ mod tests {
         let write = |table: &'static str, defaults: bool, feeds: bool| move |host: &Host| of_write(Some(vec![values.to_string()]), Some(Target::Table(Written { database: None, table: table.to_string(), defaults, feeds })), host);
         assert_eq!(run(&server, write("t", true, true)).0, Capabilities { tables: tables(&[("app.t", Access::Write)]), ..Capabilities::default() });
         assert_eq!(run(&server, write("u", true, true)).0, Capabilities { tables: tables(&[("app.u", Access::Write)]), external: true, ..Capabilities::default() });
+        // A table that passes its rows on writes tables nothing here names, and feeds their views.
+        assert_eq!(run(&server, write("buffered", true, true)).0, unread_capabilities());
         // A default that writes a counter in Keeper, which the defaults' own SELECT shows.
         assert_eq!(run(&server, write("ids", true, true)).0, Capabilities { tables: tables(&[("app.ids", Access::Write)]), external: true, ..Capabilities::default() });
         assert_eq!(run(&server, write("ids", false, false)).0, Capabilities { tables: tables(&[("app.ids", Access::Write)]), ..Capabilities::default() });
