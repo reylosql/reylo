@@ -37,7 +37,10 @@ impl Printed {
             out.push_str(&format!("type Params = {params};\n"));
         }
         out.push_str(&format!("type Returns = {};\n", self.returns));
-        out
+        match id_declaration(&strip_comments(&out, true)) {
+            Some(id) => format!("{id}\n{out}"),
+            None => out,
+        }
     }
 }
 
@@ -1438,6 +1441,12 @@ pub(crate) fn strip_comments(text: &str, blank_strings: bool) -> String {
     out
 }
 
+/// The statement and module both declare Id locally. Only type references
+/// count, so callers first strip comments and string literals.
+fn id_declaration(text: &str) -> Option<&'static str> {
+    text.contains("Id<").then_some(r#"type Id<T, K extends string> = T & { readonly "~reylo:id"?: K };"#)
+}
+
 /// The module's import from `reylo` (src/query-module.ts, `reyloImport`).
 pub(crate) fn reylo_import(types: &[&str]) -> String {
     let joined = types.join("\n");
@@ -1461,7 +1470,7 @@ pub(crate) fn reylo_import(types: &[&str]) -> String {
         }
     }
     let prefix: String = names.into_iter().map(|n| format!("{n}, ")).collect();
-    let id = if text.contains("Id<") { "\ntype Id<T, K extends string> = T & { readonly \"~reylo:id\"?: K };" } else { "" };
+    let id = id_declaration(&text).map(|id| format!("\n{id}")).unwrap_or_default();
     format!("import type {{ {prefix}Query, QueryColumns }} from \"reylo\";{id}")
 }
 
@@ -2309,6 +2318,12 @@ mod tests {
 
     fn analysis(columns: Value, params: Value, cardinality: &str) -> Value {
         json!({ "kind": "select", "params": params, "columns": columns, "cardinality": cardinality, "diagnostics": [] })
+    }
+
+    #[test]
+    fn an_id_in_a_comment_or_literal_needs_no_declaration() {
+        let types = Printed { params: None, returns: r#"{ /** Id<number> */ value: "Id<" }"#.into() };
+        assert_eq!(types.text(), format!("type Returns = {};\n", types.returns));
     }
 
     #[test]

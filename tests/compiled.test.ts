@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
+import { nativeBinary } from "../src/native.ts";
 import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, INDEX, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,
@@ -303,8 +304,17 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       const text = files[file + ".sql"]!;
       for (const type of ["Params", "Row"]) assert.ok(text.includes(`export type ${type} = { id: ${id} };`), file + ": " + text);
     }
+    const lookup = "select id from authors where id = :id";
+    const printed = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--url", own.url, "--sql", lookup], { cwd: root, encoding: "utf8" });
+    assert.equal(printed.status, 0, printed.stderr);
     const { tsc } = tscProject(undefined, {
-      "author.sql": "select id from authors where id = :id",
+      "author.sql": lookup,
+      "printed.ts": `${printed.stdout}
+declare const row: NonNullable<Returns>;
+declare const post: import("./post.sql").Row;
+const ok: Params = { id: row.id };
+// @ts-expect-error the CLI's parameter must reject the mapper's post ID
+const wrong: Params = { id: post.id };`,
       "post.sql": "select id from posts where id = :id",
       "add.sql": "insert into posts(id,writer) values (:post,:author) returning id",
       "main.ts": `import author from "./author.sql";
