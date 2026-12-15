@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { rule } from "./webpack.ts";
+import { pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type AfterCompile = (metadata: { projectDir: string; distDir: string }) => Promise<void>;
 
@@ -35,9 +36,15 @@ type NextConfig = object & {
 
 // reylo's placeholder module, by its file's name as the package has it (`.js`) and as a checkout's
 // sources have it (`.ts`): the loader fills reylo's own and passes any other file of that name.
-const PLACEHOLDER_RULES = Object.fromEntries(["embedded-migrations.js", "embedded-migrations.ts"].map((name) => [name, { condition: { not: "browser" }, loaders: ["reylo/turbopack"] }]));
+// Turbopack's root can be the workspace's rather than the app's, so a relative `migrations` is
+// made absolute here, from the directory Next runs in, as webpack's context is.
+const placeholderRules = (options: PluginOptions) => {
+  const loader = options.migrations === undefined ? "reylo/turbopack" : { loader: "reylo/turbopack", options: { migrations: resolve(options.migrations) } };
+  return Object.fromEntries(["embedded-migrations.js", "embedded-migrations.ts"].map((name) => [name, { condition: { not: "browser" }, loaders: [loader] }]));
+};
 
-export function withReylo<Config extends NextConfig>(config: Config = {} as Config): Config {
+export function withReylo<Config extends NextConfig>(config: Config = {} as Config, options?: PluginOptions): Config {
+  const given = pluginOptions(options);
   const { typescript, turbopack, webpack, compiler, transpilePackages, serverExternalPackages } = config;
   // A project that turned Next's type check off has turned Reylo's off with it.
   const check = !typescript?.ignoreBuildErrors;
@@ -53,11 +60,11 @@ export function withReylo<Config extends NextConfig>(config: Config = {} as Conf
       // Each .sql file becomes a module that runs its statement, on the server only: a client
       // component that imports one fails the build. A rule of the project's own for *.sql wins.
       // reylo's placeholder takes the project's migrations, which `migrate` runs from the bundle.
-      rules: { "*.sql": { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" }, ...PLACEHOLDER_RULES, ...turbopack?.rules },
+      rules: { "*.sql": { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" }, ...placeholderRules(given), ...turbopack?.rules },
     },
     webpack(webpackConfig: any, context: any) {
       const out = webpack ? webpack(webpackConfig, context) : webpackConfig;
-      if (context.isServer) out.module.rules.push(rule());
+      if (context.isServer) out.module.rules.push(rule(given.migrations === undefined ? undefined : { migrations: resolve(given.migrations) }));
       return out;
     },
     ...(check && {

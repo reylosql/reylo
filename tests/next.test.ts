@@ -47,6 +47,16 @@ test("withReylo adds the loader on the server for Turbopack and webpack, for .sq
   assert.deepEqual(own.turbopack.rules["*.sql"], { loaders: ["own"] });
 });
 
+// Turbopack's root can be the workspace's, so the option reaches both loaders as an absolute path,
+// from the directory Next runs in.
+test("withReylo hands its migrations option to the loader that fills reylo's placeholder, under Turbopack and webpack", () => {
+  const migrations = join(process.cwd(), "..", "db");
+  const config = withReylo({}, { migrations: "../db" }) as { turbopack: { rules: Record<string, unknown> }; webpack(config: { module: { rules: unknown[] } }, context: { isServer: boolean }): { module: { rules: unknown[] } } };
+  for (const name of ["embedded-migrations.js", "embedded-migrations.ts"]) assert.deepEqual(config.turbopack.rules[name], { condition: { not: "browser" }, loaders: [{ loader: "reylo/turbopack", options: { migrations } }] });
+  assert.deepEqual(config.turbopack.rules["*.sql"], { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" });
+  assert.deepEqual(config.webpack({ module: { rules: [] } }, { isServer: true }).module.rules, [rule({ migrations })]);
+});
+
 test("withReylo transpiles reylo, so that Pages Router code bundles the migrations too, unless the project keeps it external", () => {
   const transpiled = (config: { transpilePackages?: string[]; serverExternalPackages?: string[] }) => withReylo(config).transpilePackages;
   assert.deepEqual(transpiled({}), ["reylo"]);

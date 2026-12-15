@@ -16,6 +16,7 @@ import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import type { WorkspaceListing, workspaceWatch } from "./installed-drivers.ts";
 import { canonical, listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type WorkspaceWatch = ReturnType<typeof workspaceWatch>;
 
@@ -118,8 +119,10 @@ function sameBaseline(a: WorkspaceListing, b: WorkspaceListing) {
   return true;
 }
 
-export default function reylo() {
-  // The project whose migrations the bundle carries: Vite's root, else the working directory.
+export default function reylo(options?: PluginOptions) {
+  const given = pluginOptions(options);
+  // The build's root: Vite's, else the working directory. The bundle carries the migrations of its
+  // project, or of the project the `migrations` option names.
   let root = process.cwd();
   let build: object | undefined;
   let disabled = false;
@@ -476,8 +479,15 @@ export default function reylo() {
     // Vite's dev server bundles a dependency before any plugin's `load` runs, which would leave the
     // placeholder empty: reylo stays out of that, in every environment (the Cloudflare plugin's
     // Worker is one of its own), and is served as its modules are.
-    config() {
-      return { optimizeDeps: { exclude: ["reylo"] } };
+    //
+    // Vitest loads a package from node_modules with Node's own loader, which no plugin sees, so the
+    // placeholder of an installed reylo would stay empty there and `migrate` would read the
+    // migrations of whatever directory the tests run in. Vitest runs reylo through the plugins
+    // instead, so that tests and their global setup run the migrations a build of the same config
+    // embeds. A config that inlines every dependency already does.
+    config(config: { test?: { server?: { deps?: { inline?: unknown } } } } = {}) {
+      const inline = config.test?.server?.deps?.inline === true ? {} : { test: { server: { deps: { inline: ["reylo"] } } } };
+      return { optimizeDeps: { exclude: ["reylo"] }, ...inline };
     },
     configEnvironment() {
       return { optimizeDeps: { exclude: ["reylo"] } };
@@ -501,13 +511,15 @@ export default function reylo() {
         if (!makes(id)) return null;
         // reylo's placeholder takes the project's migrations, for `migrate`.
         if (!id.endsWith(".sql")) {
-          const { code, watched, dirs: listed, warning } = await (await tooling(root)).embeddedModule(root);
+          const { dir, named } = migrationsRoot(given, root);
+          const { code, watched, dirs: listed, warning, error } = await (await tooling(root)).embeddedModule(dir, named);
           if (warning) this.warn(warning);
           for (const file of [...watched, ...listed]) this.addWatchFile(file);
           for (const dir of listed) {
             const key = canonical(dir);
             listers.set(key, (listers.get(key) ?? new Set()).add(id.replace(/\?.*$/, "")));
           }
+          if (error !== undefined) throw new Error(`reylo: ${error}`);
           return { code, map: null };
         }
         if (!dev && this.meta) start(this);
