@@ -136,5 +136,5 @@ export function accept(build: object | undefined, inputs: BuildInputs): boolean 
 /** Validate the accepted modules once more at the host's build boundary. */
 export function finishBuild(build: object): boolean {
   const state = builds.get(build);
-  return !state || (!state.changed && current(state.inputs) && [...state.checks].every((check) => check()));
+  return !state || (!state.changed && [...state.checks].every((check) => check()) && current(state.inputs));
 }

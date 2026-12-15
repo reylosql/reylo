@@ -1,6 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -138,6 +139,41 @@ test("esbuild can create a custom output directory without changing workspace me
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+test("esbuild rejects an environment change during the final workspace scan", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-recheck-"));
+  const app = join(root, "packages", "app"), out = join(app, "artifacts");
+  mkdirSync(app, { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
+  writeFileSync(join(app, "package.json"), "{}\n");
+  writeFileSync(join(app, ".reylo.yaml"), "{}\n");
+  writeFileSync(join(app, ".env"), "DATABASE_URL=file:./email.db\n");
+  writeFileSync(join(app, "q.sql"), "select * from users");
+  for (const column of ["email", "phone"]) {
+    const db = new DatabaseSync(join(app, column + ".db"));
+    db.exec(`create table users (${column} text not null)`);
+    db.close();
+  }
+  const read = fs.readdirSync;
+  let changed = false;
+  const mock = t.mock.method(fs, "readdirSync", ((...args: Parameters<typeof fs.readdirSync>) => {
+    if (!changed && String(args[0]) === app && existsSync(out)) {
+      changed = true;
+      writeFileSync(join(app, ".env"), "DATABASE_URL=file:./phone.db\n\n");
+    }
+    return read(...args);
+  }) as typeof fs.readdirSync).mock;
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(build({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, packages: "external", platform: "node", outdir: out, logLevel: "silent", plugins: [reylo()] }), /inputs changed during the build/);
+    assert.ok(changed);
+  } finally {
+    mock.restore();
+    syncBuiltinESMExports();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("esbuild watch rejects a mixed build and rebuilds without another edit", async () => {
