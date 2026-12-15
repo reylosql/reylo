@@ -1148,8 +1148,8 @@ impl<'a> Engine<'a> {
         let marked: HashSet<i32> = rewritten.order.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| k as i32 + 1).collect();
         crate::errors::prefetch(&rewritten.sql, self.host);
         crate::capabilities::prefetch(&rewritten.sql, self.host);
-        let parsed = match analyze::analyze(&rewritten.sql) {
-            Ok(p) => Some(p),
+        let (parsed, parts) = match analyze::with_parts(&rewritten.sql) {
+            Ok((p, parts)) => (Some(p), parts),
             // A statement of a kind the analysis does not read (DDL, a session setting, EXPLAIN)
             // is a command, typed from the describe alone. A file of several statements, which
             // the server would refuse to describe, says what a typed file holds and how to leave
@@ -1164,9 +1164,9 @@ impl<'a> Engine<'a> {
             // alone, which fails nothing, since its types are still sound, but is said on the hover.
             Err(analyze::AnalyzeError::TooDeep) => {
                 notes.push(analyze::too_deep_note());
-                None
+                (None, Vec::new())
             }
-            Err(_) => None,
+            Err(_) => (None, Vec::new()),
         };
         // A parameter as a whole sort or group key is an error the parse alone finds, reported
         // beside whatever the server says of the statement.
@@ -1179,7 +1179,7 @@ impl<'a> Engine<'a> {
         let relations = relations_of(parsed.as_ref());
         // A parameter's TypeScript type carries null only where the statement lets the caller
         // pass one (see `nullable_params`); every other parameter is a non-null value.
-        let nullable = self.nullable_params(parsed.as_ref(), &relations, &marked);
+        let nullable = self.nullable_params(parsed.as_ref(), &parts, &relations, &marked);
         // A parameter cast to `nullable(…)` and written whole to a column that refuses null would
         // be refused at run time for the null its type allows: an error at the parameter.
         for (n, relation, column) in nullable.iter().flat_map(|n| &n.refused) {
@@ -1796,7 +1796,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The parameters the caller may pass null for, by number: each one cast to `nullable(…)`
-    /// (`marked`), and each one that is, bare, with no cast, the whole value written to a column
+    /// (`marked`), and each one written bare to a column, element or field
     /// that may hold null, wherever it is written (a parameter that also fills a column that
     /// refuses null cannot be null). A column refuses null by its `NOT NULL`, by its domain's
     /// (declared `not null`, or checking `VALUE IS NOT NULL`), or by a CHECK that tests it `IS NOT
@@ -1805,14 +1805,15 @@ impl<'a> Engine<'a> {
     /// The rules take every other parameter as a non-null value, which is what its TypeScript type
     /// promises. Beside them, each marked parameter written whole to a column that refuses null, as
     /// `(parameter, relation, column)`.
-    fn nullable_params(&self, parsed: Option<&Parsed>, relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
+    fn nullable_params(&self, parsed: Option<&Parsed>, parts: &[analyze::PartialWrite], relations: &[String], marked: &HashSet<i32>) -> Lazy<Nullable> {
         let mut out = Nullable { params: marked.clone(), refused: Vec::new() };
         let Some(parsed) = parsed else { return Some(out) };
         let checked: Vec<&(i32, String, analyze::Filled)> = parsed.filled.iter().chain(&parsed.selected).filter(|(n, _, _)| marked.contains(n)).collect();
-        if parsed.bare.is_empty() && checked.is_empty() {
+        if parsed.bare.is_empty() && parts.is_empty() && checked.is_empty() {
             return Some(out);
         }
         let mut written: Vec<String> = parsed.bare.iter().chain(checked.iter().copied()).map(|(_, relation, _)| relation.clone()).collect();
+        written.extend(parts.iter().map(|p| p.relation.clone()));
         written.sort();
         written.dedup();
         let trust = trust(self.host);
@@ -1828,10 +1829,11 @@ impl<'a> Engine<'a> {
         let mut views: HashSet<String> = HashSet::new();
         // Per relation, each column's attribute by name, and the expressions of the generated
         // columns that refuse null of the relation and of each partition and child of it.
-        let mut attnums: HashMap<(String, String), i32> = HashMap::new();
+        let mut attributes = HashMap::new();
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
         let mut inherited: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in refusing.unwrap_or_default() {
+        let rows = refusing.unwrap_or_default();
+        for row in &rows {
             // A generated column of the relation or of a partition or child of it, whose expression
             // counts where the column refuses null as any column does: for every write where an
             // INSERT can put a row there, and else for the writes that reach a child of plain
@@ -1848,11 +1850,11 @@ impl<'a> Engine<'a> {
                 views.insert(relation.to_string());
             }
             refuses.insert((relation.to_string(), attnum as i32), refused(column, not_null, row.get(4), row.get(5)));
-            attnums.insert((relation.to_string(), column.to_string()), attnum as i32);
+            attributes.insert((relation, column), (attnum as i32, row));
         }
         for (relation, expressions) in &generated {
             for column in refused_by_generated(expressions, &trust) {
-                if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
+                if let Some(&(attnum, _)) = attributes.get(&(relation.as_str(), column.as_str())) {
                     refuses.insert((relation.clone(), attnum), true);
                 }
             }
@@ -1861,7 +1863,7 @@ impl<'a> Engine<'a> {
         let mut by_children: HashSet<(String, i32)> = HashSet::new();
         for (relation, expressions) in &inherited {
             for column in refused_by_generated(expressions, &trust) {
-                if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
+                if let Some(&(attnum, _)) = attributes.get(&(relation.as_str(), column.as_str())) {
                     by_children.insert((relation.clone(), attnum));
                 }
             }
@@ -1883,6 +1885,21 @@ impl<'a> Engine<'a> {
             if let Some((_, refused)) = column_of(*n, relation, column) {
                 *fills.entry(*n).or_insert(true) &= !refused;
             }
+        }
+        // NOT NULL on the container says nothing about a part. A CHECK
+        // or generated column can constrain a part, and a view can hide it.
+        let container = |part: &analyze::PartialWrite| {
+            let rel = part.relation.as_str();
+            let &(attnum, row) = attributes.get(&(rel, part.column.as_str()))?;
+            if row.get(6).and_then(as_bool)? || generated.contains_key(rel) || inherited.contains_key(rel)
+                || !row.get(4)?.as_array()?.is_empty() || !row.get(5)?.as_array()?.is_empty() {
+                return None;
+            }
+            let oid = *self.oids_by_name.borrow().get(rel)?;
+            self.column_types.borrow().get(&(oid, attnum)).map(|&(ty, _)| ty)
+        };
+        for part in parts {
+            *fills.entry(part.param).or_insert(true) &= container(part).is_some_and(|oid| nullable_part(&self.registry.borrow(), oid, &part.path));
         }
         out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(n, _)| n));
         for (n, relation, column) in checked {
@@ -4268,6 +4285,25 @@ fn refuses_null(text: &str, column: &str) -> bool {
 fn refused(column: &str, not_null: bool, checks: Option<&Value>, domains: Option<&Value>) -> bool {
     let any = |checks: Option<&Value>, name: &str| checks.and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, name));
     not_null || any(checks, column) || any(domains, "value")
+}
+
+/// A subscript need not address an array (jsonb has subscripts too).
+/// Only follow known types, stopping at a domain whose constraints may
+/// refuse NULL even where its base type would accept it.
+fn nullable_part(registry: &TypeRegistry, mut oid: u32, path: &[analyze::Part]) -> bool {
+    use analyze::Part;
+    use crate::pgtypes::TypeKind;
+    for part in path {
+        let Some(ty) = registry.get(oid) else { return false };
+        let next = match (part, ty.kind) {
+            (Part::Element, TypeKind::Array) => ty.elem,
+            (Part::Field(name), TypeKind::Composite) => ty.fields.iter().find(|f| &f.name == name).map(|f| f.type_oid),
+            _ => None,
+        };
+        let Some(next) = next else { return false };
+        oid = next;
+    }
+    registry.get(oid).is_some_and(|t| !matches!(t.kind, TypeKind::Domain | TypeKind::Other))
 }
 
 /// The columns generated columns that refuse null refuse it in, of their expressions: those an

@@ -10,3 +10,16 @@ create schema other;
 create domain other.required_text as text not null;
 create table other.notes (id int primary key, body text, title text check (title is not null), slug other.required_text, users_name text);
 create table other.users (id int primary key, name text);
+
+-- A container's NOT NULL says nothing about the element or field assigned.
+create type details as (label text, code other.required_text);
+create table contacts (
+  id int primary key,
+  tags text[],
+  labels text[] not null default '{}',
+  info details,
+  codes other.required_text[],
+  checked text[] check (array_position(checked, null) is null),
+  name text not null default ''
+);
+insert into contacts (id, tags, labels, info) values (1, '{a}', '{b}', ('c','d'));
