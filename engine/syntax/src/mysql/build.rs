@@ -1728,7 +1728,8 @@ impl<'a> B<'a> {
             ["not2", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::BangNot, expr: Box::new(self.expr(c[1])?) }),
             ["'~'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr: Box::new(self.expr(c[1])?) }),
             ["'-'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(self.expr(c[1])?) }),
-            ["'+'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::Plus, expr: Box::new(self.expr(c[1])?) }),
+            // MySQL's parser drops a unary plus: `+'1'` is the string '1', and `GROUP BY +2` a position.
+            ["'+'", "SimpleExpr"] => self.expr(c[1]),
             ["SimpleExpr", "\"||\"", "SimpleExpr"] => Ok(Expr::BinaryOp { left: Box::new(self.operand(c[0])?), op: BinaryOperator::StringConcat, right: Box::new(self.operand(c[2])?) }),
             ["SubSelect"] => Ok(Expr::Subquery(Box::new(self.subquery(c[0])?))),
             // A parenthesized operand spends two levels, as a subquery does.
@@ -1742,8 +1743,8 @@ impl<'a> B<'a> {
                 Ok(Expr::Tuple(v))
             }
             // MySQL reads `{d …}`, `{t …}` and `{ts …}`, in lower case, as a date, a time or a
-            // timestamp only around a quoted string: any other escape is the expression inside it,
-            // so `{d 2}` is the number 2, and in a GROUP BY a position.
+            // timestamp only around a string: any other escape is the expression inside it, as
+            // `{d 2}` is the number 2.
             ["'{'", "Identifier", "Expression", "'}'"] => {
                 let kind = self.tx(c[1]);
                 let e = self.expr(c[2])?;

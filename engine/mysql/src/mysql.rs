@@ -2265,7 +2265,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     fn param(e: &Expr) -> Option<(u64, u64)> {
         match e {
             Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => Some((v.span.start.line, v.span.start.column)),
-            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => param(inner),
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => param(inner),
             _ => None,
         }
     }
@@ -2522,8 +2522,6 @@ impl Flow<'_> {
             Expr::Identifier(i) if i.value.starts_with("@@") => 0,
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => carried,
             Expr::Nested(inner) => self.expr(inner, carried),
-            // A unary plus is not there for the server.
-            Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr } => self.expr(expr, carried),
             Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => self.expr(expr, carried) & !PASSED,
             Expr::UnaryOp { op: ast::UnaryOperator::Not, .. } => 0,
             Expr::BinaryOp { left, op, right } => match op {
@@ -3842,11 +3840,11 @@ pub(crate) fn const_limit(q: &Query) -> Option<Option<i64>> {
     })
 }
 
-/// A GROUP BY or ORDER BY item as MySQL's parser leaves it: without the parentheses around it and
-/// a unary `+` before it, which the parser drops.
+/// A GROUP BY or ORDER BY item as MySQL's parser leaves it: without the parentheses around it,
+/// which the parser drops, as it drops a unary `+` (the AST has none).
 pub(crate) fn as_parsed(e: &Expr) -> &Expr {
     match e {
-        Expr::Nested(inner) | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => as_parsed(inner),
+        Expr::Nested(inner) => as_parsed(inner),
         e => e,
     }
 }
@@ -3962,9 +3960,9 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
             _ => Class::Other,
         },
         Expr::Nested(inner) => return value_class(inner),
-        // `-x`, `+x`, `NOT x` and `~x` are numbers, and the first two of a placeholder's value the
-        // value itself, a double where it is bound as one.
-        Expr::UnaryOp { op: ast::UnaryOperator::Minus | ast::UnaryOperator::Plus, expr } if bound_number(expr) => Class::Computed,
+        // `-x`, `NOT x` and `~x` are numbers, and `-x` of a placeholder's value the value itself,
+        // a double where it is bound as one.
+        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } if bound_number(expr) => Class::Computed,
         Expr::UnaryOp { .. } => Class::Number,
         // DIV answers a BIGINT whatever its operands.
         Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. } if bound_number(e) => Class::Computed,
@@ -4882,6 +4880,10 @@ mod tests {
         // GROUP BY, alone and beside another key.
         assert_eq!(keys("select count(*) as n from users group by :g")[0].2, "group by :g puts every row in one group, since a parameter is a value and not a column's name; choose the column with case :g when 'name' then name end");
         assert!(keys("select count(*) as n from users group by name, :g")[0].2.starts_with("group by :g groups every row by the same value"));
+        // MySQL reads a parameter behind a unary plus or inside an ODBC escape as the parameter.
+        for sql in ["select count(*) as n from users group by +:g", "select count(*) as n from users group by {d :g}"] {
+            assert!(keys(sql).first().is_some_and(|(_, _, m)| m.starts_with("group by :g puts every row in one group")), "{sql}");
+        }
         // A window's keys, a named window's, and a write's.
         let sql = "select row_number() over (partition by :p order by :o) as n from users";
         let found = keys(sql);

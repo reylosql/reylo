@@ -113,14 +113,14 @@ fn group_of(select: &ast::Select) -> Option<Vec<Expr>> {
 }
 
 /// Whether a GROUP BY item may name a column of the select list rather than an expression over
-/// the FROM: a position (`GROUP BY 1`, and `(1)` or `+1`, as MySQL reads them:
-/// [`crate::mysql::as_parsed`]), or a bare name that is an alias of the select list. Any other
-/// constant counts too, and MySQL takes a bare name for a column of the FROM first, which the
-/// planning cannot see, so a name that is both counts too: either only leaves the probe without
-/// the GROUP BY.
+/// the FROM: a position ([`crate::mysql::output_position`]), or a bare name that is an alias of
+/// the select list. MySQL takes a bare name for a column of the FROM first, which the planning
+/// cannot see, so a name that is both counts too: it only leaves the probe without the GROUP BY.
 fn names_output(item: &Expr, projection: &[SelectItem]) -> bool {
+    if crate::mysql::output_position(item).is_some() {
+        return true;
+    }
     match crate::mysql::as_parsed(item) {
-        Expr::Value(_) => true,
         Expr::Identifier(name) => projection.iter().any(|i| matches!(i, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value))),
         _ => false,
     }

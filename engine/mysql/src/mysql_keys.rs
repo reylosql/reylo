@@ -1150,7 +1150,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
             None => match from.place_expr(g)? {
                 Placed::Item(i, c) => Placed::Item(i, c),
                 _ => {
-                    let Expr::Identifier(name) = g else { return None };
+                    let Expr::Identifier(name) = crate::mysql::as_parsed(g) else { return None };
                     let aliased = s.projection.iter().find_map(|item| match item {
                         SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&name.value) => Some(expr),
                         _ => None,
