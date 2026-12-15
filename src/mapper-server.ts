@@ -19,6 +19,9 @@ import { rowKeys, type Key } from "./intellisense.ts";
 import { SelectorWatch } from "./selector-watch.ts";
 import { localMapperSignal, mapperSignal, recordWritable } from "./mapper-signal.ts";
 
+/** How long after a change the mapper first writes its signal: past TypeScript's 500 ms watch coalescing (`tsconfig.monitor`). */
+const SIGNAL_AFTER = 1000;
+
 type Project = {
   /** Where the project is and the file it reads (`placeOf`): two directories whose projects have the same key share one. */
   key: string;
@@ -318,19 +321,29 @@ export function mapperHandlers(): MapperHandlers {
         if (cacheSignal) try { mkdirSync(own.cache, { recursive: true }); ignoreCache(own.cache); } catch { return; }
         chosen.notify();
       };
+      // The signal is written only past TypeScript's 500 ms watch coalescing (its fswatch debounce, on
+      // every platform), so that one change reaches TypeScript once. A file it watches itself opens the
+      // tsconfig again within that window, which closes this opening and cancels the signal; and its
+      // event for a file it does not watch is judged before the signal's reopen, never after one that
+      // has made the file watched, which would read the same change as a second. Until the tsconfig is
+      // opened again the signal is written again at growing intervals, in case TypeScript missed a
+      // write, and each change brings the next write back to within that first second.
+      let due = 0;
+      let interval = SIGNAL_AFTER;
+      const write = (delay: number) => {
+        if (tsconfig.signalTimer) clearTimeout(tsconfig.signalTimer);
+        due = Date.now() + delay;
+        tsconfig.signalTimer = setTimeout(() => {
+          notify();
+          write(interval);
+          interval = Math.min(interval * 2, 30_000);
+        }, delay);
+        tsconfig.signalTimer.unref();
+      };
       tsconfig.monitor = new SelectorWatch(() => {
-        notify();
-        if (!tsconfig.signalTimer) {
-          let delay = 1000;
-          const repeat = () => {
-            notify();
-            delay = Math.min(delay * 2, 30_000);
-            tsconfig.signalTimer = setTimeout(repeat, delay);
-            tsconfig.signalTimer.unref();
-          };
-          tsconfig.signalTimer = setTimeout(repeat, delay);
-          tsconfig.signalTimer.unref();
-        }
+        if (tsconfig.signalTimer && due <= Date.now() + SIGNAL_AFTER) return;
+        interval = SIGNAL_AFTER;
+        write(SIGNAL_AFTER);
       });
       opened.set(p.projectHandle, tsconfig);
       try {
