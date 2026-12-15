@@ -179,7 +179,10 @@ async function editor(root: string, files: () => string[]): Promise<Host> {
       const before = seen.get(file);
       seen.set(file, text);
       if (before === text || !watched(canonical(file))) continue;
-      changes.push({ uri: pathToFileURL(file).href, type: before === undefined ? 1 : text === undefined ? 3 : 2 });
+      // Reported by its real path, the name the server asked to watch it by.
+      let named = file;
+      try { named = join(realpathSync.native(dirname(file)), basename(file)); } catch {}
+      changes.push({ uri: pathToFileURL(named).href, type: before === undefined ? 1 : text === undefined ? 3 : 2 });
     }
     if (changes.length) { lsp.notify("workspace/didChangeWatchedFiles", { changes }); notified++; }
   };

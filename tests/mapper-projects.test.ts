@@ -525,7 +525,8 @@ test("a signal behind a cache link uses the resolved path", async () => {
     const opened = await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") }) as { watchedFiles: string[] };
     const signal = opened.watchedFiles.find((file) => file.endsWith(".signal"));
     assert.ok(signal);
-    assert.ok(signal.startsWith(target), signal);
+    // By the target's real path, as TypeScript's watcher names it (an 8.3 short name resolved too).
+    assert.ok(signal.startsWith(fs.realpathSync.native(target)), signal);
     await mapper.closeProject!({ projectHandle: "app" });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -609,7 +610,8 @@ test("an unwritable cache ignore file prevents reuse of its record identity", as
     syncBuiltinESMExports();
     try {
       const first = await open();
-      assert.ok(!first.watchedFiles.some((file) => file.startsWith(join(root, "reylo")) && file.endsWith(".signal")));
+      // The cache by its real path, which a signal there would be named by.
+      assert.ok(!first.watchedFiles.some((file) => file.startsWith(fs.realpathSync.native(join(root, "reylo"))) && file.endsWith(".signal")));
       await mapper.closeProject!({ projectHandle: "app" });
       const second = await open();
       assert.notEqual(first.configIdentity, second.configIdentity);
@@ -749,7 +751,8 @@ test("the language server watches a new project boundary in a previously shared 
       assert.ok(i < 100, "the mapper did not signal the selector change");
       if (!signals.length) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    changed(...signals);
+    // An editor reports each signal by the name the server asked it to watch: its real path.
+    changed(...signals.map((file) => path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file))));
     assert.deepEqual(await diagnostics((m) => m.length > 0), ["Type 'string' is not assignable to type 'number'."]);
   } finally {
     await lsp.close();
