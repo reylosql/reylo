@@ -192,9 +192,6 @@ test("an older assembler that copies readOnly keeps it only for the SQL that add
   assert.equal(filtered.extend(older(count())).readOnly, false);
   assert.equal(q.extend(older(limit(1))).readOnly, true);
   assert.equal(q.extend(orderBy`id`).extend(older(count())).readOnly, true);
-  // A count reads its number whichever clause's assembler writes the query.
-  const pg = defineQuery<{}, { t: string }, "many", "postgres">({ dialect: "postgres", sql: "select t from tags", params: [], columns: [["t", "text"]], readers: {}, outer: {}, cardinality: "many" });
-  assert.deepEqual(pg.extend(older(where`t <> ''`), count())["~standard"].query.decode([["3"]]), 3);
 });
 
 test("a query takes clauses where it returns any number of rows and leaves sorting and paging to them", () => {

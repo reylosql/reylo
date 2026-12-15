@@ -162,13 +162,13 @@ test("an app that imports a database's error names from reylo bundles that list 
   }
 });
 
-/** What `.extend(count())` returns, as `[typeof, value]`, over every row and over none, for `module`'s query `q` on the client `connect` makes as `db`, in a process of its own: its readers are only the ones its modules install. */
+/** What `.extend(count())` returns, as `[typeof, value]`, for `module`'s query `q` on the client `connect` makes as `db`, in a process of its own, where its readers are only the ones its modules install: first after a filter whose assembler, as an older copy of reylo's would, writes the query and passes no reader, then over every row, then over none. */
 async function counted(module: string, connect: string, run = "run", end = "db.end?.()"): Promise<string> {
   const { outputFiles } = await build({ stdin: { contents: `${module}\nexport { q };\nexport { count, where } from "reylo";\n`, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-  return fresh(`${outputFiles[0]!.text}\n{\n${connect}\ntry {\n  const totals = [await q.extend(count()).${run}(db), await q.extend(where(["false"]), count()).${run}(db)];\n  console.log(JSON.stringify(totals.map((n) => [typeof n, n])));\n} finally { await ${end}; }\n}`);
+  return fresh(`${outputFiles[0]!.text}\n{\n${connect}\ntry {\n  const CLAUSE = Symbol.for("reylo.clause");\n  const older = (c) => ({ [CLAUSE]: { ...c[CLAUSE], assemble: (m, cs) => ({ ...c[CLAUSE].assemble(m, cs), readers: undefined }) } });\n  const totals = [await q.extend(older(where(["true"])), count()).${run}(db), await q.extend(count()).${run}(db), await q.extend(where(["false"]), count()).${run}(db)];\n  console.log(JSON.stringify(totals.map((n) => [typeof n, n])));\n} finally { await ${end}; }\n}`);
 }
 
-const COUNTS = '[["number",1],["number",0]]';
+const COUNTS = '[["number",1],["number",1],["number",0]]';
 
 test("count() reads its number on Postgres in a process none of whose modules reads a float column", async () => {
   const pglite = JSON.stringify(pathToFileURL(join(DRIVERS, "@electric-sql", "pglite", "dist", "index.js")).href);
