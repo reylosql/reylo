@@ -154,17 +154,18 @@ test("esbuild retries signal creation on a later build", async (t) => {
   }) as typeof fs.mkdtempSync).mock;
   syncBuiltinESMExports();
   let ctx: Awaited<ReturnType<typeof context>> | undefined;
-  let removeDuringLoad = false;
+  let changeDuringLoad: "remove" | "keep" | undefined;
+  let changes = 0;
   const disposed = Promise.withResolvers<void>();
   const wrapped: Plugin = { name: "observe-dispose", setup(host) {
     reylo().setup({ ...host,
       onLoad(options, callback) {
         host.onLoad(options, async (args) => {
           const result = await callback(args);
-          if (removeDuringLoad && args.path.endsWith(".sql")) {
-            removeDuringLoad = false;
-            rmSync(signalDir!, { recursive: true, force: true });
-            writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n# changed\n");
+          if (changeDuringLoad && args.path.endsWith(".sql")) {
+            if (changeDuringLoad === "remove") rmSync(signalDir!, { recursive: true, force: true });
+            changeDuringLoad = undefined;
+            writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./app.db\n# changed ${++changes}\n`);
           }
           return result;
         });
@@ -197,7 +198,7 @@ test("esbuild retries signal creation on a later build", async (t) => {
     }) as typeof fs.writeFileSync).mock;
     try {
       syncBuiltinESMExports();
-      removeDuringLoad = true;
+      changeDuringLoad = "remove";
       await assert.rejects(ctx.rebuild(), /inputs changed during the build/);
       await sleep(1100);
       assert.equal(retries, 1);
@@ -208,6 +209,24 @@ test("esbuild retries signal creation on a later build", async (t) => {
     await ctx.rebuild();
     assert.equal(attempts, 4);
     assert.ok(signalDir && existsSync(signalDir));
+    const existing = join(signalDir, "build.signal");
+    const old = readFileSync(existing, "utf8");
+    let transientWrites = 0;
+    const transientMock = t.mock.method(fs, "writeFileSync", ((...args: Parameters<typeof fs.writeFileSync>) => {
+      if (args[0] === existing && ++transientWrites === 1) throw new Error("temporary failure");
+      return write(...args);
+    }) as typeof fs.writeFileSync).mock;
+    try {
+      syncBuiltinESMExports();
+      changeDuringLoad = "keep";
+      await assert.rejects(ctx.rebuild(), /inputs changed during the build/);
+      for (const deadline = Date.now() + 5000; transientWrites < 2; await sleep(50)) if (Date.now() > deadline) assert.fail("the retry did not recover");
+      assert.notEqual(readFileSync(existing, "utf8"), old);
+      await ctx.rebuild();
+    } finally {
+      transientMock.restore();
+      syncBuiltinESMExports();
+    }
   } finally {
     await ctx?.dispose();
     if (ctx) await disposed.promise;

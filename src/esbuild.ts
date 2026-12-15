@@ -89,6 +89,7 @@ export default function reylo() {
             const notify = (delay: number) => {
               retry = setTimeout(() => {
                 try { writeFileSync(path, `${++sequence}\n`); } catch {
+                  if (existsSync(path)) { notify(Math.min(delay * 2, 30_000)); return; }
                   if (signal === path) clearSignal();
                   retry = undefined;
                   return;
