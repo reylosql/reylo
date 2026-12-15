@@ -141,6 +141,7 @@ impl Dialect for TSql {
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
     let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().ok()?;
+    openjson_paths(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
@@ -159,6 +160,29 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
         tokens.insert(at, TokenWithSpan::wrap(Token::SemiColon));
     }
     None
+}
+
+/// sqlparser takes OPENJSON's second argument as a value, but tokenizes a path variable
+/// as an identifier. A placeholder keeps its spelling and span, including in a probe.
+fn openjson_paths(tokens: &mut [TokenWithSpan]) {
+    let mut parens = Vec::new();
+    let mut previous: Option<&Token> = None;
+    let mut openjson = false;
+    for t in tokens {
+        match &t.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => parens.push(openjson),
+            Token::RParen => {
+                parens.pop();
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('@') && matches!(previous, Some(Token::Comma)) && parens.last() == Some(&true) => {
+                t.token = Token::Placeholder(w.value.clone());
+            }
+            _ => {}
+        }
+        openjson = matches!(&t.token, Token::Word(w) if w.keyword == Keyword::OPENJSON && w.quote_style.is_none()) && !matches!(previous, Some(Token::Period));
+        previous = Some(&t.token);
+    }
 }
 
 /// A `;` after each `return` that a statement follows, which returns no value.
@@ -268,16 +292,17 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
             }
             Statement::Return(_) => w.returned = true,
             Statement::Print(_) | Statement::Throw(_) | Statement::RaisError { .. } => {}
+            // A write, WITH-led or not, sends rows where its OUTPUT does.
+            _ if crate::sqlserver::write(statement).is_some() => {
+                if crate::sqlserver::write(statement).is_some_and(outputs) {
+                    found(statement, conditional, true, w);
+                }
+            }
             Statement::Query(q) => {
                 if makes_rows(q) {
                     found(statement, conditional, true, w);
                 }
             }
-            Statement::Insert(i) if returns(&i.output) => found(statement, conditional, true, w),
-            Statement::Update(u) if returns(&u.output) => found(statement, conditional, true, w),
-            Statement::Delete(d) if returns(&d.output) => found(statement, conditional, true, w),
-            Statement::Merge(m) if returns(&m.output) => found(statement, conditional, true, w),
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {}
             Statement::Execute { .. } => found(statement, conditional, false, w),
             _ => w.unknown = true,
         }
@@ -331,6 +356,17 @@ fn loop_body(c: &ConditionalStatements) -> (&[Statement], &[Statement]) {
 /// Whether a write's `output` sends rows, rather than filling a table.
 fn returns(o: &Option<OutputClause>) -> bool {
     matches!(o, Some(OutputClause::Output { into_table: None, .. }))
+}
+
+/// Whether a write sends the rows of its OUTPUT.
+fn outputs(write: &Statement) -> bool {
+    match write {
+        Statement::Insert(i) => returns(&i.output),
+        Statement::Update(u) => returns(&u.output),
+        Statement::Delete(d) => returns(&d.output),
+        Statement::Merge(m) => returns(&m.output),
+        _ => false,
+    }
 }
 
 /// Whether a `select` sends rows: one that fills a table (`into`) or assigns variables does not. The
@@ -396,6 +432,14 @@ mod tests {
         // A word that only looks like `return`, and a `case … end` in a block.
         assert!(parse("select [return] from t").is_some());
         assert_eq!(per_run_of("while @i < 3 begin set @i = case when @i > 1 then 3 else @i + 1 end select @i as i end"), 2);
+    }
+
+    #[test]
+    fn openjson_keeps_a_variable_path_in_the_probe() {
+        let sql = "select j.value from openjson(concat(@a, @b), /* path */ @path) j";
+        let printed = parse(sql).unwrap()[0].to_string();
+        assert!(printed.to_ascii_lowercase().contains("openjson(concat(@a, @b), @path)"), "{printed}");
+        assert_eq!(parse(&printed).unwrap()[0].to_string(), printed);
     }
 
     #[test]

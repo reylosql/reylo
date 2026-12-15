@@ -205,12 +205,13 @@ export function migrate(storage: MigrationStorage): string[];
  * once run each migration once. It rejects, running nothing, where the command would: a migration the
  * lock doesn't list, one edited since the database ran it, a database changed by hand since the last
  * deploy, and on Turso's engine a migration that turns foreign keys on. The connection's foreign keys
- * are as the app had them once it ends.
+ * are as the app had them once it ends. With `{ driftCheck: false }` it doesn't check the database
+ * for changes outside its migrations, for a database another app's objects share.
  *
  * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's, from the working directory.
  */
-export function migrate(db: MigrationConnection): Promise<string[]>;
+export function migrate(db: MigrationConnection, options?: Omit<MigrateOptions, "url">): Promise<string[]>;
 /**
  * Runs the project's migrations on the app's own Postgres or MySQL client: `pg`'s Pool or Client,
  * postgres.js's `sql`, or a `mysql2` pool or connection. It runs `reylo migrate deploy` itself, the
@@ -222,20 +223,22 @@ export function migrate(db: MigrationConnection): Promise<string[]>;
  * It holds the database's migration lock while it runs, so instances of the app starting at once
  * run each migration once. It rejects, running nothing, where the command would: a migration the
  * lock doesn't list, one edited since the database ran it, a database changed by hand since the
- * last deploy, and a connection through a transaction pooler, which can't hold the lock.
+ * last deploy, and a connection through a transaction pooler, which can't hold the lock. With
+ * `{ driftCheck: false }` it doesn't check the database for changes outside its migrations, for a
+ * database another app's objects share.
  *
  * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's, from the working directory.
  */
-export function migrate(client: ServerClient): Promise<string[]>;
+export function migrate(client: ServerClient, options?: Omit<MigrateOptions, "url">): Promise<string[]>;
 /**
  * Runs `reylo migrate deploy` on the project's database, or the one `url` names, as the command line
  * does, and resolves to the names of the migrations it ran. Rejects with the deploy's problems where
  * it refuses, as on a draft or a database changed by hand. It runs on Node and Bun, from the
- * project's directory.
+ * project's directory. `driftCheck: false` runs it as `--no-drift-check` does.
  */
 export function migrate(options?: MigrateOptions): Promise<string[]>;
-export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions): string[] | Promise<string[]> {
+export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions, options?: Omit<MigrateOptions, "url">): string[] | Promise<string[]> {
   if (isStorage(arg)) {
     if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with Reylo's bundler plugin (reylo/vite, reylo/esbuild, or rule() from reylo/webpack), in a project whose migrations are in reylo/migrations");
     const error = unread(embedded);
@@ -243,9 +246,12 @@ export function migrate(arg?: MigrationStorage | MigrationConnection | ServerCli
     return runMigrations(arg, embedded as readonly Migration[]);
   }
   // A promise that rejects, never a throw, where the build-time half can't be loaded.
-  if (isConnection(arg) || isServerClient(arg)) return Promise.resolve().then(() => deployOnClient(arg));
+  if (isConnection(arg) || isServerClient(arg)) {
+    if (options !== undefined && (typeof options !== "object" || options === null || Object.keys(options).some((key) => key !== "driftCheck") || !driftCheckOf(options))) return Promise.reject(new TypeError("reylo: migrate takes { driftCheck: false } after a client, to run without checking the database for changes outside its migrations"));
+    return Promise.resolve().then(() => deployOnClient(arg, options?.driftCheck !== false));
+  }
   // Anything else but options, as a client with no exec or prepare, would deploy to the project's database instead.
-  if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url"))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, a Postgres or MySQL client (pg, postgres.js, mysql2), or { url }"));
+  if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url" && key !== "driftCheck") || !driftCheckOf(arg as MigrateOptions))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, a Postgres or MySQL client (pg, postgres.js, mysql2), or { url, driftCheck }"));
   return Promise.resolve(arg ?? {}).then((options) => buildTime().migrate(options));
 }
 
@@ -278,14 +284,17 @@ async function deployFiles(): Promise<DeployFiles> {
 // connection of the app's would both hold it: a client's runs go one after another.
 const running = new WeakMap<object, Promise<unknown>>();
 
+/** Whether `options.driftCheck` is one `migrate` takes: left out, or a boolean. */
+const driftCheckOf = (options: { driftCheck?: unknown }): boolean => options.driftCheck === undefined || typeof options.driftCheck === "boolean";
+
 /** `reylo migrate deploy`, run on one session of the app's client, after any run already on it, and its outcome as `migrate` answers it. */
-function deployOnClient(client: object): Promise<string[]> {
-  const run = (running.get(client) ?? Promise.resolve()).catch(() => undefined).then(() => deployOn(client));
+function deployOnClient(client: object, driftCheck: boolean): Promise<string[]> {
+  const run = (running.get(client) ?? Promise.resolve()).catch(() => undefined).then(() => deployOn(client, driftCheck));
   running.set(client, run);
   return run;
 }
 
-async function deployOn(client: object): Promise<string[]> {
+async function deployOn(client: object, driftCheck: boolean): Promise<string[]> {
   // Before anything else, so that a runtime that can't compile it says so, and takes no session.
   await deployModule();
   const files = await deployFiles();
@@ -293,7 +302,7 @@ async function deployOn(client: object): Promise<string[]> {
   if (!taken) throw new TypeError("reylo: migrate takes a Postgres or MySQL client it can run statements on: pg's Pool or Client, postgres.js's sql, or a mysql2 pool or connection");
   let run;
   try {
-    run = await runOnHost(taken.connection, files);
+    run = await runOnHost(taken.connection, files, "deploy", driftCheck);
   } finally {
     await taken.done();
   }

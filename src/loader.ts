@@ -5,7 +5,7 @@
 // text is emitted by the native `reylo` binary (`engine/cli/src/ts_module.rs`, through `reylo
 // engine <database>`'s `emit` op), so every bundler and `reylo generate -g typescript` share one
 // emitter.
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Session } from "./analyze.ts";
@@ -15,6 +15,7 @@ import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
 import { installedDrivers, workspaceWatch, type WatchInputs } from "./installed-drivers.ts";
+import { accept, buildEnvironment, currentBatch, invalidateBuild, observeBatch, type BuildInputs } from "./build-inputs.ts";
 
 type ModuleWatches = WatchInputs & {
   /** Recheck membership while Vite waits for writes, before another SQL load. */
@@ -53,26 +54,37 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
 export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object): Promise<SqlModule | (ModuleWatches & { error: Error })> {
+  const compilation = build;
+  const env = buildEnvironment(compilation);
   for (let attempt = 0; ; attempt++) {
-    const candidates = [...new Set(ownershipCandidates(dirname(path), process.env, true))];
-    const ownership = candidates.map((file) => [file, selectorStamp(file)] as const);
-    const session = await Session.for(dirname(path));
+    const observed: BuildInputs = new Map();
+    const candidates = [...new Set(ownershipCandidates(dirname(path), env, true))];
+    await observeBatch(observed, candidates);
+    // A boundary can disappear while concurrent loads wait to sample their
+    // shared candidates, exposing ancestors that were not in the first set.
+    const after = [...new Set(ownershipCandidates(dirname(path), env, true))];
+    const moved = candidates.length !== after.length || candidates.some((candidate, i) => candidate !== after[i]);
+    const session = await Session.for(dirname(path), env, undefined, observed);
     let installed: WatchInputs | undefined;
     let result: { code: string; entry: string } | { error: Error };
     try {
-      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0);
+      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0, observed, true, env);
       installed = module.installed;
       result = { code: await emit(path, session, module.input), entry: module.entry };
     } catch (error) {
       result = { error: error as Error };
     }
-    const { changed, ...inputs } = watchInputs(session, dirname(path), installed);
-    if (!changed && ownership.every(([file, before]) => selectorStamp(file) === before)) return { ...result, ...inputs };
+    const { changed, ...inputs } = watchInputs(session, dirname(path), installed, env);
+    if (!moved && !changed && await currentBatch(observed)) {
+      if (!accept(compilation, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
+      return { ...result, ...inputs };
+    }
     inputs.workspace?.invalidate();
     if (attempt) {
+      invalidateBuild(compilation);
       // The last attempt may have left a different project in charge. Watch that project's inputs
       // too, so fixing its configuration can recover the failed build.
-      const current = watchInputs(await Session.for(dirname(path)), dirname(path));
+      const current = watchInputs(await Session.for(dirname(path), env), dirname(path), undefined, env);
       const missing = new Set([...inputs.missing, ...current.missing]);
       const watched = new Set([...inputs.watched, ...current.watched]);
       for (const file of missing) watched.delete(file);
@@ -80,17 +92,6 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     }
     // Do not reuse this build's driver-discovery snapshot after a selector changes.
     build = {};
-  }
-}
-
-/** A selector's identity and version, without reading its contents. */
-function selectorStamp(file: string): string | undefined {
-  if (!existsSync(file)) return undefined;
-  try {
-    const stat = statSync(file, { bigint: true });
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-  } catch {
-    return undefined;
   }
 }
 
@@ -105,13 +106,13 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, from: string, installed?: WatchInputs): ModuleWatches & { changed: boolean } {
+function watchInputs(session: Session, from: string, installed?: WatchInputs, env: NodeJS.ProcessEnv = process.env): ModuleWatches & { changed: boolean } {
   const watched = new Set<string>();
   const missing = new Set<string>();
   const priorWatched = new Set(installed?.watched ?? []);
   const priorMissing = new Set(installed?.missing ?? []);
   let changed = false;
-  for (const file of [...session.project.watched, ...ownershipCandidates(from)]) {
+  for (const file of [...session.project.watched, ...ownershipCandidates(from, env)]) {
     const exists = existsSync(file);
     if ((exists && priorMissing.has(file)) || (!exists && priorWatched.has(file))) changed = true;
     (exists ? watched : missing).add(file);
@@ -145,7 +146,7 @@ function driverBatch(): Promise<object> {
  * `reylo/.cache/` entry the analysis came from; or the error that fails the build, which starts
  * with `path`.
  */
-export async function moduleInputOf(path: string, sql: string, app: string | null = null, session?: Session, build?: object, fresh = false) {
+export async function moduleInputOf(path: string, sql: string, app: string | null = null, session?: Session, build?: object, fresh = false, inputs?: BuildInputs, membership = false, env: NodeJS.ProcessEnv = process.env) {
   session ??= await Session.for(dirname(path));
   let outcome = await session.analyze(sql);
   // A statement nothing typed may have been analyzed against a schema read a few seconds
@@ -178,11 +179,11 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
     }
   }
   const dialect = session.project.dialect;
-  const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
+  const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path, env), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
   // The drivers the app declares, or the project file names, which the module passes, so that the
   // app bundles theirs alone.
   if (!build && app !== null) build = await driverBatch();
-  const options = { dir: dirname(path), declared: session.project.drivers, build, fresh };
+  const options = { dir: dirname(path), declared: session.project.drivers, build, fresh, inputs, membership };
   const installed = installedDrivers(dialect, app, options);
   if (installed) input.drivers = installed.drivers;
   return { input, session, entry: outcome.entry, installed };

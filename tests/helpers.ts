@@ -220,13 +220,13 @@ export function mssqlConfig(url: string, database: string, options: Record<strin
 }
 
 /** A database of a test's own on the test SQL Server, its URL, and an `mssql` pool of it with `options` (the driver's, such as `decimalAsString`), with `setup` run first, batch by batch as its `GO` lines part it. */
-export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}) {
+export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}, collation?: string) {
   const mssql = driver("mssql");
   const admin = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, "master")).connect();
   const name = `${prefix}_${process.pid}`;
   const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
   await admin.request().batch(drop);
-  await admin.request().batch(`create database [${name}]`);
+  await admin.request().batch(`create database [${name}]${collation ? ` collate ${collation}` : ""}`);
   const pool = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, options)).connect();
   for (const batch of (setup ?? "").split(/^\s*go\s*$/im)) if (batch.trim()) await pool.request().batch(batch);
   const url = new URL(SQLSERVER!);

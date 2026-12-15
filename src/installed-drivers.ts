@@ -14,10 +14,11 @@
 // an app that declares no driver of the dialect (one that declares only a wrapper such as
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
-import { listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { listedChildren, stamp, workspaceDirectory, type FileStamp } from "./file-stamp.ts";
+import { observeMembership, observeVersion, type BuildInputs } from "./build-inputs.ts";
 
 /**
  * A driver as "reylo/module" exports it, the names that declare it, any one of which brings it, and
@@ -159,7 +160,21 @@ class Inputs {
   listings = new Map<string, WorkspaceListing>();
   absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
+  reconcileMembership?: () => boolean;
   private validated = new WeakSet<object>();
+
+  /** The listing and literal-prefix choices that cannot be checked by file stamps alone. */
+  readonly membershipCurrent = (): boolean => this.listingsCurrent();
+  readonly membershipAtBuildEnd = (): boolean => this.listingsCurrent() || (this.reconcileMembership?.() ?? false);
+
+  private listingsCurrent(): boolean {
+    for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
+    for (const path of this.absentFromListing) if (existsSync(path)) return false;
+    for (const [dir, listing] of this.listings) {
+      if (listedChildren(dir) !== listing.children) return false;
+    }
+    return true;
+  }
 
   constructor(build?: object) {
     if (build) this.validated.add(build);
@@ -198,6 +213,9 @@ class Inputs {
     if (build) this.validated.add(build);
     return true;
   }
+
+  /** Validate a newly read snapshot before comparing it with an earlier one. */
+  stable(): boolean { return this.current() && this.listingsCurrent(); }
 }
 
 const cache = new Map<string, { read: Read; inputs: Inputs[]; paths: WorkspacePaths | undefined }>();
@@ -220,7 +238,7 @@ type Read = { names: Set<string>; runtime: Set<string>; bun: boolean } | undefin
  * A host with a bounded build passes a fresh `build` object for each build, never a dev server's
  * lifetime. Undefined for a dialect whose module names no drivers.
  */
-export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined; fresh?: boolean } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
+export function installedDrivers(dialect: Dialect, app: string | null, options: { dir?: string | undefined; declared?: readonly string[] | undefined; workspace?: boolean; build?: object | undefined; fresh?: boolean; inputs?: BuildInputs | undefined; membership?: boolean } = {}): ({ drivers: string[] } & WatchInputs) | undefined {
   const all = entries(dialect);
   if (!all) return undefined;
   const { dir, declared, workspace = false } = options;
@@ -247,8 +265,10 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
   })();
   const watched = new Set<string>(), missing = new Set<string>();
   for (const input of inputs) {
+    if (options.inputs && options.membership) observeMembership(options.inputs, input.membershipCurrent, input.membershipAtBuildEnd);
     for (const [path, present] of input.prefixes) if (!present) missing.add(path);
     for (const [path, value] of input.stamps) {
+      if (options.inputs && !input.listings.has(path) && !input.absentFromListing.has(path)) observeVersion(options.inputs, path, value?.version);
       if (value === undefined) missing.add(path);
       else if (!input.listings.has(path)) watched.add(path);
     }
@@ -453,6 +473,19 @@ function workspacePackages(root: string, files: Inputs) {
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
+  // A changed listing can be an output directory rather than a package. Walk again only
+  // in that case, and compare actual members while checking that the new walk stayed stable.
+  files.reconcileMembership = () => {
+    const nextFiles = new Inputs();
+    const next = workspacePackages(root, nextFiles);
+    if (!nextFiles.stable() || next.dirs.length !== dirs.length) return false;
+    for (const name of ["pnpm-workspace.yaml", "package.json", "deno.json", "deno.jsonc"]) {
+      const path = join(root, name);
+      if (nextFiles.stamps.get(path)?.version !== files.stamps.get(path)?.version) return false;
+    }
+    const before = new Set(dirs);
+    return next.dirs.every((dir) => before.has(dir) && nextFiles.stamps.get(join(dir, "package.json"))?.version === files.stamps.get(join(dir, "package.json"))?.version);
+  };
   // The directories array identifies one validated workspace snapshot across apps and SQL files.
   return { byName, dirs, member, paths: { root, directories: [...files.listings.keys()], listings: new Map([...files.listings, ...literal]), manifestDirs } };
 }
@@ -461,9 +494,6 @@ function workspacePackages(root: string, files: Inputs) {
 function clean(glob: string): string {
   return glob.replace(/^\.\//, "").replace(/\/+$/, "");
 }
-
-/** Directories a workspace's packages never sit in: dependencies and build output. */
-const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
 
 /** Like a directory entry, without following symbolic links. */
 function isDirectory(path: string): boolean {
@@ -481,7 +511,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
   const heads = patterns.map((parts) => parts[0]!);
   let names: string[];
   if (heads.every((head) => !/[*?]/.test(head))) {
-    names = [...new Set(heads)].filter((name) => {
+    names = [...new Set(heads)].filter(workspaceDirectory).filter((name) => {
       const path = join(dir, name);
       const present = isDirectory(path);
       files.prefixes.set(path, present);
@@ -495,7 +525,7 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
       // stat a listed entry even if it's a dangling symlink: its target can appear elsewhere.
       // A filesystem can fold non-ASCII names differently from JavaScript (e.g. package.jſon).
       if (!entries.some((e) => /[^\x00-\x7f]|^package\.json$/i.test(e.name))) files.absentFromListing.add(join(dir, "package.json"));
-      names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+      names = entries.filter((e) => e.isDirectory() && workspaceDirectory(e.name)).map((e) => e.name);
       const listing = files.listings.get(dir);
       if (listing) listing.children = JSON.stringify(names.toSorted());
     } catch {
@@ -503,7 +533,6 @@ function directories(dir: string, depth: number, patterns: string[][], files: In
     }
   }
   return names.flatMap((name) => {
-    if (SKIPPED.has(name) || name.startsWith(".")) return [];
     const rest = heads.includes("**") ? [["**"]] : patterns
       .filter((parts) => parts.length > 1 && (parts[0] === "*" || matchesGlob(name, parts[0]!)))
       .map((parts) => parts.slice(1));

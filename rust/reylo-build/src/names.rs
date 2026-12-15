@@ -34,6 +34,22 @@ pub fn type_name(name: &str) -> String {
     pascal(name).unwrap_or_else(|| spelled_out(name))
 }
 
+/// One element of a plural parameter name: `users` is `user`, `entries` is `entry`, `addresses` is
+/// `address`; names ending in `ss`, `us` or `is` (`status`), and short names (`ids`), stay as written.
+pub fn singular(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with("ies") && lower.len() > 4 {
+        return format!("{}y", &name[..name.len() - 3]);
+    }
+    if ["sses", "xes", "ches", "shes", "zes"].iter().any(|s| lower.ends_with(s)) {
+        return name[..name.len() - 2].to_string();
+    }
+    if lower.ends_with('s') && !lower.ends_with("ss") && !lower.ends_with("us") && !lower.ends_with("is") && lower.len() > 3 {
+        return name[..name.len() - 1].to_string();
+    }
+    name.to_string()
+}
+
 /// `name` in PascalCase, where it is a Rust name that way: ASCII letters and digits in words that
 /// `_`, `-` and spaces separate, starting with a letter, and not `Self`.
 pub fn pascal(name: &str) -> Option<String> {
@@ -92,6 +108,21 @@ mod tests {
         assert_eq!(forward[0], backward[2]);
         assert_eq!(forward[1], backward[1]);
         assert_eq!(forward[2], backward[0]);
+    }
+
+    #[test]
+    fn singular_names_one_element_of_a_list() {
+        assert_eq!(singular("users"), "user");
+        assert_eq!(singular("events"), "event");
+        assert_eq!(singular("entries"), "entry");
+        assert_eq!(singular("addresses"), "address");
+        assert_eq!(singular("boxes"), "box");
+        assert_eq!(singular("batches"), "batch");
+        assert_eq!(singular("rows"), "row");
+        assert_eq!(singular("status"), "status");
+        assert_eq!(singular("class"), "class");
+        assert_eq!(singular("analysis"), "analysis");
+        assert_eq!(singular("ids"), "ids");
     }
 
     #[test]

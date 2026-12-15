@@ -13,6 +13,8 @@ const UPGRADING_RE = /^Upgrading\b/i;
 const CHANGELOG_RE = /^(Changelog|All changes)$/i;
 const CONTRIBUTORS_RE = /^Contributors$/i;
 const PR_OR_COMMIT_HREF_RE = /github\.com\/[^/]+\/[^/]+\/(?:pull\/\d+|commit\/[0-9a-f]+)/i;
+const PR_OR_ISSUE_HREF_RE = /github\.com\/[^/]+\/[^/]+\/(?:pull\/\d+|issues\/\d+|commit\/[0-9a-f]+)/i;
+const GITHUB_PROFILE_HREF_RE = /^https?:\/\/github\.com\/[a-z0-9-]+$/i;
 const PR_OR_COMMIT_TEXT_RE = /^(?:#\d+|[0-9a-f]{7,40})$/i;
 
 const textOf = (node: HastNode): string =>
@@ -223,11 +225,91 @@ function formatAppendixListItem(li: HastNode) {
   applyEntryColumns(li, container, extracted, rebuilt);
 }
 
+function isPrOrIssueLink(node: HastNode | undefined): boolean {
+  if (!isEl(node, 'a')) return false;
+  const href = String(node.properties?.href ?? '');
+  const label = textOf(node).trim();
+  return PR_OR_ISSUE_HREF_RE.test(href) && PR_OR_COMMIT_TEXT_RE.test(label);
+}
+
+function isContributorHandleLink(node: HastNode | undefined): boolean {
+  if (!isEl(node, 'a')) return false;
+  const href = String(node.properties?.href ?? '');
+  const label = textOf(node).trim();
+  return GITHUB_PROFILE_HREF_RE.test(href) && label.startsWith('@');
+}
+
 function applyEntryColumns(li: HastNode, container: HastNode, chips: HastNode[], body: HastNode[]) {
   addClass(li, 'bl-entry-has-refs');
   const refs = makeEl('span', 'bl-entry-refs', chips);
   const text = makeEl('span', 'bl-entry-text', body);
-  container.children = [refs, text];
+  // PR/commit chips lead each list item inline so continuation lines wrap cleanly to the bullet's edge.
+  container.children = [refs, { type: 'text', value: ' ' }, text];
+}
+
+/** Formats Contributors lists: real bullets, clean handle styling, and chipified PR/issue refs. */
+function formatContributorsBody(nodes: HastNode[]) {
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    if (isEl(n, 'p')) {
+      const trimmed = textOf(n).trim();
+      if (/^Full Changelog:/i.test(trimmed)) {
+        addClass(n, 'bl-appendix-compare');
+        continue;
+      }
+      // Label paragraphs directly preceding a list (e.g. "Pull requests:", "Issue reports:").
+      let nextIdx = i + 1;
+      while (nextIdx < nodes.length && isWhitespace(nodes[nextIdx])) nextIdx++;
+      if (isEl(nodes[nextIdx], 'ul') && /:$/.test(trimmed) && trimmed.length <= 40) {
+        addClass(n, 'bl-contrib-label');
+        const lastChild = n.children?.[n.children.length - 1];
+        if (lastChild?.type === 'text') {
+          lastChild.value = (lastChild.value ?? '').replace(/:\s*$/, '');
+        }
+      }
+    } else if (isEl(n, 'ul')) {
+      for (const li of n.children ?? []) {
+        if (!isEl(li, 'li') || !li.children?.length) continue;
+        const container = li.children.length === 1 && isEl(li.children[0], 'p') ? li.children[0] : li;
+        const children = container.children ?? [];
+        const rewritten: HastNode[] = [];
+        for (let j = 0; j < children.length; j++) {
+          const child = children[j]!;
+          if (isContributorHandleLink(child)) {
+            addClass(child, 'bl-contrib-handle');
+            rewritten.push(child);
+            continue;
+          }
+          if (isPrOrIssueLink(child)) {
+            rewritten.push(toPrChip(child));
+            continue;
+          }
+          // Replace bare ` — ` between `@handle` and `#NNN` with a clean space when only refs follow.
+          if (
+            child.type === 'text' &&
+            /^\s*[—–-]\s*$/.test(child.value ?? '') &&
+            isContributorHandleLink(children[j - 1]) &&
+            isPrOrIssueLink(children[j + 1])
+          ) {
+            rewritten.push({ type: 'text', value: ' ' });
+            continue;
+          }
+          // Replace `, ` between adjacent `#NNN` chips with a thin space.
+          if (
+            child.type === 'text' &&
+            /^\s*,\s*$/.test(child.value ?? '') &&
+            isPrOrIssueLink(children[j - 1]) &&
+            isPrOrIssueLink(children[j + 1])
+          ) {
+            rewritten.push({ type: 'text', value: ' ' });
+            continue;
+          }
+          rewritten.push(child);
+        }
+        container.children = rewritten;
+      }
+    }
+  }
 }
 
 function countListItems(nodes: HastNode[]): number {
@@ -378,11 +460,7 @@ export function rehypeReleaseAppendix() {
         }
       } else {
         addClass(sec.heading, 'bl-appendix-h2', 'bl-appendix-contrib-h2');
-        for (const n of sec.body) {
-          if (isEl(n, 'p') && /^Full Changelog:/i.test(textOf(n).trim())) {
-            addClass(n, 'bl-appendix-compare');
-          }
-        }
+        formatContributorsBody(sec.body);
         renderedSections.push(makeEl('section', 'bl-appendix-contrib', [sec.heading, ...sec.body]));
       }
     }

@@ -1006,6 +1006,44 @@ How cancellation behaves:
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
 - You can't pass a signal to `.runSync()`, `.trySync()` or `.bindClient()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
 
+### `stream()`
+
+To stream rows from a Postgres cursor, install `pg-cursor` alongside `pg`:
+
+```ts twoslash dialect="postgres"
+import pg from "pg";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+for await (const post of stream(pool, userPosts, { user_id: 1 })) {
+  console.log(post);
+}
+```
+
+Reylo fetches 128 rows first, then aims for 4 MiB per page. To set a fixed page size or a timeout, pass options after the parameters:
+
+```ts twoslash dialect="postgres"
+import pg from "pg";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+const params = { user_id: 1 };
+const options = { pageSize: 512, signal: AbortSignal.timeout(5000) };
+for await (const post of stream(pool, userPosts, params, options)) {
+  console.log(post);
+}
+```
+
+Each cursor holds a pool connection until it closes. Don't wait for another query on an exhausted pool inside the loop.
+
+- Use a read-only query with `many` cardinality and built-in Postgres column types. Reylo rejects unsupported queries rather than buffering the result.
+- For a query without parameters, use `stream(pool, query)` or `stream(pool, query, options)`.
+- Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
+- A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
+- A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
+
 ### `.runSync()`
 
 For databases that support synchronous operations, you can use `.runSync()`.

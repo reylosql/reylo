@@ -1,7 +1,9 @@
 /* ── Database Deslop editorial memo (reylo.dev/deslop) ───────────────────────────────────────
-   Direction 1 · Swiss Press: restrained monochrome ink, unbroken flush-left reading column
-   (42rem / 672px), quiet right-aligned tabular rule permalinks (#01..#37), and 2px left hairline
-   gutters for Avoid / Use code diffs. */
+   Whitepaper-inspired editorial hierarchy with Reylo yellow accents: unbroken flush-left reading
+   column (42rem / 672px), Newsreader display headings, § section markers, quiet spec strip,
+   tabular rule permalinks (#01..#37), and 2px left hairline gutters for Avoid / Use code diffs.
+   Yellow obeys site/app/global.css: #fbc40e by night (with subtle saber light), fill/rule/wash
+   only by day so nothing ever puts low-contrast yellow text on white. */
 
 .ds-root {
   min-height: 100dvh;
@@ -86,19 +88,6 @@
   color: var(--color-fd-headings);
 }
 
-.ds-bar-link-mono {
-  font-family: var(--font-code);
-  font-size: 0.8125rem;
-  line-height: 20px;
-  height: 20px;
-}
-
-.ds-bar-mono-label {
-  display: inline-block;
-  /* Nudged +0.625px so Geist Mono 13px cap band centres at ~0px inside the 20px nav link (ink-align.mjs). */
-  translate: 0 0.625px;
-}
-
 .ds-theme-toggle {
   display: inline-flex;
   align-items: center;
@@ -149,6 +138,7 @@
   max-width: calc(42rem + 4rem);
   margin: 0 auto;
   padding-inline: 2rem;
+  counter-reset: ds-sec;
 }
 
 @media (min-width: 64rem) and (max-width: 79.9375rem) {
@@ -202,29 +192,91 @@
   }
 }
 
-/* ── Editorial header & monochrome inverted ink CTA ───────────────────────────────────────── */
+/* ── Editorial header, Distill-style spec strip & monochrome CTA ──────────────────────────── */
 
 .ds-header {
-  padding-bottom: 2.25rem;
-  margin-bottom: 3rem;
-  border-bottom: 1px solid var(--color-fd-border);
+  margin-bottom: 2.75rem;
 }
 
 .ds-header h1 {
   margin: 0;
-  font-size: clamp(2.125rem, 3.2vw, 2.625rem);
-  font-weight: 560;
-  line-height: 1.12;
-  letter-spacing: -0.03em;
+  font-family: var(--font-serif);
+  font-size: clamp(2.125rem, 3.4vw, 2.625rem);
+  font-weight: 500;
+  font-optical-sizing: auto;
+  line-height: 1.14;
+  letter-spacing: -0.02em;
   color: var(--color-fd-headings);
 }
 
 .ds-subtitle {
-  margin: 0.875rem 0 0;
-  font-size: 1.03125rem;
-  line-height: 1.6;
+  margin: 0.65rem 0 1.4rem;
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-size: 1.0625rem;
+  font-weight: 400;
+  font-optical-sizing: auto;
+  line-height: 1.5;
   color: var(--color-fd-muted-foreground);
   text-wrap: pretty;
+}
+
+.ds-subtitle code {
+  font-style: normal;
+}
+
+/* Hairline-ruled 4-column journal spec strip (2×2 below 640px) */
+.ds-spec {
+  display: grid;
+  grid-template-columns: 1.1fr 1.15fr 0.85fr auto;
+  gap: 1rem 1.5rem;
+  margin: 0;
+  padding: 0.85rem 0;
+  border-top: 1px solid var(--color-fd-border);
+  border-bottom: 1px solid var(--color-fd-border);
+  font-family: var(--font-text);
+}
+
+.ds-spec-pack {
+  grid-template-columns: 0.75fr 0.85fr 1.65fr auto;
+}
+
+.ds-spec dt {
+  margin: 0 0 0.22rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 78%, transparent);
+}
+
+.ds-spec dd {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--color-fd-foreground);
+}
+
+.ds-spec dd code {
+  font-size: 0.92em;
+}
+
+.ds-spec a {
+  color: var(--color-fd-headings);
+  text-decoration: none;
+  transition: color 140ms ease;
+}
+
+.ds-spec a:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--dk-accent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+.dark .ds-spec a:hover {
+  color: var(--dk-accent);
+  text-decoration-thickness: 1px;
 }
 
 .ds-actions {
@@ -232,7 +284,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem 0.875rem;
-  margin-top: 1.625rem;
+  margin-top: 1.375rem;
 }
 
 .ds-btn-primary {
@@ -320,8 +372,12 @@
 }
 
 .ds-cli-prompt {
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 65%, transparent);
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 70%, transparent);
   user-select: none;
+}
+
+.dark .ds-cli-prompt {
+  color: color-mix(in oklab, var(--dk-accent) 82%, transparent);
 }
 
 .ds-cli-text {
@@ -366,17 +422,6 @@
   background: color-mix(in oklab, var(--color-fd-muted) 70%, transparent);
 }
 
-.ds-action-link-mono {
-  font-family: var(--font-code);
-  font-size: 0.8125rem;
-}
-
-.ds-action-mono-label {
-  display: inline-block;
-  /* Nudged +0.875px so Geist Mono 13px cap band centres at ~0px inside the 36px action link (ink-align.mjs). */
-  translate: 0 0.875px;
-}
-
 .ds-btn-ext-icon {
   flex: none;
   width: 12px;
@@ -409,22 +454,62 @@
 }
 
 .ds-section-head {
+  position: relative;
   display: flex;
-  align-items: baseline;
+  align-items: flex-end;
   justify-content: space-between;
   gap: 1rem;
-  padding-bottom: 0.75rem;
+  padding-bottom: 0.8125rem;
   border-bottom: 1px solid var(--color-fd-border);
 }
 
 .ds-section-head h2 {
   margin: 0;
   scroll-margin-top: 4.5rem;
-  font-size: 1.25rem;
-  font-weight: 560;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
+  font-family: var(--font-serif);
+  font-size: 1.5rem;
+  font-weight: 500;
+  font-optical-sizing: auto;
+  line-height: 1.22;
+  letter-spacing: -0.016em;
   color: var(--color-fd-headings);
+}
+
+.ds-section-chapter .ds-section-head h2::before {
+  counter-increment: ds-sec;
+  content: '§ ' counter(ds-sec, decimal-leading-zero);
+}
+
+.ds-section-appendix[data-kicker='§ A'] .ds-section-head h2::before {
+  content: '§ A';
+}
+
+.ds-section-appendix[data-kicker='§ B'] .ds-section-head h2::before {
+  content: '§ B';
+}
+
+.ds-section-chapter .ds-section-head h2::before,
+.ds-section-appendix .ds-section-head h2::before {
+  display: block;
+  width: fit-content;
+  margin-bottom: 0.375rem;
+  padding-bottom: 0.1875rem;
+  border-bottom: 2px solid var(--dk-accent);
+  font-family: var(--font-code);
+  font-size: 0.71875rem;
+  font-weight: 540;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  color: var(--color-fd-headings);
+}
+
+.dark .ds-section-chapter .ds-section-head h2::before,
+.dark .ds-section-appendix .ds-section-head h2::before {
+  margin-bottom: 0.3125rem;
+  padding-bottom: 0;
+  border-bottom: 0;
+  color: var(--dk-accent);
 }
 
 .ds-heading-link {
@@ -435,12 +520,13 @@
 .ds-heading-link:hover {
   text-decoration: underline;
   text-underline-offset: 4px;
-  text-decoration-thickness: 1px;
-  text-decoration-color: var(--color-fd-border);
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: color-mix(in oklab, var(--dk-accent) 70%, transparent);
 }
 
 .ds-section-range {
   flex: none;
+  padding-bottom: 0.125rem;
   font-family: var(--font-code);
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
@@ -476,10 +562,14 @@
 }
 
 .ds-rule:target {
-  background: color-mix(in oklab, var(--color-fd-foreground) 4%, transparent);
+  background: hsl(44, 100%, 96%);
   margin-inline: -0.875rem;
   padding-inline: 0.875rem;
   border-radius: 6px;
+}
+
+.dark .ds-rule:target {
+  background: color-mix(in oklab, var(--dk-accent) 7%, transparent);
 }
 
 .ds-rule-top {
@@ -505,14 +595,24 @@
   font-weight: 450;
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 72%, transparent);
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 74%, transparent);
   text-decoration: none;
-  transition: color 120ms;
+  transition: color 120ms, text-decoration-color 120ms;
 }
 
 .ds-rule-num:hover,
 .ds-rule:target .ds-rule-num {
   color: var(--color-fd-headings);
+  text-decoration: underline;
+  text-decoration-color: var(--dk-accent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+.dark .ds-rule-num:hover,
+.dark .ds-rule:target .ds-rule-num {
+  color: var(--dk-accent);
+  text-decoration: none;
 }
 
 .ds-rule-text {
@@ -738,6 +838,10 @@
   transform: translateX(2px);
 }
 
+.dark .ds-dir-row:hover .ds-dir-arrow {
+  color: var(--dk-accent);
+}
+
 .ds-core-guides {
   margin: 1.75rem 0 0;
   padding-top: 1.125rem;
@@ -765,14 +869,18 @@
   color: var(--color-fd-foreground);
   text-decoration: underline;
   text-underline-offset: 3px;
-  text-decoration-thickness: 1px;
-  text-decoration-color: color-mix(in oklab, var(--color-fd-border) 90%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: color-mix(in oklab, var(--dk-accent) 68%, transparent);
   transition: color 120ms, text-decoration-color 120ms;
 }
 
 .ds-core-guide-link:hover {
   color: var(--color-fd-headings);
-  text-decoration-color: var(--color-fd-headings);
+  text-decoration-color: var(--dk-accent);
+}
+
+.dark .ds-core-guide-link:hover {
+  color: var(--dk-accent);
 }
 
 .ds-pack-icon {
@@ -783,24 +891,14 @@
 
 /* ── Dedicated stack pack page (/deslop/<slug>) ───────────────────────────────────────────── */
 
+.ds-pack-header h1 {
+  font-size: clamp(2rem, 3.1vw, 2.4375rem);
+}
+
 .ds-pack-header h1 code {
-  font-size: 0.88em;
-  font-weight: 560;
-}
-
-.ds-pack-verified-sub {
-  margin-top: 0.75rem;
-  font-size: 0.9375rem;
-  line-height: 1.55;
-}
-
-.ds-pack-intro {
-  margin: 1.375rem 0 0;
-  padding-top: 1.125rem;
-  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
-  font-size: 0.9375rem;
-  line-height: 1.62;
-  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-code);
+  font-size: 0.82em;
+  font-weight: 540;
 }
 
 /* Canonical pack Markdown typography */
@@ -812,14 +910,21 @@
 
 .ds-md-h2 {
   margin: 2.5rem 0 0.875rem;
-  padding-bottom: 0.5rem;
+  padding-bottom: 0.5625rem;
   border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 78%, transparent);
   scroll-margin-top: 4.5rem;
-  font-size: 1.1875rem;
-  font-weight: 560;
-  line-height: 1.35;
-  letter-spacing: -0.018em;
+  font-family: var(--font-serif);
+  font-size: 1.4375rem;
+  font-weight: 500;
+  font-optical-sizing: auto;
+  line-height: 1.28;
+  letter-spacing: -0.016em;
   color: var(--color-fd-headings);
+}
+
+.ds-md-h2 code {
+  font-family: var(--font-code);
+  font-size: 0.78em;
 }
 
 .ds-md-body > .ds-md-h2:first-child {
@@ -878,14 +983,18 @@
   color: var(--color-fd-headings);
   text-decoration: underline;
   text-underline-offset: 3px;
-  text-decoration-thickness: 1px;
-  text-decoration-color: color-mix(in oklab, var(--color-fd-foreground) 32%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: color-mix(in oklab, var(--dk-accent) 68%, transparent);
   transition: color 120ms, text-decoration-color 120ms;
 }
 
 .ds-inline-link:hover {
   color: var(--color-fd-headings);
-  text-decoration-color: var(--color-fd-headings);
+  text-decoration-color: var(--dk-accent);
+}
+
+.dark .ds-inline-link:hover {
+  box-shadow: 0 7px 9px -8px rgb(255 184 0 / 0.75);
 }
 
 .ds-code-block {
@@ -916,7 +1025,7 @@
 .ds-md-quote {
   margin: 1rem 0;
   padding: 0.125rem 0 0.125rem 1rem;
-  border-inline-start: 2px solid var(--color-fd-border);
+  border-inline-start: 2px solid color-mix(in oklab, var(--dk-accent) 72%, var(--color-fd-border));
   color: var(--color-fd-muted-foreground);
 }
 
@@ -1053,10 +1162,16 @@
 }
 
 .ds-switcher-pill-active {
-  background: var(--color-fd-accent);
-  border-color: color-mix(in oklab, var(--color-fd-foreground) 32%, transparent);
+  background: hsl(44, 100%, 94%);
+  border-color: hsl(44, 78%, 68%);
   color: var(--color-fd-headings);
-  font-weight: 550;
+  font-weight: 560;
+}
+
+.dark .ds-switcher-pill-active {
+  background: color-mix(in oklab, var(--dk-accent) 14%, var(--color-fd-card));
+  border-color: color-mix(in oklab, var(--dk-accent) 42%, var(--color-fd-border));
+  color: var(--dk-accent);
 }
 
 /* ── Install section & example prompts ────────────────────────────────────────────────────── */
@@ -1100,7 +1215,7 @@
 
 .ds-install-tab-active {
   color: var(--color-fd-headings);
-  font-weight: 550;
+  font-weight: 560;
 }
 
 .ds-install-tab-active::after {
@@ -1110,7 +1225,11 @@
   right: 0.75rem;
   bottom: -1px;
   height: 2px;
-  background: var(--color-fd-headings);
+  background: var(--dk-accent);
+}
+
+.dark .ds-install-tab-active::after {
+  box-shadow: 0 0 8px rgb(255 184 0 / 0.45);
 }
 
 .ds-install-cmd-row {
@@ -1330,7 +1449,11 @@
 }
 
 .ds-root .bl-toc-thumb path {
-  stroke: var(--color-fd-headings);
+  stroke: var(--dk-accent);
+}
+
+.dark .ds-root .bl-toc-thumb {
+  filter: drop-shadow(0 0 4px rgb(255 184 0 / 0.45));
 }
 
 .ds-root .bl-toc-item {
@@ -1358,7 +1481,7 @@
 
 .ds-root .bl-toc-item[data-active='true'] {
   color: var(--color-fd-headings);
-  font-weight: 500;
+  font-weight: 540;
 }
 
 .ds-root .bl-toc-appendix-sep {
@@ -1480,6 +1603,11 @@
 
   .ds-article {
     padding-inline: 1.125rem;
+  }
+
+  .ds-spec,
+  .ds-spec-pack {
+    grid-template-columns: 1fr 1fr;
   }
 
   .ds-actions-sep {

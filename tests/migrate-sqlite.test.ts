@@ -333,6 +333,27 @@ test("migrate(db) refuses, running nothing, a migration edited since the databas
   }
 });
 
+test("migrate(db, { driftCheck: false }) runs beside another app's tables, which a first deploy that checks refuses, stores no fingerprint, and still refuses a migration edited since the database ran it", async () => {
+  const root = project(USERS, BIO);
+  const db = new DatabaseSync(join(root, "shared.db"));
+  const unchecked = () => migrateAny(db as unknown as MigrationConnection, { driftCheck: false });
+  try {
+    db.exec("create table host (id integer)");
+    await assert.rejects(inProject(root, () => migrate(db)), /This database has a schema but no migration history/);
+    assert.deepEqual(await inProject(root, unchecked), [USERS.name, BIO.name]);
+    db.exec("create table host2 (id integer)");
+    assert.deepEqual(await inProject(root, unchecked), []);
+    // It read none of the schema, so a deploy that checks has no fingerprint to compare.
+    assert.equal(await count(db, "select count(*) from __reylo_migrations where fingerprint is not null"), 0);
+    assert.deepEqual(await inProject(root, () => migrate(db)), []);
+    writeFileSync(join(root, "reylo", "migrations", BIO.name), "alter table users add column bio text not null default '';\n");
+    await assert.rejects(inProject(root, unchecked), /^Error: reylo migrate deploy refused:/);
+    await assert.rejects((migrateAny as (db: unknown, options: unknown) => Promise<string[]>)(db, { driftCheck: "no" }), /^TypeError: reylo: migrate takes \{ driftCheck: false \} after a client/);
+  } finally {
+    db.close();
+  }
+});
+
 test("migrate(db) after a rollback, on a database that ran a newer build's migrations, warns and runs nothing; one whose history split is refused", async () => {
   const newer = project(USERS, BIO);
   const older = project(USERS);

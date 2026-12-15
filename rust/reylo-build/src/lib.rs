@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! The rest of the crate is what `#[reylo::query]` and `reylo generate rust-sqlx` run: a statement's
+//! The rest of the crate is what `#[reylo::query]` and `reylo generate -g rust-sqlx` run: a statement's
 //! analysis as the Rust items of its module:
 //!
 //! - `Params`, a struct of the statement's parameters, one field per `:name` (a text parameter a
@@ -37,11 +37,11 @@ mod cache;
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
 pub mod analysis;
-/// The `.sql` files a path, a directory or a glob names, for `reylo generate rust-sqlx`.
+/// The `.sql` files a path, a directory or a glob names, for `reylo generate -g rust-sqlx`.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
 pub mod files;
-/// The modules written to files, as `reylo generate rust-sqlx` writes them; a build script's are
+/// The modules written to files, as `reylo generate -g rust-sqlx` writes them; a build script's are
 /// `rust_sqlx()`'s.
 #[cfg(feature = "generate")]
 #[doc(hidden)]
@@ -125,6 +125,9 @@ pub struct Options {
     pub networks: Option<Networks>,
     pub mac_address: bool,
     pub bit_vec: bool,
+    /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
+    /// `VECTOR` column type is rejected before any decoder runs.
+    pub sqlx_0_8: bool,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -272,7 +275,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut borrows = false;
     for param in &params {
         let field = field_ident(&param.name, span)?;
-        let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
+        let (shape, borrowed) = types.param_with_members(&param.ty, param.nullable, &param.name, &param.members)?;
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
         let (ty, encode) = match own {
@@ -420,11 +423,13 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let nested = &finished.items;
     let converts = &conversions.tokens;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
+    let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
         #vector_binds
+        #vector_wire
         #declared_items
         #(#declared)*
         /// The statement as it is sent, its parameters written as the database's own placeholders.
@@ -564,6 +569,63 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
     }
 }
 
+/// The serializer helper for a `pgvector::Vector` or `pgvector::HalfVector` field inside a
+/// generated `::row`/`::rows` struct, emitted against the crate's own `pgvector` since `reylo`
+/// depends on no version of it and cannot rely on `pgvector`'s optional `serde` feature.
+fn vector_wire_items(halfvec: bool) -> TokenStream {
+    let halfvec = halfvec.then(|| {
+        quote! {
+            impl __ReyloPgVectorWire for ::pgvector::HalfVector {
+                fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    ::reylo::__private::pg_f16_vector(&self.to_vec(), s)
+                }
+            }
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        trait __ReyloPgVectorWire {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error>;
+        }
+        impl __ReyloPgVectorWire for ::pgvector::Vector {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                ::reylo::__private::pg_f32_vector(&self.to_vec(), s)
+            }
+        }
+        #halfvec
+        impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::core::option::Option<T> {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                match self {
+                    ::core::option::Option::Some(v) => v.serialize_wire(s),
+                    ::core::option::Option::None => s.serialize_none(),
+                }
+            }
+        }
+        impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::std::vec::Vec<T> {
+            fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                use ::reylo::serde::ser::SerializeSeq;
+                struct Ref<'a, U>(&'a U);
+                impl<U: __ReyloPgVectorWire> ::reylo::serde::Serialize for Ref<'_, U> {
+                    fn serialize<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                        self.0.serialize_wire(s)
+                    }
+                }
+                let mut seq = s.serialize_seq(::core::option::Option::Some(self.len()))?;
+                for item in self {
+                    seq.serialize_element(&Ref(item))?;
+                }
+                seq.end()
+            }
+        }
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        fn __reylo_pg_vector_wire<T: __ReyloPgVectorWire, S: ::reylo::serde::Serializer>(v: &T, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+            v.serialize_wire(s)
+        }
+    }
+}
+
 /// The trait a field the crate declares for `param` is bound through: implemented for each type whose
 /// value converts into the parameter's own type, leaf by leaf (`bind_declared`), and refusing any
 /// other with one message naming the parameter, its type and the field's. An integer, a date or
@@ -577,13 +639,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
     let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
     // An array type by its element's name, as Postgres writes it: `_text` as `text[]`.
-    let sql = match param.ty.label.as_deref() {
-        Some(label) => match label.rsplit_once('.') {
-            Some((schema, name)) if name.starts_with('_') => format!("{schema}.{}[]", &name[1..]),
-            None if label.starts_with('_') => format!("{}[]", &label[1..]),
-            _ => label.to_string(),
+    let sql = match leaf {
+        types::Leaf::Structured { many: true } => "a list of rows".to_string(),
+        types::Leaf::Structured { many: false } => "a row".to_string(),
+        _ => match param.ty.label.as_deref() {
+            Some(label) => match label.rsplit_once('.') {
+                Some((schema, name)) if name.starts_with('_') => format!("{schema}.{}[]", &name[1..]),
+                None if label.starts_with('_') => format!("{}[]", &label[1..]),
+                _ => label.to_string(),
+            },
+            None => param.ty.short(),
         },
-        None => param.ty.short(),
     };
     let (accepts, codec, body) = match leaf {
         types::Leaf::Via(codec) => {
@@ -601,7 +667,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json => {
+        types::Leaf::Json(_) => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::sqlx::types::Json<T>;
@@ -622,6 +688,39 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 }
             };
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Codec { ty: wrapper_ty, ctor: wrapper_ctor } => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #wrapper_ty;
+                    fn bound(&self) -> Self::Bound {
+                        #wrapper_ctor(::core::convert::Into::into(::core::clone::Clone::clone(self)))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Structured { many: false } => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::__private::JsonText;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::__private::json_text(self)
+                    }
+                }
+            };
+            ("a value serde writes".to_string(), None, body)
+        }
+        types::Leaf::Structured { many: true } => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
+                    type Bound = ::reylo::__private::JsonText;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::__private::json_text(self)
+                    }
+                }
+            };
+            ("a `Vec` of values serde writes".to_string(), None, body)
         }
         _ => {
             let body = quote! {
@@ -873,5 +972,41 @@ mod tests {
         assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
         assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");
         assert!(module.contains("theparameter`names`istext[],andtakesa`Clone`typethatconvertsinto`String`"), "{module}");
+    }
+
+    #[test]
+    fn structured_parameters_bind_as_json_text_and_support_overrides() {
+        let row_ty = serde_json::json!({
+            "kind": "struct",
+            "fields": [
+                { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+                { "name": "status", "type": { "kind": "string", "label": "text" }, "optional": true },
+                { "name": "note", "type": { "kind": "string", "label": "text" }, "nullable": true, "optional": true }
+            ]
+        });
+        let params = serde_json::json!([
+            { "name": "events", "type": { "kind": "array", "element": { "type": row_ty } } },
+            { "name": "one", "type": row_ty }
+        ]);
+        let analysis = serde_json::json!({
+            "columns": [],
+            "params": params,
+            "rewritten": { "sql": "select 1", "order": ["events", "one"] }
+        });
+        let generated = super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &super::Overrides::default(), false)
+            .unwrap()
+            .tokens
+            .to_string()
+            .replace(' ', "");
+        assert!(generated.contains("pubstructEvent{"), "{generated}");
+        assert!(generated.contains("pubstructOne{"), "{generated}");
+        assert!(generated.contains("pubstructParams{pubevents:::std::vec::Vec<Event>,pubone:One,}"), "{generated}");
+        assert!(generated.contains(".bind(::reylo::__private::json_text(&self.events)).bind(::reylo::__private::json_text(&self.one))"), "{generated}");
+
+        let overridden = declared(params, &[("events", "Vec<crate::MyEvent>"), ("one", "crate::MyEvent")]);
+        assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam0for::std::vec::Vec<T>{typeBound=::reylo::__private::JsonText;"), "{overridden}");
+        assert!(overridden.contains("theparameter`events`isalistofrows,andtakesa`Vec`ofvaluesserdewrites,not`{Self}`"), "{overridden}");
+        assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam1forT{typeBound=::reylo::__private::JsonText;"), "{overridden}");
+        assert!(overridden.contains("theparameter`one`isarow,andtakesavalueserdewrites,not`{Self}`"), "{overridden}");
     }
 }

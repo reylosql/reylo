@@ -671,15 +671,20 @@ async fn seeded_session(url: &str, tables: &[Table], scenario: Scenario, refused
 // Runs
 // ---------------------------------------------------------------------------------------------
 
-/// A parameter's declaration, as the run time declares it from its type.
-fn declaration(ty: &Type) -> String {
-    let label = ty.label.as_deref().unwrap_or("sql_variant");
-    let size = match &ty.base().kind {
+/// The declaration's length matters even when the type cannot name the encoding or byte bound.
+fn parameter_length(param: &Value, ty: &Type) -> Option<u64> {
+    param["bind_length"].as_u64().or_else(|| match &ty.base().kind {
         Kind::String(t) => t.size.as_ref().and_then(|s| s.exact.or(s.max)),
         Kind::Bytes(b) => b.size.as_ref().and_then(|s| s.exact.or(s.max)),
         _ => None,
-    };
-    let length = || size.map_or("max".to_string(), |n| n.to_string());
+    })
+}
+
+/// A parameter's declaration, as the run time declares it from its type.
+fn declaration(param: &Value) -> String {
+    let Ok(ty) = serde_json::from_value::<Type>(param["type"].clone()) else { return "sql_variant".into() };
+    let label = ty.label.as_deref().unwrap_or("sql_variant");
+    let length = || parameter_length(param, &ty).map_or("max".to_string(), |n| n.to_string());
     let scale = |tick: &Option<String>| tick.as_deref().and_then(tick_digits).unwrap_or(7);
     match (&ty.base().kind, label) {
         (Kind::Decimal(d), "decimal" | "numeric") => format!("{label}({}, {})", d.precision.unwrap_or(18), d.max_scale.unwrap_or(0)),
@@ -713,8 +718,7 @@ fn parameter_pool(param: &Value, scenario: Scenario) -> Vec<String> {
     let label = ty.label.clone().unwrap_or_default();
     let (precision, scale, length) = match &ty.base().kind {
         Kind::Decimal(d) => (d.precision.unwrap_or(18), d.max_scale.unwrap_or(0).max(0) as u32, 0),
-        Kind::String(t) => (0, 0, t.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| if label.starts_with('n') { n as i64 * 2 } else { n as i64 })),
-        Kind::Bytes(b) => (0, 0, b.size.as_ref().and_then(|s| s.exact.or(s.max)).map_or(-1, |n| n as i64)),
+        Kind::String(_) | Kind::Bytes(_) => (0, 0, parameter_length(param, &ty).map_or(-1, |n| if label.starts_with('n') || label == "sysname" { n as i64 * 2 } else { n as i64 })),
         _ => (0, 0, 0),
     };
     let mut out = pool(&label, length, precision, scale, scenario);
@@ -789,7 +793,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
             continue;
         };
         let params = analysis["params"].as_array().cloned().unwrap_or_default();
-        let decls: Vec<String> = params.iter().enumerate().map(|(i, p)| format!("@p_{} {}", i + 1, serde_json::from_value::<Type>(p["type"].clone()).map(|t| declaration(&t)).unwrap_or_else(|_| "sql_variant".into()))).collect();
+        let decls: Vec<String> = params.iter().enumerate().map(|(i, p)| format!("@p_{} {}", i + 1, declaration(p))).collect();
         // A MERGE must end with its `;`, which the statement keeps as written.
         prepared.push(Some((rewritten.trim().to_string(), decls)));
     }
@@ -940,7 +944,8 @@ mod tests {
 
     #[test]
     fn declares_parameters_as_the_run_time_does() {
-        let ty = |v: Value| serde_json::from_value::<Type>(v).unwrap();
+        let ty = |v: Value| serde_json::json!({"type": v});
+        assert_eq!(declaration(&serde_json::json!({"type": {"kind": "string", "label": "varchar"}, "bind_length": 8000})), "varchar(8000)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}))), "decimal(10, 2)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}))), "nvarchar(10)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "label": "varchar"}))), "varchar(max)");

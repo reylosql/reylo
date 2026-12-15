@@ -310,6 +310,7 @@ fn options() -> Options {
         },
         mac_address: cfg!(feature = "mac_address"),
         bit_vec: cfg!(feature = "bit-vec"),
+        sqlx_0_8: cfg!(feature = "sqlx_0_8"),
         decimals: if cfg!(feature = "rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if cfg!(feature = "bigdecimal") {

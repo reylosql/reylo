@@ -180,7 +180,7 @@ export default defineConfig({
 });
 ```
 
-Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`.
+Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one. If Reylo cannot create watch signals, changes to missing project files or a rejected build may need another watched edit. A Rollup watch filter that excludes the retry signal can also delay a rejected build.
 
 See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/main/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/main/examples/rolldown).
 
@@ -200,7 +200,7 @@ const nextConfig: NextConfig = {
 export default withReylo(nextConfig);
 ```
 
-It works with Turbopack and webpack, and `next build` fails on a type error in a query or its caller.
+It works with Turbopack and webpack, and `next build` fails on a type error in a query or its caller. Keep project files and environment values unchanged during a build. Turbopack checks each SQL load separately; webpack cannot reject changes made during an `emit` hook.
 
 To type-check without building, run `next typegen` first, which writes the route types:
 
@@ -241,6 +241,8 @@ await esbuild.build({
 });
 ```
 
+Discard output from a failed build: esbuild can write files before reporting an error. If Reylo cannot create its retry signal, a rejected watch build may need another watched edit to restart.
+
 If you bundle a CommonJS driver like `pg` or `mysql2` as ESM, provide `require` in a banner:
 
 ```js
@@ -268,7 +270,7 @@ export default {
 };
 ```
 
-Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory. Write project files and environment values before bundling: changes during an `emit` hook can leave the output using an older SQL schema.
 
 Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
 
@@ -290,7 +292,7 @@ export default {
 };
 ```
 
-Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory. Write project files and environment values before bundling: changes during an `emit` hook can leave the output using an older SQL schema.
 
 See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack).
 

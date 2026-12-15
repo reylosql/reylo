@@ -393,8 +393,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let (facts, kind) = a.columns();
     a.written_values();
     // A value a JSON function writes that no type states, wherever its document's type goes: a
-    // column's, and one a write stores, which no column of the statement's own shows.
-    if let (true, Some(why)) = (diagnostics.is_empty(), a.unwritable.borrow_mut().take()) {
+    // column's, and one a write stores, which no column of the statement's own shows. Beside any
+    // other error: one that leaves the statement typed (a parameter alone as a sort key) leaves
+    // this one true too.
+    if let Some(why) = a.unwritable.borrow_mut().take() {
         diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
     }
     let booleans = a.booleans();
@@ -6765,6 +6767,9 @@ mod tests {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
         }
+        // Beside an error that leaves the statement typed.
+        let a = analyze_ddl("select json_array(x'00') as doc from users order by :sort", &json_ddl(), &Extras::default()).analysis;
+        assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::analysis::CONSTANT_KEY, reylo_engine_core::schema::UNWRITTEN]);
         assert!(analyze_ddl("update users set doc = json_object('a', hex(avatar)) where id = 1", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         assert!(analyze_ddl("insert into users (name, doc) select 'a', json_array(hex(x'01')) union all select 'b', json_array(1)", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         // A JSONB document a jsonb_*() function built nests as the JSON it is.

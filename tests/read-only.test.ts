@@ -123,6 +123,10 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function
       ["select id from t", true],
       ["select id, length(name) as n from t where id = 1", true],
       ["insert into t values (1, 'x')", false],
+      // A WITH clause leads a write as well as a query.
+      ["with x as (select 1 as id) delete from t where id in (select id from x)", false],
+      ["with x as (select 1 as id) update t set name = 'y' where id in (select id from x)", false],
+      ["with x as (select 1 as id) select id from x", true],
       ["select id from t for update", false],
       ["select id from t lock in share mode", false],
       ["select @a := 1", false],
