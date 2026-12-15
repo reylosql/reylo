@@ -2208,7 +2208,8 @@ const PASSED: u8 = 64;
 /// Every kind of placeholder.
 const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 
-/// Each parameter alone, in parentheses or under a unary plus (which MySQL's grammar drops), as a key
+/// Each parameter alone, in parentheses, under a unary plus or inside an ODBC escape (`{d ?}`),
+/// all of which MySQL's grammar drops, as a key
 /// of an ORDER BY inside an aggregate or a parenthesized query: where its `?` starts in the text the
 /// tree was read from, and whether it is its ORDER BY's only key. MySQL's prepare counts such a
 /// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`, on
@@ -2246,7 +2247,9 @@ fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
         let leaves = leaves(key);
         let mut marks = leaves.iter().filter(|&&l| kind(l) == "\"?\"");
         let (Some(&mark), None) = (marks.next(), marks.next()) else { continue };
-        if leaves.iter().all(|&l| l == mark || matches!(kind(l), "'('" | "')'" | "'+'")) {
+        // An escape's name is the leaf after its `{`.
+        let dropped = |at: usize| matches!(kind(leaves[at]), "'('" | "')'" | "'+'" | "'{'" | "'}'") || at > 0 && kind(leaves[at - 1]) == "'{'";
+        if (0..leaves.len()).all(|at| leaves[at] == mark || dropped(at)) {
             let alone = items.iter().filter(|&&other| clause(other) == Some(order)).count() == 1;
             out.push((tree.node(mark).start as usize, alone));
         }
@@ -5427,6 +5430,7 @@ mod tests {
             "select group_concat(title order by :p) as t from posts",
             "select group_concat(title order by ((:p))) as t from posts",
             "select group_concat(title order by +:p) as t from posts",
+            "select group_concat(title order by {d :p}) as t from posts",
             "select trim(group_concat(title order by :p)) as t from posts",
             "select group_concat(distinct title order by title, :p desc separator ';') as t from posts",
             "select (select group_concat(title order by :p) from posts) as t",
@@ -5443,6 +5447,7 @@ mod tests {
         for sql in [
             "select group_concat(title order by :p + 0) as t from posts",
             "select group_concat(title order by -:p) as t from posts",
+            "select group_concat(title order by id + :p) as t from posts",
             "select group_concat(title order by cast(:p as char)) as t from posts",
             "select group_concat(:p) as t from posts",
             "select title as t from posts order by :p",

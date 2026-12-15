@@ -1026,7 +1026,7 @@ fn string_const(e: &Expr) -> Option<String> {
 }
 
 /// What an expression the server types as an integer is in a JSON document (measured on 8.4).
-/// A parenthesis and a unary plus are not there for the server.
+/// A parenthesis is not there for the server.
 fn written(e: &Expr) -> Written {
     use ast::{BinaryOperator as B, UnaryOperator as U};
     // What the server computes as a number whatever its arguments are: `coalesce(a = b, false)`
@@ -1037,7 +1037,7 @@ fn written(e: &Expr) -> Written {
         "unix_timestamp", "last_insert_id", "row_number", "rank", "dense_rank",
     ];
     match e {
-        Expr::Nested(inner) | Expr::UnaryOp { op: U::Plus, expr: inner } => written(inner),
+        Expr::Nested(inner) => written(inner),
         Expr::Value(v) => match v.value {
             Value::Boolean(_) => Written::Truth,
             Value::Number(..) => Written::Number,
@@ -1128,12 +1128,12 @@ fn both(bits: &[Bit]) -> Bit {
     }
 }
 
-/// Whether the server computes an expression as a truth value. A parenthesis and a unary plus are
-/// not there for the server; a function is the built-in only under its plain name ([`name`]).
+/// Whether the server computes an expression as a truth value. A parenthesis is not there for the
+/// server; a function is the built-in only under its plain name ([`name`]).
 fn bit(e: &Expr) -> Bit {
     use ast::{BinaryOperator as B, UnaryOperator as U};
     match e {
-        Expr::Nested(inner) | Expr::UnaryOp { op: U::Plus, expr: inner } => bit(inner),
+        Expr::Nested(inner) => bit(inner),
         Expr::Value(v) => match v.value {
             Value::Boolean(_) => Bit::Truth,
             Value::Null => Bit::Null,
