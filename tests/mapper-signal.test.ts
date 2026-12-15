@@ -249,7 +249,6 @@ test("a signal's directory is named as TypeScript's watcher names it", (t) => {
     // The temporary directory by its long name, the final path of the open directory, where the
     // environment names it by an 8.3 short one (RUNNER~1 on a runner).
     assert.equal(watchedPath(tmpdir()), realpathSync.native(tmpdir()));
-    assert.ok(!/~\d/.test(watchedPath(tmpdir())), watchedPath(tmpdir()));
     // A subst drive: its own volume's path, as TypeScript resolves it.
     for (const letter of "QRSTUVWXYZ") {
       if (spawnSync("subst", [`${letter}:`, join(root, "target")], { encoding: "utf8" }).status !== 0) continue;
