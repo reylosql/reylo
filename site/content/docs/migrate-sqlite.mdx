@@ -173,6 +173,19 @@ reylo migrate history push --url <other-url>
 
 The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own. A deployed database may run it at the next deploy, so skip existing rows. For example, `insert or ignore` skips a row whose unique key is taken.
 
+The same history reset applies if an older migration contains an embedded NUL byte or an unbound parameter.
+
+- **Pending migrations and schema SQL.** Reylo refuses embedded NUL bytes and unbound SQLite parameters before applying migrations or checking `schema.sql`. This applies to CLI commands, app clients, and Durable Objects. Write literal values or explicit `NULL` instead.
+- **Already-applied migrations.** Do not edit or rerun an applied migration in place. Replaying it fails, so inspect affected rows and restore from backup first if needed. Then use the `init` and `history push` steps above to reset the history. If the live schema is empty, `init` writes no `init.sql`, so run `history push` on that source database too. Keep pending files and seed rows separately, since `init` records only the schema and repairs no data.
+- **Durable Objects.** CLI `init` and `history push` do not apply to Durable Objects, and `migrate()` skips already-applied matching rows. Keep `reylo.lock`, file names, and order when editing the SQL for new or lagging objects. Refresh checksums on a new disposable file:
+
+  ```bash
+  reylo migrate dev \
+    --url sqlite:./fresh-recovery.db
+  ```
+
+  Commit the files and lock, then rebuild. Only already-applied objects need history reconciliation. Verify the schema and repair data separately first, then update `__reylo_migrations` once before `migrate()` inside `ctx.storage.transactionSync`. Check that `__reylo_migrations` exists, bind values, and replace `sql` only when `name` and the old `sql` both match. Never blindly overwrite history or rerun the applied statement.
+
 ### Foreign keys and referencing tables
 
 Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep every row on every runtime, Reylo rebuilds referencing tables alongside the rebuilt parent.

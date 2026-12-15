@@ -207,7 +207,7 @@ test("migrate(client) refuses a transaction pooler before it connects, saying wh
   })();
   if (!pg) return;
   // Named by its fields, and by a connection string, which pg's Pool keeps as given.
-  const host = "ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech";
+  const host = "ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech";
   for (const pool of [new pg.Pool({ host, database: "neondb", user: "u", connectionTimeoutMillis: 1 }), new pg.Pool({ connectionString: `postgres://u:secret@${host}/neondb`, connectionTimeoutMillis: 1 })]) {
     try {
       await assert.rejects(inProject(root, () => migrate(pool)), (e: Error) => /Neon's pooled connection/.test(e.message) && !e.message.includes("secret"));

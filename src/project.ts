@@ -150,13 +150,22 @@ export function ownershipCandidates(from: string, env: Record<string, string | u
   const own = manifestDir(from, env);
   const owner = own ? projectPackage(own, env) : undefined;
   const candidates: string[] = [];
+  let aboveOwn = false;
   for (const dir of ancestors(from, env)) {
     if (basename(dir) === "node_modules") break;
-    candidates.push(...MANIFESTS.map((name) => join(dir, name)));
-    if (!env.REYLO_CONFIG && (!own || dir !== own)) candidates.push(...PROJECT_FILES.map((name) => join(dir, name)));
+    const manifests = MANIFESTS.map((name) => join(dir, name));
+    const present = includeMarkers ? [] : manifests.filter(existsSync);
+    // Discovery snapshots every candidate, including an absent one that can
+    // appear during resolution. Afterward, a package.json remains significant
+    // to driver selection even beside another manifest.
+    candidates.push(...(includeMarkers || !present.length ? manifests : manifests.filter((path, i) => i === 0 || present.includes(path))));
+    // Above the nearest package a project file matters only beside a manifest.
+    // A newly created manifest is watched and exposes its project files then.
+    if (!env.REYLO_CONFIG && (!own || dir !== own) && (includeMarkers || !aboveOwn || present.length)) candidates.push(...PROJECT_FILES.map((name) => join(dir, name)));
     if (includeMarkers && !env.REYLO_CONFIG && isPackage(dir)) candidates.push(...OWN_CONFIG.map((name) => join(dir, name)));
     if (dir === own && env.REYLO_CONFIG) break;
     if (dir === owner && configured(dir)) break;
+    if (dir === own) aboveOwn = true;
   }
   return candidates;
 }

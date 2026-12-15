@@ -52,6 +52,44 @@ function slugifyHeading(text: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+function stripHeadingRuleRefs(text: string): string {
+  return text.replace(/\s*\(#\d+(?:,\s*#\d+)*\)\s*$/, '').trim();
+}
+
+const packAnchorMaps = new Map<string, Map<string, string>>();
+
+/** Maps raw Markdown heading anchors (including rule-number suffixes) to cleaned HTML heading ids. */
+function packAnchorMap(relFile: string): Map<string, string> {
+  const cached = packAnchorMaps.get(relFile);
+  if (cached) return cached;
+  const map = new Map<string, string>();
+  const usedIds = new Set<string>();
+  const raw = readCanonicalFile(`references/${relFile}`);
+  let inCode = false;
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^`{3,}/.test(line.trim())) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    const m = /^#{2,3}\s+(.+?)\s*$/.exec(line.trim());
+    if (!m) continue;
+    const rawHeading = m[1]!.trim();
+    const cleanHeading = stripHeadingRuleRefs(rawHeading);
+    const base = slugifyHeading(cleanHeading) || 'section';
+    let cleanId = base;
+    if (usedIds.has(cleanId)) {
+      let n = 2;
+      while (usedIds.has(`${base}-${n}`)) n++;
+      cleanId = `${base}-${n}`;
+    }
+    usedIds.add(cleanId);
+    map.set(slugifyHeading(rawHeading), cleanId);
+  }
+  packAnchorMaps.set(relFile, map);
+  return map;
+}
+
 function stripInlineFormatting(text: string): string {
   return text
     .replace(/``\s+``\s*([^`]+`[^`]*`[^`]*?)\s*``\s+``/g, '$1')
@@ -94,7 +132,12 @@ function rewritePackLinks(raw: string, mode: 'markdown' | 'html'): string {
       const pack = PACK_BY_FILE.get(rel);
       const displayLabel = mode === 'html' ? label.replace(/^\.\.\//, '') : label;
       if (pack) {
-        const href = mode === 'html' ? `/deslop/${pack.slug}${suffix}` : `${siteUrl}/deslop/${pack.slug}.md${suffix}`;
+        let htmlSuffix = suffix;
+        if (mode === 'html' && suffix.startsWith('#')) {
+          const mapped = packAnchorMap(pack.file).get(suffix.slice(1));
+          if (mapped) htmlSuffix = `#${mapped}`;
+        }
+        const href = mode === 'html' ? `/deslop/${pack.slug}${htmlSuffix}` : `${siteUrl}/deslop/${pack.slug}.md${suffix}`;
         return `[${displayLabel}](${href})`;
       }
       return `[${displayLabel}](${DESLOP_REFS_BASE_URL}/${rel}${suffix})`;
@@ -298,7 +341,7 @@ export async function loadPackPage(slug: string): Promise<ParsedPackPage | null>
     const headingMatch = /^(#{2,3})\s+(.+?)\s*$/.exec(trimmed);
     if (headingMatch) {
       const level = headingMatch[1]!.length as 2 | 3;
-      const text = headingMatch[2]!.trim();
+      const text = stripHeadingRuleRefs(headingMatch[2]!.trim());
       const id = uniqueId(text);
       blocks.push({ type: 'heading', level, id, text });
       toc.push({

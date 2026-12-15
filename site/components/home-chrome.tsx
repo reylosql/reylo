@@ -11,6 +11,42 @@ import './home-landing.css';
  * blog's page doesn't load the homepage's examples.
  */
 
+/** The blog post (content/blog) the announcement banner links: the latest launch, which a patch release never replaces. */
+export const NEWS = { href: '/blog/reylo-0-11-0', title: 'Reylo v0.11 — Codecs, generators, and preview support for SQL Server' };
+
+/** Sticky full-width release banner sitting at the very top of blueprint landing pages, above the main navigation bar. */
+export function StickyAnnouncementBar({ href = NEWS.href, title = NEWS.title }: { href?: string; title?: string } = {}) {
+  return (
+    <div className="rh-top-banner" role="region" aria-label="Latest release">
+      <a className="rh-top-banner-link" href={href}>
+        <span className="rh-new-chip">
+          <span>New</span>
+        </span>
+        <span className="rh-top-banner-title">{title}</span>
+        <span className="rh-top-banner-arrow" aria-hidden="true">
+          →
+        </span>
+      </a>
+    </div>
+  );
+}
+
+/** Precision `+` drafting crosshairs placed on the exact left and right vertical rail intersections. */
+export function Crosshairs({ bottom = false }: { bottom?: boolean }) {
+  return (
+    <>
+      <span className="rh-xhair rh-xhair-tl" aria-hidden="true" />
+      <span className="rh-xhair rh-xhair-tr" aria-hidden="true" />
+      {bottom && (
+        <>
+          <span className="rh-xhair rh-xhair-bl" aria-hidden="true" />
+          <span className="rh-xhair rh-xhair-br" aria-hidden="true" />
+        </>
+      )}
+    </>
+  );
+}
+
 /** The homepage's links: the docs, the playground, Migrate and the blog. */
 const LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
@@ -43,6 +79,12 @@ export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: 
 
 const INSTALL = 'npm i reylo';
 
+export type InstallMethod = {
+  label: string;
+  command: string;
+  prompt?: string;
+};
+
 function CopyIcon({ done }: { done: boolean }) {
   return done ? (
     <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -58,18 +100,64 @@ function CopyIcon({ done }: { done: boolean }) {
 
 /**
  * The install command, with "Read the docs", which opens the docs (`docs`, the intro by default) at their top: side by side where the width allows. `centered` centres the two.
- * Given an `agentPrompt`, a quiet "Copy agent prompt" sits on its own line under them, the next step for a reader who sets projects up with a coding agent.
+ * Given an `agentPrompt`, a quiet "Copy agent prompt" sits on its own line under them, or replaces "Read the docs" as the primary yellow button when `primaryAgentPrompt` is set.
+ * With `methods`, renders upper-left method labels (defaulting to the first item, e.g. `curl`) over a fixed-width command stack so switching never shifts the primary button.
  */
-export function Install({ centered, docs = introUrl, agentPrompt }: { centered?: boolean; docs?: string; agentPrompt?: string }) {
+export function Install({
+  centered,
+  docs = introUrl,
+  agentPrompt,
+  primaryAgentPrompt = false,
+  methods,
+}: {
+  centered?: boolean;
+  docs?: string;
+  agentPrompt?: string;
+  primaryAgentPrompt?: boolean;
+  methods?: readonly InstallMethod[];
+}) {
   const [copied, setCopied] = useState(false);
-  const command = INSTALL;
+  const [methodAt, setMethodAt] = useState(0);
+  const activeMethod = methods?.[methodAt];
+  const command = activeMethod?.command ?? INSTALL;
+  const prompt = activeMethod?.prompt ?? '$';
+  const showPrimaryAgent = primaryAgentPrompt && agentPrompt !== undefined;
   return (
-    <div className={`ml-install rh-install${centered ? ' ml-centered' : ''}`}>
+    <div className={`ml-install rh-install${centered ? ' ml-centered' : ''}${methods && methods.length > 1 ? ' rh-install-multi' : ''}`}>
       <div className="ml-big">
         <div className="ml-box">
+          {methods && methods.length > 1 && (
+            <div className="rh-install-labels" role="tablist" aria-label="Install method">
+              {methods.map((m, i) => (
+                <button
+                  key={m.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={i === methodAt}
+                  className={i === methodAt ? 'on' : undefined}
+                  onClick={() => {
+                    setMethodAt(i);
+                    setCopied(false);
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="ml-cmd">
-            <span className="ml-dollar">$</span>
-            <span>{command}</span>
+            <span className="ml-dollar">{prompt}</span>
+            {methods && methods.length > 1 ? (
+              <span className="rh-cmd-stack">
+                {methods.map((m, i) => (
+                  <span key={m.label} className="rh-cmd-item" data-on={i === methodAt || undefined} aria-hidden={i !== methodAt || undefined}>
+                    {m.command}
+                  </span>
+                ))}
+              </span>
+            ) : (
+              <span>{command}</span>
+            )}
             <button
               type="button"
               className="ml-copybtn"
@@ -84,14 +172,18 @@ export function Install({ centered, docs = introUrl, agentPrompt }: { centered?:
             </button>
           </div>
         </div>
-        <a className="ml-docs ml-docs-primary" href={docs}>
-          Read the docs
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
-          </svg>
-        </a>
+        {showPrimaryAgent ? (
+          <CopyAgentPromptButton text={agentPrompt} />
+        ) : (
+          <a className="ml-docs ml-docs-primary" href={docs}>
+            Read the docs
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
+            </svg>
+          </a>
+        )}
       </div>
-      {agentPrompt !== undefined && <CopyAgentPromptLink text={agentPrompt} />}
+      {!showPrimaryAgent && agentPrompt !== undefined && <CopyAgentPromptLink text={agentPrompt} />}
     </div>
   );
 }
@@ -173,6 +265,30 @@ function SparklesIcon() {
       <path d="M4 17v2" />
       <path d="M5 18H3" />
     </svg>
+  );
+}
+
+/** Primary yellow "Copy agent prompt" button beside the hero install command (zero width shift on click). */
+function CopyAgentPromptButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="ml-docs ml-docs-primary rh-agent-primary"
+      onClick={() => {
+        void navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      }}
+    >
+      {copied ? <CopyIcon done /> : <SparklesIcon />}
+      <span className="ml-agent-label">
+        <span data-shown={!copied || undefined}>Copy agent prompt</span>
+        <span data-shown={copied || undefined} aria-live="polite">
+          Copied
+        </span>
+      </span>
+    </button>
   );
 }
 

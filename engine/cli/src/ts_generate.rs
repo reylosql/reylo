@@ -48,7 +48,9 @@ workspace, declares, or those js.drivers names in the project file. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
-const MARK: &str = "// Written by `reylo generate typescript`";
+const MARK: &str = "// Written by `reylo generate -g typescript`";
+/// The header written before `reylo generate` took `-g`, still accepted when overwriting an existing file.
+const OLD_MARK: &str = "// Written by `reylo generate typescript`";
 
 /// `reylo generate -g typescript` entrypoint from `engine/cli/src/lib.rs`.
 pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
@@ -585,7 +587,7 @@ fn write_output(path: &Path, text: &str, name: &str) -> Result<bool, Vec<String>
             if old == text.as_bytes() {
                 return Ok(false);
             }
-            if !old.starts_with(MARK.as_bytes()) {
+            if !old.starts_with(MARK.as_bytes()) && !old.starts_with(OLD_MARK.as_bytes()) {
                 return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
             }
         }
@@ -857,6 +859,9 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe, b'e', 0, b'x', 0, b'p', 0]).unwrap();
         let err = write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap_err();
         assert!(err[0].contains("exists and reylo generate did not write it"), "{err:?}");
+        // A file written before `-g` was added is still overwritten cleanly.
+        std::fs::write(&path, format!("{OLD_MARK} from a.sql\n")).unwrap();
+        assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
         std::fs::remove_file(&path).unwrap();
     }
 }

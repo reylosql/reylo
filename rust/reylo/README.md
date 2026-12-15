@@ -1,0 +1,70 @@
+# Reylo
+
+Compile-time SQL type inference for Rust and sqlx.
+
+```rust
+#[reylo::query("select id, name, email from users where id = :id::int")]
+pub mod get_user {}
+
+// user: Option<get_user::Row>
+let user = get_user::Query { id: 1 }.run(&pool).await?;
+```
+
+Reylo reads your SQL alongside your database catalog at compile time. Each query runs on your existing sqlx pool, connection, or transaction:
+
+- **Nested JSON structs:** `json_build_object`, `json_agg`, and JSON Schema `CHECK` constraints become typed Rust structs instead of `serde_json::Value`.
+- **Inferred enums:** Postgres enums, `CHECK` lists, `CASE` expressions, and MySQL `ENUM` columns become Rust enums with type-checked `.cast()`.
+- **Proven cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
+- **SQL nullability:** tracks outer joins, `COALESCE`, `IS NOT NULL` predicates, aggregates, and `nullable(...)` parameters.
+- **Three databases:** supports Postgres, MySQL, and SQLite on sqlx 0.9, plus Postgres and MySQL on sqlx 0.8.
+
+## Setup
+
+Add `reylo` and `sqlx` to `Cargo.toml`:
+
+```toml
+[dependencies]
+reylo = { version = "0.11", features = ["chrono", "uuid"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
+```
+
+Enable optional features for the databases and types your queries use:
+
+| Category | Features |
+| --- | --- |
+| Database | `postgres` (default), `mysql`, `sqlite` |
+| sqlx version | `sqlx_0_9` (default), `sqlx_0_8` |
+| Dates and UUIDs | `chrono`, `time`, `uuid` |
+| Decimals | `rust_decimal`, `bigdecimal` |
+| Network and bits | `ipnetwork`, `ipnet`, `mac_address`, `bit-vec` |
+| Vectors | `pgvector` |
+| Migrations | `migrate` (default) |
+
+For sqlx 0.8, set `default-features = false` and enable `sqlx_0_8` alongside your database feature (see the [Rust setup docs](https://reylo.dev/docs/rust#install)).
+
+Set `DATABASE_URL` to your development database (or put it in `.env`) and build. Analyses are cached in `reylo/.cache/` for offline rebuilds.
+
+## Codegen and build scripts
+
+To keep SQL in `.sql` files instead of inline strings, generate one Rust module file with the [CLI](https://reylo.dev/docs/cli):
+
+```sh
+reylo generate -g rust-sqlx --out src/queries.rs
+```
+
+To generate into Cargo's `OUT_DIR` without committing generated files, call `reylo_build::rust_sqlx()` from `build.rs` with [`reylo-build`](https://crates.io/crates/reylo-build).
+
+## Migrations
+
+With the default `migrate` feature, `reylo::migrate!()` embeds your project's migrations and runs them on your sqlx pool:
+
+```rust
+let applied = reylo::migrate!().run(&pool).await?;
+```
+
+## Documentation
+
+- [Usage with Rust](https://reylo.dev/docs/rust)
+- [Inference reference](https://reylo.dev/docs/inference)
+- [API docs on docs.rs](https://docs.rs/reylo)
+- [GitHub repository](https://github.com/reylosql/reylo)

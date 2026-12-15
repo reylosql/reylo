@@ -38,6 +38,18 @@ test("withoutEmptyStatements drops each statement of only spacing and comments, 
   for (const [sql, out] of CASES) assert.equal(withoutEmptyStatements(sql), out, JSON.stringify(sql));
 });
 
+test("a virtual table's module arguments can contain semicolons and parameter tokens", () => {
+  const sql = 'create virtual table "$docs;@part" using fts5(body); create virtual table vocab using fts5vocab($docs;@part, row);';
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(withoutEmptyStatements(sql, "vocab.sql"));
+    assert.deepEqual(db.prepare("select * from vocab").all(), []);
+    assert.throws(() => withoutEmptyStatements(sql + "select :id", "vocab.sql"), /parameter ':id'/);
+  } finally {
+    db.close();
+  }
+});
+
 test("what withoutEmptyStatements leaves runs on SQLite as the text as written does", () => {
   for (const [sql] of CASES) {
     if (sql.includes("'open")) continue;

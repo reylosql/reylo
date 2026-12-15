@@ -3,7 +3,7 @@
 //! setting, a file or a connection), which the command line prints.
 
 use crate::catalog::{catalog, difference, HISTORY_TABLE, RUN_TABLE};
-use crate::db::{shown_url, Breach, Breaks, Db, Ran, Server};
+use crate::db::{shown_url, Breach, Breaks, Db, Ran, Scripts, Server};
 use crate::lock;
 #[cfg(feature = "cli")]
 use crate::replay::{Shadows, Step};
@@ -4060,13 +4060,13 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
     }
     if server.is_some() {
-        problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), d));
+        problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()));
         problems.extend(unreadable_grants(db, opts, &files, schema_sql.as_deref()).await?);
     } else {
         // A deploy replays nothing, but runs no migration a shadow can't replay: once it ran, every
         // command that replays the migrations, status and the dry run among them, would refuse it.
         for p in &pending {
-            problems.extend(replay_problem(&format!("Migration {}", p.name), &p.sql, d).map(|problem| problem.note("Once it ran, every later check of the migrations would refuse it.")));
+            problems.extend(replay_problem(&format!("Migration {}", p.name), &p.sql, db.scripts()).map(|problem| problem.note("Once it ran, every later check of the migrations would refuse it.")));
         }
     }
     if !problems.is_empty() {
@@ -5340,7 +5340,7 @@ async fn late_on(db: &mut Db, opts: &Options, plan: &Plan) -> Result<Option<Prob
         // The replay takes every file, those this database ran too, which the check before this
         // one didn't hold to a shadow, and the plan's texts as that check read them.
         let replayed: Vec<Migration> = files.iter().chain(&plan.ran).chain(&plan.pending).cloned().collect();
-        if let Some(problem) = replay_problems(opts, &replayed, None, db.dialect()).into_iter().next() {
+        if let Some(problem) = replay_problems(opts, &replayed, None, db.scripts()).into_iter().next() {
             return Ok(Some(problem));
         }
         let mut server = shadow_server(db, opts).await?;
@@ -6548,7 +6548,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         Ok(mut plan) if plan.problems.iter().all(|p| matches!(p.code, "cut-off-unsettled" | "migrate-running")) && lock_free(opts) => {
             let (files, _) = opts.migrations()?;
             // Read again since the check: what changed meanwhile is held to a shadow as well.
-            let unreplayable = replay_problems(opts, &files, None, db.dialect());
+            let unreplayable = replay_problems(opts, &files, None, db.scripts());
             if unreplayable.is_empty() {
                 let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).collect();
                 let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
@@ -9072,7 +9072,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     let (files, strays) = opts.migrations()?;
     let before_rows = read_history(db).await?;
     let schema_sql = opts.schema_text()?;
-    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), d);
+    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, None).await?);
     problems.extend(missing_dir(opts, &before_rows));
     if !problems.is_empty() {
@@ -9572,7 +9572,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         listed.push(serde_json::json!({ "name": f.name, "state": "pending" }));
     }
     // The files: their names, conflict markers, atomicity and what a shadow can't replay.
-    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), d);
+    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), db.scripts());
     // Each check that holds, or can't be made, as a line; one that fails is a refusal, below the rest.
     let mut said: Vec<String> = Vec::new();
     // Whether anything changed the database since its last migration, as deploy would see it.
@@ -9790,7 +9790,7 @@ async fn lock_from_history_locked(db: &mut Db, server: &mut Server, opts: &Optio
             Problem::new("run-cut-off", "A migration run on this database was interrupted").fix("Finish it first", &["reylo migrate dev"])
         });
     }
-    problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), d));
+    problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()));
     if !problems.is_empty() {
         return Ok(refuse(&problems, log));
     }
@@ -9842,7 +9842,7 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     // What dev checks before it changes anything, over the history the reset leaves it, which is none;
     // and a migrations directory that is gone, which this database ran migrations from.
     let (files, strays) = opts.migrations()?;
-    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.dialect());
+    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     problems.extend(missing_dir(opts, &read_history(db).await?));
     if problems.is_empty() {
@@ -9957,7 +9957,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
 async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) -> Result<(Vec<HistoryRow>, Vec<Problem>), Error> {
     let history = read_history(db).await?;
     // The history replays as it ran, which no file's check saw.
-    let problems = history_replay_problems(&history, &[], db.dialect());
+    let problems = history_replay_problems(&history, &[], db.scripts());
     if !problems.is_empty() {
         return Ok((history, problems));
     }
@@ -10052,7 +10052,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     // Before any of them reaches a shadow: what reaches past one, a role, is made on its server. The
     // text checked is the one replayed.
     let schema_sql = opts.schema_text()?;
-    let problems = replay_problems(opts, &files, schema_sql.as_deref(), Dialect::of_url(&opts.url)?);
+    let problems = replay_problems(opts, &files, schema_sql.as_deref(), Scripts::for_project(opts)?);
     if !problems.is_empty() {
         return Ok(refuse(&problems, log));
     }
@@ -13657,7 +13657,7 @@ fn stray_renames(files: &[Migration], strays: &[String], now: i64) -> Vec<String
 
 /// The problems no database is needed to see: files that aren't migrations, a migration that can't
 /// run atomically, and a text (a migration's, or schema.sql's) a shadow can't replay.
-fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
+fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_sql: Option<&str>, scripts: Scripts) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (path, sql) in files.iter().map(|f| (shown(&f.path), f.sql.as_str())).chain(schema_sql.map(|s| (opts.schema_shown(), s))) {
         if lock::conflicted(sql) {
@@ -13666,21 +13666,21 @@ fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_
     }
     problems.extend(stray_problem(opts, files, strays));
     for f in files.iter().filter(|f| f.name != INIT) {
-        if let Some(why) = atomicity_problem(&f.sql, d) {
+        if let Some(why) = atomicity_problem(&f.sql, scripts.dialect) {
             problems.push(Problem::new("not-atomic", format!("Migration {} can't run in a single transaction", f.name)).note(why));
         }
     }
-    problems.extend(replay_problems(opts, files, schema_sql, d));
+    problems.extend(replay_problems(opts, files, schema_sql, scripts));
     problems
 }
 
 /// The refusals of the project's texts a shadow can't replay: each migration's, then schema.sql's.
 /// Every command that loads them into a shadow checks them first, since the shadow's server keeps
 /// what reaches past it: a role made there is made for the whole server.
-fn replay_problems(opts: &Options, files: &[Migration], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
-    let mut problems: Vec<Problem> = files.iter().filter_map(|f| replay_problem(&format!("Migration {}", f.name), &f.sql, d)).collect();
-    problems.extend(schema_sql.and_then(|sql| replay_problem(&opts.schema_shown(), sql, d)));
-    if d == Dialect::Postgres && crate::db::names_dsql(&opts.url) {
+fn replay_problems(opts: &Options, files: &[Migration], schema_sql: Option<&str>, scripts: Scripts) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = files.iter().filter_map(|f| replay_problem(&format!("Migration {}", f.name), &f.sql, scripts)).collect();
+    problems.extend(schema_sql.and_then(|sql| replay_problem(&opts.schema_shown(), sql, scripts)));
+    if scripts.dialect == Dialect::Postgres && crate::db::names_dsql(&opts.url) {
         problems.extend(files.iter().flat_map(|f| dsql_problem(&format!("Migration {}", f.name), &f.sql)));
         problems.extend(schema_sql.map(|sql| dsql_problem(&opts.schema_shown(), sql)).unwrap_or_default());
     }
@@ -13720,15 +13720,18 @@ fn dsql_problem(_file: &str, _sql: &str) -> Vec<Problem> {
 /// file is the same text is the file's to refuse, by [`replay_problems`]. Only the same text: two
 /// that are the same statements to [`same_statements`] may still read otherwise on a server, as
 /// MySQL reads a versioned comment.
-fn history_replay_problems(history: &[HistoryRow], files: &[Migration], d: Dialect) -> Vec<Problem> {
+fn history_replay_problems(history: &[HistoryRow], files: &[Migration], scripts: Scripts) -> Vec<Problem> {
     let as_file = |r: &HistoryRow| files.iter().any(|f| f.name == r.name && f.sql == r.sql);
-    history.iter().filter(|r| r.applied && !as_file(r)).filter_map(|r| replay_problem(&format!("Migration {}, as this database ran it,", r.name), &r.sql, d)).collect()
+    history.iter().filter(|r| r.applied && !as_file(r)).filter_map(|r| replay_problem(&format!("Migration {}, as this database ran it,", r.name), &r.sql, scripts)).collect()
 }
 
 /// The refusal of a file with a statement a shadow can't replay: the statement, why, and what to
 /// do instead. `file` is how the title names it, as "Migration <name>".
-fn replay_problem(file: &str, sql: &str, d: Dialect) -> Option<Problem> {
-    let u = unreplayable(sql, d)?;
+fn replay_problem(file: &str, sql: &str, scripts: Scripts) -> Option<Problem> {
+    if let Err(e) = scripts.check(sql) {
+        return Some(Problem::new("invalid-script", file).note(e.message));
+    }
+    let u = unreplayable(sql, scripts.dialect)?;
     let mut why = u.why;
     if let Some(first) = why.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -13750,12 +13753,12 @@ async fn dev_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Options, 
 async fn dev_locked(db: &mut Db, server: &mut Server, opts: &Options, heading: &str, log: Log<'_>) -> Result<i32, Error> {
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
-    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), d);
+    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     let history = read_history(db).await?;
     problems.extend(missing_dir(opts, &history));
     // A migration edited or deleted since it ran is rewound in a shadow as it ran.
-    problems.extend(history_replay_problems(&history, &files, d));
+    problems.extend(history_replay_problems(&history, &files, db.scripts()));
     // What the lock's rewrite says of it, printed once it is written.
     let mut notes = Vec::new();
     if problems.is_empty() {
@@ -14622,7 +14625,7 @@ async fn db_push_locked(db: &mut Db, server: &mut Server, opts: &Options, push: 
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
     let schema_sql = opts.schema_text()?;
-    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), d);
+    let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, schema_sql.as_deref()).await?);
     if schema_sql.as_deref().is_some_and(|sql| crate::sql::is_blank(sql, d)) {
         problems.push(
@@ -14887,7 +14890,14 @@ pub async fn run_sql_rows(opts: &Options, items: &[(String, String)], mut rows: 
     if let Some((path, which)) = missing_at(url, root)? {
         return Ok(refuse(&[Problem::new("no-database", format!("There's no {which} database at {}", path.display()))], log));
     }
+    // Check all inputs first: an earlier statement or file may commit on its own.
     let mut db = Db::open(opts).await?;
+    for (label, sql) in items {
+        if let Err(e) = db.scripts().check(sql) {
+            db.close().await;
+            return Ok(refuse(&[Problem::new("invalid-script", label).note(e.message)], log));
+        }
+    }
     let mut code = 0;
     let keep = if rows.is_some() { usize::MAX } else { RUN_ROWS_SHOWN };
     for (label, sql) in items {
