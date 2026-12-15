@@ -372,13 +372,17 @@ const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | unde
 /** Each dialect's half of the run time, for a query defined by hand, which names its dialect. */
 const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse, sqlserver };
 
+type HandDefinition<C, D> = QueryDefinition & { dialect: D; cardinality?: C };
+
 /**
  * A query, from its definition: a query defined by hand names its dialect. A module a build step
  * writes calls its dialect's own define function instead (`definePostgresQuery`, `defineMysqlQuery`,
  * `defineSqliteQuery`, `defineSqlserverQuery`), which alone names that dialect's half of the run time,
  * so that a bundle holds no other dialect's drivers and error codes.
  */
-export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> & QueryColumns<Row> {
+export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D> & { params: readonly [] }): Query<Params, Row, C, D> & QueryColumns<Row> & { readonly params: readonly [] };
+export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row>;
+export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   // A query defined by hand may name no columns, whose created types the catalog says.
   if (def.dialect === "postgres") installPostgresCatalog(postgresCatalog);
   const drivers = def.drivers ?? DRIVERS[def.dialect];

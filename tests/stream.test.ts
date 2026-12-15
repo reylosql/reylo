@@ -313,6 +313,13 @@ async function types(pool: { idleCount: number; connect(): Promise<{ release(): 
   const one = null! as Query<{}, number, "one", "postgres">;
   const sqlite = null! as Query<{}, number, "many", "sqlite">;
   const rows: AsyncIterable<{ id: bigint }> = stream(pool, q, { after: 1 });
+  const def = { dialect: "postgres", cardinality: "many", readOnly: true, columns: [["id", "int"]] } as const;
+  const all = defineQuery({ ...def, sql: "select id from items", params: [] });
+  stream(pool, all, { pageSize: 1 });
+  // @ts-expect-error an inferred empty list also omits the parameters argument
+  stream(pool, all, undefined, { pageSize: 1 });
+  const filtered = defineQuery({ ...def, sql: "select id from items where id > $1", params: ["after"] });
+  stream(pool, filtered, { after: 1 }, { pageSize: 1 });
   const optional = null! as Query<{ pageSize?: number }, number, "many", "postgres">;
   stream(pool, optional);
   stream(pool, optional, { pageSize: 42 }, { pageSize: 2 });

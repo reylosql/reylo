@@ -9,9 +9,12 @@ type PgPool = PgQueryClient & {
   connect(): Promise<{ release(destroy?: boolean): void; readonly neonConfig?: never }>;
 };
 type StreamOptions = { readonly signal?: AbortSignal | undefined; readonly pageSize?: number | undefined };
-// Only a statement with no placeholders (NO_PARAMS in query-module.ts) drops the slot.
-// A statement whose parameters are all optional can still bind :signal or :pageSize.
-type StreamArgs<P> = [P] extends [Record<string, never>] ? [options?: StreamOptions] : [...ParamsArg<P>, options?: StreamOptions];
+// An import declares NO_PARAMS (query-module.ts); defineQuery can know the list is empty
+// even when P is unknown. All-optional parameters can still bind :signal or :pageSize.
+type StreamArgs<P, Names> = [
+  ...([Names] extends [readonly []] ? [] : [P] extends [Record<string, never>] ? [] : ParamsArg<P>),
+  options?: StreamOptions,
+];
 
 type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[] | undefined };
 type Cursor = {
@@ -139,10 +142,10 @@ async function openCursor(client: Client, cursor: Cursor, signal: AbortSignal | 
  * pg-cursor alongside pg. Pass `{ pageSize, signal }` after the parameters, or directly after
  * the query if it takes none. A break or throw closes the cursor.
  */
-export async function* stream<P, Row>(
+export async function* stream<P, Row, Names extends readonly string[] = readonly string[]>(
   pool: PgPool,
-  statement: Pick<Query<P, Row, "many", "postgres">, "dialect" | "cardinality" | "~reylo" | "~standard">,
-  ...args: StreamArgs<NoInfer<P>>
+  statement: Pick<Query<P, Row, "many", "postgres">, "dialect" | "cardinality" | "~reylo" | "~standard"> & { readonly params: Names },
+  ...args: StreamArgs<NoInfer<P>, NoInfer<Names>>
 ): AsyncIterable<Row> {
   const module = (statement as { [MODULE]?: QueryModule & { named?: ReturnType<typeof errorsAt> } })?.[MODULE];
   if (!module) throw new TypeError("stream() takes a Reylo query.");
