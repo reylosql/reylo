@@ -196,7 +196,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame::new(0, from, filter, nonempty)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -483,8 +483,8 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(ctx: usize, from: Vec<Node>, filter: Option<Node>, nonempty: bool) -> Frame {
-        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty }
+    fn new(ctx: usize, from: Vec<Node>, filter: Option<Node>) -> Frame {
+        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false }
     }
 }
 
@@ -728,10 +728,7 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
-                let level = Level::of(&select.from_clause, &withs, self.columns);
-                self.enter(select, &level);
-                let nonempty = self.nonempty(select, &level);
-                self.stack.push(Frame::new(self.next_ctx, select.from_clause.clone(), None, nonempty));
+                self.enter(select, &Level::of(&select.from_clause, &withs, self.columns), false);
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
@@ -761,9 +758,7 @@ impl Builder<'_> {
                 if let Some(group) = self.subquery_group(select, &inner, &level) {
                     self.groups.insert(self.next_ctx, group);
                 }
-                self.enter(select, &level);
-                let nonempty = self.nonempty(select, &level);
-                self.stack.push(Frame::new(self.next_ctx, select.from_clause.clone(), None, nonempty));
+                self.enter(select, &level, false);
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
@@ -812,10 +807,7 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
-                let level = Level::of(&select.from_clause, &withs, self.columns);
-                self.enter(select, &level);
-                let nonempty = self.nonempty(select, &level);
-                self.stack.push(Frame::new(self.next_ctx, select.from_clause.clone(), None, nonempty));
+                self.enter(select, &Level::of(&select.from_clause, &withs, self.columns), false);
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
@@ -869,7 +861,7 @@ impl Builder<'_> {
                 let own_rows = owner == Some(depth) || (f.over.is_some() && self.reads(depth));
                 let top = &self.stack[depth];
                 self.next_ctx += 1;
-                let frame = Frame { aggregate_filter: Some(filter.clone()), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone(), false) };
+                let frame = Frame { aggregate_filter: Some(filter.clone()), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
                 if !own_rows {
                     self.untested.insert(self.next_ctx);
                 }
@@ -979,14 +971,12 @@ impl Builder<'_> {
         }
         self.next_ctx += 1;
         let level = Level::of(&l.body.from_clause, &withs, self.columns);
-        self.enter(&l.body, &level);
         // Its own expressions outside its aggregates go in a probe under its GROUP BY, as a scalar
         // subquery's do.
         if let Some(group) = self.subquery_group(&l.body, &l.target, &level) {
             self.groups.insert(self.next_ctx, group);
         }
-        let nonempty = self.nonempty(&l.body, &level);
-        self.stack.push(Frame { from_item: true, ..Frame::new(self.next_ctx, l.body.from_clause.clone(), l.body.where_clause.as_deref().cloned(), nonempty) });
+        self.enter(&l.body, &level, true);
         self.withs.push(withs);
         let rows = self.rows.take();
         // The subquery's rows are its own, which no grouping set of the statement's nulls.
@@ -1113,21 +1103,11 @@ impl Builder<'_> {
     }
 
     /// Whether a plain aggregate where the walk stands has a row in every group: the query that owns
-    /// it ([`Builder::owner`]) holds one in each ([`Frame::nonempty`]). One owned by a query around
-    /// a subquery reads that query's rows, whatever the subquery's groups hold. A probe's own SELECT
-    /// may hold the FROM items of queries around the one it stands for, so an aggregate of theirs in
-    /// a subquery is placed at its top, whose GROUP BY is no group of that aggregate's
-    /// ([`crate::infer::Trust::probe`]).
+    /// it ([`Builder::owner`]) holds one in each ([`Frame::nonempty`]). One of a query around a
+    /// subquery reads that query's rows, whatever the subquery's groups hold.
     fn has_rows(&self, f: &protobuf::FuncCall) -> bool {
         let depth = self.stack.len() - 1;
-        serde_json::to_value(f).ok().and_then(|call| self.owner(&call)).is_some_and(|at| self.stack[at].nonempty && !(self.trust.probe && at == 0 && depth > 0))
-    }
-
-    /// Whether every group the aggregates of a SELECT nested where the walk stands read holds a
-    /// row ([`crate::infer::nonempty_input`]), a call in its HAVING counting its rows only where it
-    /// is its own ([`Level::owns`]).
-    fn nonempty(&self, select: &SelectStmt, level: &Level) -> bool {
-        self.dialect == Dialect::Postgres && crate::infer::nonempty_input(select, self.trust, &|f| level.owns(f))
+        serde_json::to_value(f).ok().and_then(|call| self.owner(&call)).is_some_and(|at| self.stack[at].nonempty && self.trust.keeps_owner(at, depth))
     }
 
     /// The GROUP BY the probe of a scalar subquery's own expressions carries, as the top
@@ -1239,12 +1219,16 @@ impl Builder<'_> {
         Shape::Row { probe }
     }
 
-    /// Marks the context a nested SELECT opens, numbered `next_ctx`, untested where it may
-    /// return a row its WHERE never passed ([`crate::infer::untested`]).
-    fn enter(&mut self, select: &SelectStmt, level: &Level) {
+    /// Opens the context of a nested SELECT, numbered `next_ctx`: untested where it may return a
+    /// row its WHERE never passed ([`crate::infer::untested`]), and with its WHERE where it is a
+    /// FROM item (`from_item`).
+    fn enter(&mut self, select: &SelectStmt, level: &Level, from_item: bool) {
         if crate::infer::untested(select, self.trust, Some(level)) {
             self.untested.insert(self.next_ctx);
         }
+        let filter = select.where_clause.as_deref().filter(|_| from_item).cloned();
+        let nonempty = self.dialect == Dialect::Postgres && crate::infer::nonempty_input(select, self.trust, Some(level));
+        self.stack.push(Frame { from_item, nonempty, ..Frame::new(self.next_ctx, select.from_clause.clone(), filter) });
     }
 
     /// The query on the way to where the walk stands that owns an aggregate call, as its JSON
@@ -2571,12 +2555,11 @@ mod tests {
         assert!(field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title) FROM (VALUES (1)) v (x))) AS o FROM posts p"));
-        // A probe may hold a query around the one it stands for in its FROM, whose aggregate in a
-        // subquery is then placed at its top: the probe's GROUP BY is no group of that aggregate's.
+        // A drafted FROM may hold that query's, whose aggregate the GROUP BY beside it never groups.
         let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
-        let probe = Trust { probe: true, ..Trust::default() };
-        let probed = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &probe, &columns);
-        assert!(matches!(&probed.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", probed.columns);
+        let drafted = Trust { drafted: true, ..Trust::default() };
+        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns);
+        assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
     }
 
     #[test]

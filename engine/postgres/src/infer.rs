@@ -331,13 +331,8 @@ pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_obje
 /// of a query around it, which its WHERE tested in no row it may return: the WHERE narrows
 /// nothing there.
 pub(crate) fn untested(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> bool {
-    // GROUP BY's items are crossed: the empty set is among the sets only where every item may
-    // expand to it (`a, rollup (b)` never does).
-    if !s.group_clause.is_empty() && s.group_clause.iter().all(may_be_empty_set) {
-        return true;
-    }
     if !s.group_clause.is_empty() {
-        return false;
+        return !groups_formed_from_rows(s);
     }
     if s.having_clause.is_some() {
         return true;
@@ -915,12 +910,11 @@ pub struct Trust {
     /// ultimate base type, or each element of an array, domains over domains resolved. A cast to
     /// a domain runs that coercion, and is decided as the coercion is.
     pub coercions: HashMap<String, Coercion>,
-    /// Whether the statement is one the build describes for another (a probe of the values a
-    /// statement's expressions or its JSON read, an item of its FROM, an arm of its own), whose
-    /// own SELECT may read more rows than the query it stands for: it may leave out a WHERE they
-    /// passed. Only the GROUP BY it carries then says that a group of its holds a row
-    /// ([`statement_nonempty_input`]).
-    pub probe: bool,
+    /// Whether the build drafted the statement: its SELECT reads values of another statement's
+    /// expressions over that statement's FROM, with the FROM items of the queries around them
+    /// beside it and, in places, without a WHERE their rows passed. Such a SELECT may hold a row
+    /// where the query it reads for holds none ([`statement_nonempty_input`]).
+    pub drafted: bool,
     /// Functions the host registers on its own connection, by name, with the type oid each
     /// returns: NULL only when an argument is NULL.
     pub total: HashMap<String, u32>,
@@ -1065,6 +1059,14 @@ impl Trust {
     /// does, whichever overload of it the server picks: none of a user's, or every one an aggregate.
     pub(crate) fn aggregates(&self, name: &str, arity: usize) -> bool {
         self.asked(name) && (self.builtin(name) || self.overloads.as_ref().and_then(|o| o.0.every_aggregate(name, arity)) == Some(true))
+    }
+
+    /// Whether an aggregate `depth` subqueries deep, placed at the query at `owner`, the statement's
+    /// own SELECT being 0, is that query's as the author wrote it. A drafted SELECT holds the FROM
+    /// items of the queries around the one it reads for, and an aggregate of theirs in a subquery
+    /// is then placed at it, over groups that are not that aggregate's.
+    pub(crate) fn keeps_owner(&self, owner: usize, depth: usize) -> bool {
+        !self.drafted || owner > 0 || depth == 0
     }
 
     /// Whether some row type of the catalog may have an attribute named `name`: as the trust
@@ -1319,74 +1321,73 @@ fn may_be_empty_set(node: &Node) -> bool {
 
 /// Whether every group a SELECT's own aggregates read holds a row, in each row the SELECT returns:
 /// a GROUP BY that never expands to the empty set forms each group from rows; a FROM that always
-/// holds a row ([`from_has_a_row`]), with no WHERE, gives every group a row, the empty set's
-/// included; and a HAVING that keeps only groups that count a row ([`counts_a_row`]) drops the
-/// others. It speaks of the aggregates' input, never of the SELECT's rows, which a HAVING may still
-/// leave none of. `owns` says whether a call in the HAVING is the SELECT's own aggregate, which a
-/// subquery's may not be ([`crate::levels`]).
-pub(crate) fn nonempty_input(s: &SelectStmt, trust: &Trust, owns: &dyn Fn(&protobuf::FuncCall) -> bool) -> bool {
+/// holds a row ([`item_has_a_row`]), with no WHERE, gives every group one, the empty set's
+/// included; and a HAVING that lets only counts of one or more through ([`least_count`]) drops the
+/// groups that hold none. It speaks of the aggregates' input, never of the SELECT's rows, which a
+/// HAVING may still leave none of. `level` is the SELECT's FROM where it stands inside another
+/// statement, as for [`aggregates`].
+pub(crate) fn nonempty_input(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> bool {
     if set_kind(s).is_some() || !s.values_lists.is_empty() {
         return false;
     }
-    groups_formed_from_rows(s)
-        || (s.where_clause.is_none() && from_has_a_row(&s.from_clause, &with_scope(s.with_clause.as_ref(), &[]), trust))
-        || s.having_clause.as_deref().is_some_and(|having| counts_a_row(having, trust, owns))
+    groups_formed_from_rows(s) || from_keeps_a_row(s, &[], trust) || s.having_clause.as_deref().is_some_and(|having| least_count(having, trust, level) >= 1)
 }
 
-/// [`nonempty_input`] of a statement's own SELECT, every aggregate outside whose subqueries is its
-/// own. A probe ([`Trust::probe`]) reads at least the rows of the query it stands for, and the
-/// GROUP BY it carries forms each group from rows as that query's does; but a group of more rows
-/// than the query's may hold a row where the query's holds none, so its FROM and WHERE say
-/// nothing. Its subqueries are the statement's own, as written.
+/// [`nonempty_input`] of a statement's own SELECT. A drafted one ([`Trust::drafted`]) carries the
+/// GROUP BY of the query it reads for, which forms that query's groups from rows too, and nothing
+/// else of it says what that query's groups hold.
 pub(crate) fn statement_nonempty_input(s: &SelectStmt, trust: &Trust) -> bool {
-    match trust.probe {
-        true => set_kind(s).is_none() && groups_formed_from_rows(s),
-        false => nonempty_input(s, trust, &|_| true),
+    if trust.drafted {
+        return groups_formed_from_rows(s);
     }
+    nonempty_input(s, trust, None)
 }
 
-/// Whether a GROUP BY never expands to the empty grouping set, so that it forms every group from
-/// rows.
+/// Whether a GROUP BY forms every group from rows: it never expands to the empty set, whose one
+/// group is there over no rows too. Its items are crossed, so the empty set is among the sets only
+/// where every item may expand to it (`a, rollup (b)` never does).
 fn groups_formed_from_rows(s: &SelectStmt) -> bool {
     !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set)
 }
 
-/// A WITH query a bare name in a FROM may read, with its body where that is a SELECT of a WITH
-/// that is not RECURSIVE, whose rows the body alone decides.
+/// A WITH query a bare name in a FROM may read, and its body where that alone decides its rows: a
+/// SELECT of a WITH that is not RECURSIVE.
 #[derive(Clone, Copy)]
 struct Cte<'a> {
     name: &'a str,
     body: Option<&'a SelectStmt>,
 }
 
-/// The WITH queries in scope inside a query with this WITH clause, innermost last: each one's body
-/// reads those before it.
-fn with_scope<'a>(with: Option<&'a protobuf::WithClause>, outer: &[Cte<'a>]) -> Vec<Cte<'a>> {
-    let mut scope = outer.to_vec();
-    for cte in with.into_iter().flat_map(|w| w.ctes.iter().map(move |c| (w.recursive, c))) {
-        if let (recursive, Some(NodeEnum::CommonTableExpr(c))) = (cte.0, cte.1.node.as_ref()) {
-            scope.push(Cte { name: &c.ctename, body: c.ctequery.as_deref().and_then(as_select).filter(|_| !recursive) });
-        }
+/// Whether a SELECT's FROM holds a row on every database state and no WHERE drops it: no FROM is
+/// one row, and its items are crossed. `around` holds the WITH queries of the SELECTs around it,
+/// the innermost last.
+fn from_keeps_a_row(s: &SelectStmt, around: &[Cte], trust: &Trust) -> bool {
+    if s.where_clause.is_some() {
+        return false;
     }
-    scope
+    let mut scope = around.to_vec();
+    if let Some(with) = &s.with_clause {
+        scope.extend(with.ctes.iter().filter_map(|c| match c.node.as_ref() {
+            Some(NodeEnum::CommonTableExpr(c)) => Some(Cte { name: &c.ctename, body: c.ctequery.as_deref().and_then(as_select).filter(|_| !with.recursive) }),
+            _ => None,
+        }));
+    }
+    s.from_clause.iter().all(|item| item_has_a_row(item, &scope, trust))
 }
 
-/// Whether a FROM holds a row on every database state: no FROM is one row, and a list of items is
-/// their cross product. An item holds one where it is a subquery or a WITH query that returns a
-/// row ([`returns_a_row`]), an inner join of two such under no condition or `ON true`, an outer
-/// join whose preserved side does, whatever its condition, or a full join either of whose sides
-/// does. A table may be empty, and so may a function: the build reads no catalog of which
-/// functions return a set. A name only a WITH query of a query around the SELECT may be read as a
-/// table, which proves nothing.
-fn from_has_a_row(items: &[Node], scope: &[Cte], trust: &Trust) -> bool {
-    items.iter().all(|item| item_has_a_row(item, scope, trust))
-}
-
+/// Whether a FROM item holds a row on every database state: a subquery or a WITH query that
+/// returns one ([`returns_a_row`]), an inner join of two such items on no condition or on `true`,
+/// an outer join whose preserved side does, whatever its condition, and a full join either of
+/// whose sides does. A table may be empty, and a name `scope` does not hold is read as one.
 fn item_has_a_row(node: &Node, scope: &[Cte], trust: &Trust) -> bool {
     use protobuf::JoinType as J;
     match node.node.as_ref() {
-        // A schema-qualified name is a table, never the WITH query of that name.
-        Some(NodeEnum::RangeVar(rv)) => rv.schemaname.is_empty() && rv.catalogname.is_empty() && scope.iter().rposition(|c| c.name == rv.relname).is_some_and(|at| scope[at].body.is_some_and(|body| returns_a_row(body, &scope[..at], trust))),
+        // A schema-qualified name is a table, never the WITH query of that name. A WITH query reads
+        // the ones before it.
+        Some(NodeEnum::RangeVar(rv)) if rv.schemaname.is_empty() => {
+            let at = scope.iter().rposition(|c| c.name == rv.relname);
+            at.is_some_and(|at| scope[at].body.is_some_and(|body| returns_a_row(body, &scope[..at], trust)))
+        }
         Some(NodeEnum::RangeSubselect(r)) => r.subquery.as_deref().and_then(as_select).is_some_and(|sub| returns_a_row(sub, scope, trust)),
         Some(NodeEnum::JoinExpr(j)) => {
             let side = |n: Option<&Node>| n.is_some_and(|n| item_has_a_row(n, scope, trust));
@@ -1403,107 +1404,93 @@ fn item_has_a_row(node: &Node, scope: &[Cte], trust: &Trust) -> bool {
     }
 }
 
-/// Whether a node is the constant `true`.
-fn is_true(node: &Node) -> bool {
-    matches!(node.node.as_ref(), Some(NodeEnum::AConst(c)) if !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval))
-}
-
-/// Whether a SELECT returns a row on every database state, where `scope` holds the WITH queries a
-/// bare name in its FROM may read: a VALUES list; a SELECT whose GROUP BY may form the empty set's
-/// group, or that aggregates with no GROUP BY, either of which gives a row over no input; or one
-/// with no WHERE over a FROM that holds a row. None of them returns one under a HAVING, a
-/// set-returning call that may return no row ([`one_value`]), or a LIMIT, an OFFSET or a locking
-/// clause that may drop a row.
-fn returns_a_row(s: &SelectStmt, scope: &[Cte], trust: &Trust) -> bool {
-    if set_kind(s).is_some() || !s.locking_clause.is_empty() || !crate::cardinality::limit_keeps_a_row(s) {
+/// Whether a SELECT returns a row on every database state, `around` as for [`from_keeps_a_row`]: a
+/// VALUES list, a SELECT over a FROM that keeps a row, and one that gives a row over no rows, whose
+/// GROUP BY may expand to the empty set or that aggregates without one. A HAVING, a set-returning
+/// call ([`one_value`]), a LIMIT, an OFFSET or a lock on a row may leave any of them none.
+fn returns_a_row(s: &SelectStmt, around: &[Cte], trust: &Trust) -> bool {
+    let one_value = |nodes: &[Node]| nodes.iter().all(|n| one_value(n, Dialect::Postgres, trust));
+    if set_kind(s).is_some() || s.having_clause.is_some() || !s.locking_clause.is_empty() || !crate::cardinality::limit_keeps_a_row(s) || !one_value(&s.values_lists) || !one_value(&s.target_list) || !clauses_one_value(s, Dialect::Postgres, trust) {
         return false;
     }
-    if !s.values_lists.is_empty() {
-        return s.values_lists.iter().all(|row| one_value(row, Dialect::Postgres, trust));
+    if !s.values_lists.is_empty() || from_keeps_a_row(s, around, trust) {
+        return true;
     }
-    if s.having_clause.is_some() || !s.target_list.iter().all(|t| one_value(t, Dialect::Postgres, trust)) || !clauses_one_value(s, Dialect::Postgres, trust) {
-        return false;
+    if !s.group_clause.is_empty() {
+        return !groups_formed_from_rows(s);
     }
-    // An aggregate in the select list of a FROM item inside a subquery may be a query's around that
-    // subquery (`(SELECT max(o.v) AS x FROM t) s`), a value per row of `t`: only one of its own
-    // for certain makes it one row ([`Level::owns`]).
+    // An aggregate here may be that of a query around the subquery this SELECT is a FROM item of
+    // (`(SELECT max(o.v) AS x FROM t) s`), a value per row of `t`.
     let level = Level::of(&s.from_clause, &Withs::default(), &Columns::default());
-    let aggregating = || s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| aggregates(v, Dialect::Postgres, trust, Some(&level), None, &|_| None))));
-    (!s.group_clause.is_empty() && s.group_clause.iter().all(may_be_empty_set))
-        || (s.group_clause.is_empty() && aggregating())
-        || (s.where_clause.is_none() && from_has_a_row(&s.from_clause, &with_scope(s.with_clause.as_ref(), scope), trust))
+    s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| aggregates(v, Dialect::Postgres, trust, Some(&level), None, &|_| None))))
 }
 
-/// Whether a HAVING keeps only groups that hold a row: it compares a `count` of the SELECT's own
-/// with an integer literal so that only a count of one or more passes (`count(*) > 0`, `0 <
-/// count(id)`, `count(*) <> 0`, `count(*) BETWEEN 1 AND 10`), or it is an AND one of whose terms
-/// does, or an OR every one of whose terms does. `count` and the comparison must be the built-ins
-/// whatever their operands, and the count must be the SELECT's own ([`nonempty_input`]): one of a
-/// query around a subquery counts that query's rows.
-fn counts_a_row(node: &Node, trust: &Trust, owns: &dyn Fn(&protobuf::FuncCall) -> bool) -> bool {
+/// The least number of rows a `count` of the SELECT's own finds in a group its HAVING keeps: what
+/// a comparison of one with an integer literal lets through (`count(*) > 0`, `1 <= count(id)`,
+/// `count(*) <> 0`), the most any term of an AND asks for, the least every term of an OR does, and
+/// 0 for anything else. The `count` and the comparison are the built-ins whatever their operands,
+/// and `level` is as for [`nonempty_input`]: a `count` of a query around the SELECT finds that
+/// query's rows.
+fn least_count(having: &Node, trust: &Trust, level: Option<&Level>) -> i64 {
     use protobuf::{AExprKind as K, BoolExprType as B};
-    let count = |n: &Node| {
-        matches!(n.node.as_ref(), Some(NodeEnum::FuncCall(f)) if f.over.is_none() && !f.agg_within_group && !f.func_variadic
-            && (if f.agg_star { f.args.is_empty() } else { f.args.len() == 1 })
-            && builtin_name(&f.funcname).as_deref() == Some("count") && trust.builtin("count") && owns(f))
+    let counts = |n: &Node| {
+        matches!(n.node.as_ref(), Some(NodeEnum::FuncCall(f)) if builtin_name(&f.funcname).as_deref() == Some("count") && trust.builtin("count")
+            && (f.agg_star || f.args.len() == 1) && !f.func_variadic && level.is_none_or(|l| l.owns(f)))
     };
-    let integer = |n: &Node| match n.node.as_ref() {
-        Some(NodeEnum::AConst(c)) if !c.isnull => match &c.val {
-            Some(protobuf::a_const::Val::Ival(i)) => Some(i.ival),
+    let trusted = |op: &str| !trust.checked(op);
+    match having.node.as_ref() {
+        Some(NodeEnum::BoolExpr(b)) => {
+            let terms = b.args.iter().map(|a| least_count(a, trust, level));
+            match B::try_from(b.boolop) {
+                Ok(B::AndExpr) => terms.max().unwrap_or(0),
+                Ok(B::OrExpr) => terms.min().unwrap_or(0),
+                _ => 0,
+            }
+        }
+        Some(NodeEnum::AExpr(a)) => {
+            let (Some(left), Some(right)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else { return 0 };
+            match (K::try_from(a.kind), right.node.as_ref()) {
+                // `x BETWEEN a AND b` is `x >= a AND x <= b`, and SYMMETRIC takes the two in order.
+                (Ok(kind @ (K::AexprBetween | K::AexprBetweenSym)), Some(NodeEnum::List(bounds))) if counts(left) && trusted(">=") && trusted("<=") => {
+                    let bounds: Option<Vec<i64>> = bounds.items.iter().take(if kind == K::AexprBetween { 1 } else { 2 }).map(integer_literal).collect();
+                    bounds.and_then(|b| b.into_iter().min()).unwrap_or(0)
+                }
+                (Ok(K::AexprOp), _) => {
+                    let Some(op) = builtin_name(&a.name).filter(|op| trusted(op)) else { return 0 };
+                    // A literal on the left mirrors the comparison.
+                    let (mirrored, literal) = match (counts(left), counts(right)) {
+                        (true, _) => (false, integer_literal(right)),
+                        (_, true) => (true, integer_literal(left)),
+                        _ => return 0,
+                    };
+                    match (op.as_str(), mirrored, literal) {
+                        (">", false, Some(n)) | ("<", true, Some(n)) => n + 1,
+                        (">=", false, Some(n)) | ("<=", true, Some(n)) | ("=", _, Some(n)) => n,
+                        ("<>", _, Some(0)) => 1,
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The value of an integer literal.
+pub(crate) fn integer_literal(node: &Node) -> Option<i64> {
+    match node.node.as_ref()? {
+        NodeEnum::AConst(c) if !c.isnull => match c.val.as_ref()? {
+            protobuf::a_const::Val::Ival(i) => Some(i.ival.into()),
             _ => None,
         },
         _ => None,
-    };
-    match node.node.as_ref() {
-        Some(NodeEnum::BoolExpr(b)) => match B::try_from(b.boolop) {
-            Ok(B::AndExpr) => b.args.iter().any(|a| counts_a_row(a, trust, owns)),
-            Ok(B::OrExpr) => !b.args.is_empty() && b.args.iter().all(|a| counts_a_row(a, trust, owns)),
-            _ => false,
-        },
-        Some(NodeEnum::AExpr(a)) => {
-            let (Some(left), Some(right)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else { return false };
-            match K::try_from(a.kind) {
-                Ok(K::AexprOp) => {
-                    let Some(op) = builtin_name(&a.name).filter(|op| !trust.checked(op)) else { return false };
-                    // `c < count(…)` is `count(…) > c`.
-                    let (op, bound) = if count(left) {
-                        (op.as_str(), integer(right))
-                    } else if count(right) {
-                        let flipped = match op.as_str() {
-                            "<" => ">",
-                            "<=" => ">=",
-                            ">" => "<",
-                            ">=" => "<=",
-                            other => other,
-                        };
-                        (flipped, integer(left))
-                    } else {
-                        return false;
-                    };
-                    match (op, bound) {
-                        (">", Some(c)) => c >= 0,
-                        (">=" | "=", Some(c)) => c >= 1,
-                        ("<>", Some(c)) => c == 0,
-                        _ => false,
-                    }
-                }
-                // `x BETWEEN a AND b` is `x >= a AND x <= b`, its SYMMETRIC form that from the
-                // lesser of the two.
-                Ok(kind @ (K::AexprBetween | K::AexprBetweenSym)) => {
-                    let Some(NodeEnum::List(bounds)) = right.node.as_ref() else { return false };
-                    let [low, high] = bounds.items.as_slice() else { return false };
-                    let low = match (kind, integer(low), integer(high)) {
-                        (K::AexprBetween, Some(low), _) => low,
-                        (_, Some(low), Some(high)) => low.min(high),
-                        _ => return false,
-                    };
-                    count(left) && !trust.checked(">=") && !trust.checked("<=") && low >= 1
-                }
-                _ => false,
-            }
-        }
-        _ => false,
     }
+}
+
+/// Whether a node is the constant `true`.
+pub(crate) fn is_true(node: &Node) -> bool {
+    matches!(node.node.as_ref(), Some(NodeEnum::AConst(c)) if !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval))
 }
 
 /// The expressions a statement's grouping sets group by, which each is NULL in the rows of a set
@@ -3633,18 +3620,17 @@ impl Reader<'_> {
         }
     }
 
-    /// Whether the query that owns a plain aggregate call has a row in every group
-    /// ([`Reader::nonempty`]). Outside any subquery every call is the statement's own; inside one
-    /// the call is the query's whose columns it reads, and one placed nowhere for certain proves
-    /// nothing.
+    /// Whether the query that owns a plain aggregate call holds a row in every group
+    /// ([`Reader::nonempty`]): outside a subquery the statement itself, and in one the query whose
+    /// columns the call reads. A call placed nowhere for certain proves nothing.
     fn owner_has_rows(&self, f: &protobuf::FuncCall) -> bool {
-        let owner = match (self.nonempty.len(), &self.scope) {
-            (0, _) => None,
-            (1, _) => Some(0),
-            (n, Some(levels)) if levels.len() == n => serde_json::to_value(f).ok().and_then(|call| crate::levels::owner(&call, levels)),
-            _ => None,
+        let depth = self.nonempty.len().saturating_sub(1);
+        let owner = match &self.scope {
+            _ if depth == 0 => Some(0),
+            Some(levels) => serde_json::to_value(f).ok().and_then(|call| crate::levels::owner(&call, levels)),
+            None => None,
         };
-        owner.and_then(|at| self.nonempty.get(at)).copied().unwrap_or(false)
+        owner.is_some_and(|at| self.nonempty.get(at) == Some(&true) && self.trust.keeps_owner(at, depth))
     }
 
     /// A read of JSON at literal keys with the built-in `->`, `->>`, `#>` or `#>>`: an
@@ -3843,17 +3829,10 @@ impl Reader<'_> {
             None => level,
         };
         let lockstep = select_lockstep(select, self.dialect, self.trust);
-        // The subquery's own aggregates have a row where its groups do; one of a query around it
-        // has a row where that query's do. A probe's own SELECT may hold the FROM items of queries
-        // around the one it stands for, so an aggregate of theirs in a subquery is placed at its
-        // top, whose GROUP BY is no group of that aggregate's ([`Trust::probe`]).
-        let nonempty = match self.nonempty.is_empty() {
-            true => Vec::new(),
-            false => {
-                let around = self.nonempty.iter().enumerate().map(|(at, &fact)| fact && !(self.trust.probe && at == 0));
-                around.chain([self.dialect == Dialect::Postgres && nonempty_input(select, self.trust, &|f| level.owns(f))]).collect()
-            }
-        };
+        let mut nonempty = self.nonempty.clone();
+        if !nonempty.is_empty() {
+            nonempty.push(self.dialect == Dialect::Postgres && nonempty_input(select, self.trust, Some(&level)));
+        }
         let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new(), untested: false, aggregating: 0 };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
@@ -4329,7 +4308,7 @@ impl Items<'_> {
                 let paired = j.jointype == JoinType::JoinLeft as i32
                     && !nulled
                     && matches!(j.rarg.as_deref().and_then(|r| r.node.as_ref()), Some(NodeEnum::RangeSubselect(_)))
-                    && matches!(j.quals.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::AConst(c)) if !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval));
+                    && j.quals.as_deref().is_some_and(is_true);
                 self.read(j.larg.as_deref()?, left)?;
                 self.beside.extend(j.larg.as_deref().cloned());
                 let before = self.queries.len();
@@ -6453,17 +6432,15 @@ mod tests {
         assert!(elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t HAVING count(*) > 0)"));
         assert!(!elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t)"));
         assert!(!elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t HAVING count(o.id) > 0) FROM owners o GROUP BY o.id"));
-        // A probe's own SELECT may read rows its query's WHERE left out: only the GROUP BY it
-        // carries says its groups hold a row. A subquery in it is the statement's own.
-        let probe = Trust { probe: true, ..Trust::default() };
-        let probed = |sql: &str| first(&plan(sql, Dialect::Postgres, &probe)).non_null;
-        assert!(!probed("SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)"));
-        assert!(!probed("SELECT json_agg(n) FROM todos HAVING count(*) > 0"));
-        assert!(probed("SELECT json_agg(n) FROM todos GROUP BY owner_id"));
-        assert!(probed("SELECT (SELECT json_agg(x) FROM (VALUES (1), (2)) v (x))"));
-        // A probe may hold a query around the one it stands for in its FROM, whose aggregate in a
-        // subquery is then placed at its top.
-        assert!(!probed("SELECT (SELECT json_agg(t.n)) FROM todos t GROUP BY t.owner_id"));
+        // A drafted SELECT may leave out the WHERE of the query it reads for, so only its GROUP BY
+        // counts. A subquery in it is as the author wrote it, but for an aggregate of a query
+        // around, which the drafted FROM may hold.
+        let drafted = Trust { drafted: true, ..Trust::default() };
+        let drafted = |sql: &str| first(&plan(sql, Dialect::Postgres, &drafted)).non_null;
+        assert!(drafted("SELECT json_agg(n) FROM todos GROUP BY owner_id"));
+        assert!(drafted("SELECT (SELECT json_agg(x) FROM (VALUES (1), (2)) v (x))"));
+        assert!(!drafted("SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)"));
+        assert!(!drafted("SELECT (SELECT json_agg(t.n)) FROM todos t GROUP BY t.owner_id"));
         // A `count` or a comparison a user also defined proves nothing.
         for name in ["count", ">"] {
             let shadowed = Trust { shadowed: HashSet::from([name.to_string()]), ..Trust::default() };

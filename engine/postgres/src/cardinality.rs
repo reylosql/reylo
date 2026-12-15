@@ -915,15 +915,9 @@ fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &
 /// Whether a join condition holds of every pair of rows: the constant `true`, or an integer
 /// literal equated to itself (`ON 1 = 1`) where `=` can only be the built-in one.
 fn always_true(quals: &protobuf::Node, catalog: &Catalog) -> bool {
-    let integer = |n: &protobuf::Node| match n.node.as_ref() {
-        Some(NodeEnum::AConst(c)) if !c.isnull => match &c.val {
-            Some(protobuf::a_const::Val::Ival(i)) => Some(i.ival),
-            _ => None,
-        },
-        _ => None,
-    };
+    let integer = infer::integer_literal;
     match quals.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval),
+        Some(NodeEnum::AConst(_)) => infer::is_true(quals),
         Some(NodeEnum::AExpr(e)) if is_equality(e) && e.name.len() == 1 && catalog.equality(Operand::Is(oid::INT4), Operand::Is(oid::INT4)) => match (e.lexpr.as_deref().and_then(integer), e.rexpr.as_deref().and_then(integer)) {
             (Some(l), Some(r)) => l == r,
             _ => false,

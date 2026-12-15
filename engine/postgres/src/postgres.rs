@@ -1039,9 +1039,10 @@ struct Engine<'a> {
     probing: RefCell<Vec<String>>,
     /// Every `probe` call so far, whatever the statement: a bound on the work one analysis does.
     probe_calls: Cell<usize>,
-    /// What each probe settled to, for the rest of the analysis: settled again, a probe would
-    /// settle every probe it reads again, which a chain of WITH queries doubles at each link.
-    settled: RefCell<HashMap<String, Option<DescribedStatement>>>,
+    /// What each probe settled to, by its text and whether the build drafted it, for the rest of the
+    /// analysis: settled again, a probe would settle every probe it reads again, which a chain of
+    /// WITH queries doubles at each link.
+    settled: RefCell<HashMap<(String, bool), Option<DescribedStatement>>>,
     /// How many times a probe met itself among the probes being settled ([`Engine::probing`]),
     /// or a WITH query read itself and took the assumption it is being settled under
     /// ([`Engine::with_stack`]): an outcome that rests on either is not kept.
@@ -1843,11 +1844,11 @@ impl<'a> Engine<'a> {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
             let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
             let mut one = match (&probe.wider, around_first) {
-                (Some(wider), true) => (wider.as_str(), self.probe(wider, trust)),
-                _ => (probe.sql.as_str(), self.probe(&probe.sql, trust)),
+                (Some(wider), true) => (wider.as_str(), self.draft(wider, trust)),
+                _ => (probe.sql.as_str(), self.draft(&probe.sql, trust)),
             };
             if let (Some(None), Some(wider), false) = (&one.1, &probe.wider, around_first) {
-                one = (wider.as_str(), self.probe(wider, trust));
+                one = (wider.as_str(), self.draft(wider, trust));
             }
             pending |= one.1.is_none();
             described.push(one);
@@ -1861,7 +1862,7 @@ impl<'a> Engine<'a> {
                 (Some(read), Some(Some(_))) => if *text == probe.sql { Some(read.sql.as_str()) } else { read.wider.as_deref() },
                 _ => None,
             };
-            present.push(match read.map(|read| self.probe(read, trust)) {
+            present.push(match read.map(|read| self.draft(read, trust)) {
                 Some(None) => {
                     pending = true;
                     None
@@ -3392,15 +3393,13 @@ impl<'a> Engine<'a> {
         Some(cardinality::exactly_one(sql, Dialect::Postgres, trust, &catalog).is_ok())
     }
 
-    /// Describe a synthesized statement the way the main one is described, refinement included.
-    /// `Some(None)` is a probe the database refused, which proves nothing.
     /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
     /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
     /// those operands then of no type.
     fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
-        match (self.probe(probe, trust)?, plain) {
+        match (self.draft(probe, trust)?, plain) {
             (Some(described), _) => Some(Some(described.columns)),
-            (None, Some(plain)) => Some(self.probe(plain, trust)?.map(|d| {
+            (None, Some(plain)) => Some(self.draft(plain, trust)?.map(|d| {
                 let mut columns = d.columns;
                 for at in operands {
                     if let Some(column) = columns.get_mut(*at) {
@@ -3413,12 +3412,26 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Describe a statement the main one holds, or one that selects a column of it, the way the main
+    /// one is described, refinement included. `Some(None)` is a probe the database refused, which
+    /// proves nothing.
     fn probe(&self, sql: &str, trust: &Trust) -> Lazy<Option<DescribedStatement>> {
+        self.probe_as(sql, trust, false)
+    }
+
+    /// [`Engine::probe`] of a statement drafted to read values of another's expressions
+    /// ([`Trust::drafted`]).
+    fn draft(&self, sql: &str, trust: &Trust) -> Lazy<Option<DescribedStatement>> {
+        self.probe_as(sql, trust, true)
+    }
+
+    fn probe_as(&self, sql: &str, trust: &Trust, drafted: bool) -> Lazy<Option<DescribedStatement>> {
         if self.probing.borrow().iter().any(|p| p == sql) {
             self.assumptions.set(self.assumptions.get() + 1);
             return Some(None);
         }
-        if let Some(outcome) = self.settled.borrow().get(sql) {
+        let key = (sql.to_string(), drafted);
+        if let Some(outcome) = self.settled.borrow().get(&key) {
             return Some(outcome.clone());
         }
         if self.probe_calls.get() >= self.limits.get().calls {
@@ -3433,11 +3446,10 @@ impl<'a> Engine<'a> {
         }
         let assumptions = self.assumptions.get();
         self.probing.borrow_mut().push(sql.to_string());
-        // The probe's own SELECT may read more rows than the query it stands for.
-        let outcome = self.probe_inner(sql, &Trust { probe: true, ..trust.clone() });
+        let outcome = if trust.drafted == drafted { self.probe_inner(sql, trust) } else { self.probe_inner(sql, &Trust { drafted, ..trust.clone() }) };
         self.probing.borrow_mut().pop();
         if let (true, Some(settled)) = (self.assumptions.get() == assumptions, &outcome) {
-            self.settled.borrow_mut().insert(sql.to_string(), settled.clone());
+            self.settled.borrow_mut().insert(key, settled.clone());
         }
         outcome
     }
