@@ -360,6 +360,32 @@ for (const [name, open] of Object.entries(hosts)) {
   });
 }
 
+// TypeScript's own watch is left out here: removing the cache removes the record, so the next opening
+// no longer names svc's files, and on Windows closing tsc's watch on svc's reylo directory, which is
+// being written to, can hang its watch loop, which then checks no later edit.
+test("the language server checks again after an edit to an env file when the cache is removed while watching", async () => {
+  const { root, outside, remove } = tree();
+  // svc reads an env file outside the tsconfig's directory, which only the mapper watches.
+  writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
+  writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
+  const host = await hosts["the language server"]!(root, outside);
+  try {
+    await host.settle([]);
+    writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
+    await host.settle([B]);
+    rmSync(join(root, "reylo", ".cache"), { recursive: true });
+    writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
+    await host.settle([]);
+    writeFileSync(join(root, ".env"), "DATABASE_URL=file:./svc/svc.db\n");
+    await host.settle([A]);
+    writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
+    await host.settle([A, B]);
+  } finally {
+    await host.close();
+    remove();
+  }
+});
+
 for (const build of [false, true]) test(`${build ? "tsc --build --watch" : "tsc --watch"} compiles once for an edit only the mapper reports, and the mapper writes no signal for one it reports itself`, async () => {
   const { root, remove } = tree();
   const host = await tscWatch(root, build);
