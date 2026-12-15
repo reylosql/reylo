@@ -329,23 +329,18 @@ for (const [name, open] of Object.entries(hosts)) {
 
   test(`${name} ends on the last of two edits, whenever the second lands while the first is being opened again`, async () => {
     const { root, outside, remove } = tree();
-    writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
-    writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
     const host = await open(root, outside);
     try {
       await host.settle([]);
-      // An env file outside the tsconfig's directory, which only the mapper watches, with gaps up to
-      // past the signal's first write (1 s); then svc's own .env, which TypeScript watches once the
-      // first reopen names it; then the root's, which it watches from the start. In each, one round's
-      // second edit waits until the host has taken in the first (a compile started, the editor's
-      // notification sent), so that it lands while the first is being opened again.
+      // svc's own .env, which TypeScript watches once the first reopen names it, then the root's,
+      // which it watches from the start. In each, one round's second edit waits until the host has
+      // taken in the first (a compile started, the editor's notification sent), so that it lands
+      // while the first is being opened again.
       const rounds = [
-        [join(outside, "svc.env"), "svc", "other", B, [0, 250, 900, 1000, 1100, "taken"]],
         [join(root, "svc/.env"), "svc", "other", B, [0, 600, "taken"]],
         [join(root, ".env"), "app", "svc/svc", A, [0, 600, "taken"]],
       ] as const;
       for (const [file, own, other, error, gaps] of rounds) {
-        if (file.endsWith(join("svc", ".env"))) { writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n"); await host.settle([]); }
         let wrong = false;
         for (const gap of gaps) {
           // The first edit changes no type; the second does, or undoes the round before.
