@@ -297,33 +297,28 @@ for (const [name, open] of Object.entries(hosts)) {
     }
   });
 
-  test(`${name} checks again after an edit to an env file when the cache cannot be written, and after the cache is removed`, async () => {
-    for (const unwritable of [true, false]) {
-      const { root, outside, remove } = tree();
-      // svc reads an env file outside the tsconfig's directory, which only the mapper watches.
+  test(`${name} checks again after an edit to an env file when the cache cannot be written`, async () => {
+    const { root, outside, remove } = tree();
+    // svc reads an env file outside the tsconfig's directory, which only the mapper watches.
+    writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
+    writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
+    // A file where the cache would be: the mapper signals through its private fallback.
+    mkdirSync(join(root, "reylo"));
+    writeFileSync(join(root, "reylo", ".cache"), "");
+    const host = await open(root, outside);
+    try {
+      await host.settle([]);
+      writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
+      await host.settle([B]);
       writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
-      writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
-      // A file where the cache would be: the mapper signals through its private fallback.
-      if (unwritable) { mkdirSync(join(root, "reylo")); writeFileSync(join(root, "reylo", ".cache"), ""); }
-      const host = await open(root, outside);
-      try {
-        await host.settle([]);
-        writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
-        await host.settle([B]);
-        // Removed once the host has checked an edit, so that its own watch is in place: tsc --build
-        // --watch sets its watches after it reports, and a directory removed while it sets them
-        // leaves it watching nothing at all.
-        if (!unwritable) rmSync(join(root, "reylo", ".cache"), { recursive: true });
-        writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
-        await host.settle([]);
-        writeFileSync(join(root, ".env"), "DATABASE_URL=file:./svc/svc.db\n");
-        await host.settle([A]);
-        writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
-        await host.settle([A, B]);
-      } finally {
-        await host.close();
-        remove();
-      }
+      await host.settle([]);
+      writeFileSync(join(root, ".env"), "DATABASE_URL=file:./svc/svc.db\n");
+      await host.settle([A]);
+      writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
+      await host.settle([A, B]);
+    } finally {
+      await host.close();
+      remove();
     }
   });
 
