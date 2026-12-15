@@ -916,7 +916,9 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
     writeFileSync(join(db, "package.json"), "{");
     await sleep(350);
     assert.equal(await load(), initial);
-    swap(db, "{");
+    // Vite's watch can still follow the directory swapped out, and its window then restarts
+    // only on a change of size, so the swap brings a longer partial write of the manifest.
+    swap(db, '{"name"');
     await sleep(350);
     assert.equal(await load(), initial);
     writeFileSync(join(db, "package.json"), JSON.stringify({ name: "db" }));
