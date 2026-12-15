@@ -586,6 +586,42 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   }
 });
 
+test("analyze keeps the same extension baseline when an applied prefix needs it", { skip: pgLive }, async (t) => {
+  const { url, drop } = await postgresDatabase("reylo_compare_view", "create extension pgcrypto");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  const init = join(dir, "init.sql");
+  const view = "create view hashed as select public.digest('data'::text, 'sha256'::text) as hash";
+  writeFileSync(init, `create table items (id int); ${view}`);
+  const price = join(dir, "20261212000000_price.sql");
+  writeFileSync(price, "alter table items add price int");
+  writeFileSync(join(dir, "20261213000000_hash.sql"), "create extension if not exists pgcrypto");
+  const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+  const compare = () => run("analyze", "--sql", "select * from items", "--migration", "20261212000000_price");
+  const before = compare();
+  assert.equal(before.status, 0, before.err);
+  assert.equal(JSON.parse(before.out).changes[0].columns[0].after.name, "price");
+  const deployed = run("migrate", "deploy");
+  assert.equal(deployed.status, 0, deployed.err || deployed.out);
+  assert.deepEqual(compare(), before);
+  // An edited migration isn't evidence that a replay failure was impossible.
+  writeFileSync(init, `create table items (id bigint); ${view}`);
+  const edited = compare();
+  assert.equal(edited.status, 2, edited.out || edited.err);
+  assert.equal(edited.out, "");
+  writeFileSync(init, `create table items (id int); ${view}`);
+  writeFileSync(join(dir, "20261214000000_more.sql"), "create extension if not exists citext; create extension if not exists hstore");
+  const more = run("migrate", "deploy");
+  assert.equal(more.status, 0, more.err || more.out);
+  const bounded = compare();
+  assert.equal(bounded.status, 2, bounded.err || bounded.out);
+  assert.match(bounded.err, /fingerprint/);
+  assert.equal(bounded.out, "");
+});
+
 test("analyze keeps the previous deployer's default grants on that role", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_previous");
   const login = `reylo_current_${process.pid}`;
@@ -669,6 +705,48 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
     assert.equal(run.status, 0, run.err || run.out);
   }
 });
+
+for (const scoped of [false, true]) {
+  test(`analyze preserves ${scoped ? "the order of schema defaults" : "schema grant authority without inheritance"} across shadow logins`, { skip: pgLive }, async (t) => {
+    const { url, sql, drop } = await postgresDatabase("reylo_compare_schema");
+    const login = `reylo_schema_login_${process.pid}`;
+    const builder = `reylo_schema_builder_${process.pid}`;
+    const reader = `reylo_schema_reader_${process.pid}`;
+    t.after(async () => {
+      try {
+        await sql.unsafe(`drop schema if exists audit cascade; drop role ${login}, ${builder}, ${reader}`);
+      } finally {
+        await drop();
+      }
+    });
+    await sql.unsafe(`
+      create role ${login} login createdb ${scoped ? "inherit" : "noinherit"};
+      create role ${builder} login createdb;
+      create role ${reader};
+      grant ${builder} to ${login};
+    `);
+    if (scoped) await sql.unsafe(`create schema audit authorization ${login}; alter default privileges for role ${login} in schema audit grant select on tables to ${reader}`);
+    const target = new URL(url);
+    target.username = login;
+    const shadow = new URL(url);
+    shadow.username = builder;
+    const root = project();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, "reylo", "migrations");
+    mkdirSync(dir, { recursive: true });
+    const setup = scoped ? "create schema audit; create table audit.events (n int)" : `grant create on schema public to ${reader}`;
+    // A default on today's audit schema cannot predate its creation in init.
+    const condition = scoped ? `not has_table_privilege('${reader}', 'audit.events', 'SELECT')` : `has_schema_privilege('${reader}', 'public', 'CREATE')`;
+    writeFileSync(join(dir, "init.sql"), `create table items (id int); ${setup};`);
+    writeFileSync(join(dir, "20261212000000_price.sql"), `do $$ begin if ${condition} then alter table items add price int; end if; end $$`);
+    for (const builderUrl of [target.href, url, shadow.href]) {
+      if (builderUrl !== target.href) writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
+      const run = reylo(root, ["analyze", "--sql", "select * from items", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: builderUrl, REYLO_NO_CACHE: "1" } });
+      assert.equal(run.status, 0, run.err || run.out);
+      assert.equal(JSON.parse(run.out).changes[0]?.columns[0].after.name, "price", run.out);
+    }
+  });
+}
 
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_shadow_path");

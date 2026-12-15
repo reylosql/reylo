@@ -2810,11 +2810,19 @@ impl Server {
                 shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
             } else {
                 if !inherits {
-                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor}; grant create on schema public to {actor}")).await?;
+                    // The owner can grant these rights too. Without the
+                    // grant option Postgres can accept a GRANT as a no-op.
+                    shadow.db.exec(&format!("grant all on database \"{name}\" to {actor} with grant option; grant all on schema public to {actor} with grant option")).await?;
                 }
                 shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
                 for grant in &project_defaults {
-                    shadow.db.exec(grant).await?;
+                    // A default scoped to a schema the migrations create
+                    // cannot predate it. Leave it to the files, as in pg_shadow.
+                    if let Err(e) = shadow.db.exec(grant).await {
+                        if e.code.as_deref() != Some("3F000") {
+                            return Err(e);
+                        }
+                    }
                 }
                 shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[role.text("path")]).await?;
                 shadow.db.exec(&format!("begin; set local role none; alter role session_user in database \"{name}\" set search_path from current; commit")).await?;

@@ -344,6 +344,8 @@ Changes cover zero-based parameter and column positions, using `null` for an abs
 
 If [`shadow_url`](/docs/configuration#shadow_url) points to another Postgres server, use the same version and a role with `CREATEDB`. A superuser there can't reproduce a non-superuser's schema access, so use a non-superuser for those projects. On the same server, a superuser can create a fresh shadow for the project login.
 
+On Postgres, `CREATE EXTENSION IF NOT EXISTS` can obscure when an extension appeared. Reylo checks up to two ambiguous extensions (four starting schemas). More ambiguities or conflicting results cause exit `2` without a report.
+
 ### `StatementDescriptor`
 
 The full `StatementDescriptor`, [`Type`](/docs/typedefs#types), and [`Slot`](/docs/typedefs#slots) schemas live in [Reylo Type Defs](/docs/typedefs#specification). Summary of the statement envelope:
