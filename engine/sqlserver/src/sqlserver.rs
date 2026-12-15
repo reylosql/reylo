@@ -390,9 +390,9 @@ fn all_tables(statements: &[&Statement]) -> Tables {
     out
 }
 
-/// The kind of statement the tree is.
+/// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
-    Some(match statement {
+    Some(match write(statement).unwrap_or(statement) {
         Statement::Query(_) => StatementKind::Select,
         Statement::Insert(_) => StatementKind::Insert,
         Statement::Update(_) => StatementKind::Update,
@@ -402,9 +402,25 @@ fn kind(statement: &Statement) -> Option<StatementKind> {
     })
 }
 
-/// A query that makes no table of its rows (`SELECT … INTO`) writes nothing.
+/// The write a statement is: an INSERT, an UPDATE, a DELETE or a MERGE, or the one a WITH clause
+/// leads, which the tree holds as a query whose body is the write. Everything that turns on whether
+/// a statement writes reads it here, never off the tree's top.
+pub(crate) fn write(statement: &Statement) -> Option<&Statement> {
+    match statement {
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => Some(statement),
+        Statement::Query(q) => match q.body.as_ref() {
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A query that makes no table of its rows (`SELECT … INTO`) writes nothing, and a write, WITH-led
+/// or not, writes.
 fn read_only(statement: &Statement) -> bool {
     match statement {
+        _ if write(statement).is_some() => false,
         Statement::Query(q) => !selects_into(q),
         // A batch's declarations, its own settings and its messages write nothing.
         Statement::Declare { .. } | Statement::Set(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) | Statement::RaisError { .. } => true,
@@ -429,7 +445,7 @@ pub(crate) fn result_items(statement: &Statement) -> Option<&[SelectItem]> {
             _ => None,
         }
     }
-    match statement {
+    match write(statement).unwrap_or(statement) {
         Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
         Statement::Insert(i) => output(&i.output),
         Statement::Update(u) => output(&u.output),
@@ -475,7 +491,14 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
 fn tables(statement: &Statement) -> Tables {
     let mut t = Tables::default();
     let mut ctes: Vec<String> = Vec::new();
-    match statement {
+    // A WITH-led write reads its WITH queries, and one it writes through is no table.
+    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            ctes.push(cte.alias.name.value.clone());
+            query_tables(&cte.query, &mut t.read, &mut ctes);
+        }
+    }
+    match write(statement).unwrap_or(statement) {
         Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
         Statement::Insert(i) => {
             if let TableObject::TableName(name) = &i.table {
@@ -520,6 +543,7 @@ fn tables(statement: &Statement) -> Tables {
         _ => {}
     }
     t.read.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
+    t.write.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
     t.read.sort();
     t.read.dedup();
     t.write.sort();
@@ -622,6 +646,27 @@ mod tests {
         assert_eq!((a.columns[0].nullable, a.columns[1].nullable), (false, true));
         assert_eq!(a.kind, Some(StatementKind::Select));
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_write_a_with_clause_leads_is_the_write() {
+        // The tree holds a WITH-led write as a query whose body is the write: it writes all the
+        // same, and through a WITH query it writes only the tables that query reads.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, kind, written, read) in [
+            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
+            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec![], vec!["users"]),
+            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
+        ] {
+            let a = analyzed(sql, &nothing);
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.kind, Some(kind), "{sql}");
+            assert!(!a.read_only, "{sql}");
+            let tables = a.tables.unwrap();
+            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
+        }
     }
 
     #[test]

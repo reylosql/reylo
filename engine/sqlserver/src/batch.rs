@@ -268,16 +268,17 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
             }
             Statement::Return(_) => w.returned = true,
             Statement::Print(_) | Statement::Throw(_) | Statement::RaisError { .. } => {}
+            // A write, WITH-led or not, sends rows where its OUTPUT does.
+            _ if crate::sqlserver::write(statement).is_some() => {
+                if crate::sqlserver::write(statement).is_some_and(outputs) {
+                    found(statement, conditional, true, w);
+                }
+            }
             Statement::Query(q) => {
                 if makes_rows(q) {
                     found(statement, conditional, true, w);
                 }
             }
-            Statement::Insert(i) if returns(&i.output) => found(statement, conditional, true, w),
-            Statement::Update(u) if returns(&u.output) => found(statement, conditional, true, w),
-            Statement::Delete(d) if returns(&d.output) => found(statement, conditional, true, w),
-            Statement::Merge(m) if returns(&m.output) => found(statement, conditional, true, w),
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {}
             Statement::Execute { .. } => found(statement, conditional, false, w),
             _ => w.unknown = true,
         }
@@ -331,6 +332,17 @@ fn loop_body(c: &ConditionalStatements) -> (&[Statement], &[Statement]) {
 /// Whether a write's `output` sends rows, rather than filling a table.
 fn returns(o: &Option<OutputClause>) -> bool {
     matches!(o, Some(OutputClause::Output { into_table: None, .. }))
+}
+
+/// Whether a write sends the rows of its OUTPUT.
+fn outputs(write: &Statement) -> bool {
+    match write {
+        Statement::Insert(i) => returns(&i.output),
+        Statement::Update(u) => returns(&u.output),
+        Statement::Delete(d) => returns(&d.output),
+        Statement::Merge(m) => returns(&m.output),
+        _ => false,
+    }
 }
 
 /// Whether a `select` sends rows: one that fills a table (`into`) or assigns variables does not. The

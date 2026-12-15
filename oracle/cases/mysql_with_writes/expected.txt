@@ -1,0 +1,6 @@
+delete_in.sql: none () -> {  }
+delete_join.sql: none () -> {  }
+update_in.sql: none (b: varchar(≤10)?) -> {  }
+update_join.sql: none (a: int32) -> {  }
+update_param_in_with.sql: none (n: int32, b: varchar(≤10)?) -> {  }
+update_plain.sql: none (b: varchar(≤10)?) -> {  }

@@ -272,10 +272,11 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create view open_jobs as select id, done from jobs where get_lock('jobs', 0) with check option;
   `);
   try {
-    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
+    const [read, view, deleted, led, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
+      "with gone as (select :id as id) delete from users where id in (select id from gone)",
       "select id from jobs where not done for update",
       "update jobs set done = true where id = :id",
       "set @user = 1",
@@ -295,6 +296,8 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     assert.deepEqual(view!.capabilities, { tables: { [t("posts")]: "read", [t("titles")]: "read", [t("users")]: "read" } });
     // ON DELETE CASCADE deletes from the table that refers.
     assert.deepEqual(deleted!.capabilities, { tables: { [t("posts")]: "write", [t("users")]: "write" } });
+    // A WITH clause before a write leaves it the write.
+    assert.deepEqual([led!.kind, led!.result.cardinality, led!.capabilities], ["delete", "none", deleted!.capabilities]);
     assert.deepEqual(locked!.capabilities, { tables: { [t("jobs")]: "readlock" } });
     // A trigger's body is not read: any table.
     assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
