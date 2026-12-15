@@ -296,6 +296,58 @@ test("analyze resolves Postgres names on the login's path when the URL sets anot
   assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
 });
 
+test("analyze resolves Postgres names with the grants at each migration, not today's", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_grants");
+  const role = `reylo_compare_owner_${process.pid}`;
+  const builder = `reylo_compare_builder_${process.pid}`;
+  t.after(async () => {
+    try {
+      await sql.unsafe(`drop schema if exists tenant cascade; drop role if exists ${role}, ${builder}`);
+    } finally {
+      await drop();
+    }
+  });
+  const target = new URL(url);
+  target.username = role;
+  await sql.unsafe(`
+    create role ${role} login createdb;
+    create role ${builder} login createdb;
+    alter role ${role} in database ${target.pathname.slice(1)} set search_path = tenant, public;
+    create schema tenant authorization ${role};
+    revoke usage on schema tenant from ${role};
+  `);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create schema tenant; create table tenant.items (tenant_id int); create table public.items (public_id int)");
+  writeFileSync(join(dir, "20261212000000_price.sql"), "alter table items add price int");
+  writeFileSync(join(dir, "20261213000000_hide.sql"), "revoke usage on schema tenant from current_user");
+  const shadow = new URL(url);
+  shadow.username = builder;
+  const compare = (migration: string, ...files: string[]) => {
+    const run = reylo(root, ["analyze", ...files, "--url", target.href, "--migration", migration], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err || run.out);
+    return JSON.parse(run.out).changes;
+  };
+  writeFileSync(join(root, "tenant.sql"), "select * from tenant.items");
+  writeFileSync(join(root, "public.sql"), "select * from public.items");
+  writeFileSync(join(root, "lookup.sql"), "select * from items");
+  const check = () => {
+    const price = compare("20261212000000_price", "tenant.sql", "public.sql");
+    assert.deepEqual(price.map((c: { file: string }) => c.file), ["tenant.sql"]);
+    assert.equal(price[0].columns[0].after.name, "price");
+    const [hide] = compare("20261213000000_hide", "lookup.sql");
+    assert.equal(hide.columns[0].before.name, "tenant_id");
+    assert.equal(hide.columns[0].after.name, "public_id");
+    assert.equal(hide.columns[1].before.name, "price");
+    assert.equal(hide.columns[1].after, null);
+  };
+  check();
+  writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
+  check();
+});
+
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_shadow_path");
   const login = `reylo_reader_${process.pid}`;

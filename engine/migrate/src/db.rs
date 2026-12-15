@@ -2372,11 +2372,11 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 #[cfg(feature = "cli")]
 const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
-/// The shadow owner can use schemas the target role cannot. Omit those
-/// names, but keep ones the migrations have yet to create: current_schemas
-/// alone would lose both. A different role also changes what `"$user"` means.
+/// A different shadow role stands in for the target owner. Translate
+/// `"$user"` and omit inaccessible schemas owned by others. On the owner's
+/// own schemas replay itself determines when USAGE is granted or revoked.
 #[cfg(feature = "cli")]
-async fn pg_shadow_path(target: &mut Db, path: &str, role: &str, other_role: bool) -> Result<String, Error> {
+async fn pg_shadow_path(target: &mut Db, path: &str, role: &str) -> Result<String, Error> {
     let Db::Postgres(client, _) = target else { return Err(Error::new("a Postgres shadow needs a direct connection".into())) };
     let mut quoted = false;
     let entries = path.split(|c| {
@@ -2395,13 +2395,14 @@ async fn pg_shadow_path(target: &mut Db, path: &str, role: &str, other_role: boo
         };
         let user = name == "$user";
         names.push(if user { role.to_string() } else { name });
-        values.push(if user && other_role { ident(role) } else { entry.to_string() });
+        values.push(if user { ident(role) } else { entry.to_string() });
     }
     let hidden = client
         .query(
             "select p.schema_name from pg_catalog.unnest($1::text[]) as p(schema_name)
              join pg_catalog.pg_namespace n on n.nspname = p.schema_name::pg_catalog.name
-             where not pg_catalog.has_schema_privilege(n.oid, 'USAGE')",
+             where pg_catalog.pg_get_userbyid(n.nspowner) <> current_user
+               and not pg_catalog.has_schema_privilege(n.oid, 'USAGE')",
             &[&names],
         )
         .await
@@ -2515,8 +2516,13 @@ impl Server {
                 let paths = target.rows("select reset_val as path, source, current_user as actor from pg_catalog.pg_settings where name = 'search_path'").await?;
                 let path = paths.first().ok_or_else(|| Error::new("couldn't read the target's search_path".into()))?;
                 if shadow_url.is_some() || path.text("source") == "database user" {
-                    let other_role = shadow_url.is_some() && maintenance.text("actor") != path.text("actor");
-                    let value = pg_shadow_path(target, path.text("path"), path.text("actor"), other_role).await?;
+                    // With the same role, Postgres resolves the original path
+                    // against the grants at each step, not the live ones.
+                    let value = if shadow_url.is_some() && maintenance.text("actor") != path.text("actor") {
+                        pg_shadow_path(target, path.text("path"), path.text("actor")).await?
+                    } else {
+                        path.text("path").to_string()
+                    };
                     settings.push(format!("role:search_path={value}"));
                 }
                 // Whether the target is a platform's, which every shadow takes from it.
