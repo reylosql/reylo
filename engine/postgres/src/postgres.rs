@@ -1653,15 +1653,23 @@ impl<'a> Engine<'a> {
         let oids = self.oids_by_name.borrow();
         let types = self.column_types.borrow();
         let ids = self.identities.borrow();
-        let attribute = |relation: &str, column: &str| {
-            let (&att, _) = names.get(relation)?.iter().find(|(_, (c, _))| c == column)?;
-            Some((*oids.get(relation)?, att))
-        };
+        // The alias list and * count live columns, not attribute numbers.
+        // Check both catalog reads agree, then index once even for a wide star.
+        let mut attributes = HashMap::new();
+        for (relation, known) in names.iter() {
+            let (Some(&oid), Some(ordered)) = (oids.get(relation), columns.of(relation)) else { continue };
+            if !ordered.iter().eq(known.values().map(|(name, _)| name)) { continue }
+            for (position, &att) in known.keys().enumerate() {
+                if ids.contains_key(&(oid, att)) {
+                    attributes.insert((relation.as_str(), position), (oid, att));
+                }
+            }
+        }
         let resolve = |level: &Level, parts: &[Node]| {
             let (last, prefix) = parts.split_last()?;
             let column = name(last)?;
             let qualifier = prefix.iter().map(name).collect::<Option<Vec<_>>>()?;
-            attribute(level.relation_of(&qualifier, column)?, column)
+            attributes.get(&level.source_of(&qualifier, column)?).copied()
         };
 
         let mut uses = vec![Vec::new(); raw.params.len()];
@@ -1697,8 +1705,7 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let writing = !matches!(top, NodeEnum::SelectStmt(_));
-        let level = Level::with_joins(&from, &withs, columns, writing, &mut equalities);
+        let level = Level::with_joins(&from, &withs, columns, Some(top), &mut equalities);
         if let Some(clause) = predicate {
             equalities(&level, clause);
         }
@@ -1736,12 +1743,10 @@ impl<'a> Engine<'a> {
             };
             if jsonshape::is_star(val) {
                 let (_, prefix) = c.fields.split_last()?;
-                // MERGE's bare star does not follow the order of the probe's FROM.
-                if prefix.is_empty() && matches!(top, NodeEnum::MergeStmt(_)) { continue }
                 let qualifier = prefix.iter().map(name).collect::<Option<Vec<_>>>()?;
                 let Some(sources) = level.star_sources(&qualifier).filter(|s| s.len() == place.len()) else { continue };
-                for (i, (relation, column)) in place.clone().zip(sources) {
-                    mark(i, relation.and_then(|r| attribute(r, column)));
+                for (i, (relation, position)) in place.clone().zip(sources) {
+                    mark(i, relation.and_then(|r| attributes.get(&(r, position)).copied()));
                 }
             } else if place.len() == 1 {
                 mark(place.start, resolve(&level, &c.fields));

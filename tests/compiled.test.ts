@@ -155,6 +155,8 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
   const own = await postgresDatabase("reylo_ids", `
     create table authors(id integer primary key);
     create table posts(id integer primary key, writer integer references authors);
+    create table changes(removed integer, change_id integer primary key, who integer not null references authors);
+    alter table changes drop column removed;
     create table links(x integer references authors references posts);
     create table pending(x integer);
     alter table pending add foreign key(x) references authors not valid;
@@ -177,7 +179,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
   `);
   try {
     const root = project(own.url, "postgres");
-    const returningRows = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num) >= 180000;
+    const version = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num);
     const files = await declarations(root, {
       "read.sql": "select p.writer as id, p.id as writer from posts p where :author = p.writer and p.id = :post",
       "write.sql": "insert into posts(writer,id) values (:author,:post) returning *",
@@ -194,6 +196,9 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "expand.sql": "insert into activity select t.*, :post from (values (1, 2)) t",
       "qualified.sql": "select public.posts.id from public.posts where public.posts.id = :id",
       "star.sql": "select public.authors.* from authors where public.authors.id = :id",
+      "renamed.sql": "select c.entry, who from changes c(entry) where c.entry = :change and who = :author",
+      "switched.sql": "select c.* from changes c(who, change_id) where who = :change and c.change_id = :author",
+      "renamed_cte.sql": "with changes as (select change_id::int from public.changes) select c.* from changes c(entry) where c.entry = :id",
       "after.sql": "select *, p.id as post_id from posts p join authors a using (id) where p.id = :id",
       "with.sql": "with unused as (select 1) select id from posts where id = :id",
       "beside.sql": "select p.id from posts p cross join (select 1 as id) q where p.id = :id",
@@ -207,7 +212,12 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "target.sql": "with posts as (select 1 as id) delete from posts where posts.id = :id returning posts.id",
       "returning.sql": "with members as (select 1 as n) update members m set post = :post from posts p where m.post = p.id returning m.*, p.id::int as cast_id, p.id as post_id, p.*",
       "returning_cte.sql": "with members as (select id::int as n from authors) delete from members m using members q where m.author = :author returning m.*, m.post as post_id, q.*",
-      ...(returningRows ? {
+      ...(version >= 170000 ? {
+        "merge_actions.sql": "merge into posts p using changes c on p.id = :id when matched then update set writer = :writer when not matched then insert (writer, id) values (:author, :post) returning *",
+        "merge_position.sql": "merge into posts p using changes c(k) on p.writer = c.who and c.k = :change when not matched then insert values (:post, :author) returning c.*, p.*",
+        "merge_mixed.sql": "merge into posts p using changes c on p.writer = c.who when matched then update set writer = :both when not matched then insert values (:both, :cast_id::int) returning p.id::int as n",
+      } : {}),
+      ...(version >= 180000 ? {
         "aliases.sql": "update posts set writer = :writer returning with (old as o, new as n) o.writer as was, n.writer as now, o.writer::int as cast_id, n.*",
         "defaults.sql": "update posts set writer = null returning old.*, new.id as current_id",
         "shadowed.sql": "update posts p set writer = null from authors as old returning old.id as author, new.id as post",
@@ -240,7 +250,24 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     const handle = 'Id<string, "public.handles.id">';
     const tag = 'Id<string, "public.tags.id">';
     for (const type of ["Params", "Row"]) assert.ok(files["subscribe.sql"]!.includes(`export type ${type} = { handle: ${handle}; tag: ${tag} };`), files["subscribe.sql"]!);
-    if (returningRows) {
+    const change = 'Id<number, "public.changes.change_id">';
+    for (const file of ["renamed", "switched"]) {
+      const text = files[file + ".sql"]!;
+      assert.ok(text.includes(`export type Params = { change: ${change}; author: ${author} };`), text);
+    }
+    assert.ok(files["renamed.sql"]!.includes(`export type Row = { entry: ${change}; who: ${author} };`), files["renamed.sql"]!);
+    assert.ok(files["switched.sql"]!.includes(`export type Row = { who: ${change}; change_id: ${author} };`), files["switched.sql"]!);
+    assert.doesNotMatch(files["renamed_cte.sql"]!, /Id</);
+    if (version >= 170000) {
+      const actions = files["merge_actions.sql"]!;
+      const position = files["merge_position.sql"]!;
+      assert.ok(actions.includes(`export type Params = { id: ${post}; writer?: ${author} | null; author?: ${author} | null; post: ${post} };`), actions);
+      assert.ok(actions.includes(`export type Row = { change_id: ${change} | null; who: ${author} | null; id: ${post} | null; writer: ${author} | null };`), actions);
+      assert.ok(position.includes(`export type Params = { change: ${change}; post: ${post}; author?: ${author} | null };`), position);
+      assert.ok(position.includes(`export type Row = { k: ${change} | null; who: ${author} | null; id: ${post} | null; writer: ${author} | null };`), position);
+      assert.doesNotMatch(files["merge_mixed.sql"]!, /Id</);
+    }
+    if (version >= 180000) {
       assert.ok(files["aliases.sql"]!.includes(`export type Row = { was: ${author} | null; now: ${author} | null; cast_id: number | null; id: ${post}; writer: ${author} | null };`), files["aliases.sql"]!);
       assert.ok(files["defaults.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null; current_id: ${post} };`), files["defaults.sql"]!);
       assert.ok(files["shadowed.sql"]!.includes(`export type Row = { author: ${author}; post: ${post} };`), files["shadowed.sql"]!);

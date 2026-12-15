@@ -3,6 +3,7 @@ by_source_nothing.sql: many () -> { source_name: text(¬NUL), label: text(¬NUL)
 by_source_update.sql: many () -> { source_name: text(¬NUL)?, label: text(¬NUL)?, nick: text(¬NUL), shout: text(¬NUL) }
 by_target.sql: many () -> { action: text(¬NUL), source_name: text(¬NUL), cur: text(¬NUL), both: text(¬NUL) }
 delete.sql: many () -> { gone: text(¬NUL), source_name: text(¬NUL), shout: text(¬NUL) }
+direct_params.sql: many (edited: text(¬NUL)?, name: text(¬NUL), added: text(¬NUL)?) -> { id: int4 }
 json.sql: many () -> { j: json { source: string?, target: string, row: { id: int32, name: string, label: string }?, mine: { id: int32, name: string, nick: string? } } }
 json_matched.sql: many () -> { j: json { source: string, target: string, row: { id: int32, name: string, label: string } } }
 one_row_count_source.sql: many () -> { n: int4? }

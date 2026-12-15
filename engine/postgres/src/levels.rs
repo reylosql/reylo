@@ -56,6 +56,10 @@ impl Columns {
     /// The type of a relation's column, where the host gave it.
     pub(crate) fn type_of(&self, relation: &str, column: &str) -> Option<u32> {
         let position = self.0.get(relation)?.iter().position(|c| c == column)?;
+        self.type_at(relation, position)
+    }
+
+    fn type_at(&self, relation: &str, position: usize) -> Option<u32> {
         self.1.get(relation)?.get(position).copied().flatten()
     }
 }
@@ -174,8 +178,8 @@ impl Withs {
 struct Item {
     name: Option<String>,
     shown: Shown,
-    /// The catalog's relation the item is, by the name [`Columns`] keys it under, where its columns
-    /// keep their names.
+    /// The catalog relation under its [`Columns`] key. A column alias changes a
+    /// name in `shown`, not its position among the relation's live columns.
     relation: Option<String>,
     /// Whether the item's whole row is of no type the catalog has, so it describes as `record`: a
     /// derived table's, a WITH query's, a function's whose columns the statement defines, a
@@ -197,16 +201,22 @@ pub struct Level {
 
 impl Level {
     pub fn of(from: &[Node], withs: &Withs, columns: &Columns) -> Level {
-        Level::with_joins(from, withs, columns, false, &mut |_, _| {})
+        Level::with_joins(from, withs, columns, None, &mut |_, _| {})
     }
 
     /// Each ON clause sees just its join's two sides, before the join's alias hides them.
     /// A write's leftmost table is its target, never a same-named WITH query.
     /// A MERGE can join it to a source that does read the WITH query.
-    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, writing: bool, on: &mut dyn FnMut(&Level, &Node)) -> Level {
+    pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, statement: Option<&NodeEnum>, on: &mut dyn FnMut(&Level, &Node)) -> Level {
         let mut level = Level::default();
+        let writing = !matches!(statement, None | Some(NodeEnum::SelectStmt(_)));
         for (i, item) in from.iter().enumerate() {
             level.read(item, withs, columns, writing && i == 0, on);
+        }
+        // The probe puts the target first for name resolution, but MERGE
+        // expands RETURNING * with every source column before the target's.
+        if matches!(statement, Some(NodeEnum::MergeStmt(_))) && level.items.len() > 1 {
+            level.items.rotate_left(1);
         }
         level
     }
@@ -225,8 +235,7 @@ impl Level {
                         }
                     }
                 };
-                let relation = (with.is_none() && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()))
-                    .then(|| crate::analyze::relation_name(&rv.schemaname, &rv.relname));
+                let relation = with.is_none().then(|| crate::analyze::relation_name(&rv.schemaname, &rv.relname));
                 let name = rv.alias.as_ref().map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
                 self.items.push(Item { name: Some(name), shown: shown.renamed(rv.alias.as_ref()), relation, anonymous: with.is_some() });
             }
@@ -324,14 +333,18 @@ impl Level {
         if qualifier.len() > 1 {
             return None;
         }
-        columns.type_of(self.relation_of(qualifier, column)?, column)
+        let (relation, position) = self.source_of(qualifier, column)?;
+        columns.type_at(relation, position)
     }
 
-    /// The base relation a column reads, never a WITH query, a derived table or an
-    /// item whose alias renames its columns.
-    pub(crate) fn relation_of(&self, qualifier: &[&str], column: &str) -> Option<&str> {
+    /// The base relation and live column position, never a WITH query or derived table.
+    pub(crate) fn source_of(&self, qualifier: &[&str], column: &str) -> Option<(&str, usize)> {
         let item = if qualifier.is_empty() { self.reader(column)? } else { self.qualified(qualifier)? };
-        item.relation.as_deref()
+        let relation = item.relation.as_deref()?;
+        if !item.shown.exact { return None }
+        let mut positions = item.shown.names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column));
+        let (position, _) = positions.next()?;
+        positions.next().is_none().then_some((relation, position))
     }
 
     fn qualified(&self, qualifier: &[&str]) -> Option<&Item> {
@@ -381,17 +394,17 @@ impl Level {
     /// a name and shows its columns' names exactly, and no USING or NATURAL join merges any, which
     /// would put the merged ones first; one item goes by the name of a `name.*`.
     pub fn star(&self, qualifier: Option<&str>) -> Option<Vec<(String, String)>> {
-        self.star_fields(qualifier.as_slice())?.into_iter().map(|(item, column)| {
-            Some((item.name.clone()?, column.to_string()))
+        self.star_fields(qualifier.as_slice())?.into_iter().map(|(item, position)| {
+            Some((item.name.clone()?, item.shown.names[position].clone()?))
         }).collect()
     }
 
     /// The same expansion by base relation, keeping a place for every derived column.
-    pub(crate) fn star_sources(&self, qualifier: &[&str]) -> Option<Vec<(Option<&str>, &str)>> {
-        Some(self.star_fields(qualifier)?.into_iter().map(|(item, column)| (item.relation.as_deref(), column)).collect())
+    pub(crate) fn star_sources(&self, qualifier: &[&str]) -> Option<Vec<(Option<&str>, usize)>> {
+        Some(self.star_fields(qualifier)?.into_iter().map(|(item, position)| (item.relation.as_deref(), position)).collect())
     }
 
-    fn star_fields(&self, qualifier: &[&str]) -> Option<Vec<(&Item, &str)>> {
+    fn star_fields(&self, qualifier: &[&str]) -> Option<Vec<(&Item, usize)>> {
         let items = match qualifier {
             [] if self.merged => return None,
             [] => self.items.as_slice(),
@@ -402,9 +415,7 @@ impl Level {
             if !item.shown.exact {
                 return None;
             }
-            for column in &item.shown.names {
-                out.push((item, column.as_deref()?));
-            }
+            out.extend((0..item.shown.names.len()).map(|position| (item, position)));
         }
         Some(out)
     }
