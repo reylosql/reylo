@@ -192,6 +192,13 @@ test("an older assembler that copies readOnly keeps it only for the SQL that add
   assert.equal(filtered.extend(older(count())).readOnly, false);
   assert.equal(q.extend(older(limit(1))).readOnly, true);
   assert.equal(q.extend(orderBy`id`).extend(older(count())).readOnly, true);
+  // An older assembler's count passes no reader of its own, and reads its number where another query of the process reads a float.
+  defineQuery({ dialect: "postgres", sql: "select 1.5::float8 as f", params: [], columns: [["f", "float"]], cardinality: "one" });
+  const pg = defineQuery<{}, { t: string }, "many", "postgres">({ dialect: "postgres", sql: "select t from tags", params: [], columns: [["t", "text"]], readers: {}, outer: {}, cardinality: "many" });
+  const withoutReaders = <Out extends "rows" | "count">(clause: Clause<unknown, Out>): Clause<unknown, Out> => ({
+    [CLAUSE]: { ...clause[CLAUSE], assemble: (module, clauses) => ({ ...clause[CLAUSE].assemble(module, clauses), readers: module.readers }) },
+  });
+  assert.deepEqual(pg.extend(withoutReaders(where`t <> ''`), count())["~standard"].query.decode([["3"]]), 3);
 });
 
 test("a query takes clauses where it returns any number of rows and leaves sorting and paging to them", () => {

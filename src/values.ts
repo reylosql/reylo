@@ -1353,6 +1353,9 @@ export function installReaders(r: Readers): void {
   for (const [kind, reader] of Object.entries(r)) if (reader && !(kind in readers)) readers[kind] = reader;
 }
 
+/** The readers installed for the process, by kind. */
+export const installedReaders = (): Readers => readers;
+
 /** The kinds a kind holds a scalar of: itself, an array's or a whole array's elements, a row value's fields, a range's bounds, and an either's members. */
 export function scalarKinds(kind: Kind, into = new Set<Kind>()): Set<Kind> {
   const whole = wholeArrayKind(kind);

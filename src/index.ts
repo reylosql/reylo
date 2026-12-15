@@ -10,7 +10,7 @@ import type { Structured } from "./rows.ts";
 import { lastOfEach, type RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
 import { allValueChecks, type ValueChecks } from "./value-checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, installedReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
@@ -529,10 +529,15 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      // A count returns a column of its own, whose readers are checked and installed as a module's
-      // are; every other clause returns the columns the query was defined with.
+      // A count returns a column of its own, read by the process's reader of its kind, which the
+      // clause installs; a column no installed reader reads is refused rather than read as its text,
+      // as an older copy of reylo's count would be. Every other clause returns the columns the query
+      // was defined with.
       const extended = extendModule(module, clauses);
-      if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) checkReaders(extended.columns, extended.readers, extended.source);
+      if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
+        if (extended.readers) installReaders(extended.readers);
+        checkReaders(extended.columns, installedReaders(), extended.source);
+      }
       return queryOf(extended);
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
