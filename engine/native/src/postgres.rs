@@ -194,7 +194,7 @@ impl Driven {
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }),
+                    None => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None }),
                 };
             }
         };
@@ -210,10 +210,11 @@ impl Driven {
             Ok(catalog) => catalog,
             Err(e) => match session(&e) {
                 Some(e) => return Err(e),
-                None => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {e}")) }),
+                None => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {e}")), reads: None }),
             },
         };
-        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog), unchecked: None })
+        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &catalog), unchecked: None, reads: Some(crate::scans::postgres_reads(&plan, &placeholders, &catalog)) })
     }
 }
 
@@ -466,7 +467,8 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         .query(
             "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
              coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
-             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false) \
+             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false), \
+             pg_catalog.pg_get_expr(x.indpred, x.indrelid) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -483,6 +485,9 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         let key = (row.get::<_, String>(0), row.get::<_, String>(1));
         if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
             catalog.roots.insert(key.clone(), (schema, root));
+        }
+        if let (Some(index), Some(predicate)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(8)) {
+            catalog.predicates.insert((key.0.clone(), index), predicate);
         }
         let leading = catalog.leading.entry(key.clone()).or_default();
         if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
@@ -626,11 +631,15 @@ impl Program for Postgres {
                 let c = self.connections.get_mut(&conn).expect("open, checked above");
                 match c.analyze(sql).await {
                     Ok(mut analysis) => {
-                        // A table read whole is a note of the analysis, for the type check's hover.
-                        // A plan that fails, or stops at a lock, says nothing, and fails nothing.
+                        // A table read whole is a note of the analysis, for the type check's hover,
+                        // and the plan's reads go into its capabilities, as `reylo analyze` prints
+                        // them. A plan that fails, or stops at a lock, says nothing, and fails nothing.
                         if analysis.diagnostics.is_empty() {
                             if let Ok(planned) = c.scans(sql, &analysis).await {
                                 crate::scans::note(&mut analysis, &planned.scans, "Postgres");
+                                if let (Some(capabilities), Some(reads)) = (analysis.capabilities.as_mut(), planned.reads) {
+                                    capabilities.reads = Some(reads);
+                                }
                             }
                         }
                         json!({ "status": "analysis", "analysis": analysis })

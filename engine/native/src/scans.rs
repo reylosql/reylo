@@ -64,6 +64,9 @@ impl Scan {
 pub struct Planned {
     pub scans: Vec<Scan>,
     pub unchecked: Option<String>,
+    /// Each read of a table the plan makes, with the conditions every row it reads meets, where
+    /// the plan says them (Postgres): `capabilities.reads`.
+    pub reads: Option<Vec<reylo_engine_core::types::TableRead>>,
 }
 
 /// Adds each scan to the analysis's notes, which the type check shows in the query's hover and
@@ -105,6 +108,9 @@ pub struct PgCatalog {
     /// The columns, by schema, relation and name, whose type is text already, so that a cast of
     /// one to `text` still reads through its index.
     pub textual: std::collections::HashSet<(String, String, String)>,
+    /// The predicate of each partial index, by its table's schema and its name, as Postgres
+    /// writes it: a scan through one reads only rows that meet it, and its plan leaves it unsaid.
+    pub predicates: HashMap<(String, String), String>,
 }
 
 /// The relations a Postgres plan reads, by schema and name, which [`PgCatalog`] is read for.
@@ -175,6 +181,192 @@ fn postgres_node(node: &Value, placeholders: &HashMap<String, String>, catalog: 
     for child in children {
         postgres_node(child, placeholders, catalog, out);
     }
+}
+
+/// Each read of a table in a Postgres plan, with the conditions every row it reads meets: the
+/// conjuncts of the scan's own conditions (`Index Cond`, `Recheck Cond`, `Filter`), which Postgres
+/// attaches to the scan of the one table they read, through a join's equalities, a subquery it
+/// pulled up and a view it expanded too, and the predicate of a partial index the scan reads,
+/// which the plan leaves unsaid. A condition is written as the plan writes it, the table's own
+/// alias left off and each `$n` as the statement wrote its placeholder. The same read twice (a
+/// partition each, under their partitioned table) is one.
+pub fn postgres_reads(plan: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog) -> Vec<reylo_engine_core::types::TableRead> {
+    let mut out: Vec<reylo_engine_core::types::TableRead> = Vec::new();
+    fn walk(node: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog, out: &mut Vec<reylo_engine_core::types::TableRead>) {
+        // The table an INSERT, UPDATE, DELETE or MERGE writes is named by its own node, which
+        // reads nothing: the scan beneath it reads the rows it changes.
+        if let (Some(schema), Some(relation), false) = (node["Schema"].as_str(), node["Relation Name"].as_str(), node["Node Type"] == "ModifyTable") {
+            let alias = node["Alias"].as_str().unwrap_or(relation);
+            let mut conditions: Vec<String> = Vec::new();
+            let mut add = |text: &str| {
+                for conjunct in conjuncts(text) {
+                    let condition = column_first(&unqualified(&written(&conjunct, placeholders), alias));
+                    if !conditions.contains(&condition) {
+                        conditions.push(condition);
+                    }
+                }
+            };
+            for key in ["Index Cond", "Recheck Cond", "Filter"] {
+                if let Some(text) = node[key].as_str() {
+                    add(text);
+                }
+            }
+            for index in indexes_read(node) {
+                if let Some(predicate) = catalog.predicates.get(&(schema.to_string(), index.to_string())) {
+                    add(predicate);
+                }
+            }
+            // A partition is read as its partitioned table, unless the statement names it itself.
+            let root = catalog.roots.get(&(schema.to_string(), relation.to_string())).filter(|(_, root)| root != relation && alias != relation);
+            let (schema, relation) = root.map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
+            let read = reylo_engine_core::types::TableRead { table: format!("{schema}.{relation}"), conditions };
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+        for child in node["Plans"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            walk(child, placeholders, catalog, out);
+        }
+    }
+    walk(plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan), placeholders, catalog, &mut out);
+    out
+}
+
+/// The indexes whose every entry a scan's rows come from: an index scan's own, and a bitmap
+/// scan's where it reads one, or the intersection of several (`BitmapAnd`). A union of several
+/// (`BitmapOr`) gives rows each of only one, so none of their predicates holds of them all.
+fn indexes_read(node: &Value) -> Vec<&str> {
+    fn bitmap<'p>(node: &'p Value, out: &mut Vec<&'p str>) {
+        match node["Node Type"].as_str() {
+            Some("Bitmap Index Scan") => out.extend(node["Index Name"].as_str()),
+            Some("BitmapAnd") => node["Plans"].as_array().into_iter().flatten().for_each(|child| bitmap(child, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    match node["Node Type"].as_str() {
+        Some("Index Scan" | "Index Only Scan") => out.extend(node["Index Name"].as_str()),
+        Some("Bitmap Heap Scan") => node["Plans"].as_array().into_iter().flatten().for_each(|child| bitmap(child, &mut out)),
+        _ => {}
+    }
+    out
+}
+
+/// The conjuncts of a condition as Postgres writes it: the parts of its outermost `AND`, each
+/// without the parentheses around it, read past string literals and quoted names.
+fn conjuncts(text: &str) -> Vec<String> {
+    let text = unwrapped_text(text.trim());
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ' ') if depth == 0 && text[i..].starts_with(" AND ") => {
+                out.push(unwrapped_text(text[start..i].trim()).to_string());
+                start = i + " AND ".len();
+            }
+            _ => {}
+        }
+    }
+    out.push(unwrapped_text(text[start..].trim()).to_string());
+    out
+}
+
+/// A condition without the parentheses around the whole of it, as many pairs as there are.
+fn unwrapped_text(mut text: &str) -> &str {
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        // The first parenthesis must close at the last, outside strings and quoted names.
+        let (mut depth, mut quote, mut whole) = (1i32, None::<char>, true);
+        for c in inner.chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '(') => depth += 1,
+                (None, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        whole = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !whole || depth != 1 {
+            break;
+        }
+        text = inner.trim();
+    }
+    text
+}
+
+/// An equality whose right side is a column of the read's own table, written bare, and whose left
+/// is not, written the other way round: `:org_id = org_id` is `org_id = :org_id`, as the plan
+/// writes it where an index serves it, so one condition reads one way however the statement wrote
+/// it.
+fn column_first(condition: &str) -> String {
+    let bare = |side: &str| {
+        let side = side.trim();
+        (side.starts_with('"') && side.ends_with('"') && side.len() > 1 && !side[1..side.len() - 1].contains('"'))
+            || (!side.is_empty() && side.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !side.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let (mut depth, mut quote, mut at) = (0i32, None::<char>, None);
+    for (i, c) in condition.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ' ') if depth == 0 && condition[i..].starts_with(" = ") => {
+                if at.is_some() {
+                    return condition.to_string();
+                }
+                at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    match at.map(|i| (&condition[..i], &condition[i + 3..])) {
+        Some((left, right)) if bare(right) && !bare(left) => format!("{right} = {left}"),
+        _ => condition.to_string(),
+    }
+}
+
+/// A condition with each column of the table named `alias` written bare: `invoices.org_id = $1`
+/// is `org_id = $1`. Another table's columns keep their alias.
+fn unqualified(condition: &str, alias: &str) -> String {
+    let quoted = format!("\"{}\".", alias.replace('"', "\"\""));
+    let bare = format!("{alias}.");
+    let plain = alias.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    let mut out = String::with_capacity(condition.len());
+    let mut quote = None::<char>;
+    let mut prev = None::<char>;
+    let mut rest = condition;
+    while let Some(c) = rest.chars().next() {
+        let at_word = quote.is_none() && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '"' | '.' | '$'));
+        if at_word {
+            if let Some(after) = rest.strip_prefix(quoted.as_str()).or_else(|| if plain { rest.strip_prefix(bare.as_str()) } else { None }) {
+                rest = after;
+                prev = None;
+                continue;
+            }
+        }
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// The finding of a scan node read whole by `condition`, if the catalog confirms it: the condition
@@ -933,7 +1125,7 @@ pub fn mysql(plan: &Value, tables: &HashMap<String, (String, String)>, leading: 
     let mut out = Vec::new();
     let mut unchecked = None;
     mysql_node(plan, tables, leading, &mut out, &mut unchecked);
-    Planned { scans: distinct(out), unchecked }
+    Planned { scans: distinct(out), unchecked, reads: None }
 }
 
 fn mysql_node(node: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>, out: &mut Vec<Scan>, unchecked: &mut Option<String>) {
@@ -1167,7 +1359,75 @@ mod tests {
             leading: [("calls", vec!["id", "workspace_id"]), ("models", vec!["name"]), ("workspaces", vec!["id"])].into_iter().map(|(t, c)| (key(t), c.into_iter().map(String::from).collect())).collect(),
             index_leading: [("calls_pkey", "id"), ("calls_workspace_id_at_idx", "workspace_id"), ("models_pkey", "name"), ("workspaces_pkey", "id")].into_iter().map(|(i, c)| (key(i), c.to_string())).collect(),
             textual: Default::default(),
+            predicates: Default::default(),
         }
+    }
+
+    fn reads(plan: &Value, names: &[&str], catalog: &PgCatalog) -> Vec<(String, Vec<String>)> {
+        postgres_reads(plan, &placeholders(names), catalog).into_iter().map(|r| (r.table, r.conditions)).collect()
+    }
+
+    fn read(table: &str, conditions: &[&str]) -> (String, Vec<String>) {
+        (table.to_string(), conditions.iter().map(|c| c.to_string()).collect())
+    }
+
+    #[test]
+    fn each_read_of_a_postgres_plan_has_the_conjuncts_of_its_conditions() {
+        // `select id from invoices where org_id = :org_id and deleted_at is null`
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Filter": "((invoices.deleted_at IS NULL) AND (invoices.org_id = $1))"}}]);
+        assert_eq!(reads(&plan, &["org_id"], &catalog()), [read("public.invoices", &["deleted_at IS NULL", "org_id = :org_id"])]);
+        // An OR is one condition, whose branches no row need meet both of.
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Filter": "((invoices.deleted_at IS NULL) AND ((invoices.org_id = $1) OR (invoices.cents = 0)))"}}]);
+        assert_eq!(reads(&plan, &["org_id"], &catalog()), [read("public.invoices", &["deleted_at IS NULL", "(org_id = :org_id) OR (cents = 0)"])]);
+        // A join: each table's read has its own conditions, the equality carried through the join
+        // among them, and another table's column keeps its alias.
+        let plan = json!([{"Plan": {"Node Type": "Nested Loop", "Plans": [
+            {"Node Type": "Index Only Scan", "Index Name": "orgs_pkey", "Relation Name": "orgs", "Schema": "public", "Alias": "o", "Index Cond": "(o.id = $1)"},
+            {"Node Type": "Index Scan", "Index Name": "invoices_pkey", "Relation Name": "invoices", "Schema": "public", "Alias": "i", "Index Cond": "(i.id = o.id)", "Filter": "((i.deleted_at IS NULL) AND (i.org_id = $1))"}
+        ]}}]);
+        assert_eq!(reads(&plan, &["org_id"], &catalog()), [read("public.orgs", &["id = :org_id"]), read("public.invoices", &["id = o.id", "deleted_at IS NULL", "org_id = :org_id"])]);
+        // The table an UPDATE writes is read by the scan beneath it.
+        let plan = json!([{"Plan": {"Node Type": "ModifyTable", "Operation": "Update", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Plans": [
+            {"Node Type": "Index Scan", "Index Name": "invoices_pkey", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Index Cond": "(invoices.id = $2)", "Filter": "(invoices.org_id = $3)"}
+        ]}}]);
+        assert_eq!(reads(&plan, &["cents", "id", "org_id"], &catalog()), [read("public.invoices", &["id = :id", "org_id = :org_id"])]);
+        // An equality reads with the table's column first, however the statement wrote it.
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Filter": "(($1 = invoices.org_id) AND (o.id = invoices.org_id) AND (invoices.org_id = invoices.id))"}}]);
+        assert_eq!(reads(&plan, &["org_id"], &catalog()), [read("public.invoices", &["org_id = :org_id", "org_id = o.id", "org_id = id"])]);
+        // A string or a quoted name holding a parenthesis or ` AND ` splits nothing.
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "notes", "Schema": "public", "Alias": "My Notes", "Filter": "((\"My Notes\".body = 'a AND (b'::text) AND (\"My Notes\".\"x AND y\" = $1))"}}]);
+        assert_eq!(reads(&plan, &["x"], &catalog()), [read("public.notes", &["body = 'a AND (b'::text", "\"x AND y\" = :x"])]);
+    }
+
+    #[test]
+    fn a_partial_index_a_read_relies_on_lends_its_predicate() {
+        let mut catalog = catalog();
+        catalog.predicates.insert(("public".into(), "invoices_live".into()), "(deleted_at IS NULL)".into());
+        catalog.predicates.insert(("public".into(), "invoices_open".into()), "(paid_at IS NULL)".into());
+        let index = |name: &str| json!({"Node Type": "Bitmap Index Scan", "Index Name": name, "Index Cond": "(invoices.org_id = $1)"});
+        // The plan leaves the predicate unsaid where the index's every entry meets it.
+        let plan = json!([{"Plan": {"Node Type": "Index Scan", "Index Name": "invoices_live", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Index Cond": "(invoices.org_id = $1)"}}]);
+        assert_eq!(reads(&plan, &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id", "deleted_at IS NULL"])]);
+        let heap = |child: Value| json!([{"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Recheck Cond": "(invoices.org_id = $1)", "Plans": [child]}}]);
+        assert_eq!(reads(&heap(index("invoices_live")), &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id", "deleted_at IS NULL"])]);
+        // Rows from two indexes at once meet both predicates; rows from either, neither.
+        let both = heap(json!({"Node Type": "BitmapAnd", "Plans": [index("invoices_live"), index("invoices_open")]}));
+        assert_eq!(reads(&both, &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id", "deleted_at IS NULL", "paid_at IS NULL"])]);
+        let either = heap(json!({"Node Type": "BitmapOr", "Plans": [index("invoices_live"), index("invoices_open")]}));
+        assert_eq!(reads(&either, &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id"])]);
+    }
+
+    #[test]
+    fn a_partition_is_read_as_its_partitioned_table_once() {
+        let mut catalog = catalog();
+        for n in 1..=2 {
+            catalog.roots.insert(("public".into(), format!("ev_p{n}")), ("public".into(), "ev".into()));
+        }
+        let scan = |n: u32| json!({"Node Type": "Seq Scan", "Relation Name": format!("ev_p{n}"), "Schema": "public", "Alias": format!("ev_{n}"), "Filter": format!("(ev_{n}.kind = $1)")});
+        let plan = json!([{"Plan": {"Node Type": "Append", "Plans": [scan(1), scan(2)]}}]);
+        assert_eq!(reads(&plan, &["kind"], &catalog), [read("public.ev", &["kind = :kind"])]);
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "ev_p2", "Schema": "public", "Alias": "ev_p2", "Filter": "(ev_p2.kind = $1)"}}]);
+        assert_eq!(reads(&plan, &["kind"], &catalog), [read("public.ev_p2", &["kind = :kind"])]);
     }
 
     fn found(plan: &Value, names: &[&str]) -> Vec<String> {

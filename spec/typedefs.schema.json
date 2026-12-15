@@ -1692,6 +1692,13 @@
         "external": {
           "description": "Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network.",
           "const": true
+        },
+        "reads": {
+          "description": "Each read of a table in the database's own plan of the statement, with the conditions every row it reads meets: a statement whose read of `public.invoices` lists `org_id = :org_id` reads only rows of that org there. Absent where no plan was read, so a table in `tables` that no read names may be read under any condition. Postgres only, from the generic plan `reylo lint` reads.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableRead"
+          }
         }
       },
       "required": [
@@ -1706,6 +1713,29 @@
         "readlock",
         "write"
       ]
+    },
+    "TableRead": {
+      "description": "One read of a table in a statement's plan.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "description": "The table, qualified as in `tables`: a partition's read names its partitioned table.",
+          "type": "string",
+          "minLength": 1
+        },
+        "conditions": {
+          "description": "Each condition the database applies to every row it reads here, one conjunct each, written as the database writes it, the table's own columns unqualified and each parameter as the statement names it (`deleted_at IS NULL`, `org_id = :org_id`). A partial index's predicate the read relies on is one too.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "table",
+        "conditions"
+      ],
+      "unevaluatedProperties": false
     }
   }
 }

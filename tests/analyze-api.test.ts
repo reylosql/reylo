@@ -25,6 +25,13 @@ function cli(url: string, sql: string): StatementDescriptor {
   return descriptor;
 }
 
+/** A Postgres statement's capabilities but the reads of its plan, which a test of them names apart. */
+function effects(d: StatementDescriptor | undefined): Omit<NonNullable<StatementDescriptor["capabilities"]>, "reads"> | undefined {
+  if (!d?.capabilities) return d?.capabilities;
+  const { reads: _, ...rest } = d.capabilities;
+  return rest;
+}
+
 /** Each statement's descriptor from the API, checked against the command line's for it. */
 async function same(url: string, statements: string[]): Promise<StatementDescriptor[]> {
   const found = await Promise.all(statements.map((sql) => analyze({ url, sql })));
@@ -182,31 +189,35 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "update queue set (ticket, note) = (default, 'retry') where id = :id",
       "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
     ]);
-    assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
+    assert.deepEqual(effects(read), { tables: { "public.users": "read" } });
+    // Each read of a table in the statement's plan, with the conditions every row it reads meets.
+    assert.deepEqual(read!.capabilities!.reads, [{ table: "public.users", conditions: ["id = :id"] }]);
+    assert.deepEqual(triggered!.capabilities!.reads, [{ table: "public.jobs", conditions: ["id = :id"] }]);
+    assert.equal(begin!.capabilities!.reads, undefined);
     // A view reads the tables it is made of.
-    assert.deepEqual(view!.capabilities, { tables: { "public.posts": "read", "public.titles": "read", "public.users": "read" } });
+    assert.deepEqual(effects(view), { tables: { "public.posts": "read", "public.titles": "read", "public.users": "read" } });
     // An identity column's sequence is written by the insert.
-    assert.deepEqual(inserted!.capabilities, { tables: { "public.users": "write", "public.users_id_seq": "write" } });
+    assert.deepEqual(effects(inserted), { tables: { "public.users": "write", "public.users_id_seq": "write" } });
     // ON DELETE CASCADE deletes from the table that refers, and the key's check locks the rows it reads.
-    assert.deepEqual(deleted!.capabilities, { tables: { "public.posts": "write", "public.users": "write" } });
-    assert.deepEqual(locked!.capabilities, { tables: { "public.jobs": "readlock" } });
+    assert.deepEqual(effects(deleted), { tables: { "public.posts": "write", "public.users": "write" } });
+    assert.deepEqual(effects(locked), { tables: { "public.jobs": "readlock" } });
     // A trigger's body is not read: any table, and anything a function may do but end the transaction.
-    assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
-    assert.deepEqual(ticket!.capabilities, { tables: { "public.tickets": "write" } });
-    assert.deepEqual(set!.capabilities, { tables: {}, session: true });
-    assert.deepEqual(begin!.capabilities, { tables: {}, transaction: true });
-    assert.deepEqual(notify!.capabilities, { tables: {}, external: true });
+    assert.deepEqual(effects(triggered), { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(effects(ticket), { tables: { "public.tickets": "write" } });
+    assert.deepEqual(effects(set), { tables: {}, session: true });
+    assert.deepEqual(effects(begin), { tables: {}, transaction: true });
+    assert.deepEqual(effects(notify), { tables: {}, external: true });
     // DDL sets off any event trigger, whose code is not read.
-    assert.deepEqual(ddl!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(effects(ddl), { tables: "unknown", ddl: true, session: true, external: true });
     // A dot inside a quoted name is part of it: "a.b" is its own table, never the table b of the schema a, so its write sets off its trigger.
-    assert.deepEqual(dottedRead!.capabilities, { tables: { 'public."a.b"': "read" } });
-    assert.deepEqual(dottedWrite!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
-    assert.deepEqual(schemaWrite!.capabilities, { tables: { "a.b": "write" } });
+    assert.deepEqual(effects(dottedRead), { tables: { 'public."a.b"': "read" } });
+    assert.deepEqual(effects(dottedWrite), { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(effects(schemaWrite), { tables: { "a.b": "write" } });
     // ON UPDATE SET DEFAULT runs the referring column's default, which writes its sequence.
-    assert.deepEqual(rehomed!.capabilities, { tables: { "public.fallback": "write", "public.owners": "write", "public.pets": "write" } });
+    assert.deepEqual(effects(rehomed), { tables: { "public.fallback": "write", "public.owners": "write", "public.pets": "write" } });
     // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
-    assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
-    assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    assert.deepEqual(effects(retried), { tables: { "public.queue": "write", "public.tickets": "write" } });
+    assert.deepEqual(effects(merged), { tables: { "public.queue": "write", "public.tickets": "write" } });
   } finally {
     await db.drop();
   }
@@ -224,8 +235,8 @@ test("analyze names an extension's own tables only where the statement runs that
   try {
     const [tagged, plain] = await same(db.url, ["select id from tagged where id = :id", "select id from plain where note = :note"]);
     // A column of hstore's type runs hstore's code, which may read what hstore owns, and so may a comparison, whose = may be hstore's; pg_stat_statements' views are another extension's.
-    assert.deepEqual(tagged!.capabilities, { tables: { "public.hstore_own": "read", "public.tagged": "read" } });
-    assert.deepEqual(plain!.capabilities, { tables: { "public.hstore_own": "read", "public.plain": "read" } });
+    assert.deepEqual(effects(tagged), { tables: { "public.hstore_own": "read", "public.tagged": "read" } });
+    assert.deepEqual(effects(plain), { tables: { "public.hstore_own": "read", "public.plain": "read" } });
   } finally {
     await db.drop();
   }

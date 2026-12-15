@@ -170,7 +170,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
         // A lock, or a connection lost: the host's. A statement the server or the driver won't
         // explain (one whose text the driver reads a `:name` in) has no plan to read.
         Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
-        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")), reads: None }),
     };
     let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
     let failed = |e: mysql_async::Error| answers::failed(e, |m| m);

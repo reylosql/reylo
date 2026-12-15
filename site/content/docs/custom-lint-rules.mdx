@@ -39,7 +39,9 @@ Run it against your dev database. Reylo analyzes each query without running it:
 
 ```terminal
 $ reylo analyze 'queries/**/*.sql' | node scripts/lint-queries.ts
+queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
 queries/billing/list_invoices.sql: sorts on no unique key, so rows that tie can move between pages
+queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
 queries/jobs/claim_job.sql: leaves state on its connection, which a pooler hands to other queries
 queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hands to other queries
 queries/orgs/delete_org.sql: touches public.invoices, which belongs to queries/billing/
@@ -57,19 +59,30 @@ The patterns below run against this Postgres schema and set of queries:
 ```sql tab="schema.sql"
 create table orgs (id int primary key, name text not null);
 create table users (id int primary key, org_id int not null references orgs on delete cascade, email text not null unique);
-create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now());
+create table invoices (id int primary key, org_id int not null references orgs on delete cascade, cents int not null, created_at timestamptz not null default now(), deleted_at timestamptz);
+```
+
+```sql tab="queries/billing/free_invoices.sql"
+-- An org's invoices with nothing to pay.
+select id, cents from invoices
+where (org_id = :org_id or cents = 0) and deleted_at is null
 ```
 
 ```sql tab="queries/billing/get_invoice.sql"
 -- One invoice by its id.
-select id, org_id, cents from invoices where id = :id
+select id, org_id, cents from invoices where id = :id and org_id = :org_id and deleted_at is null
 ```
 
 ```sql tab="queries/billing/list_invoices.sql"
 -- An org's invoices, newest first.
 select id, cents, created_at from invoices
-where org_id = :org_id
+where org_id = :org_id and deleted_at is null
 order by created_at desc
+```
+
+```sql tab="queries/billing/set_cents.sql"
+-- Changes an invoice's amount.
+update invoices set cents = :cents where id = :id and org_id = :org_id
 ```
 
 ```sql tab="queries/jobs/claim_job.sql"
@@ -142,6 +155,38 @@ queries/reports/revenue.sql: touches public.invoices, which belongs to queries/b
 ```
 
 Pair this with your linter's import rules to restrict which app modules can import each owner directory.
+
+### Required conditions
+
+On Postgres, `capabilities.reads` lists each table read from the database's plan and the conditions applied to every row. Check them to require tenant or soft-delete filters on protected tables:
+
+```ts title="scripts/rules.ts"
+// The conditions every read of each table must keep, outside reports, which read every org.
+const required: Record<string, string[]> = {
+  "public.invoices": ["org_id = :org_id", "deleted_at IS NULL"],
+};
+
+export function requiredConditions({ file, capabilities }: Statement): string[] {
+  if (file.startsWith("queries/reports/")) return [];
+  const tables = capabilities?.tables ?? {};
+  if (tables === "unknown") return ["may touch tables Reylo can't name"];
+  if (!capabilities?.reads) {
+    return Object.keys(tables).filter((t) => required[t]).map((t) => `touches ${t}, whose conditions Reylo can't read here`);
+  }
+  return capabilities.reads.flatMap(({ table, conditions }) =>
+    (required[table] ?? []).filter((c) => !conditions.includes(c)).map((c) => `reads ${table} without ${c}`),
+  );
+}
+```
+
+An `OR` keeps both branches in one condition (`(org_id = :org_id) OR (cents = 0)`), so it won't match `org_id = :org_id`. An `update` on `invoices` without `deleted_at is null` fails too:
+
+```terminal
+queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
+queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
+```
+
+Conditions use Postgres's spelling (`IS NULL` uppercase), unqualified columns, and your parameter names. Postgres carries equalities through joins, subqueries, and views, so `join orgs o on i.org_id = o.id where o.id = :org_id` still lists `org_id = :org_id` on `invoices`. Predicates from partial indexes the plan relies on appear too.
 
 ### Read-only directories
 
@@ -230,6 +275,7 @@ Each JSON descriptor conforms to [Reylo Type Defs](/docs/typedefs) and exposes t
 - **Parameters and columns:** Both `params` and `result.columns` list the name, type, and nullability of every parameter and column.
 - **Cardinality, keys, and order:** The `result.cardinality` field distinguishes `one` and `at_most_one` from `many` and `none`. Unique column sets live in `result.unique`, and sorted columns live in `result.order`.
 - **Table access:** Each touched table in `capabilities.tables` maps to `read`, `readlock` for locks, or `write`. Analysis follows views, foreign-key actions, and sequence defaults. A function or trigger whose body Reylo doesn't read makes it `"unknown"`.
+- **Read conditions:** On Postgres, `capabilities.reads` lists each planned table read as `{ table, conditions }`. Each condition applies to every row read there, including join equalities and partial-index predicates. The field is absent on other databases and when no plan is made.
 - **Side effects:** Flags on `capabilities` mark what else a statement may do:
   - `ddl` changes the schema.
   - `transaction` begins or ends a transaction.

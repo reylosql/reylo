@@ -427,17 +427,21 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Err(message) => return fail(&message),
         };
         let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-        let (descriptor, analysis) = match window.check(session, target, at, &version).await {
+        let (mut descriptor, analysis) = match window.check(session, target, at, &version).await {
             Ok(checked) => checked,
             Err(failure) => return fail(&failed(input, &failure)),
         };
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
-        // nothing, and stops nothing: the next analysis finds a lost connection.
+        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads,
+        // with their conditions, go into the capabilities, where the plan says them.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
             if let Ok(planned) = session.scans(&input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
+                }
+                if let (Some(capabilities), Some(reads)) = (descriptor.capabilities.as_mut(), planned.reads) {
+                    capabilities.reads = Some(reads);
                 }
             }
         }

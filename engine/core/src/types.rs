@@ -907,6 +907,19 @@ pub struct Capabilities {
     /// the network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    /// Each read of a table in the database's own plan of the statement, with the conditions every
+    /// row it reads meets; absent where no plan was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<TableRead>>,
+}
+
+/// One read of a table in a statement's plan: the table, qualified as in `tables`, and each
+/// condition the database applies to every row it reads there, written as the database writes it,
+/// the table's own columns unqualified and each parameter as the statement names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRead {
+    pub table: String,
+    pub conditions: Vec<String>,
 }
 
 /// The tables a statement touches, by the name the database qualifies each with, or `unknown`.
@@ -964,6 +977,7 @@ impl Capabilities {
     pub fn check(&self) -> Result<(), String> {
         match &self.tables {
             CapabilityTables::Named(tables) if tables.keys().any(String::is_empty) => Err("a table of capabilities has no name".into()),
+            _ if self.reads.iter().flatten().any(|read| read.table.is_empty()) => Err("a read of capabilities names no table".into()),
             _ => Ok(()),
         }
     }
@@ -2854,6 +2868,9 @@ mod tests {
         let named = read(json!({"tables": {"public.jobs": "readlock", "public.posts": "write"}}));
         assert!(!named.tables_unknown());
         assert!(read(json!({"tables": "unknown", "ddl": true, "session": true, "external": true})).tables_unknown());
+        let planned = read(json!({"tables": {"public.invoices": "read"}, "reads": [{"table": "public.invoices", "conditions": ["org_id = :org_id", "deleted_at IS NULL"]}]}));
+        assert_eq!(planned.reads.as_deref().map(<[TableRead]>::len), Some(1));
+        assert!(Capabilities { reads: Some(vec![TableRead::default()]), ..Capabilities::default() }.check().is_err());
         assert_eq!(read(json!({"tables": {}, "transaction": true})).tables, CapabilityTables::default());
         assert!(serde_json::from_value::<Capabilities>(json!({"tables": "all"})).is_err());
         assert!(serde_json::from_value::<Capabilities>(json!({"tables": {"t": "lock"}})).is_err());

@@ -89,14 +89,14 @@ impl Session {
     pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
         Ok(match sqlite_scans(&db, &analysis.rewritten.sql) {
-            Ok(scans) => crate::scans::Planned { scans, unchecked: None },
+            Ok(scans) => crate::scans::Planned { scans, unchecked: None, reads: None },
             Err(e) => {
                 // The message alone: an input error's own text repeats the whole statement.
                 let message = match e {
                     rusqlite::Error::SqlInputError { msg, .. } => msg,
                     other => other.to_string(),
                 };
-                crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")) }
+                crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")), reads: None }
             }
         })
     }

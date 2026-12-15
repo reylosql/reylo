@@ -544,7 +544,17 @@ export interface Capabilities {
   session?: true;
   /** Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network. */
   external?: true;
+  /** Each read of a table in the database's own plan of the statement, with the conditions every row it reads meets: a statement whose read of `public.invoices` lists `org_id = :org_id` reads only rows of that org there. Absent where no plan was read, so a table in `tables` that no read names may be read under any condition. Postgres only, from the generic plan `reylo lint` reads. */
+  reads?: TableRead[];
 }
 
 /** The most a statement may do to a table's rows, each covering the ones before it: `read`; `readlock`, which reads them and locks them until its transaction ends (`FOR UPDATE`, `LOCK TABLE`); and `write`, which inserts, updates or deletes them. */
 export type Access = "read" | "readlock" | "write";
+
+/** One read of a table in a statement's plan. */
+export interface TableRead {
+  /** The table, qualified as in `tables`: a partition's read names its partitioned table. */
+  table: string;
+  /** Each condition the database applies to every row it reads here, one conjunct each, written as the database writes it, the table's own columns unqualified and each parameter as the statement names it (`deleted_at IS NULL`, `org_id = :org_id`). A partial index's predicate the read relies on is one too. */
+  conditions: string[];
+}
