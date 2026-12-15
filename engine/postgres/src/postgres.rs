@@ -276,7 +276,7 @@ pub const REQUIRED_COLUMNS_QUERY: &str = concat!(
 /// `not_null_rows`); the eighth, whether the column holds what is written to it, which a
 /// generated column does not; the ninth, the relation's name as `$1` gives it; the tenth and the
 /// eleventh, the column's type and its type modifier (`numeric(10,2)`'s), which a parameter
-/// written whole to it takes. Last is a single-column primary key's qualified name, on that
+/// written whole to it takes. Last is a single-column primary key's qualified name and type, on that
 /// column and on each unambiguous foreign key to it. A key serving both roles is neither.
 /// A NOT ENFORCED constraint cannot be validated (pg_constraint.c, CreateConstraintEntry).
 /// A partitioned parent's key covers its partitions, unlike plain inheritance. The copies
@@ -287,7 +287,7 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
     a.attname::pg_catalog.text, a.attnotnull AND ",
     not_null_rows!("c.oid", "a.attname"),
     ", a.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog.\"char\", x.name, a.atttypid::pg_catalog.int8, a.atttypmod, \
-    (SELECT ARRAY[ns.nspname::pg_catalog.text, t.relname::pg_catalog.text, b.attname::pg_catalog.text] \
+    (SELECT ARRAY[ns.nspname::pg_catalog.text, t.relname::pg_catalog.text, b.attname::pg_catalog.text, pg_catalog.textin(pg_catalog.oidout(b.atttypid))] \
      FROM pg_catalog.pg_constraint k \
      JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) (CASE WHEN k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" THEN k.confrelid ELSE k.conrelid END) \
      JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) t.relnamespace \
@@ -296,8 +296,6 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
      WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL AND k.convalidated \
        AND (k.oid OPERATOR(pg_catalog.=) p.oid OR (k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.confkey[1] OPERATOR(pg_catalog.=) b.attnum)) \
        AND p.conkey[2] IS NULL AND p.convalidated AND k.conparentid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
-       AND (a.atttypid OPERATOR(pg_catalog.=) b.atttypid OR (a.atttypid OPERATOR(pg_catalog.=) ANY ('{20,21,23}'::pg_catalog.oid[]) \
-         AND b.atttypid OPERATOR(pg_catalog.=) ANY ('{20,21,23}'::pg_catalog.oid[]))) \
        AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}'::pg_catalog.\"char\"[]) AND t.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}'::pg_catalog.\"char\"[]) \
        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) t.oid \
          OR (c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" AND i.inhparent OPERATOR(pg_catalog.=) c.oid) \
@@ -972,6 +970,23 @@ fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::P
     out
 }
 
+/// A key, a referencing column and a parameter can differ in width. In particular
+/// Postgres describes the parameter of `varchar_column = $1` as text.
+fn compatible_id(left: u32, right: u32) -> bool {
+    use crate::pgtypes::oid;
+    let both = |types: &[u32]| types.contains(&left) && types.contains(&right);
+    both(&[oid::INT2, oid::INT4, oid::INT8]) || both(&[oid::TEXT, oid::VARCHAR]) || both(&[oid::UUID])
+}
+
+fn column_identity(column: u32, key: &Value) -> Option<String> {
+    let parts = as_strings(key)?;
+    let (ty, names) = parts.split_last()?;
+    if names.len() != 3 || !compatible_id(column, ty.parse().ok()?) {
+        return None;
+    }
+    Some(names.iter().map(|s| crate::pgtypes::quote_ident(s)).collect::<Vec<_>>().join("."))
+}
+
 /// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
 /// on its own, so that a later statement naming it reads no more ([`Host::query_each`]).
 fn by_relation(host: &Host, sql: &str, relations: &[String]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
@@ -1629,6 +1644,7 @@ impl<'a> Engine<'a> {
             NodeEnum::InsertStmt(_) => None,
             NodeEnum::DeleteStmt(s) => s.where_clause.as_deref(),
             NodeEnum::UpdateStmt(s) => s.where_clause.as_deref(),
+            NodeEnum::MergeStmt(s) => s.join_condition.as_deref(),
             _ => return None,
         };
         let (targets, from, with) = jsonshape::top_context(top)?;
@@ -1649,12 +1665,15 @@ impl<'a> Engine<'a> {
         };
 
         let mut uses = vec![Vec::new(); raw.params.len()];
-        let mut record = |number: i32, key, equality| {
+        let mut record = |number: i32, key, param_side: Option<usize>| {
             let i = usize::try_from(number).ok()?.checked_sub(1)?;
             let ty = *raw.params.get(i)?;
-            if types.get(&key)?.0 != ty { return None }
-            if equality {
-                trust.resolves(Kind::Infix, "=", &[Operand::Is(ty), Operand::Is(ty)])?;
+            let column = types.get(&key)?.0;
+            if !compatible_id(column, ty) { return None }
+            if let Some(side) = param_side {
+                let mut operands = [Operand::Is(column); 2];
+                operands[side] = Operand::Param(Some(ty));
+                trust.resolves(Kind::Infix, "=", &operands)?;
             }
             uses[i].push(ids.get(&key)?);
             Some(())
@@ -1666,10 +1685,10 @@ impl<'a> Engine<'a> {
                     Some(NodeEnum::BoolExpr(b)) => pending.extend(&b.args),
                     Some(NodeEnum::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 && e.name.len() == 1 && name(&e.name[0]) == Some("=") => {
                         let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
-                        for (col, param) in [(l, r), (r, l)] {
+                        for (param, col, side) in [(l, r, 0), (r, l, 1)] {
                             if let (Some(NodeEnum::ColumnRef(c)), Some(NodeEnum::ParamRef(p))) = (&col.node, &param.node) {
                                 if let Some(key) = resolve(level, &c.fields) {
-                                    record(p.number, key, true);
+                                    record(p.number, key, Some(side));
                                 }
                             }
                         }
@@ -1684,7 +1703,7 @@ impl<'a> Engine<'a> {
             equalities(&level, clause);
         }
         for &(number, rel, att) in bare_written {
-            record(number, (rel, att), false);
+            record(number, (rel, att), None);
         }
         let mut counts = HashMap::new();
         for p in &lexed.placeholders {
@@ -1701,10 +1720,13 @@ impl<'a> Engine<'a> {
         // Use the same places as the shape analysis, including the server's
         // widths when more than one star can expand. An origin alone cannot
         // distinguish a bare read from the same column cast to its own type.
+        let rows = Rows::of(top);
         for (target, place) in targets.iter().zip(places) {
             let (Some(NodeEnum::ResTarget(t)), Some(place)) = (&target.node, place) else { continue };
             let Some(val) = t.val.as_deref() else { continue };
             let Some(NodeEnum::ColumnRef(c)) = &val.node else { continue };
+            let returned = rows.as_ref().and_then(|rows| rows.read(c, &|_| false));
+            let c = returned.as_ref().map_or(c, |(column, _)| column);
             let mut mark = |i: usize, key| {
                 let col = &raw.columns[i];
                 let origin = (col.table, col.attnum);
@@ -1714,6 +1736,8 @@ impl<'a> Engine<'a> {
             };
             if jsonshape::is_star(val) {
                 let (_, prefix) = c.fields.split_last()?;
+                // MERGE's bare star does not follow the order of the probe's FROM.
+                if prefix.is_empty() && matches!(top, NodeEnum::MergeStmt(_)) { continue }
                 let qualifier = prefix.iter().map(name).collect::<Option<Vec<_>>>()?;
                 let Some(sources) = level.star_sources(&qualifier).filter(|s| s.len() == place.len()) else { continue };
                 for (i, (relation, column)) in place.clone().zip(sources) {
@@ -1747,11 +1771,8 @@ impl<'a> Engine<'a> {
             }
             if let (Some(type_oid), Some(typmod)) = (row.get(9).and_then(as_u32), row.get(10).and_then(Value::as_i64)) {
                 self.column_types.borrow_mut().insert((oid, attnum as i32), (type_oid, typmod as i32));
-                if matches!(type_oid, 20 | 21 | 23 | 25 | 2950) {
-                    if let Some(parts) = row.get(11).and_then(as_strings).filter(|p| p.len() == 3) {
-                        let key = parts.iter().map(|s| crate::pgtypes::quote_ident(s)).collect::<Vec<_>>().join(".");
-                        self.identities.borrow_mut().insert((oid, attnum as i32), key);
-                    }
+                if let Some(key) = row.get(11).and_then(|key| column_identity(type_oid, key)) {
+                    self.identities.borrow_mut().insert((oid, attnum as i32), key);
                 }
             }
             // The columns by the relation's name as the statement writes it (`public.kv` or

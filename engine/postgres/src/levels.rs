@@ -201,20 +201,20 @@ impl Level {
     }
 
     /// Each ON clause sees just its join's two sides, before the join's alias hides them.
-    /// A write's first item is its target table, never a same-named WITH query.
+    /// A write's leftmost table is its target, never a same-named WITH query.
+    /// A MERGE can join it to a source that does read the WITH query.
     pub(crate) fn with_joins(from: &[Node], withs: &Withs, columns: &Columns, writing: bool, on: &mut dyn FnMut(&Level, &Node)) -> Level {
         let mut level = Level::default();
-        let empty = Withs::default();
         for (i, item) in from.iter().enumerate() {
-            level.read(item, if writing && i == 0 { &empty } else { withs }, columns, on);
+            level.read(item, withs, columns, writing && i == 0, on);
         }
         level
     }
 
-    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns, on: &mut dyn FnMut(&Level, &Node)) {
+    fn read(&mut self, item: &Node, withs: &Withs, columns: &Columns, target: bool, on: &mut dyn FnMut(&Level, &Node)) {
         match item.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
-                let with = withs.get(&rv.relname).filter(|_| rv.schemaname.is_empty());
+                let with = withs.get(&rv.relname).filter(|_| !target && rv.schemaname.is_empty());
                 let shown = match with {
                     Some(shown) => shown.clone(),
                     None => {
@@ -255,8 +255,11 @@ impl Level {
             }
             Some(NodeEnum::JoinExpr(j)) => {
                 let mut inner = Level::default();
-                for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
-                    inner.read(side, withs, columns, on);
+                if let Some(left) = j.larg.as_deref() {
+                    inner.read(left, withs, columns, target, on);
+                }
+                if let Some(right) = j.rarg.as_deref() {
+                    inner.read(right, withs, columns, false, on);
                 }
                 if let Some(quals) = j.quals.as_deref() {
                     on(&inner, quals);
@@ -278,7 +281,7 @@ impl Level {
             }
             Some(NodeEnum::RangeTableSample(t)) => {
                 if let Some(relation) = t.relation.as_deref() {
-                    self.read(relation, withs, columns, on);
+                    self.read(relation, withs, columns, target, on);
                 }
             }
             // XMLTABLE, JSON_TABLE and whatever else a FROM takes: an item of unknown columns.

@@ -165,6 +165,10 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     create table events(id integer primary key) partition by range(id);
     create table recent partition of events default;
     create table follows(id smallint not null references authors);
+    create table handles(id text primary key);
+    create table tags(id varchar(20) primary key);
+    create table subscriptions(handle varchar(8) not null references handles, tag text not null references tags);
+    create table codes(id char(8) primary key);
     create table attendees(id integer not null references events);
     create table inherited(id integer primary key);
     create table child() inherits (inherited);
@@ -173,6 +177,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
   `);
   try {
     const root = project(own.url, "postgres");
+    const returningRows = Number((await own.sql.unsafe("show server_version_num"))[0]!.server_version_num) >= 180000;
     const files = await declarations(root, {
       "read.sql": "select p.writer as id, p.id as writer from posts p where :author = p.writer and p.id = :post",
       "write.sql": "insert into posts(writer,id) values (:author,:post) returning *",
@@ -202,6 +207,14 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "target.sql": "with posts as (select 1 as id) delete from posts where posts.id = :id returning posts.id",
       "returning.sql": "with members as (select 1 as n) update members m set post = :post from posts p where m.post = p.id returning m.*, p.id::int as cast_id, p.id as post_id, p.*",
       "returning_cte.sql": "with members as (select id::int as n from authors) delete from members m using members q where m.author = :author returning m.*, m.post as post_id, q.*",
+      ...(returningRows ? {
+        "aliases.sql": "update posts set writer = :writer returning with (old as o, new as n) o.writer as was, n.writer as now, o.writer::int as cast_id, n.*",
+        "defaults.sql": "update posts set writer = null returning old.*, new.id as current_id",
+        "shadowed.sql": "update posts p set writer = null from authors as old returning old.id as author, new.id as post",
+        "insert_rows.sql": "insert into posts(id) values (:id) returning old.id as was, new.id as now",
+        "delete_rows.sql": "delete from posts returning old.id as was, new.id as now",
+        "merge_rows.sql": "with authors as (select id::int as id from public.authors) merge into posts p using authors a on p.writer = a.id and p.id = :id when matched then update set writer = a.id when not matched by source then delete returning old.id as was, new.id as now, a.id as source_id",
+      } : {}),
       "source.sql": "with posts as (select 1 as id) update posts p set writer = null from posts q where q.id = :id returning q.id",
       "separate.sql": "with changed as (update activity set (n, author) = (1, null)) insert into members(author, post) values (1, :id) returning post as id",
       "prefix.sql": "insert into members select :author, t.* from (values (1)) t",
@@ -215,9 +228,27 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "inherited.sql": "select id from inherited where id = :id",
       "attendees.sql": "select id from attendees where id = :id",
       "follows.sql": "select id from follows where id = :id",
+      "varchar.sql": "select handle as id from subscriptions where handle = :id",
+      "text.sql": "select tag as id from subscriptions where :id = tag",
+      "tags.sql": "select id from tags where :id = id",
+      "subscribe.sql": "insert into subscriptions(handle, tag) values (:handle, :tag) returning *",
+      "converted.sql": "select handle::text as id from subscriptions where handle = :id::text",
+      "codes.sql": "select id from codes where id = :id",
     });
     const author = 'Id<number, "public.authors.id">';
     const post = 'Id<number, "public.posts.id">';
+    const handle = 'Id<string, "public.handles.id">';
+    const tag = 'Id<string, "public.tags.id">';
+    for (const type of ["Params", "Row"]) assert.ok(files["subscribe.sql"]!.includes(`export type ${type} = { handle: ${handle}; tag: ${tag} };`), files["subscribe.sql"]!);
+    if (returningRows) {
+      assert.ok(files["aliases.sql"]!.includes(`export type Row = { was: ${author} | null; now: ${author} | null; cast_id: number | null; id: ${post}; writer: ${author} | null };`), files["aliases.sql"]!);
+      assert.ok(files["defaults.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null; current_id: ${post} };`), files["defaults.sql"]!);
+      assert.ok(files["shadowed.sql"]!.includes(`export type Row = { author: ${author}; post: ${post} };`), files["shadowed.sql"]!);
+      assert.ok(files["insert_rows.sql"]!.includes(`export type Row = { was: ${post} | null; now: ${post} };`), files["insert_rows.sql"]!);
+      assert.ok(files["delete_rows.sql"]!.includes(`export type Row = { was: ${post}; now: ${post} | null };`), files["delete_rows.sql"]!);
+      assert.ok(files["merge_rows.sql"]!.includes(`export type Params = { id: ${post} };`), files["merge_rows.sql"]!);
+      assert.ok(files["merge_rows.sql"]!.includes(`export type Row = { was: ${post}; now: ${post} | null; source_id: number | null };`), files["merge_rows.sql"]!);
+    }
     assert.ok(files["read.sql"]!.includes(`export type Row = { id: ${author}; writer: ${post} };`), files["read.sql"]!);
     assert.ok(files["read.sql"]!.includes(`export type Params = { author: ${author}; post: ${post} };`), files["read.sql"]!);
     assert.ok(files["write.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null };`), files["write.sql"]!);
@@ -232,7 +263,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     assert.ok(files["returning_cte.sql"]!.includes(`export type Params = { author: ${author} };`), files["returning_cte.sql"]!);
     assert.ok(files["returning_cte.sql"]!.includes(`export type Row = { author: ${author} | null; post: ${post} | null; post_id: ${post} | null; n: number | null };`), files["returning_cte.sql"]!);
     assert.ok(files["prefix.sql"]!.includes(`export type Params = { author: ${author} };`), files["prefix.sql"]!);
-    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source"]) {
+    for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source", "converted", "codes"]) {
       assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
     }
     const event = 'Id<number, "public.events.id">';
@@ -240,6 +271,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       qualified: post, with: post, beside: post, using: post, on: post, nested: post, schemas: post,
       archive: 'Id<number, "archive.posts.id">', path: post, target: post, separate: post,
       events: event, attendees: event, follows: author, star: author,
+      varchar: handle, text: tag, tags: tag,
     })) {
       const text = files[file + ".sql"]!;
       for (const type of ["Params", "Row"]) assert.ok(text.includes(`export type ${type} = { id: ${id} };`), file + ": " + text);
@@ -269,6 +301,25 @@ if (a && p) {
     }, own.url);
     assert.deepEqual(tsc(), []);
     assert.deepEqual(tsc("--exactOptionalPropertyTypes"), []);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a custom equality operator does not identify its parameter with a key", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_id_operator", `
+    create table tags(id varchar(20) primary key);
+    create function prefix(text, varchar) returns boolean language sql as 'select starts_with($2, $1)';
+    create operator = (leftarg = text, rightarg = varchar, function = prefix);
+  `);
+  try {
+    const files = await declarations(project(own.url, "postgres"), {
+      "prefix.sql": "select id from tags where :prefix = id",
+    });
+    const text = files["prefix.sql"]!;
+    assert.ok(text.includes("export type Params = { prefix: string };"), text);
+    assert.ok(text.includes('export type Row = { id: Id<string, "public.tags.id"> };'), text);
   } finally {
     await closeSessions();
     await own.drop();
