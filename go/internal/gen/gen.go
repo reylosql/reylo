@@ -187,11 +187,12 @@ func inputs(args []string) ([]*dir, error) {
 	}
 	byPath := map[string]*dir{}
 	proj := newProjects()
-	// The directories a recursive scan found, and those named outright, which are read as named.
+	// The directories a recursive scan found, and those named outright, which are read as named;
+	// each, as byPath, by its absolute path, however it was written.
 	walked, named := map[string]bool{}, map[string]bool{}
 	add := func(path string) error {
 		path = filepath.Clean(path)
-		if byPath[path] != nil {
+		if byPath[identity(path)] != nil {
 			return nil
 		}
 		entries, err := os.ReadDir(path)
@@ -205,7 +206,7 @@ func inputs(args []string) ([]*dir, error) {
 			}
 		}
 		if len(d.files) > 0 || generated(filepath.Join(path, "reylo.go")) {
-			byPath[path] = d
+			byPath[identity(path)] = d
 		}
 		return nil
 	}
@@ -227,14 +228,14 @@ func inputs(args []string) ([]*dir, error) {
 			if !strings.HasSuffix(a, ".sql") {
 				return nil, fmt.Errorf("%s is not a .sql file", a)
 			}
-			named[filepath.Clean(filepath.Dir(a))] = true
+			named[identity(filepath.Dir(a))] = true
 			if err := add(filepath.Dir(a)); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		if !recursive {
-			named[filepath.Clean(a)] = true
+			named[identity(a)] = true
 			if err := add(a); err != nil {
 				return nil, err
 			}
@@ -244,7 +245,7 @@ func inputs(args []string) ([]*dir, error) {
 			if err != nil || !e.IsDir() {
 				return err
 			}
-			walked[p] = true
+			walked[identity(p)] = true
 			if p == a {
 				return add(p)
 			}
@@ -281,7 +282,7 @@ func inputs(args []string) ([]*dir, error) {
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].path < dirs[j].path })
 	for _, d := range dirs {
-		if !walked[d.path] || named[d.path] {
+		if id := identity(d.path); !walked[id] || named[id] {
 			continue
 		}
 		if err := proj.untoldFor(d.path); err != nil {
@@ -289,6 +290,14 @@ func inputs(args []string) ([]*dir, error) {
 		}
 	}
 	return dirs, nil
+}
+
+// identity is the directory path names, as one string however it is written.
+func identity(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
 }
 
 // packageOf is the package the directory's own Go files declare, else its name as a package name.

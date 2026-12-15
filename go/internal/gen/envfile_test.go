@@ -117,8 +117,21 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(root, "app", "web", "manual", "m.sql"), "select 1;\n")
-	if dirs, err := inputs([]string{"app/web/...", "app/web/manual/m.sql"}); err != nil || len(dirs) != 1 || dirs[0].path != filepath.FromSlash("app/web/manual") {
-		t.Errorf("with a statement named beside a scan of its project: read %v, %v", dirs, err)
+	// However each path is written.
+	for _, args := range [][]string{{"app/web/...", "app/web/manual/m.sql"}, {"./app/web/...", filepath.Join(root, "app", "web", "manual", "m.sql")}} {
+		if dirs, err := inputs(args); err != nil || len(dirs) != 1 {
+			t.Errorf("with a statement named beside a scan of its project, as %q: read %v, %v", args, dirs, err)
+		}
+	}
+	// A statement at the scan's own root is the project's too.
+	if err := os.Remove(filepath.Join(root, "app", "web", "manual", "m.sql")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "app", "web", "w.sql"), "select 1;\n")
+	for _, scan := range []string{"app/web/...", "./app/web/...", filepath.Join(root, "app", "web") + "/..."} {
+		if _, err := inputs([]string{scan}); err == nil || !strings.Contains(err.Error(), `"dir" names ${REYLO_GO_TEST_NO_DIR}`) {
+			t.Errorf("with a scan of a project naming a variable nothing sets, as %q: %v", scan, err)
+		}
 	}
 }
 
