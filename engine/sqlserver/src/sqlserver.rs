@@ -139,11 +139,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
     // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let described = host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), declared.clone()], Scope::Statement);
-    // Without a tree there is no predicate analysis or nested shape inference. Ask in this
-    // same round whether the server reports identical metadata with the widest bindings.
+    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
+    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
+    // When syntax alone doesn't settle it, compare the result at the widest binding in this
+    // same round. The outer describe can't see the types of values nested inside JSON.
     let mut wider = Vec::new();
-    if statements.is_none() {
-        for declaration in wider_declarations(&deduced) {
+    if json_plan.probes.is_empty() {
+        for declaration in wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i])) {
             wider.push(host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), json!(declaration)], Scope::Statement));
         }
     }
@@ -153,7 +155,6 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     }
     let probe = plan.probe.as_ref().map(|probe| host.query(FIRST_RESULT_SET, vec![json!(probe), declared.clone()], Scope::Statement));
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
     let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{p}")), declared.clone()], Scope::Statement)).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
@@ -218,7 +219,6 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
-    let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
     let params: Vec<Param> = lexed
         .params
         .iter()
@@ -370,8 +370,8 @@ fn declarations(deduced: &Deduced) -> Option<String> {
 
 /// Only compare a single varying declaration. Two widened together can yield the original
 /// metadata even if widening either alone changes a decimal expression's precision or scale.
-fn wider_declarations(deduced: &Deduced) -> Vec<String> {
-    let mut varying = deduced.iter().enumerate().filter_map(|(i, d)| Some((i, crate::types::binding(d.as_ref()?)?.1)));
+fn wider_declarations(deduced: &Deduced, may_affect_result: impl Fn(usize) -> bool) -> Vec<String> {
+    let mut varying = deduced.iter().enumerate().filter_map(|(i, d)| Some((i, crate::types::binding(d.as_ref()?)?.1))).filter(|(i, _)| may_affect_result(*i));
     let Some((i, ty)) = varying.next() else { return Vec::new() };
     if varying.next().is_some() {
         return Vec::new();
@@ -656,8 +656,8 @@ mod tests {
     fn comparing_all_max_cannot_clear_two_independent_bindings() {
         let text = Some(Described { name: "varchar(30)".into(), max_length: 30, precision: 0, scale: 0, code_page: 1252 });
         let id = Some(Described { name: "int".into(), max_length: 4, precision: 10, scale: 0, code_page: 0 });
-        assert_eq!(wider_declarations(&vec![id, text.clone()]), ["@p_1 int, @p_2 varchar(max)", "@p_1 int, @p_2 nvarchar(max)"]);
-        assert!(wider_declarations(&vec![text.clone(), text]).is_empty());
+        assert_eq!(wider_declarations(&vec![id, text.clone()], |_| true), ["@p_1 int, @p_2 varchar(max)", "@p_1 int, @p_2 nvarchar(max)"]);
+        assert!(wider_declarations(&vec![text.clone(), text], |_| true).is_empty());
     }
 
     #[test]

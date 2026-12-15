@@ -266,6 +266,16 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     const filters = { term: ROW_1.title, label: ROW_1.label };
     assert.deepEqual(filtered["~standard"].query.encode(filters), [filters.term, filters.label]);
     assert.deepEqual(plain(await filtered.run(db.pool, filters)), [{ id: 1 }]);
+    // UNICODE returns int for either declaration, with or without a separate filter.
+    const code = start + "unicode(:term + N'x') as code" + from;
+    const stable = await built(root, "stable", code);
+    assert.deepEqual(stable["~standard"].query.encode({ term: "a" }), ["a"]);
+    const narrowed = await built(root, "narrowed", code + "where t.title = :title");
+    assert.deepEqual(narrowed["~standard"].query.encode({ term: "a", title: ROW_1.title }), ["a", ROW_1.title]);
+    assert.deepEqual(plain(await narrowed.run(db.pool, { term: "a".repeat(4001), title: ROW_1.title })), [{ code: 97 }]);
+    // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
+    const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
+    assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /SQL Server declaration/);
     const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
     const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
