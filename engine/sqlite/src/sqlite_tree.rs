@@ -164,6 +164,9 @@ pub struct PublicParam {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TableInfo {
     pub strict: bool,
+    /// A default, a generated column, a CHECK or an index of the table calls a function whose code
+    /// is the host's ([`Tree::host_calls`]), which SQLite runs as it writes a row.
+    pub host_calls: bool,
     /// The table is WITHOUT ROWID: its primary key is its rows' key (libSQL's `vector_top_k` returns it).
     pub without_rowid: bool,
     #[serde(deserialize_with = "present")]

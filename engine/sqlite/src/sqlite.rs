@@ -5351,6 +5351,8 @@ mod tests {
         // A value sets something, but a table to describe or a number of errors to report.
         assert_eq!(capabilities_of("pragma user_version = 5", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, ..named(&[]) });
         assert_eq!(capabilities_of("pragma table_info(t)", &Extras::default()), named(&[]));
+        // A limit on the heap is the whole process's.
+        assert_eq!(capabilities_of("pragma hard_heap_limit = 1000", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, external: true, ..named(&[]) });
         assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), any_table(false, false, false));
     }
 
@@ -5425,6 +5427,60 @@ mod tests {
         assert!(refused.diagnostics.iter().any(|d| d.message.contains("no such function: load_extension")), "{:?}", refused.diagnostics);
         // One both have is this SQLite's.
         assert_eq!(capabilities_of("select lower(name) as n from t", &listing(&["lower"])), named(&[("t", crate::types::Access::Read)]));
+        // A default, a CHECK or an index that calls one runs it as a row is written, and a read does not.
+        let schema = [
+            "create table ids (id text default (app_id()), n integer)",
+            "create table checked (data text check (app_valid(data)))",
+            "create table indexed (name text)",
+            "create index by_slug on indexed (slugify(name))",
+            "create table plain (n integer)",
+        ]
+        .map(String::from);
+        let calls = Extras { total: ["app_id", "app_valid"].map(|name| TotalFunction { name: name.into(), arity: if name == "app_id" { 0 } else { 1 }, returns: Affinity::Any }).to_vec(), host: None };
+        for sql in ["insert into ids (n) values (1)", "insert into checked (data) values ('{}')", "update checked set data = '{}'", "delete from indexed"] {
+            assert_eq!(analyze_ddl(sql, &schema, &calls).analysis.capabilities.unwrap(), unread(), "{sql}");
+        }
+        for (sql, table) in [("select data from checked", "checked"), ("select name from indexed", "indexed"), ("insert into plain (n) values (1)", "plain")] {
+            let access = if sql.starts_with("select") { crate::types::Access::Read } else { crate::types::Access::Write };
+            assert_eq!(analyze_ddl(sql, &schema, &calls).analysis.capabilities.unwrap(), named(&[(table, access)]), "{sql}");
+        }
+    }
+
+    #[test]
+    fn every_table_of_a_statement_is_named_however_many() {
+        let tables: Vec<String> = (0..300).map(|k| format!("t{k}")).collect();
+        let schema: Vec<String> = tables.iter().map(|t| format!("create table {t} (a integer)")).collect();
+        let union = tables.iter().map(|t| format!("select a from {t}")).collect::<Vec<_>>().join(" union all ");
+        let capabilities = analyze_ddl(&union, &schema, &Extras::default()).analysis.capabilities.unwrap();
+        assert_eq!(capabilities, named(&tables.iter().map(|t| (t.as_str(), crate::types::Access::Read)).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn what_a_virtual_table_prepares_as_it_connects_is_not_the_statement() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema, which
+        // SQLite then unloads, so the next statement on an FTS5 or R*Tree table connects it, and
+        // its module prepares statements of its own while SQLite prepares this one.
+        let schema = [
+            "create table notes (id integer primary key, body text)",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table boxes using rtree (id, x0, x1)",
+            "create virtual table vecs using app_module (embedding)",
+        ]
+        .map(String::from);
+        for (sql, kind, tables) in [
+            ("insert into docs (rowid, body) values (1, 'x')", StatementKind::Insert, None),
+            ("insert into boxes (id, x0, x1) values (1, 2, 3)", StatementKind::Insert, None),
+            ("delete from notes where id in (select rowid from docs where docs match 'x')", StatementKind::Delete, Some(named(&[("docs", crate::types::Access::Read), ("notes", crate::types::Access::Write)]))),
+            ("select id from boxes where x0 > 1", StatementKind::Select, Some(named(&[("boxes", crate::types::Access::Read)]))),
+        ] {
+            let analysis = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            assert_eq!(analysis.kind, Some(kind), "{sql}");
+            assert_eq!(analysis.read_only, kind == StatementKind::Select, "{sql}");
+            match tables {
+                Some(tables) => assert_eq!(analysis.capabilities.unwrap(), tables, "{sql}"),
+                None => assert!(analysis.capabilities.unwrap().tables_unknown(), "{sql}"),
+            }
+        }
     }
 
     #[test]

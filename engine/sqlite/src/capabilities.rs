@@ -53,8 +53,10 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
         }
     }
     // A function of the host's runs code the engine does not read (`load_extension`, which this
-    // SQLite leaves out, is one where the host's SQLite has it).
-    if t.host_calls {
+    // SQLite leaves out, is one where the host's SQLite has it), called by the statement or, as it
+    // writes a row, by the table's schema. A read runs one only in a virtual generated column,
+    // which SQLite allows a deterministic function alone.
+    if t.host_calls || t.dml.as_ref().and_then(|dml| t.tables.get(&dml.table)).is_some_and(|info| info.host_calls) {
         unread(&mut capabilities);
     }
     for name in &t.unsafe_calls {
@@ -126,6 +128,9 @@ const SCHEMA_PRAGMAS: &[&str] = &[
     "ignore_check_constraints", "legacy_alter_table", "locking_mode", "mmap_size", "query_only", "read_uncommitted", "recursive_triggers", "reverse_unordered_selects", "secure_delete", "soft_heap_limit", "threads", "trusted_schema", "writable_schema", "analysis_limit",
 ];
 
+/// The PRAGMAs whose setting is the whole process's, not the connection's.
+const PROCESS_PRAGMAS: &[&str] = &["hard_heap_limit", "soft_heap_limit", "temp_store_directory", "data_store_directory"];
+
 /// The PRAGMAs that check the database, reading every table's rows and changing nothing.
 const CHECK_PRAGMAS: &[&str] = &["integrity_check", "quick_check", "foreign_key_check"];
 
@@ -143,6 +148,7 @@ fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) -> bool {
     if value && !ARGUMENT_PRAGMAS.contains(&name) {
         capabilities.session = true;
         capabilities.ddl = true;
+        capabilities.external = PROCESS_PRAGMAS.contains(&name);
     }
     // A check reads every table's rows; any other PRAGMA but one of a setting or the schema may
     // also change the file (`optimize`, which may run ANALYZE, `wal_checkpoint`,
