@@ -336,8 +336,11 @@ fn value_type(e: &Expr, variables: &[(String, String)]) -> Option<ValueType> {
     use sqlparser::ast::Value as V;
     match e {
         Expr::Nested(inner) => value_type(inner, variables),
-        Expr::Identifier(i) if i.value.starts_with("@p_") => Some(ValueType::Column),
-        Expr::Identifier(i) if crate::reads::variable(i) && !i.value.starts_with("@@") => declared(&i.value, variables).map(|ty| ValueType::Named(ty.to_string())),
+        // A variable the batch declares, or a parameter, which the rewrite names `@p_1`.
+        Expr::Identifier(i) if crate::reads::variable(i) => match declared(&i.value, variables) {
+            Some(ty) => Some(ValueType::Named(ty.to_string())),
+            None => i.value.starts_with("@p_").then_some(ValueType::Column),
+        },
         Expr::Value(v) => Some(ValueType::Named(
             match &v.value {
                 V::SingleQuotedString(_) => "varchar",
@@ -496,6 +499,10 @@ mod tests {
         assert_eq!(declared_as("select a from t where id = @m", &[&id], None, &[("@n", "int")]), Cardinality::Many);
         assert_eq!(declared_as("update t set @n = a, a = 1 output inserted.a where id = @n", &[&id], None, &[("@n", "int")]), Cardinality::Many);
         assert_eq!(declared_as("update t set a = 1 output inserted.a where id = @n", &[&id], None, &[("@n", "int")]), Cardinality::AtMostOne);
+        // A variable the batch names like a parameter keeps its own type, and a bracketed name is a column's.
+        assert_eq!(declared_as("select a from t where id = @p_02", &[&id], None, &[("@p_02", "nvarchar")]), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = [@p_1]", &[&id], None, &[]), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = [@n]", &[&id], None, &[("@n", "int")]), Cardinality::Many);
     }
 
     #[test]
