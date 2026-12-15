@@ -527,12 +527,13 @@ pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
 pub(crate) fn sqlite_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (at, _) in sql.match_indices(';') {
-        let Ok(text) = std::ffi::CString::new(&sql[start..=at]) else { continue };
+    for token in syntax::sqlite::scan::lexemes(sql).0.into_iter().filter(crate::sql::sqlite_separator()) {
+        let end = token.end as usize;
+        let Ok(text) = std::ffi::CString::new(&sql[start..end]) else { continue };
         // SAFETY: a NUL-terminated text that outlives the call, which only reads it.
         if unsafe { rusqlite::ffi::sqlite3_complete(text.as_ptr()) } != 0 {
-            out.push(sql[start..=at].to_string());
-            start = at + 1;
+            out.push(sql[start..end].to_string());
+            start = end;
         }
     }
     out.push(sql[start..].to_string());
@@ -751,7 +752,36 @@ fn unmarked(sql: &str) -> &str {
     sql.strip_prefix('\u{feff}').unwrap_or(sql)
 }
 
+/// A script must be checked with the same grammar before a replay or reset as when it runs.
+/// SQLite and Turso share a dialect, but don't read the same expressions inside brackets.
+#[derive(Clone, Copy)]
+pub(crate) struct Scripts {
+    pub dialect: Dialect,
+    turso: bool,
+}
+
+impl Scripts {
+    /// Also used by `migrate new`, which checks the files before opening a connection.
+    #[cfg(feature = "cli")]
+    pub fn for_project(opts: &crate::Options) -> Result<Self, Error> {
+        let dialect = Dialect::of_url(&opts.url)?;
+        let turso = dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url)
+            && (opts.turso_engine() || crate::turso::holds_own_sql(&sqlite_path(&opts.url, &opts.root)?));
+        Ok(Self { dialect, turso })
+    }
+
+    pub fn check(self, sql: &str) -> Result<&str, Error> {
+        let sql = unmarked(sql);
+        crate::sql::check_script(sql, self.dialect, self.turso)?;
+        Ok(sql)
+    }
+}
+
 impl Db {
+    pub(crate) fn scripts(&self) -> Scripts {
+        Scripts { dialect: self.dialect(), turso: self.is_turso() }
+    }
+
     #[cfg(feature = "cli")]
     pub async fn connect(url: &str, base: &Path) -> Result<Db, Error> {
         match Dialect::of_url(url)? {
@@ -787,11 +817,12 @@ impl Db {
     /// ([`crate::Options::libsql_engine`]).
     #[cfg(feature = "cli")]
     pub async fn open(opts: &crate::Options) -> Result<Db, Error> {
-        if Dialect::of_url(&opts.url)? == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
+        let scripts = Scripts::for_project(opts)?;
+        if scripts.dialect == Dialect::Sqlite && !crate::libsql::is_url(&opts.url) {
             let path = sqlite_path(&opts.url, &opts.root)?;
             // A project whose SQL holds Turso's own, or whose file does, reaches its file through
             // Turso's engine alone, whether the file holds such SQL yet or not.
-            if opts.turso_engine() || crate::turso::holds_own_sql(&path) {
+            if scripts.turso {
                 return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, &opts.root, None).await?)));
             }
             if opts.libsql_engine() || libsql_file(&path) {
@@ -947,7 +978,7 @@ impl Db {
 
     /// Runs `sql` as written: one statement or several.
     pub async fn exec(&mut self, sql: &str) -> Result<(), Error> {
-        let sql = unmarked(sql);
+        let sql = self.scripts().check(sql)?;
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
@@ -1055,7 +1086,7 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
-        let sql = unmarked(sql);
+        let sql = self.scripts().check(sql)?;
         if let Db::Host(session) = self {
             // Each statement in turn, where the host says what each returns, as Turso's engine does.
             let mut tables = Vec::new();
@@ -3368,8 +3399,8 @@ mod url_tests {
     fn what_a_new_shadow_holds_is_not_left_out() {
         let row = |k: &str, a: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into()), v.map(String::from)]);
         let owned = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f example_ext.label(text)")),
             row("s", "platform", None, Some("r jobs")),
             row("x", "timescaledb", Some("public"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("1.9")),
@@ -3377,8 +3408,8 @@ mod url_tests {
             row("f", "create function public.f() …", None, None),
         ];
         let fresh = vec![
-            row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("x", "example_ext", Some("example_ext"), Some("1.0")),
+            row("s", "example_ext", None, Some("f example_ext.label(text)")),
             row("s", "platform", None, Some("")),
             row("s", "public", None, None),
             row("x", "timescaledb", Some("other"), Some("2.18")),
@@ -3399,10 +3430,10 @@ mod url_tests {
         assert_eq!(shown_url("libsql://app-acme.turso.io?authToken=secret"), "libsql://app-acme.turso.io");
         assert_eq!(shown_url("sqlserver://sa:secret@h:1433/app?trustServerCertificate=true"), "sqlserver://sa@h:1433/app");
         // Two targets on one host and database, told apart by what the query routes by, are shown apart.
-        let main = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require");
-        let preview = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require&options=branch:preview/note,data:true");
-        assert_eq!(main, "postgres://app@34.24.111.16/kirby");
-        assert_eq!(preview, "postgres://app@34.24.111.16/kirby?options=branch:preview/note,data:true");
+        let main = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require");
+        let preview = shown_url("postgres://u:secret@192.0.2.42/app?sslmode=require&options=branch:preview/note,data:true");
+        assert_eq!(main, "postgres://u@192.0.2.42/app");
+        assert_eq!(preview, "postgres://u@192.0.2.42/app?options=branch:preview/note,data:true");
         assert_eq!(shown_url("postgres://h/app?dbname=other&application_name=x"), "postgres://h/app?dbname=other");
         // A setting the options hand the server shows by its name alone; what routes shows whole.
         assert_eq!(shown_url("postgres://h/app?options=-c%20app.key%3Ds3cret%20--search_path%3Dx%20-cwork_mem%3D1MB"), "postgres://h/app?options=-c app.key=… --search_path=… -cwork_mem=…");
@@ -3445,15 +3476,15 @@ mod url_tests {
 
     #[test]
     fn a_transaction_pooler_is_refused_with_the_direct_connection() {
-        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
-        assert!(neon.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
-        assert!(neon.starts_with("postgresql://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
+        let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
+        assert!(neon.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
+        assert!(neon.starts_with("postgresql://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
         // The query's port and host replace the URL's own.
         assert!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com/postgres?port=6543", "").is_some());
-        assert!(transaction_pooler("postgres://u@/neondb?host=ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
+        assert!(transaction_pooler("postgres://u@/neondb?host=ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
         assert_eq!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:6543/postgres?port=5432", ""), None);
         // Each host the driver may try, with its own port or the one port.
         assert!(transaction_pooler("postgres://u@/postgres?host=direct.example,aws-1-us-east-1.pooler.supabase.com&port=5432,6543", "").is_some());
@@ -3461,8 +3492,8 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@direct.example:5432,aws-1-us-east-1.pooler.supabase.com:6543/postgres", "").is_some());
         assert!(transaction_pooler("postgres://u@,aws-1-us-east-1.pooler.supabase.com/postgres?port=5432,6543", "").is_some());
         // An app's own pool has no project file's key to name.
-        let pool = transaction_pooler("postgres://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
-        assert!(pool.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech"), "{pool}");
+        let pool = transaction_pooler("postgres://neondb_owner@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech:5432/neondb", "").expect("Neon's pooled host");
+        assert!(pool.ends_with("host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech"), "{pool}");
         let dedicated = transaction_pooler("postgres://postgres:secret@db.abc.supabase.co:6543/postgres", "direct_url").expect("Supabase's dedicated pooler");
         assert!(dedicated.contains("dedicated") && dedicated.contains("direct connection, port 5432") && !dedicated.contains("secret"), "{dedicated}");
         assert!(transaction_pooler("postgres://postgres@DB.abc.supabase.co.:6543/postgres", "").is_some(), "the host's absolute form");
@@ -3474,7 +3505,7 @@ mod url_tests {
         assert!(transaction_pooler("postgres://u@abc123-pooler.us-east-1.xata.sh:5432/app", "").is_some(), "Xata's pooled host");
         // The direct connections, Supabase's session pooler and any other host are no transaction pooler.
         for url in [
-            "postgresql://neondb_owner:secret@ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
+            "postgresql://neondb_owner:secret@ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
             "postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:5432/postgres",
             "postgres://postgres:secret@db.abc.supabase.co:5432/postgres",
             "postgres://u@db.a.b.supabase.co:6543/app",

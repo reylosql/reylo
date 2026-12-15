@@ -334,6 +334,25 @@ test("a project manifest created during analysis or emission refreshes the sessi
   });
 });
 
+test("a package manifest beside another manifest is checked during and after analysis", async (t) => {
+  for (const transient of [false, true]) await t.test(transient ? "removed during emission" : "retained", async (t) => {
+    const root = pkg({}, { ".reylo.yaml": "{}\n" });
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "app"));
+    const shared = join(root, "shared");
+    mkdirSync(shared);
+    writeFileSync(join(shared, "go.mod"), "module example.com/shared\n");
+    const manifest = join(shared, "package.json");
+    const mocked = mockAnalysis(t, undefined, transient ? () => rmSync(manifest) : undefined, () => pkg({ dependencies: { postgres: "*" } }, {}, shared));
+    try {
+      const result = await bundledModule(join(shared, "query.sql"), "select 1", app);
+      if ("error" in result) throw result.error;
+      assert.equal(mocked.mock.callCount(), 2);
+      assert.equal(result.code, transient ? "pgDriver" : "pgDriver,postgresJsDriver");
+      assert.ok((transient ? result.missing : result.watched).includes(manifest));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 test("an ownership marker created during analysis or emission refreshes the session", async (t) => {
   for (const name of [".reylo.yaml", "reylo/migrations"]) for (const during of ["analysis", "emission"]) await t.test(`${name} during ${during}`, async (t) => {
     const root = pkg({}, { ".reylo.yaml": "{}\n" });
@@ -897,7 +916,9 @@ for (const pattern of ["packages/*", "packages/**"]) test(`Vite applies ignore a
     writeFileSync(join(db, "package.json"), "{");
     await sleep(350);
     assert.equal(await load(), initial);
-    swap(db, "{");
+    // Vite's watch can still follow the directory swapped out, and its window then restarts
+    // only on a change of size, so the swap brings a longer partial write of the manifest.
+    swap(db, '{"name"');
     await sleep(350);
     assert.equal(await load(), initial);
     writeFileSync(join(db, "package.json"), JSON.stringify({ name: "db" }));

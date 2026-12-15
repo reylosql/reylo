@@ -209,7 +209,24 @@ grep -q "on a-crashed-runner (process 1)" held.log || { cat held.log >&2; exit 1
 "$reylo" run "drop table three" "delete from __reylo_migrations where name = '20261129000700_three.sql'" >/dev/null
 rm reylo/migrations/20261129000700_three.sql
 
+echo "== failed validation keeps the check and permits a retry after the data is fixed"
+add_check=20261129000800_counter_min.sql
+validate=20261129000900_validate.sql
+printf 'alter table counter add constraint counter_min check (n >= 2) not valid;\n' > "reylo/migrations/$add_check"
+printf 'alter table async counter validate constraint counter_min;\n' > "reylo/migrations/$validate"
+if "$reylo" migrate deploy > validate.log 2>&1; then echo "validation accepted an existing violation" >&2; exit 1; fi
+grep -q "remains NOT VALID" validate.log || { cat validate.log >&2; exit 1; }
+[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and not convalidated")" = 1 ] || { echo "failed validation lost the check" >&2; exit 1; }
+[ "$(count "select count(*) from __reylo_migrations where name = '$validate'")" = 0 ] || { echo "failed validation left a history row" >&2; exit 1; }
+"$reylo" run "update counter set n = 2" >/dev/null
+"$reylo" migrate deploy
+[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and convalidated")" = 1 ] || { echo "validation did not finish" >&2; exit 1; }
+
+# Keep db push last: it changes the schema outside migration history, so deploy would refuse it.
 if [ "${1:-}" = "--shadows" ]; then
+  # A shadow replays the migrations without the row repair, so remove the validation fixture too.
+  "$reylo" run "alter table counter drop constraint counter_min" "delete from __reylo_migrations where name in ('$add_check', '$validate')" >/dev/null
+  rm "reylo/migrations/$add_check" "reylo/migrations/$validate"
   echo "== db push waits for an index it adds alone"
   cat reylo/migrations/*_counter.sql reylo/migrations/*_dup.sql reylo/migrations/*_dup_label.sql > reylo/schema.sql
   printf 'create index async counter_n_idx on counter (n);\n' >> reylo/schema.sql
@@ -221,16 +238,6 @@ if [ "${1:-}" = "--shadows" ]; then
   "$reylo" run "select label from dup" >/dev/null
 fi
 
-echo "== failed validation keeps the check and permits a retry after the data is fixed"
-printf 'alter table counter add constraint counter_min check (n >= 2) not valid;\n' > reylo/migrations/20261129000800_counter_min.sql
-printf 'alter table async counter validate constraint counter_min;\n' > reylo/migrations/20261129000900_validate.sql
-if "$reylo" migrate deploy > validate.log 2>&1; then echo "validation accepted an existing violation" >&2; exit 1; fi
-grep -q "remains NOT VALID" validate.log || { cat validate.log >&2; exit 1; }
-[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and not convalidated")" = 1 ] || { echo "failed validation lost the check" >&2; exit 1; }
-[ "$(count "select count(*) from __reylo_migrations where name = '20261129000900_validate.sql'")" = 0 ] || { echo "failed validation left a history row" >&2; exit 1; }
-"$reylo" run "update counter set n = 2" >/dev/null
-"$reylo" migrate deploy
-[ "$(count "select count(*) from pg_constraint where conname = 'counter_min' and convalidated")" = 1 ] || { echo "validation did not finish" >&2; exit 1; }
 cd "$here"
 "$reylo" run "drop table if exists counter" "drop table if exists dup" "drop table if exists dups" "drop table __reylo_migrations" "drop table if exists __reylo_migrations_lock" >/dev/null
 echo "ok"

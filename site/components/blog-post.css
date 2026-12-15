@@ -346,18 +346,18 @@ html #nd-page.bl-post-article .prose > h2 + h3 {
   scroll-margin-top: 2.5rem;
 }
 
-/* ── Release post appendix: compact upgrade card + collapsed changelog drawer + quiet endnotes ─ */
+/* ── Release post appendix: refined upgrade card + collapsed changelog drawer + contributors ── */
 
 #nd-page.bl-post-article .prose .bl-appendix {
   margin-top: 3.75rem;
   padding-top: 2rem;
   border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 75%, transparent);
-  font-size: 0.84375rem;
-  line-height: 1.62;
-  color: var(--color-fd-muted-foreground);
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: color-mix(in oklab, var(--color-fd-foreground) 84%, var(--color-fd-muted-foreground));
 }
 
-/* Keep appendix headings compact and quiet, never full-article ruled H2s or H3s. */
+/* Keep appendix headings crisp and well-scaled, never oversized article H2s. */
 html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-h2 {
   margin: 0;
   padding: 0;
@@ -366,7 +366,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-h2 {
   font-weight: 550;
   line-height: 1.35;
   letter-spacing: -0.01em;
-  color: var(--color-fd-foreground);
+  color: var(--color-fd-headings);
 }
 
 #nd-page.bl-post-article .prose .bl-appendix .dk-copy-section,
@@ -375,7 +375,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-h2 {
 }
 
 html #nd-page.bl-post-article .prose .bl-appendix h3 {
-  margin: 1.25rem 0 0.5rem;
+  margin: 1.5rem 0 0.625rem;
   padding: 0;
   border: 0;
   font-family: var(--font-code);
@@ -384,7 +384,7 @@ html #nd-page.bl-post-article .prose .bl-appendix h3 {
   line-height: 1.35;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 85%, var(--color-fd-foreground));
+  color: var(--color-fd-muted-foreground);
 }
 
 html #nd-page.bl-post-article .prose .bl-appendix h3::after {
@@ -398,8 +398,8 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
 
 .bl-upgrade-card {
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.625rem;
-  background: color-mix(in oklab, var(--color-fd-card) 75%, var(--color-fd-background));
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--color-fd-card) 55%, var(--color-fd-background));
   overflow: hidden;
 }
 
@@ -408,19 +408,20 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.75rem 1.0625rem;
+  padding: 0.8125rem 1.25rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 2.5%, transparent);
   border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 72%, transparent);
 }
 
 .bl-appendix-card-body {
-  padding: 0.875rem 1.0625rem 1.0625rem;
+  padding: 1.125rem 1.25rem 1.25rem;
 }
 
 .bl-appendix-drawer {
-  margin-top: 0.875rem;
+  margin-top: 1rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.625rem;
-  background: color-mix(in oklab, var(--color-fd-card) 55%, var(--color-fd-background));
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--color-fd-card) 45%, var(--color-fd-background));
   overflow: hidden;
 }
 
@@ -433,7 +434,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.75rem 1.0625rem;
+  padding: 0.8125rem 1.25rem;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -449,6 +450,7 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
 }
 
 .bl-appendix-drawer[open] > .bl-appendix-drawer-head {
+  background: color-mix(in oklab, var(--color-fd-foreground) 2.5%, transparent);
   border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 72%, transparent);
 }
 
@@ -482,6 +484,8 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
   stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
+  /* Measured with ink-align.mjs: -0.25px lifts the chevron within ±0.25px of the count text cap band. */
+  translate: 0 -0.25px;
   transition: transform 160ms ease, stroke 140ms;
 }
 
@@ -494,44 +498,51 @@ html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > h3:
 }
 
 .bl-appendix-drawer-body {
-  padding: 0.875rem 1.0625rem 1.0625rem;
+  padding: 1.125rem 1.25rem 1.25rem;
 }
 
-/* Tight, scannable entry lists with aligned leading PR/commit inline-code chips. */
+/* Proper unordered lists with one aligned left edge and trailing inline PR/commit chips. */
 #nd-page.bl-post-article .prose .bl-appendix ul {
-  list-style: none;
+  list-style: disc;
   margin: 0;
-  padding: 0;
+  padding-inline-start: 1.1875rem;
   display: flex;
   flex-direction: column;
+  gap: 0.6875rem;
+}
+
+#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body ul {
   gap: 0.5rem;
 }
 
 #nd-page.bl-post-article .prose .bl-appendix li {
   margin: 0;
-  padding: 0;
-  font-size: 0.84375rem;
-  line-height: 1.6;
-  color: var(--color-fd-muted-foreground);
+  padding-inline-start: 0.1875rem;
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: color-mix(in oklab, var(--color-fd-foreground) 84%, var(--color-fd-muted-foreground));
+}
+
+#nd-page.bl-post-article .prose .bl-appendix li::marker {
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 60%, transparent);
 }
 
 #nd-page.bl-post-article .prose .bl-appendix li > p {
   margin: 0;
 }
 
-#nd-page.bl-post-article .prose .bl-appendix li.bl-entry-has-refs:not(:has(> p)),
-#nd-page.bl-post-article .prose .bl-appendix li.bl-entry-has-refs > p:first-child {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 0.25rem 0.625rem;
-  align-items: baseline;
+.bl-entry-refs {
+  display: inline;
+  white-space: normal;
+  margin-inline-end: 0.25rem;
 }
 
-.bl-entry-refs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem;
+.bl-entry-refs a.bl-pr-chip {
+  margin-inline-end: 0.25rem;
+}
+
+.bl-entry-refs a.bl-pr-chip:last-child {
+  margin-inline-end: 0;
 }
 
 .bl-entry-text {
@@ -543,83 +554,136 @@ html #nd-page.bl-post-article .prose .bl-appendix a.bl-pr-chip {
   align-items: center;
   text-decoration: none;
   box-shadow: none;
-  font-weight: 400;
+  font-weight: 500;
+  vertical-align: baseline;
 }
 
 html #nd-page.bl-post-article .prose .bl-appendix a.bl-pr-chip code {
   font-family: var(--font-code);
-  font-size: 0.75rem;
-  font-weight: 400;
+  font-size: 0.725rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
   line-height: 1.35;
-  /* Measured with ink-align.mjs: asymmetric vertical padding shifts Geist Mono digits +0.7px
-     downward so `#NNN` sits optically centred inside the bordered chip box. */
-  padding: 0.16em 0.42em 0.04em;
-  border-radius: 0.3125rem;
-  color: var(--color-fd-muted-foreground);
-  background: color-mix(in oklab, var(--dk-code-tint) 6.5%, transparent);
-  border: 1px solid color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+  /* Measured with ink-align.mjs: 0.06em top / 0.12em bottom centres Geist Mono `#NNN` inside the chip box. */
+  padding: 0.06em 0.42em 0.12em;
+  border-radius: 0.25rem;
+  color: hsl(37, 86%, 28%);
+  background: color-mix(in oklab, var(--dk-accent) 14%, transparent);
+  border: 1px solid color-mix(in oklab, var(--dk-accent) 44%, var(--color-fd-border));
   transition: color 130ms, border-color 130ms, background-color 130ms;
 }
 
 html #nd-page.bl-post-article .prose .bl-appendix a.bl-pr-chip:hover code {
-  color: var(--color-fd-headings);
-  border-color: color-mix(in oklab, var(--color-fd-foreground) 30%, transparent);
-  background: color-mix(in oklab, var(--dk-code-tint) 12%, transparent);
+  color: hsl(35, 92%, 20%);
+  border-color: color-mix(in oklab, var(--dk-accent) 68%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--dk-accent) 24%, transparent);
+}
+
+.dark #nd-page.bl-post-article .prose .bl-appendix a.bl-pr-chip code {
+  color: color-mix(in oklab, var(--dk-accent) 76%, var(--color-fd-foreground));
+  background: color-mix(in oklab, var(--dk-accent) 9%, transparent);
+  border-color: color-mix(in oklab, var(--dk-accent) 28%, var(--color-fd-border));
+}
+
+.dark #nd-page.bl-post-article .prose .bl-appendix a.bl-pr-chip:hover code {
+  color: var(--dk-accent);
+  border-color: color-mix(in oklab, var(--dk-accent) 56%, transparent);
+  background: color-mix(in oklab, var(--dk-accent) 16%, transparent);
 }
 
 /* Even weight inside upgrade and changelog items: eliminate the heavy bolded-first-sentence jump. */
 html #nd-page.bl-post-article .prose .bl-appendix li strong {
-  font-weight: 450;
-  color: color-mix(in oklab, var(--color-fd-foreground) 86%, var(--color-fd-muted-foreground));
+  font-weight: 500;
+  color: var(--color-fd-headings);
 }
 
 #nd-page.bl-post-article .prose .bl-appendix p {
   margin: 0.5rem 0;
-  font-size: 0.84375rem;
-  line-height: 1.6;
+  font-size: 0.875rem;
+  line-height: 1.62;
   color: var(--color-fd-muted-foreground);
 }
 
 #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-card-body > p:first-child,
 #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-drawer-body > p:first-child {
   margin-top: 0;
+  margin-bottom: 1rem;
 }
 
 .bl-appendix-contrib {
-  margin-top: 1.5rem;
-  padding-top: 1.25rem;
-  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 55%, transparent);
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 60%, transparent);
 }
 
 html #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib-h2 {
+  font-size: 1rem;
+  font-weight: 550;
+  letter-spacing: -0.015em;
+  color: var(--color-fd-headings);
+  margin-bottom: 0.375rem;
+}
+
+#nd-page.bl-post-article .prose .bl-appendix .bl-contrib-label {
+  margin: 1.125rem 0 0.4375rem;
   font-family: var(--font-code);
   font-size: 0.6875rem;
   font-weight: 500;
+  line-height: 1.35;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 85%, var(--color-fd-foreground));
-  margin-bottom: 0.5rem;
+  color: var(--color-fd-muted-foreground);
 }
 
 #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib ul {
-  gap: 0.3125rem;
-  margin-bottom: 0.75rem;
+  list-style: disc;
+  padding-inline-start: 1.1875rem;
+  gap: 0.375rem;
+  margin-bottom: 0.5rem;
 }
 
-#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib li,
-#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib p {
-  font-size: 0.8125rem;
+#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-contrib li {
+  font-size: 0.875rem;
   line-height: 1.55;
+  color: color-mix(in oklab, var(--color-fd-foreground) 84%, var(--color-fd-muted-foreground));
+}
+
+html #nd-page.bl-post-article .prose .bl-appendix a.bl-contrib-handle {
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  text-decoration: none;
+  margin-inline-end: 0.25rem;
+}
+
+html #nd-page.bl-post-article .prose .bl-appendix a.bl-contrib-handle:hover {
+  color: var(--color-fd-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 #nd-page.bl-post-article .prose .bl-appendix .bl-appendix-compare {
-  margin-top: 1rem;
+  margin-top: 1.375rem;
   margin-bottom: 0;
+  padding-top: 1rem;
+  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 50%, transparent);
   font-size: 0.8125rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-compare strong {
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+  margin-inline-end: 0.25rem;
+}
+
+#nd-page.bl-post-article .prose .bl-appendix .bl-appendix-compare a {
+  font-family: var(--font-code);
+  font-size: 0.78125rem;
 }
 
 .bl-appendix-compare-wrap {
-  margin-top: 1rem;
+  margin-top: 1.25rem;
 }
 
 /* ── Post footer ("← All posts") ────────────────────────────────────────────────────────────── */

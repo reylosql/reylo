@@ -3,6 +3,7 @@
 /blog/reylo-0-10-0
 /blog/reylo-0-11-0
 /blog/reylo-0-11-1
+/blog/reylo-0-12-0
 /blog/reylo-0-8-0
 /blog/reylo-0-8-1
 /blog/reylo-0-8-2
@@ -44,6 +45,7 @@
 /docs/clickhouse
 /docs/compare
 /docs/configuration
+/docs/custom-lint-rules
 /docs/d1
 /docs/database-per-tenant
 /docs/deployment

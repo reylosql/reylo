@@ -52,6 +52,124 @@ pub fn is_blank(sql: &str, dialect: Dialect) -> bool {
     tokenize(sql, dialect).is_empty()
 }
 
+/// Scripts have no bindings. SQLite substitutes NULL instead of failing, even for a parameter
+/// a typed query can't bind, such as `:1`, `:é`, or two names with different prefixes.
+pub(crate) fn check_script(sql: &str, dialect: Dialect, turso: bool) -> Result<(), crate::Error> {
+    use syntax::sqlite::{generated::*, scan};
+    if dialect != Dialect::Sqlite {
+        return Ok(());
+    }
+    // Both SQLite and its tokenizer stop at NUL, even if the WHERE clause follows it.
+    if sql.contains('\0') {
+        return Err(crate::Error::new("SQL can't contain a NUL character".into()));
+    }
+    if !sql.contains(['?', ':', '@', '$', '#']) {
+        return Ok(());
+    }
+    if turso {
+        return check_turso_script(sql);
+    }
+    let (tokens, _) = scan::lexemes(sql);
+    for statement in tokens.split(sqlite_separator()) {
+        let Some(t) = statement.iter().find(|t| t.sym == TK_VARIABLE) else { continue };
+        // SQLite passes a virtual table's arguments as text to the module, e.g. fts5vocab($docs, row).
+        let head: Vec<_> = statement.iter().take(6).map(|t| t.sym).collect();
+        let command = head.strip_prefix(&[TK_EXPLAIN, TK_QUERY, TK_PLAN]).or_else(|| head.strip_prefix(&[TK_EXPLAIN])).unwrap_or(&head);
+        if !command.starts_with(&[TK_CREATE, TK_VIRTUAL, TK_TABLE]) {
+            return Err(unbound(&sql[t.start as usize..t.end as usize]));
+        }
+    }
+    Ok(())
+}
+
+/// A candidate statement end, not the synthetic semicolon at EOF or one inside raw module
+/// arguments such as fts5vocab($docs;@part, row). A trigger body still needs sqlite3_complete.
+pub(crate) fn sqlite_separator() -> impl FnMut(&syntax::lalr::Lexeme) -> bool {
+    use syntax::sqlite::generated::*;
+    let mut depth = 0usize;
+    move |t| {
+        match t.sym {
+            TK_LP => depth += 1,
+            TK_RP => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && t.sym == TK_SEMI && t.start != t.end
+    }
+}
+
+fn unbound(param: &str) -> crate::Error {
+    crate::Error::new(format!("Unbound SQLite parameter '{param}': write a literal value or explicit NULL instead"))
+}
+
+/// Don't require the installed driver to use our parser's version of the grammar just to read
+/// a '?' literal. Only a bracket can make the lexer's reading ambiguous: `AS [@name]` is a name
+/// but `ARRAY[?][1::hi]` holds two bindings. Even a comment marker can be part of a bracketed name.
+fn check_turso_script(sql: &str) -> Result<(), crate::Error> {
+    let mut rest = sql.as_bytes();
+    while !rest.is_empty() {
+        rest = check_turso_statement(rest)?;
+    }
+    Ok(())
+}
+
+/// Resume at the next statement even when the parser had to read this one. An unrelated
+/// statement in the same migration may use syntax newer than the bundled parser.
+fn check_turso_statement(sql: &[u8]) -> Result<&[u8], crate::Error> {
+    use turso_parser::token::TokenType::*;
+    let mut depth = 0usize;
+    let mut lexer = turso_parser::lexer::Lexer::new(sql);
+    let mut after_as = false;
+    while let Some(token) = lexer.next() {
+        let token = match token {
+            Ok(t) => t,
+            Err(_) if depth > 0 => return check_turso_brackets(sql),
+            Err(e) => return Err(crate::Error::new(e.to_string())),
+        };
+        // A quoted name ends at the first ']', even where the lexer swallowed it in a
+        // string or comment. Check before skipping trivia, including the rest of a line.
+        if depth > 0 && token.token_type != TK_RBRACKET && token.value.contains(&b']') {
+            return check_turso_brackets(sql);
+        }
+        match token.token_type {
+            TK_NONE => continue,
+            TK_SEMI if depth == 0 => break,
+            // After AS the bracket always opens a name. As in Turso's parse_bracket_quoted_name,
+            // read its bytes directly, not as SQL tokens.
+            TK_LBRACKET if depth == 0 && after_as => {
+                while lexer.eat().is_some_and(|b| b != b']') {}
+            }
+            TK_LBRACKET => depth += 1,
+            TK_RBRACKET => depth = depth.saturating_sub(1),
+            TK_VARIABLE if depth == 0 => return Err(unbound(&token.to_utf8())),
+            TK_VARIABLE => return check_turso_brackets(sql),
+            _ => {}
+        }
+        after_as = token.token_type == TK_AS;
+    }
+    Ok(lexer.remaining())
+}
+
+fn check_turso_brackets(sql: &[u8]) -> Result<&[u8], crate::Error> {
+    use turso_parser::ast::fmt::{BlankContext, ToTokens, TokenStream};
+    use turso_parser::token::TokenType;
+    struct Check;
+    impl TokenStream for Check {
+        type Error = crate::Error;
+
+        fn append(&mut self, kind: TokenType, value: Option<&str>) -> Result<(), Self::Error> {
+            if kind == TokenType::TK_VARIABLE {
+                return Err(unbound(value.unwrap_or("?")));
+            }
+            Ok(())
+        }
+    }
+    let mut parser = turso_parser::parser::Parser::new(sql);
+    if let Some(cmd) = parser.next_cmd().map_err(|e| crate::Error::new(e.to_string()))? {
+        cmd.to_tokens(&mut Check, &BlankContext)?;
+    }
+    Ok(&sql[parser.offset()..])
+}
+
 /// The tokens of `sql`: words (keywords and bare names), quoted names, string literals, numbers and
 /// symbols, with comments and whitespace dropped. A `;` is a symbol. The lexing follows each
 /// dialect's default reading, by its rules (`reylo_engine_core::lexical`): its whitespace, MySQL's
@@ -1414,6 +1532,49 @@ pub fn last_written(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sqlite_scripts_refuse_the_parameters_sqlite_prepares() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for param in [":id", "@id", "$id", "?", "?2", ":a, $b", ":1", ":é", "#name", "$::x", "$p::x(suffix)", ":::x", "$$", "\u{feff}$x"] {
+            let sql = format!("select {param}");
+            assert!(conn.prepare(&sql).unwrap().parameter_count() > 0, "{sql}");
+            let first = param.split(',').next().unwrap().trim_start_matches('\u{feff}');
+            assert!(check_script(&sql, Dialect::Sqlite, false).unwrap_err().message.contains(&format!("'{first}'")), "{sql}");
+        }
+        for sql in ["select '?1' as [@a], ':x' as a$b /* $x */ -- ?", "select 'it''s :x' as `?`, 1 as \"@id\"", "select json_extract('{}', '$.x')"] {
+            assert_eq!(conn.prepare(sql).unwrap().parameter_count(), 0, "{sql}");
+            check_script(sql, Dialect::Sqlite, false).unwrap();
+        }
+        let vocab = "create virtual table vocab using fts5vocab($docs;@part, row)";
+        conn.execute_batch("create virtual table \"$docs;@part\" using fts5(body)").unwrap();
+        for prefix in ["", "explain ", "explain query plan "] {
+            let sql = format!("{prefix}{vocab}");
+            assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);
+            check_script(&sql, Dialect::Sqlite, false).unwrap();
+        }
+        assert!(check_script(&format!("{vocab}; select ?"), Dialect::Sqlite, false).is_err());
+        for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlserver] {
+            check_script("select @x, $x, :x, ?", d, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn turso_scripts_need_no_parse_for_unambiguous_tokens_in_newer_syntax() {
+        let lateral = "SELECT * FROM (SELECT 1 AS x) AS a, LATERAL (SELECT a.x || '?' AS label) AS b";
+        check_script(lateral, Dialect::Sqlite, true).unwrap();
+        check_script(&lateral.replace("label", "/*alias*/ [@label]"), Dialect::Sqlite, true).unwrap();
+        check_script(&format!("select 1 as [@label]; {lateral}"), Dialect::Sqlite, true).unwrap();
+        for name in ["[@archive]", "[a;@b]", "[old--copy]"] {
+            let sql = format!("{lateral}; drop table if exists {name}; -- next\n{lateral}");
+            check_script(&sql, Dialect::Sqlite, true).unwrap();
+            assert!(check_script(&format!("{sql}; select :tail"), Dialect::Sqlite, true).unwrap_err().message.contains("':tail'"));
+        }
+        assert!(check_script("select 1 as [--], ?", Dialect::Sqlite, true).is_err());
+        assert!(check_script("select 1 as [@label]; select ARRAY[?][1]", Dialect::Sqlite, true).is_err());
+        assert!(check_script(&lateral.replace("'?'", ":id"), Dialect::Sqlite, true).unwrap_err().message.contains("':id'"));
+    }
 
     #[test]
     fn whitespace_and_comments_are_the_dialects() {

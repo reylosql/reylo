@@ -1,0 +1,1 @@
+curve_json.sql: the engine refused it: reylo25: Column "doc": PostGIS writes no GeoJSON for a CircularString and fails as the statement runs: write ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text

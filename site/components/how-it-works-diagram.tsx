@@ -12,20 +12,42 @@ const color = {
 const mono = 'var(--font-code), ui-monospace, monospace';
 const sans = 'var(--font-text), ui-sans-serif, system-ui, sans-serif';
 
-const label =
-  'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.';
+type DiagramCopy = {
+  label: string;
+  nodes: readonly { title: string; note: string; accent?: boolean }[];
+  legs: readonly { request: string; code: boolean; answer: string }[];
+  rowWidths: readonly [number, number, number];
+};
 
-const nodes = [
-  { title: 'TypeScript 7.1', note: 'tsc and the editor' },
-  { title: 'Reylo', note: 'content mapper', accent: true },
-  { title: 'your database', note: 'Postgres, MySQL, SQLite, and more' },
-];
+const TS_COPY: DiagramCopy = {
+  label:
+    'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.',
+  nodes: [
+    { title: 'TypeScript 7.1', note: 'tsc and the editor' },
+    { title: 'Reylo', note: 'content mapper', accent: true },
+    { title: 'your database', note: 'Postgres, MySQL, SQLite, and more' },
+  ],
+  legs: [
+    { request: 'a .sql file', code: false, answer: 'its types' },
+    { request: 'prepare, not run', code: false, answer: 'catalog' },
+  ],
+  rowWidths: [128, 116, 236],
+};
 
-// What goes along each leg between two nodes: the request, then the answer.
-const legs = [
-  { request: 'a .sql file', code: false, answer: 'its types' },
-  { request: 'prepare, not run', code: false, answer: 'catalog' },
-];
+const GENERIC_COPY: DiagramCopy = {
+  label:
+    'How Reylo types a SQL query. Your SQL queries go through the Reylo inference engine. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare each statement without running it, reads the catalog, and returns the types of its parameters and result.',
+  nodes: [
+    { title: 'Your SQL queries', note: 'editors, compilers, CLI' },
+    { title: 'Reylo', note: 'inference engine', accent: true },
+    { title: 'Your database', note: 'Postgres, MySQL, SQLite, and more' },
+  ],
+  legs: [
+    { request: 'a query', code: false, answer: 'its types' },
+    { request: 'prepare, not run', code: false, answer: 'catalog' },
+  ],
+  rowWidths: [148, 112, 214],
+};
 
 type TextProps = { x: number; y: number; children: ReactNode; size?: number; fill?: string; weight?: number; anchor?: 'start' | 'middle' | 'end'; code?: boolean };
 
@@ -60,7 +82,7 @@ function Arrow({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: num
  * of components/mark.tsx), as tall as the name's capitals, so that the mark's flat top and bottom
  * sit on the cap line and the baseline; 10.9 is Inter's cap height at 15px.
  */
-function NodeTitle({ x, y, node }: { x: number; y: number; node: (typeof nodes)[number] }) {
+function NodeTitle({ x, y, node }: { x: number; y: number; node: DiagramCopy['nodes'][number] }) {
   if (!node.accent) {
     return <Text x={x} y={y} anchor="middle" size={15} weight={600} fill={color.headings}>{node.title}</Text>;
   }
@@ -80,7 +102,7 @@ function NodeTitle({ x, y, node }: { x: number; y: number; node: (typeof nodes)[
   );
 }
 
-function Figure({ w, h, children }: { w: number; h: number; children: ReactNode }) {
+function Figure({ w, h, label, children }: { w: number; h: number; label: string; children: ReactNode }) {
   return (
     <svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={label} style={{ display: 'block', width: '100%', height: 'auto' }}>
       <title>{label}</title>
@@ -91,21 +113,21 @@ function Figure({ w, h, children }: { w: number; h: number; children: ReactNode 
 
 /** The three nodes stacked in a column `w` wide, each leg's request on the left of its arrows and
  * the answer on the right. 336px tall. */
-function Stack({ w }: { w: number }) {
+function Stack({ w, copy }: { w: number; copy: DiagramCopy }) {
   const boxHeight = 64;
   const gap = 72;
   const ys = [0.5, 0.5 + boxHeight + gap, 0.5 + 2 * (boxHeight + gap)];
   const middle = w / 2;
   return (
     <g>
-      {nodes.map((node, i) => (
+      {copy.nodes.map((node, i) => (
         <g key={node.title}>
           <Box x={0.5} y={ys[i]} w={w - 1} h={boxHeight} accent={node.accent} />
           <NodeTitle x={middle} y={ys[i] + 28} node={node} />
           <Text x={middle} y={ys[i] + 48} anchor="middle" size={12.5}>{node.note}</Text>
         </g>
       ))}
-      {legs.map((leg, i) => {
+      {copy.legs.map((leg, i) => {
         const from = ys[i] + boxHeight + 10;
         const to = ys[i + 1] - 10;
         const baseline = (from + to) / 2 + 4;
@@ -123,9 +145,6 @@ function Stack({ w }: { w: number }) {
 }
 
 const stackHeight = 3 * 64 + 2 * 72;
-
-/** The widths of the three nodes in the row, each wide enough for its note. */
-const rowWidths = [128, 116, 236];
 const rowHeight = 72;
 
 /**
@@ -133,22 +152,23 @@ const rowHeight = 72;
  * window), drawn at that size so its text is the size it was drawn at: each leg's request above its
  * arrows and the answer under them, so the figure meets both edges of the column.
  */
-function Wide() {
+function Wide({ copy }: { copy: DiagramCopy }) {
   const w = 672;
+  const { rowWidths } = copy;
   const gap = (w - 1 - rowWidths.reduce((a, b) => a + b, 0)) / 2;
   const xs = [0.5, 0.5 + rowWidths[0]! + gap, 0.5 + rowWidths[0]! + rowWidths[1]! + 2 * gap];
   const y = 0.5;
   const middle = y + rowHeight / 2;
   return (
-    <Figure w={w} h={rowHeight + 1}>
-      {nodes.map((node, i) => (
+    <Figure w={w} h={rowHeight + 1} label={copy.label}>
+      {copy.nodes.map((node, i) => (
         <g key={node.title}>
           <Box x={xs[i]!} y={y} w={rowWidths[i]!} h={rowHeight} accent={node.accent} />
           <NodeTitle x={xs[i]! + rowWidths[i]! / 2} y={y + 32} node={node} />
           <Text x={xs[i]! + rowWidths[i]! / 2} y={y + 52} anchor="middle" size={12.5}>{node.note}</Text>
         </g>
       ))}
-      {legs.map((leg, i) => {
+      {copy.legs.map((leg, i) => {
         const from = xs[i]! + rowWidths[i]! + 10;
         const to = xs[i + 1]! - 10;
         const center = (from + to) / 2;
@@ -166,38 +186,39 @@ function Wide() {
 }
 
 /** The same figure for a phone's column (328px on a 360px screen): the nodes stacked. */
-function Narrow() {
+function Narrow({ copy }: { copy: DiagramCopy }) {
   const w = 328;
   return (
-    <Figure w={w} h={stackHeight + 1}>
-      <Stack w={w} />
+    <Figure w={w} h={stackHeight + 1} label={copy.label}>
+      <Stack w={w} copy={copy} />
     </Figure>
   );
 }
 
 /**
  * The diagram that opens Inference: a `.sql` import through TypeScript, Reylo and the database,
- * and the types that come back. A container query picks the form: the wide one from a 588px column
- * (drawn for the page's 672px, where its text is the size it was drawn at, and no smaller than
- * 10.5px at 588px), and the stacked one below that, kept to 400px so that it does not grow larger
- * than the page's text on a small tablet. `stacked` draws the stacked one at any width, centred, for
- * a column beside other content (components/home-landing.tsx).
+ * and the types that come back. `generic` generalizes the first node to "Your SQL queries" for the
+ * homepage. A container query picks the form: the wide one from a 588px column (drawn for the
+ * page's 672px, where its text is the size it was drawn at, and no smaller than 10.5px at 588px),
+ * and the stacked one below that, kept to 400px so that it does not grow larger than the page's
+ * text on a small tablet. `stacked` draws the stacked one at any width, centred.
  */
-export function HowItWorksDiagram({ stacked }: { stacked?: boolean }) {
+export function HowItWorksDiagram({ stacked, generic = false }: { stacked?: boolean; generic?: boolean }) {
+  const copy = generic ? GENERIC_COPY : TS_COPY;
   if (stacked) {
     return (
       <figure className="mx-auto my-0 max-w-[400px]">
-        <Narrow />
+        <Narrow copy={copy} />
       </figure>
     );
   }
   return (
     <figure className="@container my-8">
       <div className="hidden @min-[588px]:block">
-        <Wide />
+        <Wide copy={copy} />
       </div>
       <div className="max-w-[400px] @min-[588px]:hidden">
-        <Narrow />
+        <Narrow copy={copy} />
       </div>
     </figure>
   );

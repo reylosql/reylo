@@ -83,14 +83,21 @@ fn header(len: usize, what: &str, buf: &mut PgArgumentBuffer) -> Result<(), BoxD
 }
 
 /// The values after a binary form's header, each `width` bytes, as `read` makes each one.
-fn values<T>(value: &PgValueRef<'_>, what: &str, width: usize, read: impl Fn(&[u8]) -> T) -> Result<Vec<T>, BoxDynError> {
-    let bytes = value.as_bytes()?;
+fn values<T>(bytes: &[u8], what: &str, width: usize, read: impl Fn(&[u8]) -> T) -> Result<Vec<T>, BoxDynError> {
     let (head, rest) = bytes.split_at_checked(4).ok_or_else(|| format!("a {what}'s binary value is shorter than its header"))?;
     let dimensions = usize::from(u16::from_be_bytes([head[0], head[1]]));
     if rest.len() != dimensions * width {
         return Err(format!("a {what} of {dimensions} dimensions arrived with {} bytes of values", rest.len()).into());
     }
     Ok(rest.chunks_exact(width).map(read).collect())
+}
+
+pub(crate) fn decode_vector_binary(bytes: &[u8]) -> Result<Vec<f32>, BoxDynError> {
+    values(bytes, "vector", 4, |c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+}
+
+pub(crate) fn decode_halfvec_binary(bytes: &[u8]) -> Result<Vec<f16>, BoxDynError> {
+    values(bytes, "halfvec", 2, |c| f16::from_bits(u16::from_be_bytes([c[0], c[1]])))
 }
 
 fn write_vector(values: &[f32], buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
@@ -113,7 +120,7 @@ impl<'r> Decode<'r, Postgres> for PgVector {
     fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(PgVector(match value.format() {
             // Each element as a big-endian f32.
-            PgValueFormat::Binary => values(&value, "vector", 4, |c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))?,
+            PgValueFormat::Binary => decode_vector_binary(value.as_bytes()?)?,
             // `[1,2.5,-3]`, which pgvector writes as the shortest text that reads back as the same f32.
             PgValueFormat::Text => parse(value.as_str()?, "vector")?,
         }))
@@ -124,7 +131,7 @@ impl<'r> Decode<'r, Postgres> for PgHalfVector {
     fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
         Ok(PgHalfVector(match value.format() {
             // Each element as a big-endian half.
-            PgValueFormat::Binary => values(&value, "halfvec", 2, |c| f16::from_bits(u16::from_be_bytes([c[0], c[1]])))?,
+            PgValueFormat::Binary => decode_halfvec_binary(value.as_bytes()?)?,
             // Each the shortest text that reads back as the same half, which an f32 holds exactly.
             PgValueFormat::Text => parse(value.as_str()?, "halfvec")?.into_iter().map(f16::from_f32).collect(),
         }))

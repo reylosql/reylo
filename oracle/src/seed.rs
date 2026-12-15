@@ -555,7 +555,11 @@ async fn parameters(client: &Client, statements: &[(String, String, Value)]) -> 
     client.batch_execute("BEGIN").await.map_err(|e| message(&e))?;
     let outcome = async {
         for (_, sql, analysis) in statements {
-            out.push(bind(client, sql, analysis, &mut known).await?);
+            // A statement run for nothing binds nothing, whose probes cast values on the server.
+            out.push(match unwritten(analysis) {
+                Some(why) => Err(why),
+                None => bind(client, sql, analysis, &mut known).await?,
+            });
         }
         Ok::<(), String>(())
     }
@@ -708,6 +712,16 @@ fn message(e: &tokio_postgres::Error) -> String {
 }
 
 /// Run the statements over seeded rows and report every contradiction, as lines.
+/// Why a statement is not run: the engine refused it for a value inside a document its database
+/// writes no JSON for ([`reylo_engine_core::schema::UNWRITTEN`]), as SQLite writes a BLOB it reads
+/// as JSONB (`x'00'` as `null`, `x'01'` as `true`) or text that isn't JSON. The document's type
+/// stands for no value there, so it holds nothing to check, as MySQL's, ClickHouse's and SQL
+/// Server's checks take any statement the engine refused.
+pub(crate) fn unwritten(analysis: &Value) -> Option<String> {
+    let code = u64::from(reylo_engine_core::schema::UNWRITTEN);
+    analysis["diagnostics"].as_array()?.iter().find(|d| d["code"].as_u64() == Some(code)).map(|d| format!("the engine refused it: reylo{code}: {}", d["message"].as_str().unwrap_or("")))
+}
+
 pub async fn check(client: &Client, statements: &[(String, String, Value)], timeout_ms: u64) -> Result<Report, String> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -1925,6 +1939,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             }
         }
     }
+    for ((_, _, analysis), tally) in statements.iter().zip(tallies.iter_mut()) {
+        tally.refused = unwritten(analysis);
+    }
     for scenario in SCENARIOS {
         let mut refused = HashSet::new();
         let seeded = begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -1932,6 +1949,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
         let mut again = 0;
         let outcome = (|| -> Result<(), String> {
             for ((file, sql, analysis), tally) in statements.iter().zip(tallies.iter_mut()) {
+                if tally.refused.is_some() {
+                    continue;
+                }
                 let text = analysis["rewritten"]["sql"].as_str().unwrap_or(sql).to_string();
                 let params = analysis["params"].as_array().cloned().unwrap_or_default();
                 let order: Vec<String> = analysis["rewritten"]["order"].as_array().map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -2836,6 +2856,22 @@ mod tests {
         let report = super::report(&statements[..1], &[slow], 250, Vec::new(), Vec::new());
         assert_eq!(report.cut_off, ["ran.sql"]);
         assert!(report.notes.contains(&"ran.sql: runs over a seeded state were skipped after 4 of them timed out there".to_string()));
+    }
+
+    #[test]
+    fn a_statement_refused_for_a_value_its_database_writes_no_json_for_is_not_run() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        // SQLite reads the BLOB as JSONB: `x'00'` is `null` in a column that is never NULL.
+        db.execute_batch("create table t (b blob not null)").unwrap();
+        let never = json!({"kind": "json", "schema": {"type": "array", "prefixItems": [{"not": {}}], "items": false, "minItems": 1, "maxItems": 1}});
+        let refused = json!({"code": 25, "message": "SQLite reads a blob inside a JSON document as JSONB", "start": 0, "length": 1});
+        let statement = |diagnostics: Value| ("s.sql".to_string(), String::new(), json!({"rewritten": {"sql": "select json_array(b) as v from t", "order": []}, "params": [], "columns": [{"name": "v", "type": never, "nullable": false}], "cardinality": "many", "diagnostics": diagnostics}));
+        let report = check_sqlite(&db, &[statement(json!([refused]))], 1000).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.unchecked, [("s.sql".to_string(), "the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB".to_string())]);
+        // The same types with no refusal are held as any statement's.
+        let report = check_sqlite(&db, &[statement(json!([]))], 1000).unwrap();
+        assert!(report.problems.iter().any(|p| p.contains("has a null at [0], typed non-null")), "{:?}", report.problems);
     }
 
     #[test]

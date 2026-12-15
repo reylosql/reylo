@@ -13,6 +13,8 @@ nub run build && nub run start   # next build, whose type check runs Reylo's; bu
 curl 'http://localhost:3000/api/user?id=1'
 ```
 
+To test the packaged loader outside a workspace, run `nub run build` at the repository root, then `node --test lab/nextjs/standalone.mjs`. The test builds a standalone app with Turbopack, adds a migration and edits it. Each build checks the prerendered response on SQLite.
+
 - `next.config.ts` wraps the config in `withReylo` from `reylo/next`, which registers the loader for `*.sql` in `turbopack.rules`, as `reylo/turbopack`, and in the `webpack` hook, as `reylo/webpack`, on the server only: a client component that imports a `.sql` file fails the build instead of shipping the statement to the browser.
 - `next build` type-checks by running the project's `tsc` without `--runExternalCode`, so the content mapper cannot run there and every `.sql` import is TS2307 (plus TS100024 on the tsconfig, TS18068 from the nightly of 2026-09-23). `withReylo` sets `typescript.ignoreBuildErrors` to turn that step off, and runs `tsc --noEmit --runExternalCode` in `compiler.runAfterProductionCompile`, after the compile and before the prerender, which also checks the route types Next generates in `.next/types` (`wiki/nextjs.md`). The `typecheck` script is the same check without a build.
 - `turbopack.root` is the repository root because `node_modules/reylo` is a symlink to it and Turbopack resolves nothing outside its root; an app that installs Reylo keeps the default.

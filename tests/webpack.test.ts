@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import turbo from "reylo/turbopack";
 import loader, { rule } from "../src/webpack.ts";
 import { closeSessions } from "./helpers.ts";
 
@@ -12,12 +13,10 @@ const SQL = "select id, email from users where id = :id";
 test("webpack registers exact missing inputs, with a file fallback for loader hosts without addMissingDependency", async () => {
   const { root } = project("id integer primary key, email text");
   try {
-    const turbo = (await import("reylo/turbopack")).default;
-    assert.equal(turbo, loader);
-    for (const native of [true, false]) {
+    for (const host of [loader, turbo]) for (const native of [true, false]) {
       const files: string[] = [];
       const missing: string[] = [];
-      await new Promise<void>((resolve, reject) => turbo.call({
+      await new Promise<void>((resolve, reject) => host.call({
         resourcePath: join(root, "q.sql"), rootContext: root,
         addDependency(file) { files.push(file); },
         ...(native && { addMissingDependency(file: string) { missing.push(file); } }),
@@ -29,6 +28,7 @@ test("webpack registers exact missing inputs, with a file fallback for loader ho
       }
       assert.ok(files.includes(join(root, ".reylo.yaml")));
       assert.ok(!files.includes(root));
+      if (host === turbo) for (const path of [...files, ...missing]) assert.ok(path.startsWith(root + sep), path);
     }
   } finally {
     await closeSessions();
@@ -149,4 +149,94 @@ test("rule() sends .sql files and reylo's placeholder, in the package and in a c
   assert.equal(use, "reylo/webpack");
   for (const path of ["/app/q.sql", "/app/node_modules/reylo/src/embedded-migrations.js", "/repo/src/embedded-migrations.ts"]) assert.ok(matches.test(path), path);
   for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs", "/app/old-embedded-migrations.js"]) assert.ok(!matches.test(path), path);
+});
+
+test("Turbopack alone confines SQL and migration watches to its root, without changing what the loader reads", async () => {
+  const { root } = project("id integer primary key, email text");
+  const app = join(root, "packages", "app");
+  const sql = join(app, "q.sql");
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const migrations = join(root, "reylo", "migrations");
+  const migration = join(migrations, "20261105120000_users.sql");
+  const load = (host: typeof loader, resourcePath: string, rootContext: string) => {
+    const paths: string[] = [];
+    const add = (path: string) => void paths.push(path);
+    return new Promise<{ code: string; paths: string[] }>((resolve, reject) => host.call({
+      resourcePath, rootContext, addDependency: add, addMissingDependency: add, addContextDependency: add,
+      async: () => (error, code) => error ? reject(error) : resolve({ code: code!, paths }),
+    }, readFileSync(resourcePath, "utf8")));
+  };
+  try {
+    mkdirSync(app, { recursive: true });
+    writeFileSync(sql, SQL);
+    mkdirSync(migrations, { recursive: true });
+    writeFileSync(migration, "create table users (id integer primary key, email text);");
+    for (const resource of [sql, placeholder]) {
+      const webpack = await load(loader, resource, app);
+      assert.ok(webpack.paths.includes(join(root, ".reylo.yaml")));
+      if (resource === placeholder) {
+        assert.ok(webpack.paths.includes(migrations));
+        assert.ok(webpack.paths.includes(migration));
+      }
+      const scoped = await load(turbo, resource, app);
+      assert.equal(scoped.code, webpack.code);
+      for (const path of scoped.paths) assert.ok(path.startsWith(app + sep), path);
+    }
+    // A symlinked root and the real resource can name the same directory differently.
+    const alias = join(root, "linked");
+    symlinkSync(app, alias, "junction");
+    const linked = await load(turbo, sql, alias);
+    assert.ok(linked.paths.includes(join(alias, ".reylo.yaml")));
+    for (const path of linked.paths) assert.ok(path.startsWith(alias + sep), path);
+    symlinkSync(join(root, "reylo"), join(app, "reylo"), "junction");
+    writeFileSync(join(app, "package.json"), "{}");
+    const config = join(app, ".reylo.yaml");
+    const target = process.platform === "win32" ? config : join(app, "settings.yaml");
+    writeFileSync(target, 'direct_url: "file:../../app.db"\n');
+    if (target !== config) symlinkSync(target, config);
+    const embedded = await load(turbo, placeholder, app);
+    assert.match(embedded.code, /20261105120000_users\.sql/);
+    assert.ok(embedded.paths.includes(config));
+    assert.ok(embedded.paths.includes(target));
+    assert.ok(!embedded.paths.some((file) => file.startsWith(join(app, "reylo") + sep)));
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Turbopack watches a migrations directory only as a context, and the lock and migrations as files", async () => {
+  const { root } = project("id integer primary key, email text");
+  const dir = join(root, "reylo", "migrations");
+  const real = join(root, "history");
+  const migration = join(dir, "init.sql");
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  try {
+    mkdirSync(join(root, "reylo"));
+    mkdirSync(real);
+    symlinkSync(real, dir, "junction");
+    writeFileSync(migration, "create table users (id integer primary key, email text);");
+    for (const resourcePath of [join(root, "q.sql"), placeholder]) for (const context of [true, false]) {
+      const files: string[] = [];
+      const dirs: string[] = [];
+      await new Promise<void>((resolve, reject) => turbo.call({
+        rootContext: root, resourcePath,
+        addDependency: (path) => void files.push(path),
+        ...(context && { addContextDependency: (path: string) => void dirs.push(path) }),
+        async: () => (error) => error ? reject(error) : resolve(),
+      }, readFileSync(resourcePath, "utf8")));
+      assert.ok(!files.includes(dir));
+      assert.ok(!files.includes(real));
+      assert.equal(dirs.includes(dir), context);
+      assert.equal(dirs.includes(real), context);
+      if (resourcePath === placeholder) {
+        assert.ok(files.includes(migration));
+        assert.ok(files.includes(join(real, "init.sql")));
+        assert.ok(files.includes(join(root, "reylo", "reylo.lock")));
+      }
+    }
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

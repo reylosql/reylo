@@ -36,3 +36,75 @@ insert into domained values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03',
 -- Arrays of each domain, whose array type has an oid of its own.
 create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, masks mask_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
 insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8,192.168.0.0/16}', '{08:00:2b:01:02:03}', '{101}', '{11,0}', '{"[1,2.5,-3]"}', '{"[1,2.5,-3]","[0,0,1]"}');
+-- Remaining Postgres types: timetz, ranges, multiranges, composites, full-text, contrib and pgvector sparsevec.
+create extension if not exists citext;
+create extension if not exists ltree;
+create extension if not exists cube;
+create extension if not exists earthdistance;
+create domain email_addr as text check (position('@' in value) > 1);
+create domain pos_range as int4range check (lower(value) >= 0);
+create type floatrange as range (subtype = float8, multirange_type_name = floatmultirange);
+create type mailing_address as (street varchar(80), zip int4, meta json, email email_addr, mood mood);
+create domain verified_address as mailing_address;
+create table extras (
+  id int primary key,
+  clock timetz not null,
+  span int4range not null,
+  spans int4multirange not null,
+  dates daterange not null,
+  date_spans datemultirange not null,
+  pos pos_range not null,
+  fr floatrange not null,
+  fmr floatmultirange not null,
+  addr mailing_address not null,
+  vaddr verified_address not null,
+  addrs mailing_address[] not null,
+  ch "char" not null,
+  doc xml not null,
+  jp jsonpath not null,
+  mac8 macaddr8 not null,
+  lsn pg_lsn not null,
+  i2v int2vector not null,
+  oidv oidvector not null,
+  tsv tsvector not null,
+  tsq tsquery not null,
+  ci citext not null,
+  cis citext[] not null,
+  path ltree not null,
+  lq lquery not null,
+  ltx ltxtquery not null,
+  cb cube not null,
+  loc earth not null,
+  sv sparsevec(5) not null
+);
+insert into extras values (
+  1,
+  '12:34:56.78+02',
+  '[1,5)',
+  '{[1,3),[5,8]}',
+  '[2026-01-01,2026-02-01)',
+  '{[2026-01-01,2026-01-10),[2026-02-01,2026-02-05)}',
+  '[0,10)',
+  '(1.5,3.25]',
+  '{[0,1.5),(2.5,4]}',
+  row('123 Main St', 94107, '{"floor":2}'::json, 'ada@example.com', 'ok')::mailing_address,
+  row('456 Oak Ave', 10001, null, 'bob@example.com', 'sad')::mailing_address,
+  array[row('123 Main St', 94107, '{"floor":2}'::json, 'ada@example.com', 'ok')::mailing_address],
+  'r',
+  '<note>hi</note>',
+  '$."a"."b"',
+  '08:00:2b:01:02:03:04:05',
+  '16/B374D848',
+  '1 2 3',
+  '23 25',
+  'cat:3 fat:2A,4B rat:1,5'::tsvector,
+  '(''a'' | ''b'') & ''c'' <-> ''d'''::tsquery,
+  'Ada',
+  array['Ada'::citext, 'Bob'::citext],
+  'Top.Science.Astronomy',
+  '*.Astronomy.*',
+  'Science & !History',
+  '(1,2),(3,4)',
+  ll_to_earth(37.7749, -122.4194),
+  '{1:1.5,3:-2.5}/5'
+);

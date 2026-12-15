@@ -129,6 +129,7 @@ impl Project {
             embedded: None,
             exclude: Default::default(),
             strict_checks: true,
+            drift_check: true,
         }
     }
 
@@ -264,10 +265,10 @@ async fn a_transaction_pooler_is_refused() {
     let p = Project::new(Kind::Sqlite).await.expect("SQLite needs no server");
     let migrator = p.migrator();
     for (url, says) in [
-        ("postgres://app:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/app?sslmode=require", "host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech"),
+        ("postgres://app:secret@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/app?sslmode=require", "host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech"),
         ("postgres://app.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/app?sslmode=require", "port 5432"),
         ("postgres://app:secret@db.abc.supabase.co:6543/app?sslmode=require", "port 5432"),
-        ("postgres://ops%2Fbatch:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/app?sslmode=require", "host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech"),
+        ("postgres://ops%2Fbatch:secret@ep-cool-darkness-a1b2c3d4-pooler.c-15.us-east-1.aws.neon.tech/app?sslmode=require", "host ep-cool-darkness-a1b2c3d4.c-15.us-east-1.aws.neon.tech"),
     ] {
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_lazy(url).unwrap();
         let refused = [migrator.run(&pool).await.unwrap_err().to_string(), migrator.status(&pool).await.unwrap_err().to_string()];
@@ -320,6 +321,8 @@ async fn sqlite() {
     let changed = refused.problems().iter().find(|problem| problem.code == "database-changed").unwrap_or_else(|| panic!("{refused}"));
     assert!(changed.detail.iter().any(|line| line == "+ column users.hotfix integer"), "{changed:?}");
     assert!(refused.to_string().contains("\n  + column users.hotfix integer\n"), "{refused}");
+    // Told not to check for drift, as on a database another app shares, the same deploy goes ahead.
+    assert_eq!(p2.migrator().drift_check(false).run(&app).await.unwrap(), Vec::<String>::new());
 }
 
 /// The two calls' futures are `Send`, so a run can be spawned onto the runtime or awaited in a

@@ -141,6 +141,7 @@ impl Dialect for TSql {
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
     let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().ok()?;
+    openjson_paths(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
@@ -159,6 +160,29 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
         tokens.insert(at, TokenWithSpan::wrap(Token::SemiColon));
     }
     None
+}
+
+/// sqlparser takes OPENJSON's second argument as a value, but tokenizes a path variable
+/// as an identifier. A placeholder keeps its spelling and span, including in a probe.
+fn openjson_paths(tokens: &mut [TokenWithSpan]) {
+    let mut parens = Vec::new();
+    let mut previous: Option<&Token> = None;
+    let mut openjson = false;
+    for t in tokens {
+        match &t.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => parens.push(openjson),
+            Token::RParen => {
+                parens.pop();
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('@') && matches!(previous, Some(Token::Comma)) && parens.last() == Some(&true) => {
+                t.token = Token::Placeholder(w.value.clone());
+            }
+            _ => {}
+        }
+        openjson = matches!(&t.token, Token::Word(w) if w.keyword == Keyword::OPENJSON && w.quote_style.is_none()) && !matches!(previous, Some(Token::Period));
+        previous = Some(&t.token);
+    }
 }
 
 /// A `;` after each `return` that a statement follows, which returns no value.
@@ -396,6 +420,14 @@ mod tests {
         // A word that only looks like `return`, and a `case … end` in a block.
         assert!(parse("select [return] from t").is_some());
         assert_eq!(per_run_of("while @i < 3 begin set @i = case when @i > 1 then 3 else @i + 1 end select @i as i end"), 2);
+    }
+
+    #[test]
+    fn openjson_keeps_a_variable_path_in_the_probe() {
+        let sql = "select j.value from openjson(concat(@a, @b), /* path */ @path) j";
+        let printed = parse(sql).unwrap()[0].to_string();
+        assert!(printed.to_ascii_lowercase().contains("openjson(concat(@a, @b), @path)"), "{printed}");
+        assert_eq!(parse(&printed).unwrap()[0].to_string(), printed);
     }
 
     #[test]

@@ -4,7 +4,7 @@ import type { Route } from 'darjeeling/route';
 import { structuredData } from 'darjeeling/site';
 import site from '@/docs.config';
 import { HomeLanding } from '@/components/home-landing';
-import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
+import { HOME_AGENT_PROMPT } from '@/lib/agent-prompt';
 import { siteTitle, siteUrl } from '@/lib/layout.shared';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 import { ogAlt, ogSize } from '@/lib/og';
@@ -21,7 +21,7 @@ import { fetchStars } from '@/lib/stars';
 export async function loader() {
   const description = source.getPage([])?.data.description ?? '';
   const og = createHash('sha256').update(await readFile('app/routes/opengraph-image.tsx')).digest('hex').slice(0, 16);
-  return { description, og, stars: await fetchStars(), agentPrompt: await readAgentPrompt(agentPromptFiles.reylo) };
+  return { description, og, stars: await fetchStars(), agentPrompt: HOME_AGENT_PROMPT };
 }
 
 /** The site's metadata: its title, the intro's description, and the link previews, whose image is app/routes/opengraph-image.tsx. */

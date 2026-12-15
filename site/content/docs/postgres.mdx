@@ -130,36 +130,39 @@ In Rust, `#[reylo::query]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
-| `smallint`, `integer`, `oid` | `i16`, `i32`, sqlx's `Oid` |
+| `smallint`, `integer`, `oid`, `reg*` | `i16`, `i32`, sqlx's `Oid` |
 | `bigint`, `bigserial`, `count(*)` | `i64` |
+| `xid`, `cid`, `xid8` | `u32`, `u64` |
 | `real`, `double precision` | `f32`, `f64` |
 | `numeric`, `money` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal`; sqlx's `PgMoney` |
-| `text`, `varchar`, `char`, `uuid` | `String`; `uuid::Uuid` |
+| `text`, `varchar`, `char`, `citext`, `uuid` | `String`; `uuid::Uuid` |
 | `boolean` | `bool` |
 | `date` | `chrono::NaiveDate`, or `time::Date` |
 | `timestamp` | `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `timestamptz` | `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `time`, `timetz` | `chrono::NaiveTime`, or `time::Time`; `timetz` not yet |
+| `time`, `timetz` | `chrono::NaiveTime` or `time::Time`; sqlx's `PgTimeTz` |
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | sqlx's `Json` of what it builds |
-| `bytea` | `Vec<u8>` |
+| `bytea`, PostGIS `geometry`, `geography` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
-| `macaddr` | `mac_address::MacAddress` |
+| `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
 | `bit`, `varbit` | `bit_vec::BitVec` |
 | An array | a `Vec` of its element type; in a column, each element an `Option` where it may be `NULL` |
+| `int2vector`, `oidvector` | `Vec<i16>`, `Vec<Oid>` |
 | An enum, or `text` a `CHECK` lists values for | an enum the module holds |
 | A domain | its base type |
-| A row value of a table, a subquery or a composite type | not yet |
+| A row value of a table, a subquery or a composite type | a struct the module holds |
 | `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
-| A range or a multirange | not yet |
-| pgvector's `vector`, `halfvec` | `pgvector::Vector`, `pgvector::HalfVector` |
-| `hstore` | sqlx's `PgHstore` |
+| A range | sqlx's `PgRange` |
+| A multirange | cast to `text`, or `array(select unnest(col))` — sqlx rejects Postgres multiranges (`typtype = 'm'`) when preparing a statement |
+| pgvector's `vector`, `halfvec`, `sparsevec` | `pgvector::Vector`, `pgvector::HalfVector`, `String` |
+| `hstore`, `ltree`, `lquery`, `cube`, `earth` | sqlx's `PgHstore`, `PgLTree`, `PgLQuery`, `PgCube` |
+| `xml`, `jsonpath`, `tsvector`, `tsquery`, `pg_lsn`, `tid`, `refcursor`, `pg_snapshot`, `ltxtquery` | `String` |
 | `void`, as `pg_sleep` returns | `()` |
-| Every other type (`macaddr8`, `tsvector`, `xml`, …) | not yet |
 
-A type that is not yet written fails to compile and says to cast it to `text`. A type from a crate other than sqlx comes from the [features you turn on](/docs/rust#install). A value its Rust type can't hold, such as `infinity` in a `date`, is an error when the row is read. A parameter of `hstore`, `vector` or `halfvec` needs the extension's schema on the connection's `search_path`.
+A type from a crate other than sqlx comes from the [features you turn on](/docs/rust#install). Values a Rust type can't represent, like `infinity` in a `date` or an empty range, fail when the row is read. A parameter of an extension type (`hstore`, `vector`, `ltree`, `cube`, `geometry`, …) needs that extension's schema on the connection's `search_path`. Custom types without a Postgres binary format, such as `seg` or `isbn`, fail to compile and ask you to cast them to `text`.
 
 </LanguagePanel>
 </LanguagePanels>

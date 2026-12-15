@@ -115,8 +115,34 @@ function PackBlock({ block }: { block: PackDocBlock }) {
   }
 }
 
+const PACK_GROUP_SINGULAR: Record<(typeof DESLOP_PACK_GROUP_ORDER)[number], string> = {
+  orm: 'ORM pack',
+  driver: 'Driver pack',
+  dialect: 'Dialect pack',
+  runtime: 'Runtime pack',
+};
+
+/** Drop redundant database dialect lists from tool-specific (ORM / driver) pack targets. */
+function stripToolDialects(target: string): string {
+  return target
+    .replace(/;\s*[^;]*(?:Postgres|MySQL|SQLite)[^;]*$/i, '')
+    .replace(/\s+on\s+(?:Postgres|MySQL|SQLite)(?:[\s,&]+(?:and\s+)?(?:Postgres|MySQL|SQLite))*\s*$/i, '')
+    .trim();
+}
+
+/** Split `*Verified: YYYY-MM-DD (target detail)*` into a crisp date and target note for the spec strip. */
+function parseVerified(raw: string, stripDialects: boolean): { date: string | null; target: string | null } {
+  const match = /^Verified:\s*(\d{4}-\d{2}-\d{2})(?:\s*\((.+)\))?$/i.exec(raw.trim());
+  if (!match) return { date: null, target: null };
+  const rawTarget = match[2]?.trim() ?? null;
+  const target = rawTarget ? (stripDialects ? stripToolDialects(rawTarget) : rawTarget) : null;
+  return { date: match[1] ?? null, target };
+}
+
 export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
   const [copiedPack, setCopiedPack] = useState(false);
+  const isToolPack = data.pack.group === 'orm' || data.pack.group === 'driver';
+  const { date: verifiedDate, target: verifiedTarget } = parseVerified(data.verified, isToolPack);
 
   const hasToc = data.toc.length >= 2;
   const tocItems: BlogTocItem[] = data.toc.map((item) => ({
@@ -143,9 +169,6 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
             <a className="ds-bar-link" href={DESLOP_REPO_URL} rel="noreferrer noopener" target="_blank">
               GitHub
             </a>
-            <a className="ds-bar-link ds-bar-link-mono" href={data.rawUrl}>
-              <span className="ds-bar-mono-label">Raw .md</span>
-            </a>
             <ThemeToggle />
           </div>
         </div>
@@ -159,11 +182,38 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
                 <RichText text={data.title} />
               </h1>
 
-              {data.verified ? (
-                <p className="ds-subtitle ds-pack-verified-sub">
-                  <RichText text={data.verified} />
+              {data.intro ? (
+                <p className="ds-subtitle">
+                  <RichText text={data.intro} />
                 </p>
               ) : null}
+
+              <dl className="ds-spec ds-spec-pack">
+                <div>
+                  <dt>Category</dt>
+                  <dd>{PACK_GROUP_SINGULAR[data.pack.group]}</dd>
+                </div>
+                {verifiedDate ? (
+                  <div>
+                    <dt>Verified</dt>
+                    <dd>
+                      <time dateTime={verifiedDate}>{verifiedDate}</time>
+                    </dd>
+                  </div>
+                ) : null}
+                <div>
+                  <dt>Target</dt>
+                  <dd>
+                    <RichText text={verifiedTarget ?? data.pack.scope} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Source</dt>
+                  <dd>
+                    <a href={data.rawUrl}>Markdown</a>
+                  </dd>
+                </div>
+              </dl>
 
               <div className="ds-actions">
                 <button
@@ -183,10 +233,6 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
 
                 <span className="ds-actions-sep" aria-hidden="true" />
 
-                <a className="ds-action-link ds-action-link-mono" href={data.rawUrl}>
-                  <span className="ds-action-mono-label">Raw .md</span>
-                </a>
-
                 <a
                   className="ds-action-link"
                   href={data.githubUrl}
@@ -197,12 +243,6 @@ export function DeslopPackPage({ data }: { data: ParsedPackPage }) {
                   <ExternalArrow className="ds-btn-ext-icon" />
                 </a>
               </div>
-
-              {data.intro ? (
-                <p className="ds-pack-intro">
-                  <RichText text={data.intro} />
-                </p>
-              ) : null}
             </header>
 
             {hasToc ? <BlogTocMobile items={tocItems} /> : null}
