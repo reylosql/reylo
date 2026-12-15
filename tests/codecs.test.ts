@@ -14,7 +14,7 @@ import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
 import { clickhouseDatabase, clickhouseLive, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
-import { decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codecs, type DecimalClass } from "../src/codecs.ts";
+import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
 import { codecRuntime, definePostgresQuery, defineQuery } from "../src/index.ts";
@@ -258,6 +258,60 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   refused("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.0000001"), /past the microsecond, which MySQL would round/, "mysql");
   refused("duration", Temporal.Duration.from("PT0.0000005S"), /a Temporal\.Duration past the microsecond/);
   assert.equal(encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456"), "t", "postgres"), "10:00:00.123456");
+});
+
+test("a value whose class is a codec's type names its codec, and binds as a parameter of it on each database with a column of it", async () => {
+  // The setting that gives each codec, by which leafCodec holds each type to the codec it names.
+  const setting: Record<string, Codecs> = {
+    date: { date: "Temporal.PlainDate" },
+    time: { time: "Temporal.PlainTime" },
+    datetime: { datetime: "Temporal.PlainDateTime" },
+    instant: { instant: "Temporal.Instant" },
+    duration: { duration: "Temporal.Duration" },
+    "decimal:decimal.js": { decimal: "decimal.js" },
+    "decimal:bignumber.js": { decimal: "bignumber.js" },
+    "decimal:big.js": { decimal: "big.js" },
+    "vector:float32": { vector: "TypedArray" },
+    "vector:float16": { vector: "TypedArray" },
+    "inet:ip-address": { inet: "ip-address" },
+  };
+  // Every codec whose type is a class of its own, and no other: a number, a string, an array or a
+  // GeoJSON object is a value a clause binds as it is, or refuses, whatever its column.
+  const classes = (Object.keys(CODEC_TYPE) as Codec[]).filter((c) => !/^(?:number|string|string\[\]|import\("geojson"\).*)$/.test(CODEC_TYPE[c]));
+  assert.deepEqual(Object.keys(CLASS_TYPES).sort(), classes.sort());
+  for (const [codec, types] of Object.entries(CLASS_TYPES)) {
+    for (const [dialect, type] of Object.entries(types!)) assert.equal(leafCodec(type!, dialect as "postgres" | "mysql", setting[codec]!), codec, `${codec} on ${dialect}`);
+  }
+  // Each class's value, and on Postgres the type its codec's column has there.
+  const { Address4 } = await import("ip-address");
+  const Float16 = (globalThis as { Float16Array?: new (v: number[]) => unknown }).Float16Array;
+  const samples: [unknown, Codec][] = [
+    [Temporal.PlainDate.from("2026-10-20"), "date"],
+    [Temporal.PlainTime.from("10:00"), "time"],
+    [Temporal.PlainDateTime.from("2026-10-20T10:00"), "datetime"],
+    [Temporal.Instant.from("2026-10-20T10:00:00Z"), "instant"],
+    [Temporal.Duration.from("PT1H"), "duration"],
+    [new Decimal("1.5"), "decimal:decimal.js"],
+    [new BigNumber("1.5"), "decimal:bignumber.js"],
+    [new Big("1.5"), "decimal:big.js"],
+    [new Float32Array([1, 2]), "vector:float32"],
+    ...(Float16 ? [[new Float16([1, 2]), "vector:float16"] as [unknown, Codec]] : []),
+    [new Address4("10.0.0.0/8"), "inet:ip-address"],
+  ];
+  for (const [v, codec] of samples) assert.deepEqual(codecRuntime.bindingOf(v, "postgres"), { plan: codec, type: CLASS_TYPES[codec]!.postgres }, codec);
+  // MySQL keeps no instant, time of day or network address, and SQLite no column of any of these types: the value is named for the error.
+  assert.equal(codecRuntime.bindingOf(Temporal.Instant.from("2026-10-20T10:00:00Z"), "mysql"), "a Temporal.Instant");
+  assert.equal(codecRuntime.bindingOf(new Address4("10.0.0.0/8"), "mysql"), "a network address from ip-address");
+  assert.equal(codecRuntime.bindingOf(new Decimal("1.5"), "sqlite"), "a Decimal from decimal.js");
+  assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql });
+  // What no codec's class is binds as it is or is refused as it is.
+  for (const v of ["2026-10-20", 1.5, 1n, null, {}, new Date(0), [1, 2], Uint8Array.of(1)]) assert.equal(codecRuntime.bindingOf(v, "postgres"), undefined);
+  // A Postgres array of one codec's values, at any depth and with nulls, is an array of its type; one that mixes them is named.
+  const day = Temporal.PlainDate.from("2026-10-20");
+  assert.deepEqual(codecRuntime.bindingOf([[day, null], [day, day]], "postgres"), { plan: { array: "date" }, type: { kind: "array", element: { nullable: true, type: CLASS_TYPES.date!.postgres } } });
+  assert.equal(codecRuntime.bindingOf([day, "2026-10-20"], "postgres"), "an array holding values of more than one type");
+  assert.equal(codecRuntime.bindingOf([day, Temporal.Instant.from("2026-10-20T10:00:00Z")], "postgres"), "an array holding values of more than one type");
+  assert.equal(codecRuntime.bindingOf([day], "mysql"), "an array");
 });
 
 test("run gives a codec's columns their type and binds its parameters, on a real driver", () => {
