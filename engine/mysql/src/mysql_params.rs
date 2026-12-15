@@ -265,21 +265,24 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
 /// table's where the statement reads one; a qualified one is the table its name or alias names.
 fn compared(statement: &Statement, names: &Names) -> Vec<(String, String, Target)> {
     let mut out = Vec::new();
-    // A write a WITH clause leads sees its WITH queries, which are never tables.
-    let ctes = match statement {
-        Statement::Query(q) => crate::mysql_keys::ctes_of(q, &[]),
-        _ => Vec::new(),
-    };
-    match crate::mysql::write(statement).unwrap_or(statement) {
+    match statement {
         Statement::Query(q) => compared_query(q, &[], false, names, &mut out),
-        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, &ctes, false, names, &mut out),
+        _ => compared_write(statement, &[], names, &mut out),
+    }
+    out
+}
+
+/// The comparisons of an UPDATE's or a DELETE's WHERE, which sees `ctes`, the WITH queries a WITH
+/// clause before it names: those are never tables.
+fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names, out: &mut Vec<(String, String, Target)>) {
+    match statement {
+        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, ctes, false, names, out),
         Statement::Delete(delete) => {
             let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
-            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, &ctes, false, names, &mut out);
+            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, ctes, false, names, out);
         }
         _ => {}
     }
-    out
 }
 
 /// The comparisons of a query: its body's, and those inside each of its WITH queries, each read
@@ -323,6 +326,8 @@ fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names:
             compared_body(right, ctes, enclosed, names, out);
         }
         SetExpr::Query(q) => compared_query(q, ctes, enclosed, names, out),
+        // The UPDATE or DELETE a WITH clause leads ([`crate::mysql::write`]).
+        SetExpr::Update(write) | SetExpr::Delete(write) => compared_write(write, ctes, names, out),
         _ => {}
     }
 }

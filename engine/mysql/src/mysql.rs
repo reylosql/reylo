@@ -2299,6 +2299,8 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
                 set(left, out);
                 set(right, out);
             }
+            // The UPDATE or DELETE a WITH clause leads ([`write`]).
+            SetExpr::Update(write) | SetExpr::Delete(write) => statement_keys(write, out),
             _ => {}
         }
     }
@@ -2385,21 +2387,24 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
             _ => {}
         }
     }
-    let mut found = Found::new();
-    match statement {
-        Statement::Query(q) => query(q, &mut found),
-        Statement::Insert(insert) => insert.source.iter().for_each(|q| query(q, &mut found)),
-        Statement::Update(update) => {
-            from(&update.table, &mut found);
-            update.assignments.iter().map(|a| &a.value).chain(&update.selection).for_each(|e| expr(e, &mut found));
-            order(&update.order_by, &mut found);
+    fn statement_keys(statement: &Statement, out: &mut Found) {
+        match statement {
+            Statement::Query(q) => query(q, out),
+            Statement::Insert(insert) => insert.source.iter().for_each(|q| query(q, out)),
+            Statement::Update(update) => {
+                from(&update.table, out);
+                update.assignments.iter().map(|a| &a.value).chain(&update.selection).for_each(|e| expr(e, out));
+                order(&update.order_by, out);
+            }
+            Statement::Delete(delete) => {
+                delete.selection.iter().for_each(|e| expr(e, out));
+                order(&delete.order_by, out);
+            }
+            _ => {}
         }
-        Statement::Delete(delete) => {
-            delete.selection.iter().for_each(|e| expr(e, &mut found));
-            order(&delete.order_by, &mut found);
-        }
-        _ => {}
     }
+    let mut found = Found::new();
+    statement_keys(statement, &mut found);
     // Each `?` of the rewritten text by where the parser finds it (lines and characters from 1),
     // with its place in the author's text.
     let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
@@ -4707,6 +4712,11 @@ mod tests {
             let (write, _) = analyzed(&sql, nothing.clone(), default);
             assert_eq!((write.kind, write.cardinality, write.outer), (Some(kind), Cardinality::None, None), "{sql}");
             assert_eq!(write.tables.map(|t| t.write), Some(vec![written.to_string()]), "{sql}");
+        }
+        // A parameter as its whole sort key is an error there too.
+        let keyed = json!({ "columns": [], "params": [{ "type": 253, "flags": 0 }] });
+        for sql in ["update users set name = 'a' order by :p limit 1", "with x as (select 1 as id) update users set name = 'a' order by :p limit 1"] {
+            assert_eq!(analyzed(sql, keyed.clone(), default).0.diagnostics.len(), 1, "{sql}");
         }
         assert_eq!(analyzed("select id from users where id = 1 || 1", one.clone(), default).0.kind, Some(StatementKind::Select));
         // A hint may set the mode for the statement alone.

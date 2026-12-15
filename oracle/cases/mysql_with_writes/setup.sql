@@ -2,3 +2,4 @@
 -- parameters are typed as the write alone types them.
 create table t (a int primary key, b varchar(10));
 create table u (a int primary key, n int not null);
+create table v (a bigint primary key);
