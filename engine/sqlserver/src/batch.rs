@@ -399,7 +399,7 @@ fn outputs(write: &Statement) -> bool {
 /// which its first arm says for a UNION's every arm. The parser reads `select @n = count(*)` as a
 /// column named `@n`.
 fn makes_rows(q: &Query) -> bool {
-    crate::sqlserver::first_select(q).is_none_or(|s| s.into.is_none() && !s.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.starts_with('@'))))
+    crate::sqlserver::first_select(q).is_none_or(|s| s.into.is_none() && !s.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if crate::reads::variable(alias))))
 }
 
 #[cfg(test)]
@@ -436,6 +436,9 @@ mod tests {
         assert_eq!(per_run("if @f = 1 select 1 as a else select 2 as a"), 1);
         assert_eq!(per_run("declare @i int = 0; while @i < 3 begin set @i = @i + 1; select @i as i end"), 2);
         assert_eq!(per_run("insert into t (a) values (1); update t set a = 2"), 0);
+        // `select @n = 1` assigns a variable, where `[@n]` is an alias like any other.
+        assert_eq!(per_run("select @n = 1; select 3 as other"), 1);
+        assert_eq!(per_run("select 1 as [@result] union all select 2; select 3 as other"), 2);
     }
 
     #[test]

@@ -545,7 +545,7 @@ fn tables(statement: &Statement) -> Tables {
             _ => None,
         },
     };
-    t.write.extend(into.iter().flat_map(|i| &i.targets).map(Expr::to_string).filter(|n| !n.starts_with('@')));
+    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
     match write(statement).unwrap_or(statement) {
         Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
         Statement::Insert(i) => {
@@ -603,6 +603,16 @@ fn tables(statement: &Statement) -> Tables {
     t.write.sort();
     t.write.dedup();
     t
+}
+
+/// The table a `select … into` or an `output … into` fills, as the statement names it; none where
+/// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
+fn filled(target: &Expr) -> Option<String> {
+    let name = match target {
+        Expr::Function(f) => f.name.to_string(),
+        e => e.to_string(),
+    };
+    (!name.starts_with('@')).then_some(name)
 }
 
 fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
@@ -856,5 +866,9 @@ mod tests {
         assert_eq!(t.write, ["dbo.log", "t"]);
         let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
         assert_eq!(t.write, ["t"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
+        assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
+        assert_eq!(t.write, ["dbo.jobs"]);
     }
 }

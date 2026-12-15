@@ -337,7 +337,7 @@ fn value_type(e: &Expr, variables: &[(String, String)]) -> Option<ValueType> {
     match e {
         Expr::Nested(inner) => value_type(inner, variables),
         Expr::Identifier(i) if i.value.starts_with("@p_") => Some(ValueType::Column),
-        Expr::Identifier(i) if i.value.starts_with('@') && !i.value.starts_with("@@") => declared(&i.value, variables).map(|ty| ValueType::Named(ty.to_string())),
+        Expr::Identifier(i) if crate::reads::variable(i) && !i.value.starts_with("@@") => declared(&i.value, variables).map(|ty| ValueType::Named(ty.to_string())),
         Expr::Value(v) => Some(ValueType::Named(
             match &v.value {
                 V::SingleQuotedString(_) => "varchar",

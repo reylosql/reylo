@@ -110,7 +110,7 @@ fn held(hint: &Ident) -> bool {
 
 /// Whether a name is one of the batch's own variables (`@n`), which end with it. Bracketed or
 /// quoted, `[@n]` is a name like any other.
-fn variable(name: &Ident) -> bool {
+pub(crate) fn variable(name: &Ident) -> bool {
     name.quote_style.is_none() && name.value.starts_with('@')
 }
 
