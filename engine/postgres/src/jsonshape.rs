@@ -77,6 +77,10 @@ pub struct Plan {
     /// with the alias's row always there ([`row_present`]): its columns are the row's fields as
     /// they are where the object exists.
     pub present: Vec<Option<Probe>>,
+    /// Per probe, whether every aggregate its values call belongs to a query of the statement every
+    /// group of which holds a row ([`crate::infer::nonempty_input`]): the probe's own SELECT reads
+    /// it over at least that group's rows, so its groups hold a row too ([`Trust::drafted`]).
+    pub held: Vec<bool>,
 }
 
 impl Plan {
@@ -245,7 +249,8 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
             Some(Probe { sql: text(&from, own(d), d).unwrap_or_default(), wider: wider.as_ref().and_then(|f| text(f, d.inner, d)) })
         })
         .collect();
-    Plan { columns, probes, present }
+    let held = builder.drafts.iter().map(|d| d.held).collect();
+    Plan { columns, probes, present, held }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -518,6 +523,9 @@ struct Draft {
     grouped: bool,
     /// Whether its values call an aggregate ([`Builder::read_over`]).
     aggregates: bool,
+    /// Whether every aggregate they call belongs to a query every group of which holds a row
+    /// ([`Plan::held`]).
+    held: bool,
     /// Whether the probe reads its FROM with every enclosing one already, for a bare name the
     /// FROM alone would read as something else ([`Builder::renamed_in_probe`]).
     widened: bool,
@@ -1051,7 +1059,7 @@ impl Builder<'_> {
             return Shape::Unknown;
         }
         let depth = self.stack.len() - 1;
-        let (read_over, aggregates) = self.read_over(expr);
+        let (read_over, aggregates, held) = self.read_over(expr);
         // A bare name the probe over this FROM alone would read as something else is read over
         // this FROM and every one around it, as one: a column there is a column before an item's
         // row, as in the statement.
@@ -1070,13 +1078,14 @@ impl Builder<'_> {
         let mut wanted = self.drafted(&read_over, None);
         wanted.grouped = grouped;
         wanted.aggregates = aggregates;
+        wanted.held = held;
         if widened {
             let Some(wider) = wanted.wider.take() else { return Shape::Unknown };
             wanted.from = wider;
             wanted.widened = true;
         }
         // Values whose probes would read the same FROM, narrowed the same way, share one.
-        let same = |d: &Draft| d.ctx == wanted.ctx && d.row.is_none() && d.grouped == wanted.grouped && d.aggregates == wanted.aggregates && d.widened == wanted.widened && d.from == wanted.from && d.filter == wanted.filter && d.wider == wanted.wider;
+        let same = |d: &Draft| d.ctx == wanted.ctx && d.row.is_none() && d.grouped == wanted.grouped && d.aggregates == wanted.aggregates && d.held == wanted.held && d.widened == wanted.widened && d.from == wanted.from && d.filter == wanted.filter && d.wider == wanted.wider;
         let probe = match self.drafts.iter().position(same) {
             Some(i) => i,
             None => match self.push_draft(wanted) {
@@ -1106,8 +1115,13 @@ impl Builder<'_> {
     /// it ([`Builder::owner`]) holds one in each ([`Frame::nonempty`]). One of a query around a
     /// subquery reads that query's rows, whatever the subquery's groups hold.
     fn has_rows(&self, f: &protobuf::FuncCall) -> bool {
+        serde_json::to_value(f).is_ok_and(|call| self.call_has_rows(&call))
+    }
+
+    /// [`Builder::has_rows`] of a call as its JSON holds it.
+    fn call_has_rows(&self, call: &Value) -> bool {
         let depth = self.stack.len() - 1;
-        serde_json::to_value(f).ok().and_then(|call| self.owner(&call)).is_some_and(|at| self.stack[at].nonempty && self.trust.keeps_owner(at, depth))
+        self.owner(call).is_some_and(|at| self.stack[at].nonempty && self.trust.keeps_owner(at, depth))
     }
 
     /// The GROUP BY the probe of a scalar subquery's own expressions carries, as the top
@@ -1256,8 +1270,10 @@ impl Builder<'_> {
     /// over that query's rows: where the query reads its rows ([`Builder::reads`]), or owns an
     /// aggregate `expr` calls outside its subqueries, whose arguments it reads them for. And
     /// whether `expr` calls an aggregate for certain, which no probe of a value that calls none
-    /// can hold beside it without the GROUP BY that value has none of.
-    fn read_over(&self, expr: &Node) -> (Vec<bool>, bool) {
+    /// can hold beside it without the GROUP BY that value has none of. And whether every call that
+    /// may aggregate there belongs to a query every group of which holds a row
+    /// ([`Builder::has_rows`]), where one surely aggregates.
+    fn read_over(&self, expr: &Node) -> (Vec<bool>, bool, bool) {
         fn calls<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
             match v {
                 Value::Object(map) => {
@@ -1283,9 +1299,11 @@ impl Builder<'_> {
         let tree = serde_json::to_value(expr).unwrap_or_default();
         let mut found = Vec::new();
         calls(&tree, &mut found);
+        let windowed = |f: &Value| f.get("over").is_some_and(|o| !o.is_null());
+        let held = found.iter().filter(|f| !windowed(f) && crate::infer::may_aggregate(f, self.trust)).all(|f| self.call_has_rows(f));
         let aggregates: Vec<&Value> = found.into_iter().filter(|f| crate::infer::surely_aggregate(f, self.trust)).collect();
         let owners: Vec<usize> = aggregates.iter().filter_map(|f| self.owner(f)).collect();
-        ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty())
+        ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty(), held && !aggregates.is_empty())
     }
 
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
@@ -1319,7 +1337,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, widened: false, items: Vec::new() }
     }
 
     /// A probe to describe, within the budget.
@@ -2555,9 +2573,19 @@ mod tests {
         assert!(field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title) FROM (VALUES (1)) v (x))) AS o FROM posts p"));
+        // A value that calls an aggregate is read by a probe, which is told whether the groups of
+        // the queries its aggregates belong to hold a row.
+        let held = |sql: &str| shapes(sql).held;
+        assert_eq!(held("SELECT jsonb_build_object('total', sum(1)) AS o"), vec![true]);
+        assert_eq!(held("SELECT jsonb_build_object('total', sum(p.id)) AS o FROM posts p HAVING count(*) > 0"), vec![true]);
+        assert_eq!(held("SELECT jsonb_build_object('total', sum(x)) AS o FROM (VALUES (1)) v (x) WHERE x > 5"), vec![false]);
+        assert_eq!(held("SELECT jsonb_build_object('total', (SELECT sum(x) FROM (VALUES (1)) v (x) WHERE x > 5)) AS o"), vec![false]);
+        assert_eq!(held("SELECT jsonb_build_object('total', (SELECT sum(p.id))) AS o FROM posts p GROUP BY p.author_id"), vec![true]);
+        assert_eq!(held("SELECT jsonb_build_object('total', (SELECT sum(p.id))) AS o FROM posts p"), vec![false]);
+        assert_eq!(held("SELECT jsonb_build_object('title', p.title) AS o FROM posts p"), vec![false]);
         // A drafted FROM may hold that query's, whose aggregate the GROUP BY beside it never groups.
         let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
-        let drafted = Trust { drafted: true, ..Trust::default() };
+        let drafted = Trust { drafted: Some(false), ..Trust::default() };
         let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns);
         assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
     }
