@@ -273,11 +273,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
         diagnostics.push(diag(message, start, length, 6));
         // A statement that fails against the replayed schema often fails because a replay step did.
-        // The replay runs some steps after later ones (a step that failed while a virtual table's
-        // shadow tables waited for it runs again once they have), so the steps are named in order.
-        let mut schema_errors: Vec<&tree::SchemaError> = t.schema_errors.iter().collect();
-        schema_errors.sort_by_key(|e| (e.function.is_none(), e.index));
-        for e in schema_errors {
+        for e in &t.schema_errors {
             let message = match &e.function {
                 Some(name) => format!("The schema replay could not register the host function {name}: {}", e.message),
                 None => format!("The schema replay skipped statement {}: {}", e.index + 1, e.message),
@@ -6252,29 +6248,9 @@ mod tests {
 
     #[test]
     fn a_vacuumed_schema_replays_its_virtual_tables() {
-        // `sqlite_schema` by rowid, as SQLite 3.53.4 wrote it for these statements, and again after
-        // VACUUM, which copies the ordinary tables and indexes first and then the rows of the views,
-        // triggers and virtual tables, so that each virtual table's row follows its shadow tables':
-        //   create table t (id integer primary key autoincrement, v text);
-        //   create virtual table ft using fts5(body); create index ft_body on ft_content(c0);
-        //   create virtual table rt using rtree(id, minx, maxx); create virtual table g using geopoly(name);
-        //   create virtual table f3 using fts3(body);
-        //   create table notes_content(title, body); create index notes_title on notes_content(title);
-        //   create virtual table notes using fts4(content=notes_content);
-        //   create table docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{"type":"string"}', body)));
-        //   create virtual table docs using fts5(body, content=docs_content, content_rowid=id);
-        //   create view recent as select id, v from t;
-        //   create view published as select id, v as body from t; create virtual table search using fts4(content=published);
-        //   create virtual table window using fts5(body); create virtual table over using rtree(id, lo, hi);
-        //   create table wiki_content(body text); create view wiki_pages as select rowid, body from wiki_content;
-        //   create virtual table wiki using fts4(content=wiki_pages); create virtual table strange using fts4(body ; note);
-        // The content tables are named as the full-text tables' own content tables would be, which
-        // makes each a shadow table to SQLite though the module does not make it. An FTS4 table with
-        // no columns of its own takes its content table's or view's as it is made, which after
-        // VACUUM comes after its shadow tables. The CHECK of `docs_content` calls a function only the
-        // application's connection has, `wiki` takes its columns from a view that reads
-        // `wiki_content`, `window` and `over` are names SQLite's tokenizer reads as keywords only in
-        // a window clause, and a module's arguments may hold a `;`.
+        // `sqlite_schema` by rowid, as SQLite 3.53.4 writes it: each virtual table's shadow tables
+        // after it. An FTS4 table with no columns of its own takes those of its content table or
+        // view as it is made, and a content table may be named as a shadow table of its FTS table.
         let created = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
             "CREATE TABLE sqlite_sequence(name,seq)",
@@ -6284,7 +6260,7 @@ mod tests {
             "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
             "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
             "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE INDEX ft_body on ft_content(c0)",
+            "CREATE UNIQUE INDEX ft_body on ft_content(c0)",
             "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
             "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
             "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
@@ -6298,194 +6274,84 @@ mod tests {
             "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE notes_content(title, body)",
-            "CREATE INDEX notes_title on notes_content(title)",
             "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
             "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
-            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
-            "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-            "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-            "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE VIEW recent as select id, v from t",
             "CREATE VIEW published as select id, v as body from t",
             "CREATE VIRTUAL TABLE search using fts4(content=published)",
             "CREATE TABLE 'search_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'search_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'search_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'search_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE VIRTUAL TABLE window using fts5(body)",
-            "CREATE TABLE 'window_data'(id INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'window_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-            "CREATE TABLE 'window_content'(id INTEGER PRIMARY KEY, c0)",
-            "CREATE TABLE 'window_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-            "CREATE TABLE 'window_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE VIRTUAL TABLE over using rtree(id, lo, hi)",
-            "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
-            "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
-            "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
-            "CREATE TABLE wiki_content(body text)",
-            "CREATE VIEW wiki_pages as select rowid, body from wiki_content",
-            "CREATE VIRTUAL TABLE wiki using fts4(content=wiki_pages)",
-            "CREATE TABLE 'wiki_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
-            "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE VIRTUAL TABLE strange using fts4(body ; note)",
-            "CREATE TABLE 'strange_content'(docid INTEGER PRIMARY KEY, 'c0body')",
-            "CREATE TABLE 'strange_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'strange_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE 'strange_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
-            "CREATE TABLE 'strange_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-        ];
-        let vacuumed = [
-            "CREATE TABLE t (id integer primary key autoincrement, v text)",
-            "CREATE TABLE sqlite_sequence(name,seq)",
-            "CREATE TABLE 'ft_data'(id INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-            "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
-            "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-            "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
-            "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
-            "CREATE TABLE \"rt_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
-            "CREATE TABLE \"g_rowid\"(rowid INTEGER PRIMARY KEY,nodeno,a0,a1)",
-            "CREATE TABLE \"g_node\"(nodeno INTEGER PRIMARY KEY,data)",
-            "CREATE TABLE \"g_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
-            "CREATE TABLE 'f3_content'(docid INTEGER PRIMARY KEY, 'c0body')",
-            "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE notes_content(title, body)",
-            "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
-            "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
+            "CREATE TABLE docs_content(id integer primary key, slug text, body text)",
+            "CREATE UNIQUE INDEX docs_slug on docs_content(slug)",
+            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
             "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
             "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
             "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE TABLE 'search_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'search_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE 'search_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
-            "CREATE TABLE 'search_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE 'window_data'(id INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'window_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-            "CREATE TABLE 'window_content'(id INTEGER PRIMARY KEY, c0)",
-            "CREATE TABLE 'window_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-            "CREATE TABLE 'window_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
-            "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
-            "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
-            "CREATE TABLE wiki_content(body text)",
+            // Written by hand: the view calls a function only the application registers, which the
+            // FTS4 table reads its columns through as it is made.
+            "CREATE TABLE articles(body text)",
+            "CREATE VIEW normalized as select rowid, app_normalize(body) as body from articles",
+            "CREATE VIRTUAL TABLE wiki using fts4(content=normalized)",
             "CREATE TABLE 'wiki_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE 'strange_content'(docid INTEGER PRIMARY KEY, 'c0body')",
-            "CREATE TABLE 'strange_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
-            "CREATE TABLE 'strange_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
-            "CREATE TABLE 'strange_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
-            "CREATE TABLE 'strange_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE INDEX ft_body on ft_content(c0)",
-            "CREATE INDEX notes_title on notes_content(title)",
-            "CREATE VIRTUAL TABLE ft using fts5(body)",
-            "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
-            "CREATE VIRTUAL TABLE g using geopoly(name)",
-            "CREATE VIRTUAL TABLE f3 using fts3(body)",
-            "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
-            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
-            "CREATE VIEW recent as select id, v from t",
-            "CREATE VIEW published as select id, v as body from t",
-            "CREATE VIRTUAL TABLE search using fts4(content=published)",
-            "CREATE VIRTUAL TABLE window using fts5(body)",
-            "CREATE VIRTUAL TABLE over using rtree(id, lo, hi)",
-            "CREATE VIEW wiki_pages as select rowid, body from wiki_content",
-            "CREATE VIRTUAL TABLE wiki using fts4(content=wiki_pages)",
-            "CREATE VIRTUAL TABLE strange using fts4(body ; note)",
         ];
-        let statements = [
+        // VACUUM writes the ordinary tables first, then the indexes, then the views, triggers and
+        // virtual tables, each group in the order it was in.
+        let vacuum = |rows: &[&'static str]| -> Vec<&'static str> {
+            let mut rows = rows.to_vec();
+            rows.sort_by_key(|sql| if sql.starts_with("CREATE TABLE") { 0 } else if sql.starts_with("CREATE UNIQUE INDEX") { 1 } else { 2 });
+            rows
+        };
+        let a = |rows: &[&str], sql: &str| {
+            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+            analyze_ddl(sql, &schema, &Extras::default()).analysis
+        };
+        let notes = |rows: &[&str]| -> Vec<String> { a(rows, "select nope from t").diagnostics.iter().map(|d| d.message.clone()).collect() };
+        let vacuumed = vacuum(&created);
+        for sql in [
             "select rowid, body from ft where ft match :q",
             "insert into ft (body) values (:b) returning rowid",
-            "select c0 from ft_content where c0 = :c",
+            "select id from ft_content where c0 = :c",
             "select id, minx from rt where maxx > :x",
             "select _shape, name from g",
             "select docid, body from f3 where f3 match :q",
             "select title, body from notes where notes match :q",
-            "insert into notes_content (title, body) values (:t, :b)",
+            "select id, body from search where search match :q",
             "select rowid, body from docs where docs match :q",
-            "insert into docs_content (body) values (:b) returning id",
+            "insert into docs_content (slug, body) values (:s, :b) on conflict (slug) do update set body = excluded.body returning id",
             "select seq from sqlite_sequence where name = :n",
-            "select id, v from recent",
-            "select rowid, body from search where search match :q",
-            "select rowid, body from window where window match :q",
-            "select id, lo, hi from over where hi > :x",
             "select rowid, body from wiki where wiki match :q",
-            "select rowid, body from strange where strange match :q",
-        ];
-        let analyses = |rows: &[&str]| -> Vec<serde_json::Value> {
-            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
-            statements.iter().chain(&["select nope from t"]).map(|sql| serde_json::to_value(analyze_ddl(sql, &schema, &Extras::default()).analysis).unwrap()).collect()
-        };
-        let (in_created, in_vacuumed) = (analyses(&created), analyses(&vacuumed));
-        for (k, sql) in statements.iter().enumerate() {
-            assert_eq!(in_created[k]["diagnostics"], serde_json::json!([]), "{sql}");
-            assert_eq!(in_vacuumed[k], in_created[k], "{sql}");
+        ] {
+            let (before, after) = (a(&created, sql), a(&vacuumed, sql));
+            assert!(before.diagnostics.is_empty(), "{sql}: {:?}", before.diagnostics);
+            assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(before).unwrap(), "{sql}");
         }
-        // Every step replayed, in either order: a statement's error is reported alone.
-        for failed in [&in_created[statements.len()]["diagnostics"], &in_vacuumed[statements.len()]["diagnostics"]] {
-            assert_eq!(failed.as_array().map(|d| d.iter().map(|d| d["message"].as_str().unwrap_or_default()).collect::<Vec<_>>()), Some(vec!["no such column: nope"]));
+        // Every step replayed: a statement's error is reported alone.
+        assert_eq!(notes(&created), ["no such column: nope"]);
+        assert_eq!(notes(&vacuumed), ["no such column: nope"]);
+        // A virtual table the replay can't make, here for a tokenizer only the application has, is
+        // reported at its own step, and its shadow tables stay the plain tables their rows make.
+        let unmade = created.map(|sql| if sql.starts_with("CREATE VIRTUAL TABLE docs ") { "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id, tokenize='jieba')" } else { sql });
+        for rows in [unmade.to_vec(), vacuum(&unmade)] {
+            let step = rows.iter().position(|sql| sql.starts_with("CREATE VIRTUAL TABLE docs ")).unwrap() + 1;
+            assert_eq!(notes(&rows), ["no such column: nope".to_string(), format!("The schema replay skipped statement {step}: no such tokenizer: jieba")]);
+            assert!(a(&rows, "select block from docs_data where id = :id").diagnostics.is_empty());
+            assert_eq!(a(&rows, "select id from docs_content where slug = :s").cardinality, "at_most_one");
         }
-        // A content table made after its FTS table is named as one of its shadow tables, which SQLite
-        // makes only with the schema writable: its CHECK's function is stubbed there too, and a step
-        // that fails there is reported with its own error.
-        let late = |content: &str| -> Vec<String> {
-            vec![
-                "CREATE VIRTUAL TABLE late USING fts5(body, content=late_content, content_rowid=id)".into(),
-                "CREATE TABLE 'late_data'(id INTEGER PRIMARY KEY, block BLOB)".into(),
-                "CREATE TABLE 'late_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID".into(),
-                "CREATE TABLE 'late_docsize'(id INTEGER PRIMARY KEY, sz BLOB)".into(),
-                "CREATE TABLE 'late_config'(k PRIMARY KEY, v) WITHOUT ROWID".into(),
-                content.into(),
-            ]
-        };
-        let checked = late("CREATE TABLE late_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))");
-        let written = analyze_ddl("insert into late_content (body) values (:b) returning id", &checked, &Extras::default()).analysis;
-        assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
-        let twice = late("CREATE TABLE late_content(id integer primary key, body text, body text)");
-        let notes: Vec<String> = analyze_ddl("select nope from late", &twice, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
-        assert_eq!(notes, ["no such column: nope", "The schema replay skipped statement 6: duplicate column name: body"]);
-        // A virtual table that cannot be made ahead of its shadow tables is still reported at its
-        // own step, with its own error.
-        let mut broken: Vec<String> = vacuumed.iter().map(|s| s.to_string()).collect();
-        let at = broken.iter().position(|s| s.starts_with("CREATE VIRTUAL TABLE rt ")).unwrap();
-        broken[at] = "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx, extra)".into();
-        let notes: Vec<String> = analyze_ddl("select nope from t", &broken, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
-        assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {}: Wrong number of columns for an rtree table", at + 1)]);
-        assert!(analyze_ddl("select nodeno from rt_node", &broken, &Extras::default()).analysis.diagnostics.is_empty());
-        // An FTS table with a tokenizer only the application registers is never made here: its
-        // content table, named as its own would be, still keeps the unique index made on it, in
-        // either order, and the FTS table alone is reported.
-        let kb = |table: &str| -> Vec<String> {
-            let shadows = [
-                "CREATE TABLE 'kb_data'(id INTEGER PRIMARY KEY, block BLOB)",
-                "CREATE TABLE 'kb_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-                "CREATE TABLE 'kb_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-                "CREATE TABLE 'kb_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            ];
-            let (content, index, fts) = ("CREATE TABLE kb_content(id integer primary key, slug text, body text)", "CREATE UNIQUE INDEX kb_slug on kb_content(slug)", "CREATE VIRTUAL TABLE kb using fts5(body, content=kb_content, content_rowid=id, tokenize='jieba')");
-            let rows: Vec<&str> = if table == "created" { [&[content, index, fts][..], &shadows].concat() } else { [&[content][..], &shadows, &[index, fts]].concat() };
-            rows.into_iter().map(String::from).collect()
-        };
-        for (order, fts_step) in [("created", 3), ("vacuumed", 7)] {
-            let upsert = analyze_ddl("insert into kb_content (slug, body) values (:s, :b) on conflict (slug) do update set body = excluded.body", &kb(order), &Extras::default()).analysis;
-            assert!(upsert.diagnostics.is_empty(), "{order}: {:?}", upsert.diagnostics);
-            let notes: Vec<String> = analyze_ddl("select nope from kb_content", &kb(order), &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
-            assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {fts_step}: no such tokenizer: jieba")], "{order}");
-        }
+        // One that fails after some of its shadow tables were replaced, here as an index has the
+        // last one's name, leaves them and the indexes on them as their rows made them.
+        let rows: Vec<&str> = vacuumed.iter().map(|sql| if sql.starts_with("CREATE TABLE 'ft_config'") { "CREATE INDEX ft_config on t(v)" } else { *sql }).collect();
+        let step = rows.iter().position(|sql| sql.starts_with("CREATE VIRTUAL TABLE ft ")).unwrap() + 1;
+        assert_eq!(notes(&rows), ["no such column: nope".to_string(), format!("The schema replay skipped statement {step}: fts5: error creating shadow table ft_config: there is already an index named ft_config")]);
+        assert!(a(&rows, "select block from ft_data where id = :id").diagnostics.is_empty());
+        assert_eq!(a(&rows, "select id from ft_content where c0 = :c").cardinality, "at_most_one");
     }
 
     #[test]

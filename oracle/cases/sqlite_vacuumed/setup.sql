@@ -1,9 +1,7 @@
--- VACUUM copies the ordinary tables and indexes into the new file first, then the rows of the
+-- VACUUM writes the ordinary tables and indexes into the new file first, then the rows of the
 -- views, triggers and virtual tables, so each virtual table's row in sqlite_schema comes after its
--- shadow tables'. Every virtual table here is read and written after the file is VACUUMed, among
--- them two FTS4 tables that take their columns from their content as they are made, from a table
--- named as their own content table would be, and from a view, whose row VACUUM writes after the
--- shadow tables'.
+-- shadow tables'. Two of the FTS4 tables take their columns from their content as they are made:
+-- from a table named as a shadow table of theirs, and from a view.
 create table posts (id integer primary key, title text not null, body text);
 create virtual table posts_index using fts5(title, body, content='posts', content_rowid='id');
 create virtual table words using fts5(word);
