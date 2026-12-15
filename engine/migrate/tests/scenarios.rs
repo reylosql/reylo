@@ -4548,21 +4548,28 @@ async fn db_push_watch_syncs_again_when_schema_sql_changes(mut p: P) {
     p.schema(&format!("create table users (id {id});"));
     assert_eq!(p.run(async |o, log| reylo_migrate::dev(o, false, log).await).await, 0, "{}", p.peek());
     p.output();
-    // A save to schema.sql once the first run has printed starts the second. It is made from the
-    // log, not after a fixed wait, so the first run reads schema.sql as it was however long it takes.
+    // A save to schema.sql while the watcher waits starts the second run. It is made a moment after
+    // the first run's block opens, not a fixed wait after the start, so the first run reads
+    // schema.sql as it was however long it takes, and a first run that is refused still gets a second.
     let schema = p.dir.join("schema.sql");
     let later = format!("create table users (id {id}, bio {text});");
+    let mut saver = None;
     let code = p.run(async |o, log| {
-        let mut saved = false;
         let mut save = |l: &str| {
             log(l);
-            if !saved && l.contains("This database matches") {
-                std::fs::write(&schema, &later).unwrap();
-                saved = true;
+            if saver.is_none() && l.is_empty() {
+                let (schema, later) = (schema.clone(), later.clone());
+                saver = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::fs::write(schema, later).unwrap();
+                }));
             }
         };
         reylo_migrate::db_push_watch(o, false, &Default::default(), Some(2), &mut save).await
     }).await;
+    if let Some(saver) = saver {
+        saver.join().unwrap();
+    }
     assert_eq!(code, 0, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"Watching \S*schema\.sql and \S*migrations \(pushes on save");
