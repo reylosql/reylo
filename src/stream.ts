@@ -1,5 +1,5 @@
 // Streaming is an import, not a query method: an app that never calls it needs no cursor code.
-import type { Query } from "./index.ts";
+import type { ParamsArg, Query } from "./index.ts";
 import { checkedOut, isSignal, signalOf, type AbortSignal, type AnyClient as Client, type PgQueryClient, type QueryModule } from "./execute.ts";
 import { appPackage, asText, fits, refuseBinary } from "./decode.ts";
 import { errorsAt, MODULE } from "./query-internals.ts";
@@ -9,7 +9,9 @@ type PgPool = PgQueryClient & {
   connect(): Promise<{ release(destroy?: boolean): void; readonly neonConfig?: never }>;
 };
 type StreamOptions = { readonly signal?: AbortSignal | undefined; readonly pageSize?: number | undefined };
-type StreamArgs<P> = {} extends P ? [params?: P, options?: StreamOptions] : [params: P, options?: StreamOptions];
+// Only a statement with no placeholders (NO_PARAMS in query-module.ts) drops the slot.
+// A statement whose parameters are all optional can still bind :signal or :pageSize.
+type StreamArgs<P> = [P] extends [Record<string, never>] ? [options?: StreamOptions] : [...ParamsArg<P>, options?: StreamOptions];
 
 type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[] | undefined };
 type Cursor = {
@@ -134,13 +136,13 @@ async function openCursor(client: Client, cursor: Cursor, signal: AbortSignal | 
 
 /**
  * Reads a many-row, read-only Postgres query through a cursor on a pg Pool. The app installs
- * pg-cursor alongside pg. Pass `{ pageSize, signal }` after the parameters to set a fixed number
- * of rows per fetch or cancel the read. A break or throw closes the cursor.
+ * pg-cursor alongside pg. Pass `{ pageSize, signal }` after the parameters, or directly after
+ * the query if it takes none. A break or throw closes the cursor.
  */
 export async function* stream<P, Row>(
   pool: PgPool,
   statement: Pick<Query<P, Row, "many", "postgres">, "dialect" | "cardinality" | "~reylo" | "~standard">,
-  ...[params, options]: StreamArgs<NoInfer<P>>
+  ...args: StreamArgs<NoInfer<P>>
 ): AsyncIterable<Row> {
   const module = (statement as { [MODULE]?: QueryModule & { named?: ReturnType<typeof errorsAt> } })?.[MODULE];
   if (!module) throw new TypeError("stream() takes a Reylo query.");
@@ -151,6 +153,10 @@ export async function* stream<P, Row>(
   if (module.readOnly !== true || query.dialect !== "postgres" || query.cardinality !== "many" || !columns) throw new TypeError(`${where}stream() takes a read-only, many-row Postgres query with known columns.`);
   const pg = cursorPool(pool);
   if (!pg) throw new TypeError(`${where}stream() takes a pg Pool.`);
+  const hasParams = module.params.length > 0;
+  if (!hasParams && args.length > 1) throw new TypeError(`${where}For a query without parameters, pass options directly after the query.`);
+  const params = hasParams ? args[0] : undefined;
+  const options = (hasParams ? args[1] : args[0]) as StreamOptions | undefined;
   if (isSignal(params)) throw new TypeError(`${where}Pass { signal } after the parameters, not an AbortSignal in their place.`);
   if (params !== null && typeof params === "object") {
     for (const key of ["signal", "pageSize"]) {
@@ -158,7 +164,7 @@ export async function* stream<P, Row>(
     }
   }
   if (options !== undefined && (!options || typeof options !== "object" || isSignal(options) || Object.keys(options).some((key) => key !== "signal" && key !== "pageSize"))) {
-    throw new TypeError(`${where}stream() takes { pageSize, signal } after the parameters.`);
+    throw new TypeError(`${where}The options for stream() are { pageSize, signal }.`);
   }
   const signal = signalOf({ signal: options?.signal });
   if (signal?.aborted) throw signal.reason;

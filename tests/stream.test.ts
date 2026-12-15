@@ -14,7 +14,7 @@ import { pg as postgresType } from "./descriptors.ts";
 import { closeSessions, driver, MODULE, PG, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const setup = "create table items(id int primary key); insert into items select generate_series(1, 9); create sequence seq";
-const list = defineQuery<{}, { id: number }, "many", "postgres">({
+const list = defineQuery<Record<string, never>, { id: number }, "many", "postgres">({
   dialect: "postgres", sql: "select id from items order by id desc", params: [], columns: [["id", "int"]], cardinality: "many", readOnly: true,
 });
 
@@ -28,15 +28,14 @@ test("unsupported clients, cardinalities and invalid options run nothing", { ski
     await assert.rejects(Array.fromAsync(stream(client, list)), /pg Pool/);
     await assert.rejects(Array.fromAsync(stream(pool, {} as never)), /Reylo query/);
     for (const pageSize of [0, -1, 0.5, NaN, Infinity, 8193, 2 ** 32]) {
-      await assert.rejects(Array.fromAsync(stream(pool, list, {}, { pageSize })), RangeError);
+      await assert.rejects(Array.fromAsync(stream(pool, list, { pageSize })), RangeError);
     }
     const signal = new AbortController().signal;
     for (const options of [{ signal: {} }, signal, null, { size: 5 }]) {
-      await assert.rejects(Array.fromAsync(stream(pool, list, {}, options as never)), TypeError);
+      await assert.rejects(Array.fromAsync(stream(pool, list, options as never)), TypeError);
     }
-    for (const params of [{ signal }, { pageSize: 1 }, signal]) {
-      await assert.rejects(Array.fromAsync(stream(pool, list, params)), TypeError);
-    }
+    // @ts-expect-error a query with no parameters takes options directly, without a placeholder
+    await assert.rejects(Array.fromAsync(stream(pool, list, undefined, { signal })), /without parameters/);
     for (const cardinality of ["one", "maybeOne", "none"] as const) {
       const single = defineQuery({ dialect: "postgres", sql: "select 1", params: [], cardinality, readOnly: true });
       await assert.rejects(Array.fromAsync(stream(pool, single as never)), /many-row/);
@@ -78,6 +77,14 @@ test("a Postgres import streams the same rows as .run(), with its own codecs and
     }
     await assert.rejects(Array.fromAsync(stream(pool, read, { after: 1, ratio: 2, bytes: "%" })), /export\.sql: Parameter "bytes"/);
     const plain = await built("plain", "select id from items");
+    assert.equal((await Array.fromAsync(stream(pool, plain, options))).length, 9);
+    const signal = new AbortController().signal;
+    for (const misplaced of [{ signal }, options, signal]) {
+      await assert.rejects(Array.fromAsync(stream(pool, read, misplaced)), /after the parameters/);
+    }
+    const names = await built("names", "select :signal::text as message, :pageSize::int as size from items");
+    const params = { signal: "ready", pageSize: 42 };
+    assert.deepEqual(await Array.fromAsync(stream(pool, names, params, options)), await names.run(pool, params));
     for (const unsafe of [
       await built("delete", "delete from items returning id"),
       await built("cte", "with d as (delete from items returning id) select * from d"),
@@ -166,7 +173,7 @@ test("a cursor fetches on demand, and returns its connection on break, throw and
       await binary.end();
     }
     const first = await pid();
-    const rows = stream(pool, list, {}, { pageSize: 2 })[Symbol.asyncIterator]();
+    const rows = stream(pool, list, { pageSize: 2 })[Symbol.asyncIterator]();
     assert.equal(pool.idleCount, 1);
     assert.deepEqual((await rows.next()).value, { id: 9 });
     const queued = pid();
@@ -176,25 +183,25 @@ test("a cursor fetches on demand, and returns its connection on break, throw and
     await rows.return!();
     assert.equal(await queued, first);
 
-    for await (const row of stream(pool, list, {}, { pageSize: 1 })) break;
+    for await (const row of stream(pool, list, { pageSize: 1 })) break;
     assert.equal(await pid(), first);
     const failure = new Error("consumer");
     await assert.rejects(async () => {
-      for await (const row of stream(pool, list, {}, { pageSize: 1 })) throw failure;
+      for await (const row of stream(pool, list, { pageSize: 1 })) throw failure;
     }, (error) => error === failure);
     assert.equal(await pid(), first);
 
     const bad = defineQuery<{}, unknown, "many", "postgres">({
       dialect: "postgres", source: "bad.sql", sql: "select array[array[id]] as a from items", params: [], columns: [["a", "int[]"]], cardinality: "many", readOnly: true,
     });
-    await assert.rejects(Array.fromAsync(stream(pool, bad, {}, { pageSize: 1 })), /bad\.sql: Column "a" holds an array of 2 dimensions/);
+    await assert.rejects(Array.fromAsync(stream(pool, bad, { pageSize: 1 })), /bad\.sql: Column "a" holds an array of 2 dimensions/);
     assert.equal(await pid(), first);
     const late = defineQuery<{}, unknown, "many", "postgres">({
       dialect: "postgres", sql: "select 100 / (i-5) as n from (select generate_series(1,9) as i) s", params: [], columns: [["n", "int"]], cardinality: "many", readOnly: true,
     });
     const seen: unknown[] = [];
     await assert.rejects(async () => {
-      for await (const row of stream(pool, late, {}, { pageSize: 2 })) seen.push(row);
+      for await (const row of stream(pool, late, { pageSize: 2 })) seen.push(row);
     }, { code: "22012" });
     assert.equal(seen.length, 4);
     assert.deepEqual(await Array.fromAsync(stream(pool, list)), await list.run(pool));
@@ -234,7 +241,7 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
       const held = stage === "queued" ? await pool.connect() : undefined;
       const blocked = stage === "blocked" ? (await pool.query("select pg_backend_pid() p")).rows[0].p : undefined;
       if (blocked) await locker.query("begin; lock table items in access exclusive mode");
-      const rows = stream(pool, list, {}, { signal, pageSize: 1 })[Symbol.asyncIterator]();
+      const rows = stream(pool, list, { signal, pageSize: 1 })[Symbol.asyncIterator]();
       if (stage === "paused") await rows.next();
       const rejected = () => assert.rejects(rows.next(), (error) => error === reason);
       const pending = stage === "paused" ? undefined : rejected();
@@ -264,7 +271,7 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
       }
     }
     const signal = new AbortController().signal;
-    const rows = stream(pool, list, {}, { signal, pageSize: 1 });
+    const rows = stream(pool, list, { signal, pageSize: 1 });
     if (refusal) {
       assert.match(refusal.message, /client_connection_check_interval/);
       await assert.rejects(rows[Symbol.asyncIterator]().next(), { code: refusal.code, message: refusal.message });
@@ -277,7 +284,7 @@ test("an abort releases a single-slot pool before checkout, while queued, at a y
 
       // A short final page must not hold a transaction while the consumer is paused.
       const last = new AbortController();
-      const page = stream(pool, list, {}, { signal: last.signal, pageSize: 10 })[Symbol.asyncIterator]();
+      const page = stream(pool, list, { signal: last.signal, pageSize: 10 })[Symbol.asyncIterator]();
       let reused;
       try {
         assert.deepEqual((await page.next()).value, { id: 9 });
@@ -306,6 +313,15 @@ async function types(pool: { idleCount: number; connect(): Promise<{ release(): 
   const one = null! as Query<{}, number, "one", "postgres">;
   const sqlite = null! as Query<{}, number, "many", "sqlite">;
   const rows: AsyncIterable<{ id: bigint }> = stream(pool, q, { after: 1 });
+  const optional = null! as Query<{ pageSize?: number }, number, "many", "postgres">;
+  stream(pool, optional);
+  stream(pool, optional, { pageSize: 42 }, { pageSize: 2 });
+  // @ts-expect-error optional parameters are still SQL parameters
+  stream(pool, optional, { signal: AbortSignal.timeout(1000) });
+  // @ts-expect-error a query without parameters takes only options
+  stream(pool, list, { after: 1 });
+  // @ts-expect-error bound queries are not stream inputs
+  stream(pool, q.bindParams({ after: 1 }));
   // @ts-expect-error not a pool
   stream(client, q, { after: 1 });
   // @ts-expect-error one row

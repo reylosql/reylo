@@ -1039,7 +1039,7 @@ for await (const post of stream(pool, userPosts, params, options)) {
 Each cursor holds a pool connection until it closes. Don't wait for another query on an exhausted pool inside the loop.
 
 - Use a read-only query with `many` cardinality and built-in Postgres column types. Reylo rejects unsupported queries rather than buffering the result.
-- For a query without parameters, use `stream(pool, query)` or `stream(pool, query, undefined, options)`.
+- For a query without parameters, use `stream(pool, query)` or `stream(pool, query, options)`.
 - Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
 - A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
 - A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
