@@ -129,6 +129,49 @@ test("a literal workspace prefix inside build output is ignored", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("workspace membership rechecks changed listings against actual members", async (t) => {
+  for (const glob of ["packages/app-*", "packages/**"]) await t.test(glob, () => {
+    const root = pkg({ workspaces: [glob] });
+    const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app-web"));
+    const output = glob.endsWith("**") ? join(app, "artifacts") : join(root, "packages", "artifacts");
+    const build = {}, inputs: BuildInputs = new Map();
+    try {
+      installedDrivers("postgres", app, { build, inputs, membership: true });
+      assert.ok(accept(build, inputs));
+      mkdirSync(output);
+      assert.ok(finishBuild(build));
+      const member = glob.endsWith("**") ? join(output, "nested") : join(root, "packages", "app-new");
+      pkg({ name: "new", dependencies: { postgres: "*" } }, {}, member);
+      assert.equal(finishBuild(build), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test("workspace rechecking notices a selector changed during its listing", (t) => {
+  const root = pkg({ workspaces: ["packages/**"] });
+  const app = pkg({ dependencies: { pg: "*" } }, {}, join(root, "packages", "app"));
+  const build = {}, inputs: BuildInputs = new Map();
+  try {
+    installedDrivers("postgres", app, { build, inputs, membership: true });
+    assert.ok(accept(build, inputs));
+    mkdirSync(join(app, "artifacts"));
+    const read = fs.readdirSync;
+    let changed = false;
+    const mock = t.mock.method(fs, "readdirSync", ((...args: Parameters<typeof fs.readdirSync>) => {
+      if (!changed && String(args[0]) === app) {
+        changed = true;
+        writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"], dependencies: { postgres: "*" } }));
+      }
+      return read(...args);
+    }) as typeof fs.readdirSync).mock;
+    syncBuiltinESMExports();
+    try {
+      assert.equal(finishBuild(build), false);
+      assert.ok(changed);
+    } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a manifest changed between workspace discovery and dependency traversal is reread", async (t) => {
   const root = pkg({ workspaces: ["packages/*"] });
   const app = pkg({ dependencies: { pg: "*", db: "workspace:*" } }, {}, join(root, "packages", "app"));
@@ -295,6 +338,18 @@ test("an unbounded SQL load rechecks workspace membership after emission", async
     const result = await bundledModule(join(app, "query.sql"), "select 1", app);
     if ("error" in result) throw result.error;
     assert.equal(result.code, "pgDriver,postgresJsDriver");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a directory created during a SQL load gains a missing manifest watch", async (t) => {
+  const root = pkg({ workspaces: ["packages/*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "workspace:*" } }, {}, join(root, "packages", "app"));
+  const member = join(root, "packages", "db");
+  mockAnalysis(t, undefined, () => mkdirSync(member));
+  try {
+    const result = await bundledModule(join(app, "query.sql"), "select 1", app);
+    if ("error" in result) throw result.error;
+    assert.ok(result.missing.includes(join(member, "package.json")));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -160,17 +160,21 @@ class Inputs {
   listings = new Map<string, WorkspaceListing>();
   absentFromListing = new Set<string>();
   prefixes = new Map<string, boolean>();
+  reconcileMembership?: () => boolean;
   private validated = new WeakSet<object>();
 
   /** The listing and literal-prefix choices that cannot be checked by file stamps alone. */
-  readonly membershipCurrent = (): boolean => {
+  readonly membershipCurrent = (): boolean => this.listingsCurrent();
+  readonly membershipAtBuildEnd = (): boolean => this.listingsCurrent() || (this.reconcileMembership?.() ?? false);
+
+  private listingsCurrent(): boolean {
     for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
     for (const path of this.absentFromListing) if (existsSync(path)) return false;
     for (const [dir, listing] of this.listings) {
       if (listedChildren(dir) !== listing.children) return false;
     }
     return true;
-  };
+  }
 
   constructor(build?: object) {
     if (build) this.validated.add(build);
@@ -209,6 +213,9 @@ class Inputs {
     if (build) this.validated.add(build);
     return true;
   }
+
+  /** Validate a newly read snapshot before comparing it with an earlier one. */
+  stable(): boolean { return this.current() && this.listingsCurrent(); }
 }
 
 const cache = new Map<string, { read: Read; inputs: Inputs[]; paths: WorkspacePaths | undefined }>();
@@ -258,7 +265,7 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
   })();
   const watched = new Set<string>(), missing = new Set<string>();
   for (const input of inputs) {
-    if (options.inputs && options.membership) observeMembership(options.inputs, input.membershipCurrent);
+    if (options.inputs && options.membership) observeMembership(options.inputs, input.membershipCurrent, input.membershipAtBuildEnd);
     for (const [path, present] of input.prefixes) if (!present) missing.add(path);
     for (const [path, value] of input.stamps) {
       if (options.inputs && !input.listings.has(path) && !input.absentFromListing.has(path)) observeVersion(options.inputs, path, value?.version);
@@ -466,6 +473,19 @@ function workspacePackages(root: string, files: Inputs) {
     const name = files.manifest(d)?.name;
     if (name) byName.set(name, d);
   }
+  // A changed listing can be an output directory rather than a package. Walk again only
+  // in that case, and compare actual members while checking that the new walk stayed stable.
+  files.reconcileMembership = () => {
+    const nextFiles = new Inputs();
+    const next = workspacePackages(root, nextFiles);
+    if (!nextFiles.stable() || next.dirs.length !== dirs.length) return false;
+    for (const name of ["pnpm-workspace.yaml", "package.json", "deno.json", "deno.jsonc"]) {
+      const path = join(root, name);
+      if (nextFiles.stamps.get(path)?.version !== files.stamps.get(path)?.version) return false;
+    }
+    const before = new Set(dirs);
+    return next.dirs.every((dir) => before.has(dir) && nextFiles.stamps.get(join(dir, "package.json"))?.version === files.stamps.get(join(dir, "package.json"))?.version);
+  };
   // The directories array identifies one validated workspace snapshot across apps and SQL files.
   return { byName, dirs, member, paths: { root, directories: [...files.listings.keys()], listings: new Map([...files.listings, ...literal]), manifestDirs } };
 }

@@ -117,6 +117,29 @@ test("esbuild can create its output directory in a recursive workspace", async (
   }
 });
 
+test("esbuild can create a custom output directory without changing workspace membership", async (t) => {
+  for (const recursive of [false, true]) await t.test(recursive ? "recursive" : "pattern", async () => {
+    const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-output-"));
+    const app = join(root, "packages", "app-web");
+    mkdirSync(app, { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: [recursive ? "packages/**" : "packages/app-*"] }));
+    writeFileSync(join(app, "package.json"), "{}\n");
+    writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:./app.db\n");
+    writeFileSync(join(app, "q.sql"), "select * from users");
+    const db = new DatabaseSync(join(app, "app.db"));
+    db.exec("create table users (id integer primary key)");
+    db.close();
+    const out = recursive ? join(app, "artifacts") : join(root, "packages", "artifacts");
+    try {
+      await build({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, packages: "external", platform: "node", outdir: out, logLevel: "silent", plugins: [reylo()] });
+      assert.match(readFileSync(join(out, "q.js"), "utf8"), /users/);
+    } finally {
+      await releaseConnections();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 test("esbuild watch rejects a mixed build and rebuilds without another edit", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-mixed-"));
   writeFileSync(join(root, "package.json"), "{}");
