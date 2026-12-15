@@ -555,7 +555,11 @@ async fn parameters(client: &Client, statements: &[(String, String, Value)]) -> 
     client.batch_execute("BEGIN").await.map_err(|e| message(&e))?;
     let outcome = async {
         for (_, sql, analysis) in statements {
-            out.push(bind(client, sql, analysis, &mut known).await?);
+            // A statement run for nothing binds nothing, whose probes cast values on the server.
+            out.push(match unwritten(analysis) {
+                Some(why) => Err(why),
+                None => bind(client, sql, analysis, &mut known).await?,
+            });
         }
         Ok::<(), String>(())
     }
@@ -725,8 +729,8 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
     let tables = tables(client).await?;
     let delimiters = delimiters(client).await?;
     let bound = parameters(client, statements).await?;
-    for ((tally, bound), (_, _, analysis)) in tallies.iter_mut().zip(&bound).zip(statements) {
-        tally.refused = unwritten(analysis).or_else(|| bound.as_ref().err().cloned());
+    for (tally, bound) in tallies.iter_mut().zip(&bound) {
+        tally.refused = bound.as_ref().err().cloned();
     }
     for scenario in SCENARIOS {
         // The timeout is this session's own, and ends with the transaction.
@@ -754,9 +758,6 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
             client.batch_execute(&format!("SET LOCAL statement_timeout = {timeout_ms}")).await.map_err(|e| message(&e))?;
             for (((file, sql, analysis), tally), bound) in statements.iter().zip(tallies.iter_mut()).zip(&bound) {
                 let Ok(bound) = bound else { continue };
-                if tally.refused.is_some() {
-                    continue;
-                }
                 let rewritten = analysis["rewritten"]["sql"].as_str().unwrap_or(sql).to_string();
                 let order: Vec<String> = analysis["rewritten"]["order"].as_array().map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 let params = analysis["params"].as_array().cloned().unwrap_or_default();
