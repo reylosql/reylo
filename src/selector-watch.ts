@@ -3,6 +3,23 @@ import { basename, dirname } from "node:path";
 
 /** Watches exact selectors through their nearest existing directories, without recursive watches. */
 export class SelectorWatch {
+  /**
+   * The process's live watches. On macOS libuv keeps one FSEvents stream for every directory watch of
+   * the process and starts it again, from now, whenever one is added or removed, so an edit made
+   * around that moment can go unreported to any of them: each checks its inputs again once the
+   * stream has had time to start, rather than at its next sweep.
+   */
+  private static readonly live = new Set<SelectorWatch>();
+  private static settling: NodeJS.Timeout[] = [];
+  private static settle(): void {
+    for (const timer of SelectorWatch.settling) clearTimeout(timer);
+    SelectorWatch.settling = [100, 1_000].map((delay) => {
+      const timer = setTimeout(() => { for (const watch of SelectorWatch.live) watch.check(); }, delay);
+      timer.unref();
+      return timer;
+    });
+  }
+
   private readonly inputs = new Map<string, string>();
   private readonly parentsOnly = new Set<string>();
   private readonly watchers = new Map<string, { watcher: FSWatcher; identity: string }>();
@@ -15,6 +32,7 @@ export class SelectorWatch {
     this.changed = changed;
     this.sweep = setInterval(() => this.reconcile(), 30_000);
     this.sweep.unref();
+    SelectorWatch.live.add(this);
   }
 
   add(paths: Iterable<string>): void {
@@ -45,8 +63,10 @@ export class SelectorWatch {
 
   close(): void {
     this.closed = true;
+    SelectorWatch.live.delete(this);
     clearInterval(this.sweep);
     for (const { watcher } of this.watchers.values()) watcher.close();
+    if (this.watchers.size) SelectorWatch.settle();
     this.watchers.clear();
   }
 
@@ -69,7 +89,7 @@ export class SelectorWatch {
       parents.add(parent);
     }
     for (const [dir, current] of this.watchers) {
-      if (!parents.has(dir) || this.identity(dir) !== current.identity) { current.watcher.close(); this.watchers.delete(dir); }
+      if (!parents.has(dir) || this.identity(dir) !== current.identity) { current.watcher.close(); this.watchers.delete(dir); SelectorWatch.settle(); }
     }
     for (const dir of parents) this.watchDirectory(dir);
     // Close the gap between the initial stat and installing the directory watch.
@@ -80,8 +100,9 @@ export class SelectorWatch {
     if (this.watchers.has(dir)) return;
     try {
       const watcher = watch(dir, { persistent: false }, (_event, name) => this.event(dir, name?.toString()));
-      watcher.on("error", () => { watcher.close(); this.watchers.delete(dir); this.reconcile(); });
+      watcher.on("error", () => { watcher.close(); this.watchers.delete(dir); SelectorWatch.settle(); this.reconcile(); });
       this.watchers.set(dir, { watcher, identity: this.identity(dir) });
+      SelectorWatch.settle();
     } catch {
       // A directory can disappear while it is being watched; its parent is checked on the next event.
     }
