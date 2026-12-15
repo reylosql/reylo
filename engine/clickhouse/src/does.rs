@@ -47,6 +47,10 @@ const DEPTH: usize = 8;
 /// counter it keeps in Keeper on each call, and `file` reads a file of the server's.
 const EXTERNAL: &[&str] = &["generateSerialID", "file"];
 
+/// The functions the server's grammar writes for a syntax of its own, which `system.functions` does
+/// not list: `EXISTS (…)`, whose query the tree holds under it.
+const OWN_SYNTAX: &[&str] = &["exists"];
+
 /// The functions that read the Join table their first argument names.
 const JOINS: &[&str] = &["joinGet", "joinGetOrNull"];
 
@@ -167,7 +171,7 @@ fn listed<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
 /// The question of the catalog about what one round of trees reached, and a write's table: rows
 /// `(kind, …)` of five more texts each. `None` where there is nothing to ask.
 fn catalog(reached: &Reached, named: &BTreeSet<String>, written: Option<&Written>) -> Option<String> {
-    let functions: BTreeSet<&String> = reached.calls.iter().map(|(name, _)| name).collect();
+    let functions: BTreeSet<&String> = reached.calls.iter().map(|(name, _)| name).filter(|name| !OWN_SYNTAX.contains(&name.as_str())).collect();
     let tables: BTreeSet<&String> = reached.tables.iter().chain(named).collect();
     let functions_of_tables: BTreeSet<&String> = reached.table_functions.iter().collect();
     let mut parts = Vec::new();
@@ -278,7 +282,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 capabilities.touch(table_name(row[1], row[2]), Access::Read);
             }
         }
-        for (name, first) in &reached.calls {
+        for (name, first) in reached.calls.iter().filter(|(name, _)| !OWN_SYNTAX.contains(&name.as_str())) {
             let Some(row) = rows.iter().find(|row| row.first() == Some(&"function") && row.get(1) == Some(&name.as_str())) else {
                 unread(&mut capabilities);
                 continue;
@@ -593,6 +597,41 @@ mod tests {
         assert!(reads_only(&select(&server, "sum")));
     }
 
+    /// ClickHouse 26.9's tree of `SELECT 1 AS x FROM users a CROSS JOIN users b WHERE exists(SELECT 1 FROM users)`,
+    /// whose joined tables stand under sections, and whose EXISTS is a function no catalog lists.
+    const JOINED: &str = "QUERY id: 0
+  PROJECTION COLUMNS
+    x UInt8
+  PROJECTION
+    LIST id: 1, nodes: 1
+      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8
+  JOIN TREE
+    CROSS JOIN id: 4
+      TABLE EXPRESSION
+        TABLE id: 5, alias: __table1, table_name: app.users
+      TABLE EXPRESSION
+        TABLE id: 6, alias: __table2, table_name: app.users
+  WHERE
+    FUNCTION id: 7, function_name: exists, function_type: ordinary
+      ARGUMENTS
+        LIST id: 8, nodes: 1
+          QUERY id: 9, is_subquery: 1
+            PROJECTION COLUMNS
+              1 UInt8
+            PROJECTION
+              LIST id: 10, nodes: 1
+                CONSTANT id: 11, constant_value: UInt64_1, constant_value_type: UInt8
+            JOIN TREE
+              TABLE id: 12, table_name: app.users";
+
+    #[test]
+    fn a_join_s_sections_and_exists_are_read_as_the_server_writes_them() {
+        let server = Server::new().tree("joined", JOINED).table("app", "users", "MergeTree");
+        let (capabilities, asked) = run(&server, |host| of_select("joined", host));
+        assert_eq!(capabilities, Capabilities { tables: tables(&[("app.users", Access::Read)]), ..Capabilities::default() });
+        assert!(!asked.iter().any(|sql| sql.contains("'exists'")), "{asked:?}");
+    }
+
     #[test]
     fn what_the_tree_does_not_show_is_unread() {
         let server = Server::new()
@@ -657,9 +696,12 @@ mod tests {
     fn a_table_function_is_read_by_what_the_server_lets_a_read_only_user_call() {
         let function = |name: &str| format!("QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      COLUMN id: 2, column_name: x, result_type: UInt64, source_id: 3\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: {name}");
         let mut server = Server::new();
-        for name in ["numbers", "url", "merge", "executable", "pv"] {
+        for name in ["numbers", "merge", "executable", "pv"] {
             server = server.tree(name, &function(name));
         }
+        // A table function's argument it reads itself, a format's name, is one the server leaves unresolved.
+        let server = server.tree("url", &format!("{}\n      ARGUMENTS\n        LIST id: 4, nodes: 2\n          CONSTANT id: 5, constant_value: 'http://127.0.0.1:9/x.csv', constant_value_type: String\n          IDENTIFIER id: 6, identifier: CSV", function("url")));
+        let mut server = server;
         server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0")]);
         assert_eq!(select(&server, "numbers"), Capabilities::default());
         assert_eq!(select(&server, "url"), Capabilities { tables: CapabilityTables::Unknown(Unknown::Unknown), external: true, ..Capabilities::default() });

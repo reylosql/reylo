@@ -751,8 +751,9 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
     let mut out = Reached::default();
     for i in (0..tree.nodes.len()).filter(|&i| !tree.names[i]) {
         let text = tree.nodes[i].1;
-        match tree.kind(i) {
-            "FUNCTION" => {
+        // A node's kind, before its id: a section's line, as `TABLE EXPRESSION`, has none.
+        match text.split_once(" id: ").map(|(kind, _)| kind) {
+            Some("FUNCTION") => {
                 // The first argument: the first node of the call's list, where it is a string constant.
                 let first = tree.listed(i, "ARGUMENTS").and_then(|args| args.first().copied()).and_then(|arg| string_constant(tree.nodes[arg].1));
                 for (at, field) in text.match_indices("function_name: ") {
@@ -767,20 +768,31 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
             }
             // The server writes what modifies the table after its name, opening with whether it
             // reads it with FINAL.
-            "TABLE" => {
+            Some("TABLE") => {
                 let name = text.rsplit_once(", table_name: ")?.1;
                 let name = name.rsplit_once(", final: ").map_or(name, |(name, _)| name);
                 if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
                     out.tables.push(name.to_string());
                 }
             }
-            "TABLE_FUNCTION" => {
+            Some("TABLE_FUNCTION") => {
                 let name = text.rsplit_once(", table_function_name: ")?.1;
                 if !out.table_functions.iter().any(|seen| seen == name) {
                     out.table_functions.push(name.to_string());
                 }
             }
-            "IDENTIFIER" => return None,
+            // A table function's argument the function reads itself, as a format's or a database's
+            // name, which the server leaves for it: a name anywhere else is one it did not resolve.
+            Some("IDENTIFIER") => {
+                let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
+                let mut at = parent(i);
+                while let Some(j) = at.filter(|&j| !matches!(tree.kind(j), "TABLE_FUNCTION" | "QUERY" | "UNION")) {
+                    at = parent(j);
+                }
+                if !at.is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
