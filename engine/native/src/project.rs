@@ -1002,6 +1002,9 @@ mod tests {
         assert!(!dir.join("ran").exists());
         assert_eq!(read("migrate:\n  schema: ${EMPTY_SCHEMA_X:-}\n").migrate_schema().unwrap_err(), ".reylo.yaml: \"migrate.schema\" declares no SQL.");
         assert_eq!(read("dir: reylo\n").migrate_schema().unwrap(), None);
+        // A fallback in the schema's SQL may span its lines.
+        let p = read("migrate:\n  schema: |\n    ${UNSET_SCHEMA_X:-\n    create table t (id int);\n    create table u (id int);\n    }\n");
+        assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("\ncreate table t (id int);\ncreate table u (id int);\n\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

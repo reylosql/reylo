@@ -1,8 +1,9 @@
 //! A `${VAR}` in the project file, and its value. A variable is `${NAME}`, or `${NAME:-fallback}`,
 //! whose fallback is read where `NAME` is unset or empty and may hold variables of its own, as a
-//! shell reads one. A name is a letter or `_`, then letters, digits and `_`, and a variable is
-//! written on one line; a `${` that opens neither is text. A value is taken as it is, never read for
-//! variables again. The type check reads
+//! shell reads one. A name is a letter or `_`, then letters, digits and `_`; a `${` that opens
+//! neither is text. A value is taken as it is, never read for variables again. In the file's text,
+//! before YAML has read where its values end, a variable is written on one line ([`file_vars`]); in
+//! a value YAML has read, a fallback may span lines. The type check reads
 //! `direct_url` the same way (`interpolate` in src/project.ts), and both are held to
 //! variable-cases.json.
 
@@ -17,8 +18,19 @@ pub struct Var<'a> {
     pub fallback: Option<&'a str>,
 }
 
-/// Each variable of `text`, in order; a fallback's own are in its [`Var::fallback`].
+/// Each variable of `text`, a value, in order; a fallback's own are in its [`Var::fallback`].
 pub fn vars(text: &str) -> Vec<Var<'_>> {
+    scan(text, false)
+}
+
+/// Each variable the project file's `text` writes on one line, in order. Before YAML has read where
+/// its values end, a fallback that ran past its line could take in the keys after it, so one that
+/// does is text there.
+pub fn file_vars(text: &str) -> Vec<Var<'_>> {
+    scan(text, true)
+}
+
+fn scan(text: &str, one_line: bool) -> Vec<Var<'_>> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(n) = text[at..].find("${") {
@@ -31,7 +43,7 @@ pub fn vars(text: &str) -> Vec<Var<'_>> {
         } else if tail.starts_with('}') {
             Some((None, start + 2 + name_len + 1))
         } else {
-            tail.strip_prefix(":-").and_then(|body| fallback_end(body).map(|close| (Some(&body[..close]), start + 2 + name_len + 2 + close + 1)))
+            tail.strip_prefix(":-").and_then(|body| fallback_end(body, one_line).map(|close| (Some(&body[..close]), start + 2 + name_len + 2 + close + 1)))
         };
         match closed {
             Some((fallback, end)) => {
@@ -45,13 +57,13 @@ pub fn vars(text: &str) -> Vec<Var<'_>> {
 }
 
 /// Where the `}` that closes a `${NAME:-` falls in what follows it, past any `${…}` inside, and
-/// before the line ends at any character YAML ends a line at.
-fn fallback_end(body: &str) -> Option<usize> {
+/// where `one_line`, before the line ends at any character YAML ends a line at.
+fn fallback_end(body: &str, one_line: bool) -> Option<usize> {
     let mut depth = 1;
     let mut opened = false;
     for (at, c) in body.char_indices() {
         match c {
-            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => return None,
+            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' if one_line => return None,
             '{' if opened => depth += 1,
             '}' => {
                 depth -= 1;
@@ -140,5 +152,9 @@ mod tests {
         let text = "a${X}b${Y:-${Z}}c${1}${";
         let found = vars(text);
         assert_eq!(found.iter().map(|v| (v.at, v.written, v.name, v.fallback)).collect::<Vec<_>>(), [(1, "${X}", "X", None), (6, "${Y:-${Z}}", "Y", Some("${Z}"))]);
+        // In the file's text a fallback ends on its own line, or is text, and the scan goes on after its `${`.
+        let text = "${M:-a\nb: ${N}} ${O:-c\r\nd} ${P:-e\u{85}f} ${Q:-g\u{2028}h} ${R:-i\u{2029}j}";
+        assert_eq!(file_vars(text).iter().map(|v| v.written).collect::<Vec<_>>(), ["${N}"]);
+        assert_eq!(vars(text).iter().map(|v| v.written).collect::<Vec<_>>(), ["${M:-a\nb: ${N}}", "${O:-c\r\nd}", "${P:-e\u{85}f}", "${Q:-g\u{2028}h}", "${R:-i\u{2029}j}"]);
     }
 }

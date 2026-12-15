@@ -698,7 +698,7 @@ impl Masked {
         let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !text.contains(*c));
         let (open, close) = (free.next().unwrap_or('\u{F8FE}'), free.next().unwrap_or('\u{F8FF}'));
         fn braces(text: &str, base: usize, out: &mut Vec<(usize, bool)>) {
-            for var in substitute::vars(text) {
+            for var in substitute::file_vars(text) {
                 out.push((base + var.at + 1, true));
                 out.push((base + var.at + var.written.len() - 1, false));
                 if let Some(fallback) = var.fallback {
@@ -1170,6 +1170,10 @@ mod tests {
         assert_eq!((p.direct_url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("postgres://localhost/dev"), ["audit_*".to_string()].as_slice()));
         let p = at("dir: ${REYLO_DIR:-db\nurl: postgres://localhost/dev\n", &[("REYLO_DIR", "x")]).unwrap();
         assert_eq!((p.dir.as_deref(), p.url.as_deref()), (Some("${REYLO_DIR:-db"), Some("postgres://localhost/dev")));
+        // So one that spans a block's lines is text, which a command key keeps as written for its host to read; an escaped line break is the fallback's own.
+        let p = at("url: |\n  ${U:-a\n  b}\nmigrate:\n  schema: |\n    ${S:-\n    create table t (id int);\n    }\n", &[]).unwrap();
+        assert_eq!((p.url.as_deref(), p.migrate.schema.as_deref()), (Some("${U:-a\nb}\n"), Some("${S:-\ncreate table t (id int);\n}\n")));
+        assert_eq!(at("url: \"${U:-a\\nb}\"\n", &[]).unwrap().url.as_deref(), Some("a\nb"));
         // A variable nothing sets is named, quoted, after other text, or after an anchor.
         for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  drivers: '${DRIVERS}'\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n", "migrate:\n  strict_checks: &a ${S}\n"] {
             assert!(parse(text).unwrap_err().unset.is_some(), "{text}");

@@ -10,7 +10,7 @@
   { "case": "fallbacks nest", "text": "${M:-${N:-z}}", "vars": {}, "value": "z", "read": [], "unset": [] },
   { "case": "a fallback that needs a variable nothing sets keeps the whole variable as written", "text": "a${M:-x${N}}b", "vars": {}, "value": "a${M:-x${N}}b", "read": [], "unset": ["N"] },
   { "case": "a fallback never closed is text", "text": "${M:-unclosed", "vars": {}, "value": "${M:-unclosed", "read": [], "unset": [] },
-  { "case": "a fallback ends on its own line, or is text", "text": "${M:-a\nb} ${N:-c\r\nd} ${O:-e\u0085f} ${P:-g\u2028h} ${Q:-i\u2029j}", "vars": {}, "value": "${M:-a\nb} ${N:-c\r\nd} ${O:-e\u0085f} ${P:-g\u2028h} ${Q:-i\u2029j}", "read": [], "unset": [] },
+  { "case": "a fallback in a value may span lines", "text": "${M:-a\nb} ${N:-c\r\nd} ${O:-e\u0085f} ${P:-g\u2028h} ${Q:-i\u2029j}", "vars": {}, "value": "a\nb c\r\nd e\u0085f g\u2028h i\u2029j", "read": [], "unset": [] },
   { "case": "a fallback ends at the first brace no variable opens", "text": "${M:-{x}}", "vars": {}, "value": "{x}", "read": [], "unset": [] },
   { "case": "a name starting with a digit is text", "text": "postgres://pw@h/${1X}", "vars": { "1X": "one" }, "value": "postgres://pw@h/${1X}", "read": [], "unset": [] },
   { "case": "a dollar and brace that open no name are text", "text": "a${}b${ A}c${A-x}d$", "vars": { "A": "1" }, "value": "a${}b${ A}c${A-x}d$", "read": [], "unset": [] },

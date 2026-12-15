@@ -389,9 +389,9 @@ export type Interpolated = { value: string; read: string[]; unset: string[] };
  * `text` with each `${VAR}` replaced by its value, which `get` gives where something sets it, and
  * each `${VAR:-fallback}` by its variable's, or where that is unset or empty by its fallback, read
  * the same way, as a shell reads one; a variable that needs one nothing sets is kept as written. A
- * name is a letter or `_`, then letters, digits and `_`, a variable is written on one line, and a
- * `${` that opens neither stays as written. A value is never read for variables again. The engine reads the project file the same
- * way (`substitute` in engine/core/src/substitute.rs), and both are held to
+ * name is a letter or `_`, then letters, digits and `_`, a fallback may span lines, and a `${`
+ * that opens neither stays as written. A value is never read for variables again. The engine reads
+ * a value the same way (`substitute` in engine/core/src/substitute.rs), and both are held to
  * engine/core/src/variable-cases.json.
  */
 export function interpolate(text: string, get: (name: string) => string | undefined): Interpolated {
@@ -406,10 +406,10 @@ export function interpolate(text: string, get: (name: string) => string | undefi
     out.value += rest.slice(0, at);
     const after = rest.slice(at + 2);
     const opened = /^([A-Za-z_][A-Za-z0-9_]*)(\}|:-)/.exec(after);
-    // Where a fallback's own `}` falls, past any `${…}` inside it and before the line ends at any character YAML ends a line at; -1 where it never closes.
+    // Where a fallback's own `}` falls, past any `${…}` inside it; -1 where it never closes.
     let end = -1;
     if (opened?.[2] === ":-") {
-      for (let depth = 1, i = opened[0].length; i < after.length && !"\n\r\u0085\u2028\u2029".includes(after[i]!); i++) {
+      for (let depth = 1, i = opened[0].length; i < after.length; i++) {
         if (after.startsWith("${", i)) {
           depth++;
           i++;
