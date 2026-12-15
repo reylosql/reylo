@@ -39,6 +39,20 @@ fn types_key(text: &str) -> Option<usize> {
     None
 }
 
+/// Why a project can't be resolved, and whether its file is refused for a variable nothing sets, which
+/// a setting the environment holds would mend.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    pub message: String,
+    pub unset: bool,
+}
+
+impl From<String> for Unread {
+    fn from(message: String) -> Unread {
+        Unread { message, unset: false }
+    }
+}
+
 pub struct Project {
     pub file: Option<PathBuf>,
     /// The directory a relative path in the project resolves against: the project file's, else its
@@ -282,10 +296,15 @@ impl Project {
     /// file's own directory, with `REYLO_CONFIG` and every path a message names read from the
     /// working directory `cwd`.
     pub fn resolve_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
+        Project::read_from(from, cwd, env).map_err(|unread| unread.message)
+    }
+
+    /// [`Project::resolve_from`], saying too whether the file is refused for a variable nothing sets.
+    pub fn read_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, Unread> {
         let file = find(from, cwd, &env);
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
-                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
+                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)).into());
             }
         }
         let root = project_root(from, cwd, &env);
@@ -294,7 +313,7 @@ impl Project {
         // REYLO_CONFIG names no file, as `find` reads it.
         let both: Vec<PathBuf> = PROJECT_FILES.iter().map(|name| root.join(name)).collect();
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) && both.iter().all(|p| p.exists()) {
-            return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")));
+            return Err(format!("{} are both project files; keep one.", both.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" and ")).into());
         }
         let mut config = config::Project::default();
         let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
@@ -302,15 +321,15 @@ impl Project {
         if let Some(path) = &file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {}.", shown(cwd, path), unreadable(path, &e)))?;
             if let Some(at) = types_key(&text) {
-                return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)));
+                return Err(format!("{}:{}: types: the types section was removed on 2026-10-20. Reylo now gives every value one type on every driver, whatever the driver's settings: a 64-bit integer is a BigInt, a decimal its exact text, a timestamptz its ISO 8601 text in UTC, a date and a timestamp their text, JSON parsed and binary data a Uint8Array. Delete the section.", shown(cwd, path), place(&text, at)).into());
             }
             let refused = |e: config::ConfigError, env_files: &[PathBuf]| match e.unset {
                 // It names no value, only the variables, so it is said whole even to Cargo.
-                Some(unset) => unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files),
+                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files), unset: true },
                 None => {
                     // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
                     let why = if cargo_build(&env) { "invalid project file" } else { &e.message };
-                    format!("{}:{}: {why}", shown(cwd, path), place(&text, e.start))
+                    format!("{}:{}: {why}", shown(cwd, path), place(&text, e.start)).into()
                 }
             };
             // The files its variables are read from first, which the `env` key names from the environment alone.

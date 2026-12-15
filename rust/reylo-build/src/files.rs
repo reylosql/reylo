@@ -24,9 +24,10 @@ pub struct Found {
 struct Homes {
     env: std::collections::HashMap<String, String>,
     of: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
-    /// Why a project's Reylo directory can't be told, its `dir` naming a variable nothing sets: a
-    /// search that went on would read its migrations as queries.
-    untold: std::cell::RefCell<Option<String>>,
+    /// The projects whose Reylo directory can't be told, by the directory they hold, and why: a
+    /// variable nothing sets in their `dir`, or one their file can't be read without. A search that
+    /// read their files would read their migrations as queries.
+    untold: std::cell::RefCell<Vec<(PathBuf, String)>>,
 }
 
 impl Default for Homes {
@@ -47,10 +48,18 @@ impl Homes {
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
         let Some(key) = find(parent, parent, &self.env).or_else(|| project_package(parent, &self.env)) else { return false };
         let mut of = self.of.borrow_mut();
+        let holds = if key.is_file() { key.parent().unwrap_or(&key).to_path_buf() } else { key.clone() };
         let home = of.entry(key).or_insert_with(|| {
-            // A project file that can't be read names no directory, as its project has no files of its own to leave out.
-            let project = Project::resolve(parent, self.env.clone()).ok()?;
-            project.home().map(|home| normal(&home)).map_err(|why| self.untold.borrow_mut().get_or_insert(why).clone()).ok()
+            let untold = |why: String| self.untold.borrow_mut().push((normal(&holds), why));
+            match Project::read_from(parent, parent, self.env.clone()) {
+                Ok(project) => project.home().map(|home| normal(&home)).map_err(untold).ok(),
+                Err(unread) if unread.unset => {
+                    untold(unread.message);
+                    None
+                }
+                // A project file that can't be read for anything else names no directory, as its project has no files of its own to leave out.
+                Err(_) => None,
+            }
         });
         home.as_deref() == Some(dir)
     }
@@ -103,7 +112,8 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
     } else {
         return Err(format!("{path} does not exist"));
     }
-    if let Some(why) = homes.untold.take() {
+    // Only where a file the search read is the project's: a project git ignores whole reads none.
+    if let Some((_, why)) = homes.untold.take().into_iter().find(|(holds, _)| found.files.iter().any(|f| f.starts_with(holds))) {
         return Err(why);
     }
     sorted(&mut found.files);
@@ -348,6 +358,21 @@ mod tests {
         // Its migrations would otherwise be read as queries; a path named outright is read as before.
         assert!(sql_files(".", &dir).unwrap_err().contains("\"dir\" names ${REYLO_FILES_TEST_NO_DIR}"));
         assert_eq!(names(&dir, sql_files("q/get.sql", &dir).unwrap().files), ["q/get.sql"]);
+        // So is a file the project can't be read without, for its env files or a key that isn't text.
+        for yaml in ["env: [.env.${REYLO_FILES_TEST_NO_STAGE}]\n", "migrate:\n  strict_checks: ${REYLO_FILES_TEST_NO_STRICT}\n"] {
+            std::fs::write(dir.join(".reylo.yaml"), yaml).unwrap();
+            assert!(sql_files(".", &dir).unwrap_err().contains("names ${REYLO_FILES_TEST_NO_"), "{yaml}");
+        }
+        // A project the search reads no file of is no reason to refuse it.
+        std::fs::remove_dir_all(dir.join("q")).unwrap();
+        std::fs::remove_dir_all(dir.join("db")).unwrap();
+        std::fs::write(dir.join("other.sql"), "select 1").unwrap();
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(nested.join("reylo/migrations")).unwrap();
+        std::fs::write(nested.join("package.json"), "{}").unwrap();
+        std::fs::write(nested.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "dir: db\n").unwrap();
+        assert_eq!(names(&dir, sql_files(".", &dir).unwrap().files), ["other.sql"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
