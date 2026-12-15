@@ -12,7 +12,7 @@
 use crate::api::{Analysis, Answer, Answers, DbError, Need, Response, Scope};
 use crate::database::Database;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -116,11 +116,6 @@ pub struct AnswerCache<D> {
     own: Pool,
     /// The answers two statements have asked for, and the session's.
     schema: Pool,
-    /// The statement that asked for each answer dropped from `own`, by its need ([`named`]),
-    /// and those ids, oldest first, the newest [`DROPPED`] of them: another statement that asks for
-    /// one is a second, and keeps its answer as the schema's.
-    dropped: HashMap<u64, u64>,
-    dropped_order: VecDeque<u64>,
     /// Moves on each time an answer is kept or asked for again, which orders each pool.
     clock: u64,
     session: Duration,
@@ -158,21 +153,11 @@ const SCHEMA: usize = 32 << 20;
 /// a describe of a few dozen columns comes to.
 const ANSWER: usize = 1 << 10;
 
-/// How many answers dropped from [`AnswerCache::own`] a cache remembers the asker of.
-const DROPPED: usize = 1 << 14;
-
 /// The hash of a statement's text, which tells an answer another statement asks for from one the
 /// same statement asks for again.
 fn statement(sql: &str) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     sql.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// The hash of a need, by the text it was asked with and its parameters ([`split`]).
-fn named(text: &str, parameters: &str) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    (text, parameters).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -243,7 +228,7 @@ impl<D> AnswerCache<D> {
     /// changes and serves statements for as long as it runs, as a database's program serves an
     /// editor's type check.
     pub fn new(session: Duration, statement: Duration) -> Self {
-        AnswerCache { entries: HashMap::new(), own: Pool::new(OWN), schema: Pool::new(SCHEMA), dropped: HashMap::new(), dropped_order: VecDeque::new(), clock: 0, session, statement }
+        AnswerCache { entries: HashMap::new(), own: Pool::new(OWN), schema: Pool::new(SCHEMA), clock: 0, session, statement }
     }
 
     /// Every answer kept until [`AnswerCache::clear`], with no bound, for a host that lives for one
@@ -257,8 +242,6 @@ impl<D> AnswerCache<D> {
         self.entries.clear();
         self.own.clear();
         self.schema.clear();
-        self.dropped.clear();
-        self.dropped_order.clear();
     }
 
     /// The answer kept for `need`, asked for by `statement`: one past its time is none, and the
@@ -291,8 +274,7 @@ impl<D> AnswerCache<D> {
 
     /// Keeps `answer` for `need`, asked for by `askers`, each a statement ([`statement`]): a failure
     /// never, a session answer as the schema's, and any other as its statement's own unless two
-    /// statements have asked for it, together or one after the other. One that alone would be past
-    /// its bound is not kept.
+    /// statements asked for it together. One that alone would be past its bound is not kept.
     fn put(&mut self, need: &Need, answer: &Answer<D>, askers: impl IntoIterator<Item = u64>)
     where
         D: Clone,
@@ -304,8 +286,7 @@ impl<D> AnswerCache<D> {
         self.remove(text, parameters);
         let mut askers = askers.into_iter();
         let first = askers.next();
-        let earlier = self.dropped.get(&named(text, parameters)).copied();
-        let shared = matches!(need, Need::Query { scope: Scope::Session, .. }) || askers.any(|other| Some(other) != first) || earlier.is_some_and(|earlier| Some(earlier) != first);
+        let shared = matches!(need, Need::Query { scope: Scope::Session, .. }) || askers.any(|other| Some(other) != first);
         let asker = first.filter(|_| !shared);
         let pool = if asker.is_some() { &mut self.own } else { &mut self.schema };
         if text.len() + parameters.len() + ANSWER > pool.bound {
@@ -319,20 +300,11 @@ impl<D> AnswerCache<D> {
         self.trim();
     }
 
-    /// Drops the oldest answers of each pool past its bound, remembering who asked for each of a
-    /// statement's own.
+    /// Drops the oldest answers of each pool past its bound.
     fn trim(&mut self) {
         while let Some(place) = self.own.over() {
             let (text, parameters) = self.own.leave(place);
-            let asker = self.take(&text, &parameters).asker.expect("an answer in own has its asker");
-            let dropped = named(&text, &parameters);
-            if self.dropped.insert(dropped, asker).is_none() {
-                self.dropped_order.push_back(dropped);
-                if self.dropped_order.len() > DROPPED {
-                    let forgotten = self.dropped_order.pop_front().expect("over DROPPED");
-                    self.dropped.remove(&forgotten);
-                }
-            }
+            self.take(&text, &parameters);
         }
         while let Some(place) = self.schema.over() {
             let (text, parameters) = self.schema.leave(place);
@@ -341,13 +313,12 @@ impl<D> AnswerCache<D> {
     }
 
     /// Takes the answer out of `entries`, and its text with it once no answer shares it.
-    fn take(&mut self, text: &str, parameters: &str) -> Kept<D> {
+    fn take(&mut self, text: &str, parameters: &str) {
         let answers = self.entries.get_mut(text).expect("an answer in a pool is kept");
-        let kept = answers.remove(parameters).expect("an answer in a pool is kept");
+        answers.remove(parameters).expect("an answer in a pool is kept");
         if answers.is_empty() {
             self.entries.remove(text);
         }
-        kept
     }
 
     fn remove(&mut self, text: &str, parameters: &str) {
@@ -1054,8 +1025,8 @@ mod tests {
     }
 
     /// What the cache holds is what it counts: each answer in the pool its asker says, once, at the
-    /// place it records, each pool's texts counted once, each within its bound, every text kept
-    /// once, and the askers of those dropped within theirs.
+    /// place it records, each pool's texts counted once, each within its bound, and every text kept
+    /// once.
     fn consistent<D>(cache: &AnswerCache<D>) {
         for (pool, own) in [(&cache.own, true), (&cache.schema, false)] {
             let kept: Vec<_> = cache.entries.iter().flat_map(|(text, answers)| answers.iter().map(move |(parameters, kept)| (text, parameters, kept))).filter(|(_, _, kept)| kept.asker.is_some() == own).collect();
@@ -1071,8 +1042,6 @@ mod tests {
             assert!(pool.held <= pool.bound);
         }
         assert!(cache.entries.values().all(|answers| !answers.is_empty()));
-        assert_eq!(cache.dropped.len(), cache.dropped_order.len());
-        assert!(cache.dropped.len() <= DROPPED);
     }
 
     /// How many answers the cache holds.
@@ -1144,8 +1113,8 @@ mod tests {
             assert_eq!(said(&analysis), format!("described {sql} | 12 tables"));
             consistent(&cache);
         }
-        // The second statement asked again for the columns the first had no room for, and kept them
-        // as the schema's: from then on each statement asks only for its own.
+        // Each statement found some of the columns the one before it asked for, which are the
+        // schema's now: by the twelfth, all of them.
         let before = (host.describes, host.queries);
         run::<Catalog, _>(&format!("{tables} #12"), &mut host, &mut cache).unwrap();
         assert_eq!((host.describes, host.queries), (before.0 + 1, before.1));
@@ -1202,8 +1171,8 @@ mod tests {
         assert_eq!(asked(AnswerCache::until_cleared()), [(320, 41), (320, 0), (0, 0)]);
         assert_eq!(asked(AnswerCache::new(Duration::MAX, Duration::MAX)), [(320, 41), (320, 0), (0, 0)]);
         // A table read by statements a thousand apart, each between them reading a table of its own,
-        // past what is kept of those: the second asks for its columns again, which no answer of the
-        // first was left to answer, and keeps them as the schema's, so the third asks nothing.
+        // past what is kept of those: the second asks for its columns again, since no answer of the
+        // first was left, and the third finds the second's, and keeps them as the schema's.
         let (mut host, mut cache) = (Counting::default(), AnswerCache::new(Duration::MAX, Duration::MAX));
         cache.own.bound = 512 << 10;
         let apart = std::iter::once("shared #0".to_string()).chain((0..1000).map(|n| format!("u{n} #{n}"))).chain(["shared #1".to_string()]);
