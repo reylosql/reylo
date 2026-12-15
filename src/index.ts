@@ -363,7 +363,7 @@ export type QueryDefinition = {
   cardinality?: Cardinality;
   /** Whether the result is the one column's values rather than rows that hold them, as a build step writes where the statement gives the column no name: the query's `Row` is that value's type. */
   value?: boolean;
-  /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`. */
+  /** Whether the statement writes nothing: the engine's verdict in a module a build step writes, and the author's own word in a query defined by hand, which the run time trusts as given. The query's `readOnly`. */
   readOnly?: boolean;
   /** The checks of a typed JSON, structured or cast parameter, `checks` from "reylo": a build step passes them where the statement has one, so that an app none of whose statements has one bundles none of them. */
   checks?: Checks;

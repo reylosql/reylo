@@ -62,7 +62,12 @@ pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, 
             analysis.errors = errors;
             match (D::read_only(&analysis, host), D::capabilities(&analysis, host)) {
                 (Some(read_only), Some(capabilities)) => {
-                    analysis.read_only = read_only;
+                    // Capabilities that name every table the statement touches are definite, and a
+                    // statement they say may write, lock or do anything past reading those tables is
+                    // never read-only, whatever the database's own rule found. Where they can't name
+                    // the tables they are only a bound, and the rule, which may know more (a function
+                    // labelled stable reads tables it doesn't name and writes none), decides.
+                    analysis.read_only = read_only && capabilities.as_ref().is_none_or(|c| c.tables_unknown() || c.only_reads());
                     analysis.capabilities = capabilities;
                     Response::Analysis { analysis }
                 }
