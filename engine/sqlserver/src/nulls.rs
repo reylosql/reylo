@@ -21,9 +21,10 @@
 //!   frame clause does.
 //!
 //! Under `GROUP BY ROLLUP`, `CUBE`, `GROUPING SETS` or `ALL` a grouped column is NULL in the rows
-//! that sum others up, and `ALL` brings back groups no row of the WHERE reached: there the engine
-//! narrows nothing a column or an aggregate reads.
+//! that sum others up, and `ALL` brings back groups no row of the WHERE reached
+//! ([`crate::grouping`]): there the engine narrows nothing a column or an aggregate reads.
 
+use crate::grouping::Grouping;
 use sqlparser::ast::{BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement, UnaryOperator, Value, WindowType};
 use std::collections::HashSet;
 
@@ -51,36 +52,6 @@ fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
     Some((q, s))
 }
 
-/// How the SELECT groups its rows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Grouping {
-    None,
-    /// A plain GROUP BY of expressions: every group holds a row.
-    Plain,
-    /// ROLLUP, CUBE, GROUPING SETS or ALL: a grouped column may be NULL, and a group may hold no row.
-    Other,
-}
-
-fn grouping(s: &Select) -> Grouping {
-    match &s.group_by {
-        GroupByExpr::All(_) => Grouping::Other,
-        GroupByExpr::Expressions(exprs, _) if exprs.is_empty() => Grouping::None,
-        GroupByExpr::Expressions(exprs, modifiers) => {
-            // SQL Server's dialect reads `ROLLUP(…)` and `CUBE(…)` as calls.
-            let special = |e: &Expr| match strip(e) {
-                Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_) | Expr::Tuple(_) => true,
-                Expr::Function(f) => matches!(name_of(f).as_str(), "rollup" | "cube" | "grouping"),
-                _ => false,
-            };
-            if !modifiers.is_empty() || exprs.iter().any(special) {
-                Grouping::Other
-            } else {
-                Grouping::Plain
-            }
-        }
-    }
-}
-
 fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
@@ -95,7 +66,7 @@ pub fn plan(statement: &Statement) -> Plan {
     if s.from.is_empty() {
         return Plan::default();
     }
-    let g = grouping(s);
+    let g = crate::grouping::of(s);
     let mut refs: Vec<String> = Vec::new();
     for item in &s.projection {
         if let Some(e) = item_expr(item) {
@@ -108,7 +79,7 @@ pub fn plan(statement: &Statement) -> Plan {
             });
         }
     }
-    if refs.is_empty() || g == Grouping::Other {
+    if refs.is_empty() || g == Grouping::Sets {
         return Plan::default();
     }
     let mut probe_select = s.clone();
@@ -142,13 +113,13 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
     if s.projection.len() != count {
         return none;
     }
-    let g = grouping(s);
+    let g = crate::grouping::of(s);
     // Each column the probe described as not NULL.
     let mut known: HashSet<String> = HashSet::new();
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
     }
-    if g != Grouping::Other {
+    if g != Grouping::Sets {
         if let Some(w) = &s.selection {
             filtered(w, &mut known);
         }
@@ -156,7 +127,7 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
     s.projection
         .iter()
         .map(|item| match item_expr(item) {
-            Some(e) if g != Grouping::Other => never_null_by(e, g, &mut |r| known.contains(&r.to_string())),
+            Some(e) if g != Grouping::Sets => never_null_by(e, g, &mut |r| known.contains(&r.to_string())),
             Some(e) => never_null_by(e, g, &mut |_| false),
             None => false,
         })
@@ -276,8 +247,7 @@ fn never_null_by(e: &Expr, g: Grouping, column: &mut dyn FnMut(&Expr) -> bool) -
 /// `OFFSET` or `FETCH`: it returns exactly one row, and a count is never NULL.
 fn one_count(q: &Query) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
-    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty());
-    if grouped || s.having.is_some() || s.top.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || q.for_clause.is_some() || s.projection.len() != 1 {
+    if crate::grouping::of(s) != Grouping::None || s.having.is_some() || s.top.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || q.for_clause.is_some() || s.projection.len() != 1 {
         return false;
     }
     match &s.projection[0] {

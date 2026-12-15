@@ -732,6 +732,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rollup_over_a_key_returns_its_row_and_the_total() {
+        let customers = |sql: &str| {
+            analyzed(sql, &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            })
+        };
+        for sql in ["select id, count(*) as n from dbo.customers where id = 1 group by rollup(id)", "select id, count(*) as n from dbo.customers where id = 1 group by cube(id)"] {
+            let a = customers(sql);
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+            assert_eq!(a.cardinality, Cardinality::Many, "{sql}");
+        }
+        assert_eq!(customers("select id, count(*) as n from dbo.customers where id = 1 group by id").cardinality, Cardinality::AtMostOne);
+    }
+
+    #[test]
     fn a_write_a_with_clause_leads_is_the_write() {
         // The tree holds a WITH-led write as a query whose body is the write: it writes all the
         // same, and through a WITH query it writes the table under it.
