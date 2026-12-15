@@ -11,13 +11,16 @@
 //!   `openrowset` and `opendatasource`, or `raiserror … with log`, which writes the server's log;
 //! - or is a statement the engine does not follow: a procedure, a transaction's statements, DDL.
 //!
-//! What a read sets off can do none of these: SQL Server lets no user-defined function or view
-//! change the database, and runs no trigger on a read. So the statement's own tree is the whole
-//! answer, and no catalog is read.
+//! What a read sets off writes no row: SQL Server lets no user-defined function or view change the
+//! database's data, and runs no trigger on a read. What one may still do past reading is out of the
+//! statement's tree, and so of this walk: a function that calls an extended stored procedure or a
+//! CLR function with external access, a view that holds locks or reads a linked server, a synonym
+//! that names one. Seeing those takes the catalog (what each synonym names, each module's
+//! dependencies and definition), which the walk does not read.
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{DeclareType, Expr, FunctionArg, FunctionArgExpr, ObjectName, RaisErrorOption, Select, Set, Statement, TableFactor, Visit, Visitor};
+use sqlparser::ast::{DeclareType, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, RaisErrorOption, Select, Set, Statement, TableFactor, Value, Visit, Visitor};
 
 /// Whether every statement of the batch only reads.
 pub fn only_reads(statements: &[Statement]) -> bool {
@@ -43,9 +46,10 @@ impl Visitor for Reads {
             Statement::Query(_) | Statement::If(_) | Statement::While(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) => true,
             // `begin … end` is a block, `begin tran` starts a transaction.
             Statement::StartTransaction { transaction: None, modifier: None, .. } => true,
-            Statement::Declare { stmts } => stmts.iter().all(|d| d.declare_type != Some(DeclareType::Cursor) || d.names.iter().all(|n| n.value.starts_with('@'))),
+            Statement::Declare { stmts } => stmts.iter().all(|d| d.declare_type != Some(DeclareType::Cursor) || d.names.iter().all(variable)),
             Statement::Set(set) => sets_variables(set),
-            Statement::RaisError { options, .. } => !options.contains(&RaisErrorOption::Log),
+            // A message raised by its number may have been added to be logged (`sp_addmessage`).
+            Statement::RaisError { message, options, .. } => !options.contains(&RaisErrorOption::Log) && !matches!(message.as_ref(), Expr::Value(v) if matches!(v.value, Value::Number(..))),
             _ => false,
         };
         if reads {
@@ -63,12 +67,20 @@ impl Visitor for Reads {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        let TableFactor::Table { name, args, with_hints, .. } = factor else { return ControlFlow::Continue(()) };
+        let TableFactor::Table { name, alias, args, with_hints, .. } = factor else { return ControlFlow::Continue(()) };
         let function = name.0.last().and_then(|p| p.as_ident()).filter(|i| i.quote_style.is_none() && args.is_some());
         let outside = function.is_some_and(|f| OUTSIDE.iter().any(|o| f.value.eq_ignore_ascii_case(o)));
-        // `from t (updlock)`, without `with`, reads as a call of `t`.
-        let hinted = args.iter().flat_map(|a| &a.args).any(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if holds(e)));
-        if outside || hinted || with_hints.iter().any(holds) {
+        // Hints in `with (…)`, and without it in parentheses after the table, which the parser reads
+        // as a call of the table, or after its alias, which it reads as the alias's column names.
+        let mut hints = with_hints
+            .iter()
+            .filter_map(named)
+            .chain(args.iter().flat_map(|a| &a.args).filter_map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => named(e),
+                _ => None,
+            }))
+            .chain(alias.iter().flat_map(|a| &a.columns).map(|c| &c.name));
+        if outside || hints.any(held) {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -83,18 +95,32 @@ impl Visitor for Reads {
     }
 }
 
-/// Whether a hint holds its locks.
-fn holds(hint: &Expr) -> bool {
-    matches!(hint, Expr::Identifier(i) if i.quote_style.is_none() && HELD.iter().any(|h| i.value.eq_ignore_ascii_case(h)))
+/// A name written alone, as a hint is.
+fn named(e: &Expr) -> Option<&Ident> {
+    match e {
+        Expr::Identifier(i) => Some(i),
+        _ => None,
+    }
 }
 
-/// Whether a `set` assigns only the batch's own variables, which end with it.
+/// Whether a hint holds its locks.
+fn held(hint: &Ident) -> bool {
+    hint.quote_style.is_none() && HELD.iter().any(|h| hint.value.eq_ignore_ascii_case(h))
+}
+
+/// Whether a name is one of the batch's own variables (`@n`), which end with it. Bracketed or
+/// quoted, `[@n]` is a name like any other.
+fn variable(name: &Ident) -> bool {
+    name.quote_style.is_none() && name.value.starts_with('@')
+}
+
+/// Whether a `set` assigns only the batch's own variables.
 fn sets_variables(set: &Set) -> bool {
-    let variable = |name: &ObjectName| name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.quote_style.is_none() && i.value.starts_with('@'));
+    let one = |name: &ObjectName| name.0.len() == 1 && name.0[0].as_ident().is_some_and(variable);
     match set {
-        Set::SingleAssignment { variable: name, .. } => variable(name),
-        Set::MultipleAssignments { assignments } => assignments.iter().all(|a| variable(&a.name)),
-        Set::ParenthesizedAssignments { variables, .. } => variables.iter().all(variable),
+        Set::SingleAssignment { variable: name, .. } => one(name),
+        Set::MultipleAssignments { assignments } => assignments.iter().all(|a| one(&a.name)),
+        Set::ParenthesizedAssignments { variables, .. } => variables.iter().all(one),
         _ => false,
     }
 }
@@ -120,6 +146,8 @@ mod tests {
             "with x as (select id from users) select id from x union all select id from users",
             "select id from users with (nolock) where id in (select id from orders with (readpast, rowlock))",
             "select id from users (nolock)",
+            "select id from users u (nolock) join orders o (readpast) on o.user_id = u.id",
+            "declare @m nvarchar(100) = N'x'; raiserror(@m, 10, 1); select 1 as a",
             "select top (1) id from users with (index(ix_users_name), forceseek) order by name",
             "declare @n int = (select count(*) from users); set @n = @n + 1; select @n as n",
             "declare @t table (id int); select @n = max(id) from users; print 'x'; select id from @t",
@@ -159,6 +187,8 @@ mod tests {
                 format!("if exists (select 1 from users with ({hint})) select 1 as a"),
                 format!("declare @n int; set @n = (select count(*) from users with ({hint})); select @n as n"),
                 format!("select id from users ({hint})"),
+                format!("select top 1 id from jobs j ({hint}) where status = 'ready' order by id"),
+                format!("select o.id from users u join orders as o ({hint}) on o.user_id = u.id"),
                 format!("select id from users with ({})", hint.to_uppercase()),
             ] {
                 more(&sql);
@@ -179,6 +209,7 @@ mod tests {
             "set statistics io on; select 1 as a",
             "set language us_english; select 1 as a",
             "declare c cursor for select id from users; select 1 as a",
+            "declare [@c] cursor for select id from users; select 1 as a",
         ] {
             more(sql);
         }
@@ -191,6 +222,7 @@ mod tests {
             "select * from openrowset('MSOLEDBSQL', 'Server=other;Trusted_Connection=yes;', 'select 1 as a')",
             "select id from lnk.app.dbo.users",
             "raiserror('x', 10, 1) with log; select 1 as a",
+            "raiserror(50001, 10, 1); select 1 as a",
         ] {
             more(sql);
         }
@@ -217,5 +249,7 @@ mod tests {
         ] {
             assert!(!reads(sql), "{sql}");
         }
+        // SQL Server ends the comment at the carriage return, and runs the update.
+        more("select id from accounts where id = @p_1 -- one account\rupdate accounts set balance = balance - @p_2 where id = @p_1");
     }
 }

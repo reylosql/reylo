@@ -158,7 +158,7 @@ impl Dialect for TSql {
 /// parser stops for one after a statement it has read whole.
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
-    let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().ok()?;
+    let mut tokens = Tokenizer::new(&dialect, &text(sql)).tokenize_with_location().ok()?;
     openjson_paths(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
@@ -178,6 +178,25 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
         tokens.insert(at, TokenWithSpan::wrap(Token::SemiColon));
     }
     None
+}
+
+/// The batch as the parser is handed it. SQL Server ends a `--` comment at a carriage return as at a
+/// line feed (the lexical rules' `carriage_return_ends_comment`), where sqlparser runs it on to the
+/// line feed, so that the statement after a lone carriage return would be read as part of the
+/// comment: each comment that ends at one, as the engine's lexer reads the batch, ends at a line
+/// feed in its place, which keeps every offset.
+pub fn text(sql: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(lexed) = crate::lex::lex(sql, crate::dialect::Dialect::Sqlserver) else { return sql.into() };
+    let b = sql.as_bytes();
+    let ends: Vec<usize> = lexed.opaque.iter().filter(|&&(start, end)| b[start..].starts_with(b"--") && b.get(end) == Some(&b'\r') && b.get(end + 1) != Some(&b'\n')).map(|&(_, end)| end).collect();
+    if ends.is_empty() {
+        return sql.into();
+    }
+    let mut out = b.to_vec();
+    for end in ends {
+        out[end] = b'\n';
+    }
+    String::from_utf8(out).map_or(sql.into(), Into::into)
 }
 
 /// sqlparser takes OPENJSON's second argument as a value, but tokenizes a path variable
@@ -474,6 +493,18 @@ mod tests {
             options.require_semicolon_stmt_delimiter = false;
             let theirs = format!("{:?}", Parser::new(&MsSqlDialect {}).with_options(options).try_with_sql(sql).unwrap().parse_statements().ok());
             assert_eq!(ours, theirs, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_carriage_return_ends_a_line_comment() {
+        // As SQL Server reads it: the statement after a lone carriage return is one of its own.
+        let kinds = |sql: &str| parse(sql).unwrap().iter().map(|s| s.to_string().split(' ').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds("select id from t -- one row\rdelete from t where id = 1"), ["SELECT", "DELETE"]);
+        assert_eq!(text("select 1 as a -- x\r\nselect 2 as b"), "select 1 as a -- x\r\nselect 2 as b");
+        // In a string, a name or a block comment, a carriage return is the text's own.
+        for sql in ["select 'a\rb' as x", "select 1 as [a\rb]", "select 1 as a /* x\r */"] {
+            assert_eq!(text(sql), sql);
         }
     }
 

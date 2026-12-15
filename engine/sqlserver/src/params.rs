@@ -208,8 +208,9 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
     let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
     let mut at = Location::new(1, 1);
     let mut last = 0;
+    let text = crate::batch::text(&rewritten.sql);
     for token in &rewritten.tokens {
-        for c in rewritten.sql[last..token.start].chars() {
+        for c in text[last..token.start].chars() {
             if c == '\n' {
                 at.line += 1;
                 at.column = 1;
