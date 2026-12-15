@@ -29,6 +29,12 @@
 //! materialized views its table feeds, code it does not show. Whatever the tree or the catalog
 //! leaves unread is code the engine does not read ([`unread`]).
 //!
+//! The server writes a name in its tree as it is, a line break included, so what a name holds
+//! may read as a node of its own, or as the server's field of another node. No tree is read of a
+//! text whose names hold a line break, or an escape that may stand for one ([`unreadable_name`]):
+//! what it runs is unread. A write with such a name is refused, since nothing else reads its
+//! values either.
+//!
 //! What a table or a dictionary is made over is taken as ClickHouse's own: the tables one passes
 //! on the rows of, the source the server loads a dictionary from on its own schedule, and the
 //! default it computes as a read where a column was added after a part's rows were written. A
@@ -37,6 +43,8 @@
 //! is read as any other.
 
 use crate::host::{as_str, Host, Lazy};
+use reylo_engine_core::dialect::Dialect;
+use reylo_engine_core::lex::{self, Lexed};
 use crate::tree::{self, Reached};
 use reylo_engine_core::api::Scope;
 use reylo_engine_core::types::{Access, Capabilities, CapabilityTables};
@@ -63,10 +71,9 @@ const OWN_SYNTAX: &[&str] = &["exists"];
 /// The functions that read the Join table their first argument names.
 const JOINS: &[&str] = &["joinGet", "joinGetOrNull"];
 
-/// The table functions a read-only user may call (`allow_readonly`) that read no table the tree
-/// does not name: each makes its rows of its arguments, or, as `view` does, is the query the
-/// tree holds under it.
-const NAMED: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery", "view", "viewIfPermitted"];
+/// The table functions a read-only user may call (`allow_readonly`) that read no table: each
+/// makes its rows of its arguments. `view` is none of them: the tree holds its query unread.
+const NAMED: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery"];
 
 /// The table functions a read-only user may call that read tables of ClickHouse's their
 /// arguments name, which the tree does not.
@@ -169,6 +176,33 @@ pub fn of_write(selects: Option<Vec<String>>, target: Option<Target>, host: &Hos
     }
 }
 
+/// The first name a text writes in quotes that holds a control character, or an escape but a
+/// backslash's or a quote's, which may stand for a line break: where it starts and ends.
+pub fn unreadable_name(text: &str, lexed: &Lexed) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let unread = |&&(start, end): &&(usize, usize)| {
+        if !matches!(b.get(start), Some(b'`' | b'"')) || end > b.len() {
+            return false;
+        }
+        let mut i = start + 1;
+        while i + 1 < end {
+            match b[i] {
+                c if c < b' ' => return true,
+                b'\\' if !matches!(b[i + 1], b'\\' | b'`' | b'"' | b'\'') => return true,
+                b'\\' => i += 2,
+                _ => i += 1,
+            }
+        }
+        false
+    };
+    lexed.opaque.iter().find(unread).copied()
+}
+
+/// Whether the tree of `text` may be read: it lexes, and holds no name [`unreadable_name`] finds.
+fn readable(text: &str) -> bool {
+    lex::lex(text, Dialect::Clickhouse).is_ok_and(|lexed| unreadable_name(text, &lexed).is_none())
+}
+
 /// A text in quotes, as a literal of a query of the engine's own.
 fn literal(text: &str) -> String {
     crate::types::quoted(text)
@@ -234,6 +268,11 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
     for _ in 0..DEPTH {
         if trees.is_empty() && written.is_none() && named.is_empty() && dictionary_names.is_empty() {
             return Some(capabilities);
+        }
+        // A text whose names may read as the tree's own lines is asked nothing.
+        if trees.iter().any(|(text, _)| !readable(text)) {
+            unread(&mut capabilities);
+            trees.retain(|(text, _)| readable(text));
         }
         let answers: Vec<_> = trees.iter().map(|(text, set)| host.query(&format!("{}{text}{}", crate::clickhouse::TREE, if *set { SETTINGS } else { "" }), Vec::new(), Scope::Statement)).collect();
         let mut reached = Reached::default();
@@ -325,7 +364,9 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             }
         }
         for name in &reached.tables {
-            let matched = table_rows("table", &|database, table| *name == format!("{database}.{table}"));
+            // A name with what the server writes of FINAL after it, which a name may hold too: either.
+            let bare = name.rsplit_once(", final: ").map(|(bare, _)| bare);
+            let matched = table_rows("table", &|database, table| [Some(name.as_str()), bare].contains(&Some(format!("{database}.{table}").as_str())));
             if matched.is_empty() {
                 unread(&mut capabilities);
             }
@@ -678,6 +719,17 @@ mod tests {
         let mut server = Server::new().tree("named", named).table("app", "t", "MergeTree");
         server.functions.push(("side_effect", "ExecutableUserDefined", ""));
         assert_eq!(select(&server, "named"), unread_capabilities());
+        // A name with a line break, or an escape that may stand for one, may write a line of the
+        // tree's own: no tree of the text is asked.
+        for text in ["SELECT 1 AS `a\nb`", "SELECT 1 AS \"a\\nb\"", "SELECT * FROM `t\\x0a`"] {
+            let (capabilities, asked) = run(&Server::new(), |host| of_select(text, host));
+            assert_eq!((capabilities, asked), (unread_capabilities(), Vec::new()), "{text}");
+        }
+        // An identifier the server left unresolved stands only as a table function's own argument.
+        let server = Server::new().tree("argument", "QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: numbers\n      SETTINGS\n        IDENTIFIER id: 4, identifier: ex");
+        let mut server = server;
+        server.table_functions.push(("numbers", "1"));
+        assert_eq!(select(&server, "argument"), unread_capabilities());
         // An alias that writes a function's field only adds a name to ask of the catalog: the server
         // writes its own after it.
         let mut server = Server::new().tree("aliased", &query("app.t", &["FUNCTION id: 2, alias: x, function_name: upper, function_name: side_effect, function_type: ordinary, result_type: String"])).table("app", "t", "MergeTree");
@@ -713,9 +765,16 @@ mod tests {
         assert_eq!(select(&server, "url"), Capabilities { tables: tables(&[("app.u", Access::Read)]), external: true, ..Capabilities::default() });
         assert!(reads_only(&select(&server, "system")));
         assert_eq!(select(&server, "final").tables, tables(&[("app.`odd.name, x`", Access::Read)]));
-        // A table whose name writes the field of another's is looked up by its whole name.
-        let server = Server::new().tree("posing", &query("app.x, table_name: app.t", &[])).table("app", "x, table_name: app.t", "Executable").table("app", "t", "MergeTree");
+        // A table whose name writes the field of another's is looked up by its whole name, and one
+        // whose name ends as FINAL is written after a name, by both readings.
+        let server = Server::new()
+            .tree("posing", &query("app.x, table_name: app.t", &[]))
+            .table("app", "x, table_name: app.t", "Executable")
+            .table("app", "t", "MergeTree")
+            .tree("final", &query("app.t, final: 1", &[]))
+            .table("app", "t, final: 1", "Executable");
         assert_eq!(select(&server, "posing"), unread_capabilities());
+        assert_eq!(select(&server, "final"), unread_capabilities());
         // Views nested as deep as the engine reads, each over the next and the last over a table,
         // and one deeper.
         let nested = |views: usize| {
@@ -735,21 +794,23 @@ mod tests {
     fn a_table_function_is_read_by_what_the_server_lets_a_read_only_user_call() {
         let function = |name: &str| format!("QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      COLUMN id: 2, column_name: x, result_type: UInt64, source_id: 3\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: {name}");
         let mut server = Server::new();
-        for name in ["numbers", "merge", "executable", "pv", "eval"] {
+        for name in ["numbers", "merge", "executable", "pv", "eval", "view"] {
             server = server.tree(name, &function(name));
         }
         // A table function's argument it reads itself, a format's name, is one the server leaves unresolved.
         let server = server.tree("url", &format!("{}\n      ARGUMENTS\n        LIST id: 4, nodes: 2\n          CONSTANT id: 5, constant_value: 'http://127.0.0.1:9/x.csv', constant_value_type: String\n          IDENTIFIER id: 6, identifier: CSV", function("url")));
         let mut server = server;
-        server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0"), ("eval", "1")]);
+        server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0"), ("eval", "1"), ("view", "1")]);
         assert_eq!(select(&server, "numbers"), Capabilities::default());
         assert_eq!(select(&server, "url"), Capabilities { tables: CapabilityTables::Unknown(Unknown::Unknown), external: true, ..Capabilities::default() });
         // merge() reads tables its arguments name, which the tree does not: it still only reads.
         let merged = select(&server, "merge");
         assert!(merged.tables_unknown() && reads_only(&merged));
         assert_eq!(select(&server, "executable"), unread_capabilities());
-        // eval() runs a query a text holds, whatever the server lets a read-only user call.
+        // eval() runs a query a text holds, whatever the server lets a read-only user call, and the
+        // tree holds view()'s query unread.
         assert_eq!(select(&server, "eval"), unread_capabilities());
+        assert_eq!(select(&server, "view"), unread_capabilities());
         // A parameterized view, called as a table function: its query is none alone.
         assert_eq!(select(&server, "pv"), unread_capabilities());
     }

@@ -774,7 +774,6 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
             // modifies it after, opening with whether it reads it with FINAL.
             Some("TABLE") => {
                 let name = text.split_once(", table_name: ")?.1;
-                let name = name.rsplit_once(", final: ").map_or(name, |(name, _)| name);
                 if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
                     out.tables.push(name.to_string());
                 }
@@ -785,15 +784,13 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
                     out.table_functions.push(name.to_string());
                 }
             }
-            // A table function's argument the function reads itself, as a format's or a database's
-            // name, which the server leaves for it: a name anywhere else is one it did not resolve.
+            // An argument a table function reads itself, as a format's or a database's name, which
+            // the server leaves for it: a name anywhere else is one it did not resolve.
             Some("IDENTIFIER") => {
                 let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-                let mut at = parent(i);
-                while let Some(j) = at.filter(|&j| !matches!(tree.kind(j), "TABLE_FUNCTION" | "QUERY" | "UNION")) {
-                    at = parent(j);
-                }
-                if !at.is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
+                let list = parent(i).filter(|&j| tree.kind(j) == "LIST");
+                let arguments = list.and_then(parent).filter(|&j| tree.nodes[j].1 == "ARGUMENTS");
+                if !arguments.and_then(parent).is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
                     return None;
                 }
             }

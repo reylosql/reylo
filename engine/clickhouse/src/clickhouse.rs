@@ -1376,26 +1376,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if let Some(p) = lexed.placeholders.iter().find(names_partition) {
         return refuse(vec![at(p, format!("Reylo types no parameter as a partition's id, which the server reads from the statement's text where a write is checked. Write the id in the statement in place of {}, or name the partition by its key's value, as IN PARTITION {{day:Date}} does.", &sql[p.start..p.end]), 10)]);
     }
-    // The server's tree of a statement writes each name as it is, and what follows a line break
-    // in one would read as a line of the tree's own. An escape may stand for one, and the engine
-    // reads a name's escapes no further than a backslash's and a quote's.
-    let unread = |&&(start, end): &&(usize, usize)| {
-        let b = body.as_bytes();
-        if !matches!(b.get(start), Some(b'`' | b'"')) || end > b.len() {
-            return false;
-        }
-        let mut i = start + 1;
-        while i + 1 < end {
-            match b[i] {
-                c if c < b' ' => return true,
-                b'\\' if !matches!(b[i + 1], b'\\' | b'`' | b'"' | b'\'') => return true,
-                b'\\' => i += 2,
-                _ => i += 1,
-            }
-        }
-        false
-    };
-    if let Some(&(start, end)) = lexed.opaque.iter().find(unread) {
+    if let Some((start, end)) = crate::does::unreadable_name(body, lexed) {
         return refuse(vec![Diagnostic { message: "This name holds a control character or an escape, and the server's description of the statement writes a name as it is, a line break included, so Reylo cannot read what the statement writes. Write the name without it.".into(), start, length: end - start, code: 10, server_code: None }]);
     }
     let ask = |text: String| host.query(&text, Vec::new(), Scope::Statement);
