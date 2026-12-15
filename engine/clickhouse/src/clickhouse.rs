@@ -1625,7 +1625,6 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             Err(_) if !computed.is_empty() && !whole => None,
             Err(_) => return None,
         };
-        // One reading of the tree answers each question of it below.
         let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &placeholder_types));
         // Each stand-in is told by the comment that numbers its placeholder.
         let told = shown.as_ref().and_then(|tree| tree.flows(&held_by_select));

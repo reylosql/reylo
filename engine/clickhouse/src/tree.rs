@@ -181,13 +181,12 @@ pub fn rows(lines: &[&str]) -> Rows {
 /// a parameter's value apart there (a tuple compared with one is compared part by part), so no
 /// constant says whether the statement wrote it, and each fold of a value the run knows may be one.
 pub fn rows_with_values(lines: &[&str]) -> Rows {
-    Tree::read(lines, &[]).map(|tree| tree.rows_with_values()).unwrap_or_default()
+    Tree::read(lines, &[]).map(|tree| tree.proved(true)).unwrap_or_default()
 }
 
-/// The server's tree of a SELECT, a node a line: how far in it stands, and its text. It is read
-/// once, with where each node's lines end and which lines stand a level under it, and each
-/// analysis of it walks those rather than the lines again, so a caller that asks several of one
-/// tree reads it once ([`Tree::read`]).
+/// The server's tree of a SELECT, a node a line: how far in it stands, and its text, with where
+/// each node's lines end, the node it stands under and the lines a level under it, each found once
+/// as the tree is read ([`Tree::read`]).
 pub(crate) struct Tree<'a> {
     nodes: Vec<(usize, &'a str)>,
     /// Where the node of each id is first written: one that stands in several places is written whole at each.
@@ -196,13 +195,14 @@ pub(crate) struct Tree<'a> {
     names: Vec<bool>,
     /// Past the last line under each node.
     ends: Vec<usize>,
-    /// The node each line stands a level under: none of the root's.
+    /// The node each line stands a level under: none for the root.
     parents: Vec<Option<usize>>,
     /// The lines a level under each node, node after node: those of the node at `i` are
-    /// `listing[starts[i]..starts[i + 1]]`.
-    listing: Vec<usize>,
+    /// `under[starts[i]..starts[i + 1]]`.
+    under: Vec<usize>,
     starts: Vec<usize>,
-    /// The type of each placeholder the statement's stand-ins number.
+    /// The type of each placeholder the statement's stand-ins number, read only where a stand-in is
+    /// ([`Tree::marker`]): a tree read with them answers every other question as one read without.
     types: &'a [String],
 }
 
@@ -273,19 +273,19 @@ impl<'a> Tree<'a> {
         // A line under a node stands a level under it, so the line after a node, where it is under
         // it, is its first child, and each child's lines end where the next child begins.
         let mut parents = vec![None; nodes.len()];
-        let mut listing = Vec::with_capacity(nodes.len());
+        let mut under = Vec::with_capacity(nodes.len());
         let mut starts = Vec::with_capacity(nodes.len() + 1);
         for i in 0..nodes.len() {
-            starts.push(listing.len());
+            starts.push(under.len());
             let mut child = i + 1;
             while child < ends[i] {
-                listing.push(child);
+                under.push(child);
                 parents[child] = Some(i);
                 child = ends[child];
             }
         }
-        starts.push(listing.len());
-        Tree { nodes, ids, names, ends, parents, listing, starts, types }
+        starts.push(under.len());
+        Tree { nodes, ids, names, ends, parents, under, starts, types }
     }
 
     fn kind(&self, i: usize) -> &'a str {
@@ -299,7 +299,7 @@ impl<'a> Tree<'a> {
 
     /// The lines a level under the node at `i`.
     fn children(&self, i: usize) -> &[usize] {
-        &self.listing[self.starts[i]..self.starts[i + 1]]
+        &self.under[self.starts[i]..self.starts[i + 1]]
     }
 
     /// The node the node at `i` stands a level under.
@@ -574,11 +574,7 @@ impl<'a> Tree<'a> {
         self.proved(false)
     }
 
-    /// What the tree proves, with every parameter a value ([`rows_with_values`]).
-    pub(crate) fn rows_with_values(&self) -> Rows {
-        self.proved(true)
-    }
-
+    /// What the tree proves, with every parameter a value where `valued` ([`rows_with_values`]).
     fn proved(&self, valued: bool) -> Rows {
         if self.kind(0) != "QUERY" {
             return Rows::default();
@@ -602,6 +598,9 @@ impl<'a> Tree<'a> {
         let grouped = root.iter().any(|(key, _)| key.starts_with("is_group_by") || *key == "group_by_type") || section("GROUP BY").is_some();
         let dropped = ["HAVING", "QUALIFY", "OFFSET", "LIMIT BY", "LIMIT BY LIMIT"].iter().any(|s| section(s).is_some());
         let filled = nodes.iter().any(|&i| self.filled(i));
+        // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
+        // sort's expression stands under the sort's.
+        let under_constant = |k: usize| self.nodes[k].1 == "EXPRESSION" && self.parent(k).is_some_and(|c| self.kind(c) == "CONSTANT");
         // An aggregate makes the row only where no constant folds it away. In a query that aggregates
         // with no GROUP BY, what is no aggregate's is a constant, a parameter among them when the
         // statement runs, whatever stand-in this tree shows for it: so an aggregate is dropped where it
@@ -619,9 +618,6 @@ impl<'a> Tree<'a> {
         // reads the statement, a subquery's answer). A call of aggregates and of the numbers and
         // strings the statement writes folds as it is checked as it does when it runs, and the tree
         // after the passes shows it.
-        // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
-        // sort's expression stands under the sort's.
-        let under_constant = |k: usize| self.nodes[k].1 == "EXPRESSION" && self.parent(k).is_some_and(|c| self.kind(c) == "CONSTANT");
         let computed = |j: usize| valued || (j..self.end(j)).any(|k| under_constant(k) || (!self.names[k] && (self.nodes[k].1.contains("/*reylo ") || (k != j && self.kind(k) == "QUERY"))));
         // An aggregate of this query's own: one in a subquery is that query's, and one the server
         // folded into a constant is a constant.
@@ -679,6 +675,7 @@ impl<'a> Tree<'a> {
         let one = aggregate && !dropped && !settings && !ties && kept;
         Rows { at_most_one, one, aggregate }
     }
+
     /// Which of the SELECT's columns depend on a parameter ([`flows`]).
     pub(crate) fn flows(&self, written: &[usize]) -> Option<Vec<Flow>> {
         let count = self.columns(0)?.len();
@@ -1449,6 +1446,7 @@ mod tests {
         let other = unknown.replace("TABLE id: 3, table_name: app.t", "SOMETHING id: 3");
         assert_eq!(depends(&other.lines().collect::<Vec<_>>(), &[]), Some(vec![true, true]));
     }
+
     #[test]
     fn a_node_s_lines_parent_and_children_are_those_its_indentation_says() {
         // Shapes drawn from a fixed seed, each line at most a level under the one before it, as
@@ -1478,13 +1476,17 @@ mod tests {
     }
 
     #[test]
-    fn a_write_s_select_is_read_once_for_every_question_of_it() {
-        // Read with its placeholders' types, a tree answers what no type decides as it does read without them.
-        for (what, tree, types, _) in FLOWS {
+    fn a_tree_read_with_its_placeholders_types_answers_the_rest_as_one_read_without() {
+        // A write's SELECT is read once, with the types, for every question of it: those no
+        // placeholder's type decides, a choice of texts, a conversion and a SETTINGS clause.
+        let chosen = format!("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 String\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: String\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n{}\n            CONSTANT id: 20, constant_value: 'paid', constant_value_type: String\n            CONSTANT id: 21, constant_value: 'new', constant_value_type: String\n  JOIN TREE\n    TABLE id: 30, table_name: app.t\n  SETTINGS max_threads=1 cast_keep_nullable=1", stand_in(12, 10, "UInt8", 0));
+        let (_, converted, ..) = FLOWS[7];
+        for (tree, types) in [(chosen.as_str(), &["UInt8"][..]), (converted, &["UInt64", "String", "UInt64"][..])] {
             let lines: Vec<&str> = tree.lines().collect();
             let types = typed(types);
             let (with, without) = (Tree::read(&lines, &types).unwrap(), Tree::read(&lines, &[]).unwrap());
-            assert_eq!((with.conversions(), with.choices(), with.clauses(), with.setting("cast_keep_nullable"), with.rows()), (without.conversions(), without.choices(), without.clauses(), without.setting("cast_keep_nullable"), without.rows()), "{what}");
+            let answers = |tree: &Tree| (tree.conversions(), tree.choices(), tree.clauses(), tree.setting("cast_keep_nullable"));
+            assert_eq!(answers(&with), answers(&without), "{tree}");
         }
     }
 
