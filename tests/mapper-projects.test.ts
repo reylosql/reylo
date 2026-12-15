@@ -437,7 +437,7 @@ for (const mode of ["cold config", "cold missing cache", "warm selector"] as con
     await new Promise((resolve) => setTimeout(resolve, 2500));
     if (mode === "cold missing cache" && /File change detected|Starting incremental compilation/.test(output)) {
       // Creating this project's cache also creates the watched migrations parent.
-      assert.match(output, /\[watch\].*svc[\\/]reylo(?:\r?\n|$)/);
+      assert.match(history, /\[watch\] \d+ event\(s\):[^\n]*[\\/]svc[\\/]reylo(?:,|\r?\n|$)/, history);
       assert.equal((output.match(/Starting incremental compilation/g) ?? []).length, 1, history);
       assert.match(output, /Found 1 error/);
       output = "";
