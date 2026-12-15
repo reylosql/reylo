@@ -5362,7 +5362,12 @@ async fn with_shadows(mut db: Db, opts: &Options) -> Result<(Db, Server, usize),
 /// The server the shadows of `db` are made on, set up as the project's files say.
 #[cfg(feature = "cli")]
 async fn shadow_server(db: &mut Db, opts: &Options) -> Result<Server, Error> {
-    let mut server = Server::open(db, &opts.url, opts.shadow_url.as_deref()).await?;
+    shadow_server_for(db, opts, crate::db::Runner::HistoryOwner).await
+}
+
+#[cfg(feature = "cli")]
+async fn shadow_server_for(db: &mut Db, opts: &Options, runner: crate::db::Runner) -> Result<Server, Error> {
+    let mut server = Server::open_for(db, &opts.url, opts.shadow_url.as_deref(), runner).await?;
     server.copy_default_privileges(!sets_default_privileges(opts));
     if let Some(on) = api_began(db).await? {
         server.began_with(on);
@@ -6786,6 +6791,15 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
         return Err(Error::new(format!("Missing locked migration {}", entry.name)));
     }
     let prefix = &files[..=end];
+    // Engine selection and shadow setup also consult the project's SQL.
+    // Give them exactly the files being replayed, not a later draft or
+    // the desired schema, and keep the order from the same lock read.
+    opts.declared = None;
+    opts.embedded = Some(std::sync::Arc::new(Embedded {
+        files: prefix.iter().map(|m| (m.name.clone(), m.sql.clone())).collect(),
+        lock: Some(lock::render(&lock)),
+        ..Embedded::default()
+    }));
     let issues = file_problems(&opts, prefix, &strays, None, Scripts::for_project(&opts)?);
     if !issues.is_empty() {
         return Err(problems(&issues));
@@ -6799,7 +6813,7 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     let mut db = Db::open(&opts).await?;
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
-        let mut server = shadow_server(&mut db, &opts).await?;
+        let mut server = shadow_server_for(&mut db, &opts, crate::db::Runner::CurrentUser).await?;
         let texts: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
         let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
         let lane = shadows.comparison_lane(&mut db).await?;

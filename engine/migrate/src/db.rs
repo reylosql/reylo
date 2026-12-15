@@ -2412,11 +2412,24 @@ async fn pg_substitute_path(target: &mut Db, startup: &Row) -> Result<String, Er
     Ok(visible.join(","))
 }
 
+/// A deploy can map the owner of existing history to a new runner.
+/// A comparison replays as the current project role, regardless of who
+/// last deployed to the database supplying its settings.
+#[cfg(feature = "cli")]
+pub(crate) enum Runner {
+    HistoryOwner,
+    CurrentUser,
+}
+
 #[cfg(feature = "cli")]
 impl Server {
     /// The server shadows are made on: `shadow_url`'s, else the target's. A shadow is made like the
     /// target, which `target` is connected to.
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
+        Self::open_for(target, url, shadow_url, Runner::HistoryOwner).await
+    }
+
+    pub(crate) async fn open_for(target: &mut Db, url: &str, shadow_url: Option<&str>, runner: Runner) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
         if shadow_url.is_some() && target.is_dsql() {
             return Err(Error::new("Aurora DSQL takes no shadow_url, since Reylo makes a temporary cluster for its checks: unset shadow_url".into()));
@@ -2530,7 +2543,16 @@ impl Server {
                 let names = target.rows(&format!("select ({})::text as on", crate::catalog::platform_names())).await?.first().is_some_and(|r| r.text("on") == "true");
                 settings.retain(|s| !s.starts_with(&format!("{setting}=")));
                 settings.push(format!("{setting}={}", if names { "on" } else { "off" }));
-                let privileges = default_privileges(target).await?;
+                let privileges = match runner {
+                    Runner::HistoryOwner => default_privileges(target).await?,
+                    Runner::CurrentUser => {
+                        let mut rows = target.rows(&default_privileges_query("pg_get_userbyid(d.defaclrole) = current_user")).await?;
+                        // A separate login standing in for the project takes
+                        // the project's defaults, not its own as well.
+                        rows.retain(|r| r.flag("mine") || r.text("owner") != maintenance.text("actor"));
+                        default_privileges_of(rows)
+                    }
+                };
                 let extensions: Vec<(String, String)> = target
                     .rows("select e.extname as name, n.nspname as schema from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname <> 'plpgsql' order by 1")
                     .await?
@@ -2742,10 +2764,10 @@ impl Server {
                         from pg_catalog.pg_settings where name = 'search_path' and pg_catalog.current_setting('is_superuser') = 'off'";
         let roles = target.rows(identity).await?;
         let Some(role) = roles.first() else { return Ok(None) };
-        // The administrator installs the environment, but only the replay
-        // role's defaults apply to objects created by the migrations.
+        // The administrator installs the defaults on behalf of the
+        // project's roles. No grant belongs to the administrator implicitly.
         if *copy_privileges && !privileges.is_empty() {
-            *privileges = default_privileges_for(target.rows(&default_privileges_read()).await?, Some(role.text("actor")));
+            *privileges = default_privileges_of(target.rows(&default_privileges_query("false")).await?);
         }
         let mut shadow = self.pg_shadow(None).await?;
         let prepared = async {
@@ -3409,14 +3431,18 @@ pub(crate) async fn default_privileges(target: &mut Db) -> Result<Vec<String>, E
 
 /// The read [`default_privileges`] makes.
 pub(crate) fn default_privileges_read() -> String {
+    default_privileges_query(&format!("d.defaclrole = {}", crate::catalog::runner()))
+}
+
+/// Only the implicit owner's defaults follow the role installing them.
+fn default_privileges_query(implicit: &str) -> String {
     format!(
-        "select format('%s', d.defaclrole::regrole) as role, d.defaclrole = {} as mine,
+        "select format('%s', d.defaclrole::regrole) as role, pg_get_userbyid(d.defaclrole) as owner, {implicit} as mine,
           case when d.defaclnamespace <> 0 then format('%I', n.nspname) end as schema, d.defaclobjtype as kind,
           format('%s', (select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
              from aclexplode(d.defaclacl) x where x.grantee <> d.defaclrole)) as acl
         from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
         where {} and (d.defaclnamespace = 0 or {})",
-        crate::catalog::runner(),
         crate::catalog::not_platform("d.defaclrole"),
         // In a platform's schema, they are the platform's (Supabase's own in `storage`).
         crate::catalog::not_platform_schema("n")
@@ -3425,11 +3451,6 @@ pub(crate) fn default_privileges_read() -> String {
 
 /// [`default_privileges`] from the rows of its read.
 pub(crate) fn default_privileges_of(rows: Vec<Row>) -> Vec<String> {
-    default_privileges_for(rows, None)
-}
-
-/// Name the migration runner only when another role installs its defaults.
-fn default_privileges_for(rows: Vec<Row>, runner: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for r in rows {
         let objects = match r.text("kind") {
@@ -3441,11 +3462,7 @@ fn default_privileges_for(rows: Vec<Row>, runner: Option<&str>) -> Vec<String> {
             "L" => "large objects",
             _ => continue,
         };
-        let role = if r.flag("mine") {
-            runner.map(|name| format!(" for role {}", ident(name))).unwrap_or_default()
-        } else {
-            format!(" for role {}", r.text("role"))
-        };
+        let role = if r.flag("mine") { String::new() } else { format!(" for role {}", r.text("role")) };
         let head = format!("alter default privileges{role}{}", r.get("schema").map(|s| format!(" in schema {s}")).unwrap_or_default());
         let grants: Vec<serde_json::Value> = serde_json::from_str(r.text("acl")).unwrap_or_default();
         let public = |privilege: &str| grants.iter().any(|g| g["grantee"] == "public" && g["privilege"] == privilege);

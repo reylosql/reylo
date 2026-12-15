@@ -439,11 +439,73 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
     rmSync(config);
   };
   await checkPath('"$user"');
+  // Neither a draft after the endpoint nor the desired schema participates
+  // in this replay. Both would suppress copying the live SELECT grant.
+  writeFileSync(join(dir, "20261213000000_later.sql"), `alter default privileges grant insert on tables to ${owner}`);
+  writeFileSync(join(root, "reylo", "schema.sql"), `alter default privileges grant update on tables to ${owner}`);
+  await checkPath('"$user"');
   // Neither name is visible on the live database. The migration runs as
   // the role that owns its schema in the replayed history.
   await sql.unsafe(`create schema ${login}; create schema ${owner}`);
   await checkPath('"$user"');
   await checkPath(owner);
+});
+
+test("analyze keeps the previous deployer's default grants on that role", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_previous");
+  const login = `reylo_current_${process.pid}`;
+  const previous = `reylo_previous_${process.pid}`;
+  const reader = `reylo_reader_${process.pid}`;
+  t.after(async () => {
+    try {
+      await sql.unsafe(`
+        drop table public.__reylo_migrations;
+        alter default privileges for role ${previous} revoke select on tables from ${reader};
+        alter default privileges for role ${login} revoke select on tables from ${reader};
+        drop role ${login}, ${previous}, ${reader};
+      `);
+    } finally {
+      await drop();
+    }
+  });
+  await sql.unsafe(`
+    create role ${login} login createdb;
+    create role ${previous} login createdb;
+    create role ${reader};
+    grant ${reader} to ${login}, ${previous};
+    create table public.__reylo_migrations (name text);
+    alter table public.__reylo_migrations owner to ${previous};
+    alter default privileges for role ${previous} grant select on tables to ${reader};
+  `);
+  const target = new URL(url);
+  target.username = login;
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table items (id int)");
+  writeFileSync(join(dir, "20261212000000_read.sql"), `set local role ${reader}; select id from items`);
+  // The previous deployer can also be the login building the shadow.
+  const builder = new URL(url);
+  builder.username = previous;
+  const shadows = [url, "", builder.href];
+  const compare = (shadow: string) => {
+    const config = join(root, ".reylo.yaml");
+    if (shadow) writeFileSync(config, "shadow_url: ${SHADOW_URL}\n");
+    else rmSync(config, { force: true });
+    return reylo(root, ["analyze", "--sql", "select id from items", "--url", target.href, "--migration", "20261212000000_read"], { env: { SHADOW_URL: shadow, REYLO_NO_CACHE: "1" } });
+  };
+  for (const shadow of shadows) {
+    const run = compare(shadow);
+    assert.equal(run.status, 2, run.err || run.out);
+    assert.match(run.err, /permission denied for table items/);
+  }
+  await sql.unsafe(`alter default privileges for role ${login} grant select on tables to ${reader}`);
+  for (const shadow of shadows) {
+    const run = compare(shadow);
+    assert.equal(run.status, 0, run.err || run.out);
+    assert.deepEqual(JSON.parse(run.out), { checked: 1, changes: [], unchecked: [] });
+  }
 });
 
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
