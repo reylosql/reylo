@@ -694,18 +694,22 @@ struct Masked {
 
 impl Masked {
     fn new(text: &str, variables: Variables) -> Masked {
-        // The marks are two characters the reader meets nowhere else: not in the text, not spelled
-        // by its escapes (`\uE000`, `\U0000E000`), and not in a value a variable holds, so that
-        // every mark a value holds is one the masking put there. The Private Use Area holds 6,400
-        // characters; a file meeting every one would be no project file.
+        // The marks are two characters the reader meets nowhere else: not in the text or a value a
+        // variable holds, and not spelled by an escape in either (`\uE000`, `\U0000E000`), since a
+        // variable that is a whole value is read as YAML too. So every mark a value holds is one the
+        // masking put there. The Private Use Area holds 6,400 characters; a file meeting every one
+        // would be no project file.
         let pua = |c: &char| ('\u{E000}'..='\u{F8FF}').contains(c);
+        let mut met = std::collections::HashSet::new();
         let values = [variables.environment, variables.files].into_iter().flatten().flat_map(|vars| vars.values());
-        let mut met: std::collections::HashSet<char> = text.chars().chain(values.flat_map(|v| v.chars())).filter(pua).collect();
-        for (at, _) in text.match_indices('\\') {
-            let after = &text[at + 1..];
-            let digits = if after.starts_with('u') { 4 } else if after.starts_with('U') { 8 } else { continue };
-            if let Some(c) = after.get(1..1 + digits).and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32).filter(pua) {
-                met.insert(c);
+        for read in std::iter::once(text).chain(values.map(String::as_str)) {
+            met.extend(read.chars().filter(pua));
+            for (at, _) in read.match_indices('\\') {
+                let after = &read[at + 1..];
+                let digits = if after.starts_with('u') { 4 } else if after.starts_with('U') { 8 } else { continue };
+                if let Some(c) = after.get(1..1 + digits).and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32).filter(pua) {
+                    met.insert(c);
+                }
             }
         }
         let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !met.contains(c));
@@ -1169,8 +1173,8 @@ mod tests {
         let p = at("generators:\n  g: [node, gen.js, --strict, ${STRICT:-true}, ${EXTRA:-}]\n  h: ${H}\n", &[("H", "[sh, -c, echo]")]).unwrap();
         assert_eq!((p.generators["g"].as_slice(), p.generators["h"].as_slice()), (["node", "gen.js", "--strict", "true", ""].map(String::from).as_slice(), ["sh", "-c", "echo"].map(String::from).as_slice()));
         // A character an escape spells, or a variable's value holds, is kept as it is, whatever marks the braces.
-        let p = at("dir: \"\\uE000scratch\\U0000E001\"\nurl: ${U}\nmigrate:\n  exclude:\n    tables: ${T}\n", &[("U", "\u{E003}${X}"), ("T", "[a\u{E002}b]")]).unwrap();
-        assert_eq!((p.dir.as_deref(), p.url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("\u{E000}scratch\u{E001}"), Some("\u{E003}${X}"), ["a\u{E002}b".to_string()].as_slice()));
+        let p = at("dir: \"\\uE000scratch\\U0000E001\"\nurl: ${U}\nmigrate:\n  exclude:\n    tables: ${T}\n", &[("U", "\u{E003}${X}"), ("T", "[a\u{E002}b, \"c\\uE004d\"]")]).unwrap();
+        assert_eq!((p.dir.as_deref(), p.url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("\u{E000}scratch\u{E001}"), Some("\u{E003}${X}"), ["a\u{E002}b".to_string(), "c\u{E004}d".to_string()].as_slice()));
         // A key is never a variable's.
         let e = at("${KEY}: true\n", &[("KEY", "sqlcommenter")]).unwrap_err();
         assert!(e.message.starts_with("unknown field `${KEY}`"), "{}", e.message);
