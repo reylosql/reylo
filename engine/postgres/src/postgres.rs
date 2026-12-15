@@ -214,7 +214,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// INSERT can put a row there: the relation itself, and a partition, which an INSERT's rows are
 /// routed to, but not a child of plain inheritance, which only an UPDATE reaches; each CHECK and
 /// expression as the server prints it. A CHECK
-/// refuses null where it tests the column `IS NOT NULL` among its conjuncts ([`refuses_null`]); a
+/// refuses null where it tests the column `IS NOT NULL` among its conjuncts ([`not_null_check`]); a
 /// NOT VALID one still checks every row written. A generated column that refuses null, by any of
 /// these, refuses it in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
 /// read from every relation a write to the relation may put a row in: the relation and each of its
@@ -230,9 +230,30 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 pub const REFUSES_NULL_QUERY: &str = refuses_null_query!("AND k.conenforced ");
 /// [`REFUSES_NULL_QUERY`] for a server before PostgreSQL 18 ([`Trust::jsonb_casts_raise`] says which).
 pub const REFUSES_NULL_QUERY_BEFORE_18: &str = refuses_null_query!("");
-/// The query of [`REFUSES_NULL_QUERY`]'s rows for the server `trust` was read from.
-fn refusals_query(trust: &Trust) -> &'static str {
-    if trust.jsonb_casts_raise { REFUSES_NULL_QUERY_BEFORE_18 } else { REFUSES_NULL_QUERY }
+// A descendant's CHECK can constrain an element or field. Return its
+// expression and routing like a generation expression, with no NOT NULL
+// flag. Match by name: a child's attribute numbers can differ from its parent's.
+macro_rules! part_refusals_query { ($enforced:literal) => { concat!(
+    refuses_null_query!($enforced),
+    " UNION ALL SELECT DISTINCT r.name, NULL::pg_catalog.int4, a.attname::pg_catalog.text, NULL::pg_catalog.bool, \
+        NULL::pg_catalog.text[], NULL::pg_catalog.text[], false, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), t.routed \
+      FROM rels r JOIN tree t ON t.root OPERATOR(pg_catalog.=) r.oid AND t.rel OPERATOR(pg_catalog.<>) t.root \
+      JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.rel AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" \
+      JOIN pg_catalog.pg_constraint k ON k.conrelid OPERATOR(pg_catalog.=) t.rel AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
+      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.rel AND a.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) \
+      WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ",
+    $enforced
+) } }
+pub(crate) const PART_REFUSALS_QUERY: &str = part_refusals_query!("AND k.conenforced ");
+pub(crate) const PART_REFUSALS_QUERY_BEFORE_18: &str = part_refusals_query!("");
+
+fn refusals_query(trust: &Trust, parts: bool) -> &'static str {
+    match (parts, trust.jsonb_casts_raise) {
+        (false, false) => REFUSES_NULL_QUERY,
+        (false, true) => REFUSES_NULL_QUERY_BEFORE_18,
+        (true, false) => PART_REFUSALS_QUERY,
+        (true, true) => PART_REFUSALS_QUERY_BEFORE_18,
+    }
 }
 /// The comment of each column that has one (`COMMENT ON COLUMN`): `(relation, attnum, the
 /// comment)`. `$1` is a relation's oid.
@@ -1800,7 +1821,7 @@ impl<'a> Engine<'a> {
     /// that may hold null, wherever it is written (a parameter that also fills a column that
     /// refuses null cannot be null). A column refuses null by its `NOT NULL`, by its domain's
     /// (declared `not null`, or checking `VALUE IS NOT NULL`), or by a CHECK that tests it `IS NOT
-    /// NULL` ([`refuses_null`]). Any other cast parameter is its cast's type, which the cast states
+    /// NULL` ([`not_null_check`]). Any other cast parameter is its cast's type, which the cast states
     /// whole, and nothing else lets a parameter take null: not a `coalesce` of it, not a null test.
     /// The rules take every other parameter as a non-null value, which is what its TypeScript type
     /// promises. Beside them, each marked parameter written whole to a column that refuses null, as
@@ -1819,7 +1840,7 @@ impl<'a> Engine<'a> {
         let trust = trust(self.host);
         // Which CHECKs are enforced is a column only PostgreSQL 18 has, so the query waits on the
         // server's version, which `trust` holds.
-        let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
+        let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust, !parts.is_empty()), &written));
         let prefetched = self.prefetch(relations);
         let (refusing, (), trust) = (refusing?, prefetched?, trust?);
         // Per relation, by attribute: whether the column refuses null.
@@ -1832,15 +1853,16 @@ impl<'a> Engine<'a> {
         let mut attributes = HashMap::new();
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
         let mut inherited: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut child_checks: HashMap<(&str, &str), Vec<(bool, &str)>> = HashMap::new();
         let rows = refusing.unwrap_or_default();
         for row in &rows {
-            // A generated column of the relation or of a partition or child of it, whose expression
-            // counts where the column refuses null as any column does: for every write where an
-            // INSERT can put a row there, and else for the writes that reach a child of plain
-            // inheritance alone ([`analyze::Analysis::inherited_fills`]).
-            if let (Some(relation), Some(Value::Null), Some(column), Some(not_null), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(3).and_then(as_bool), row.get(7).and_then(as_str)) {
-                if refused(column, not_null, row.get(4), row.get(5)) {
-                    let routed = row.get(8).and_then(as_bool) != Some(false);
+            // A generation expression or a descendant's CHECK. Only an
+            // UPDATE that includes children reaches plain inheritance.
+            if let (Some(relation), Some(Value::Null), Some(column), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(7).and_then(as_str)) {
+                let routed = row.get(8).and_then(as_bool) != Some(false);
+                if row.get(3) == Some(&Value::Null) {
+                    child_checks.entry((relation, column)).or_default().push((routed, expression));
+                } else if row.get(3).and_then(as_bool).is_some_and(|not_null| refused(column, not_null, row.get(4), row.get(5))) {
                     (if routed { &mut generated } else { &mut inherited }).entry(relation.to_string()).or_default().insert(expression.to_string());
                 }
                 continue;
@@ -1889,10 +1911,19 @@ impl<'a> Engine<'a> {
         // NOT NULL on the container says nothing about a part. A CHECK
         // or generated column can constrain a part, and a view can hide it.
         let container = |part: &analyze::PartialWrite| {
+            use analyze::Reach;
             let rel = part.relation.as_str();
-            let &(attnum, row) = attributes.get(&(rel, part.column.as_str()))?;
-            if row.get(6).and_then(as_bool)? || generated.contains_key(rel) || inherited.contains_key(rel)
-                || !row.get(4)?.as_array()?.is_empty() || !row.get(5)?.as_array()?.is_empty() {
+            let key = (rel, part.column.as_str());
+            let &(attnum, row) = attributes.get(&key)?;
+            if row.get(6).and_then(as_bool)? || generated.contains_key(rel) || (part.reach == Reach::All && inherited.contains_key(rel)) {
+                return None;
+            }
+            // IS NOT NULL on a composite tests its fields too. On an array
+            // it only tests the container, unless another conjunct goes further.
+            let container_only = |check: &str| part.path.first() == Some(&analyze::Part::Element) && not_null_check(check, &part.column, true);
+            let reaches = |routed| part.reach == Reach::All || (part.reach == Reach::Routed && routed);
+            if !row.get(5)?.as_array()?.is_empty() || !row.get(4)?.as_array()?.iter().all(|v| v.as_str().is_some_and(container_only))
+                || child_checks.get(&key).into_iter().flatten().any(|&(routed, check)| reaches(routed) && !container_only(check)) {
                 return None;
             }
             let oid = *self.oids_by_name.borrow().get(rel)?;
@@ -4249,24 +4280,20 @@ pub fn with_values(ty: Type, values: Option<&[String]>, string: bool) -> Type {
     }
 }
 
-/// The strings a CHECK, as the server prints it, keeps the column `column` to (`VALUE` in a
-/// domain's): `col = ANY (ARRAY['a'::text, …])` or `col = 'a'`, alone, among the conjuncts of an
-/// AND (each one of them restricts), or beside `col IS NULL` under an OR, which only lets NULL
-/// through as well. A cast to a string type around the column or a value is the server's own
-/// (`v::text = ANY (ARRAY['x'::character varying]::text[])` for a `varchar`). Anything else
-/// proves nothing.
-/// Whether a CHECK, as the server prints it, refuses null in `column` (`value` for a domain's):
-/// one of its conjuncts tests the column `IS NOT NULL`, which a null makes false where any other
-/// test of it would be unknown, and so pass.
-fn refuses_null(text: &str, column: &str) -> bool {
+/// Whether the CHECK requires `column IS NOT NULL` in any conjunct
+/// (a whole write), or does only that in every conjunct (an array write).
+fn not_null_check(text: &str, column: &str, only: bool) -> bool {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{BoolExprType, NullTestType};
     let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
-    fn conjunct(node: &syntax::postgres::protobuf::Node, column: &str) -> bool {
+    fn conjunct(node: &syntax::postgres::protobuf::Node, column: &str, only: bool) -> bool {
         match node.node.as_ref() {
-            Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => b.args.iter().any(|a| conjunct(a, column)),
+            Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => {
+                let test = |a| conjunct(a, column, only);
+                if only { b.args.iter().all(test) } else { b.args.iter().any(test) }
+            }
             Some(N::NullTest(t)) if t.nulltesttype == NullTestType::IsNotNull as i32 => match t.arg.as_deref().and_then(|a| a.node.as_ref()) {
                 Some(N::ColumnRef(c)) => matches!(c.fields.as_slice(), [f] if matches!(f.node.as_ref(), Some(N::String(s)) if s.sval == column)),
                 _ => false,
@@ -4274,16 +4301,16 @@ fn refuses_null(text: &str, column: &str) -> bool {
             _ => false,
         }
     }
-    target.val.as_deref().is_some_and(|v| conjunct(v, column))
+    target.val.as_deref().is_some_and(|v| conjunct(v, column, only))
 }
 
 /// Whether a column refuses null: by its NOT NULL or a domain's declared NOT NULL (`not_null`), by
 /// an enforced CHECK that tests it `IS NOT NULL` (`checks`), or by a CHECK of a domain of its type
 /// that tests `VALUE IS NOT NULL` (`domains`), each a list of CHECKs as the server prints them
-/// ([`refuses_null`]). The one judgment for a column a parameter is written to and for a generated
+/// ([`not_null_check`]). The one judgment for a column a parameter is written to and for a generated
 /// column, whose refusal reaches the columns it reads ([`refused_by_generated`]).
 fn refused(column: &str, not_null: bool, checks: Option<&Value>, domains: Option<&Value>) -> bool {
-    let any = |checks: Option<&Value>, name: &str| checks.and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, name));
+    let any = |checks: Option<&Value>, name: &str| checks.and_then(as_strings).unwrap_or_default().iter().any(|check| not_null_check(check, name, false));
     not_null || any(checks, column) || any(domains, "value")
 }
 
@@ -4372,7 +4399,9 @@ fn check_items(text: &str, column: &str, casts: bool) -> bool {
     target.val.as_deref().is_some_and(|v| conjunct(v, column, casts))
 }
 
-/// The strings of [`check_values`]'s CHECK on `column`, whose type and base type `types` names,
+/// The strings a CHECK keeps `column` to (`VALUE` for a domain): `col = ANY (ARRAY['a'::text, …])`
+/// or `col = 'a'`, alone, in an AND or beside `col IS NULL` in an OR.
+/// The column's type and base type are given by `types`. The restriction holds
 /// where every `=` the CHECK compares with resolves to the built-in for the types its operands
 /// print with: the server prints every conversion of an operator's operand, so a bare column is
 /// of its own type and a cast one of the cast's.

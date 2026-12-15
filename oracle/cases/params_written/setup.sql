@@ -23,3 +23,23 @@ create table contacts (
   name text not null default ''
 );
 insert into contacts (id, tags, labels, info) values (1, '{a}', '{b}', ('c','d'));
+
+-- An array can exist with a null element. A composite IS NOT NULL
+-- requires every field, and a partition can add checks of its own.
+create table shelves (
+  id int,
+  tags text[],
+  labels text[] check (labels is not null),
+  codes text[] check (codes is not null and array_position(codes, null) is null),
+  info details default ('a', 'b') check (info is not null)
+) partition by list (id);
+create table shelf_one partition of shelves for values in (1);
+alter table shelf_one add check (array_position(tags, null) is null);
+insert into shelves (id, tags, labels, codes) values (1, '{x}', '{y}', '{z}');
+
+-- Plain inheritance does not route an INSERT or an UPDATE ONLY to a child.
+create table folders (tags text[]);
+create table subfolders (label text, tags text[] check (array_position(tags, null) is null));
+alter table subfolders inherit folders;
+insert into folders values ('{a}');
+insert into subfolders (tags) values ('{b}');

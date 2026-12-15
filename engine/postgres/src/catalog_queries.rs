@@ -18,6 +18,8 @@ fn queries() -> Vec<(&'static str, String)> {
         ("CHECKS_QUERY", postgres::CHECKS_QUERY.into()),
         ("REFUSES_NULL_QUERY", postgres::REFUSES_NULL_QUERY.into()),
         ("REFUSES_NULL_QUERY_BEFORE_18", postgres::REFUSES_NULL_QUERY_BEFORE_18.into()),
+        ("PART_REFUSALS_QUERY", postgres::PART_REFUSALS_QUERY.into()),
+        ("PART_REFUSALS_QUERY_BEFORE_18", postgres::PART_REFUSALS_QUERY_BEFORE_18.into()),
         ("COMMENTS_QUERY", postgres::COMMENTS_QUERY.into()),
         ("RELNAMES_QUERY", postgres::RELNAMES_QUERY.into()),
         ("REQUIRED_COLUMNS_QUERY", postgres::REQUIRED_COLUMNS_QUERY.into()),

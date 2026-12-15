@@ -31,6 +31,16 @@ pub(crate) struct PartialWrite {
     pub relation: String,
     pub column: String,
     pub path: Vec<Part>,
+    pub reach: Reach,
+}
+
+/// UPDATE ONLY stays on its target. An INSERT can be routed to a
+/// partition, and an ordinary UPDATE reaches plain inheritance too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Only,
+    Routed,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,13 +317,18 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
             let mut write = |val: &Value, target: Destination<'_>, kind: Write| {
                 let Some(n) = direct_param_number(val) else { return };
                 written_at.extend(param_location(val));
+                let reach = match kind {
+                    Write::Update if inherited => Reach::All,
+                    Write::Update => Reach::Only,
+                    Write::Insert | Write::Select => Reach::Routed,
+                };
                 let column = match target {
                     Destination::Position(i) => Filled::Position(i),
                     Destination::Named(rt) => {
                         let Some(name) = rt.get("name").and_then(Value::as_str) else { return };
                         if let Some(items) = rt.get("indirection").and_then(Value::as_array).filter(|items| !items.is_empty()) {
                             if bare_param_number(val).is_some() {
-                                parts.push(PartialWrite { param: n, relation: relation.to_string(), column: name.to_string(), path: part_path(items) });
+                                parts.push(PartialWrite { param: n, relation: relation.to_string(), column: name.to_string(), path: part_path(items), reach });
                             }
                             return;
                         }
@@ -324,7 +339,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
                 if bare_param_number(val).is_some() {
                     bare.push(entry.clone());
                 }
-                if inherited && matches!(kind, Write::Update) {
+                if reach == Reach::All {
                     inherited_fills.push(entry.clone());
                 }
                 match kind {
