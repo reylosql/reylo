@@ -2619,10 +2619,10 @@ const ASKS: u32 = 8;
 /// wait that doubles, up to [`ASKS`] times. Another session's DDL anywhere on the server can fail one:
 /// InnoDB fills its `information_schema` tables by opening every table it keeps ([`innodb_ids`]), so a
 /// read of them can lose a deadlock to another session's DDL, or find the tablespace missing of a
-/// FULLTEXT index another session drops meanwhile. A statement that fails changes nothing, and what the
-/// tries read and change is the shadow's own, so asking again can't change the answer: what a dry run
-/// says of a statement is the statement's, not the moment's. One that fails every time is the
-/// statement's failure. The file's own run takes the session itself, as `deploy` runs it.
+/// FULLTEXT index another session drops meanwhile. MySQL's DDL is atomic, so a statement it fails
+/// changed nothing, and what the tries read and change is the shadow's own: asking again gets the
+/// statement's own answer, not the moment's. A statement that fails every time is read as any failure
+/// is. The file's own run takes the session itself, as `deploy` runs it.
 struct Tries<'a>(&'a mut Db);
 
 impl Tries<'_> {
@@ -2653,11 +2653,12 @@ impl Tries<'_> {
     }
 }
 
-/// Whether MySQL failed a statement for the moment rather than for what it says: its number isn't the
-/// statement's ([`server_errors::mysql`](reylo_engine::server_errors::mysql)). An error with no number
-/// is the client's own, and is left as it is.
+/// Whether MySQL failed a statement for the moment rather than for what it says: a number it lists as
+/// the server's state ([`MYSQL_SERVER`](reylo_engine::server_errors::MYSQL_SERVER)), as a lock waited
+/// for, a deadlock or a tablespace missing. A number it doesn't list, as a newer server's, is the
+/// statement's answer, and so is an error with no number, the client's own.
 fn of_the_moment(e: &Error) -> bool {
-    e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| !reylo_engine::server_errors::mysql(n, None, Some(&e.message)))
+    e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_SERVER.binary_search_by_key(&n, |&(n, _)| n).is_ok())
 }
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.
@@ -3780,13 +3781,13 @@ mod tests {
 
     /// A statement of a try that MySQL fails for the moment is asked again until it answers, as a read of
     /// InnoDB's tables that finds a tablespace missing or loses a deadlock. One MySQL refuses for what it
-    /// says, or the client's own, is the answer at once, and one that fails for the moment every time is
-    /// the statement's failure.
+    /// says, one with a number MySQL 8.4 doesn't list, or the client's own, is the answer at once, and one
+    /// that fails for the moment every time fails.
     #[tokio::test(flavor = "current_thread")]
     async fn a_try_asks_again_what_mysql_failed_for_the_moment() {
         let mut db = Db::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
         let failed = |code: Option<&str>| Error { code: code.map(String::from), ..Error::new(String::new()) };
-        for (fails, code, asks, answers) in [(2, Some("1812"), 3, true), (1, Some("1213"), 2, true), (1, Some("1845"), 1, false), (1, Some("3959"), 1, false), (1, None, 1, false), (ASKS, Some("1205"), ASKS, false)] {
+        for (fails, code, asks, answers) in [(2, Some("1812"), 3, true), (1, Some("1213"), 2, true), (1, Some("1845"), 1, false), (1, Some("3959"), 1, false), (1, Some("6999"), 1, false), (1, None, 1, false), (ASKS, Some("1205"), ASKS, false)] {
             let mut asked = 0;
             let answer = Tries(&mut db)
                 .asked(async |_: &mut Db| {
