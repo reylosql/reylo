@@ -68,7 +68,7 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     let installed: WatchInputs | undefined;
     let result: { code: string; entry: string } | { error: Error };
     try {
-      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0, observed, compilation !== undefined, env);
+      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0, observed, true, env);
       installed = module.installed;
       result = { code: await emit(path, session, module.input), entry: module.entry };
     } catch (error) {

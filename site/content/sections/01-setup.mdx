@@ -180,7 +180,7 @@ export default defineConfig({
 });
 ```
 
-Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`.
+Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one.
 
 See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/main/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/main/examples/rolldown).
 

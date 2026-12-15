@@ -58,6 +58,30 @@ test("webpack checks the build's project inputs after its SQL modules finish", a
   }
 });
 
+test("webpack rechecks project inputs immediately before emitting assets", async () => {
+  const { root } = project("id integer primary key, email text");
+  const checks: (() => void)[] = [];
+  let shouldEmit: ((item: typeof compilation) => false | undefined) | undefined;
+  const compilation = { errors: [] as Error[], hooks: { finishModules: { tap(_options: { name: string; stage: number }, check: () => void) { checks.push(check); } } } };
+  const compiler = { hooks: { shouldEmit: { tap(options: { name: string; stage: number }, check: (item: typeof compilation) => false | undefined) { assert.equal(options.stage, Number.MIN_SAFE_INTEGER); shouldEmit = check; } } } };
+  try {
+    await new Promise<void>((resolve, reject) => loader.call({
+      resourcePath: join(root, "q.sql"), rootContext: root, _compilation: compilation, _compiler: compiler,
+      addDependency() {}, async: () => (error) => error ? reject(error) : resolve(),
+    }, SQL));
+    checks[0]!();
+    assert.equal(compilation.errors.length, 0);
+    writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+    assert.equal(shouldEmit!(compilation), false);
+    assert.match(compilation.errors[0]!.message, /inputs changed during the build/);
+    assert.equal(shouldEmit!(compilation), false);
+    assert.equal(compilation.errors.length, 1);
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /** A project on a SQLite file holding `users` as `columns` declares it, and its one query. */
 function project(columns: string): { root: string; migrate(columns: string): void } {
   const root = mkdtempSync(join(tmpdir(), "reylo-webpack-"));

@@ -167,8 +167,7 @@ class Inputs {
     for (const [path, present] of this.prefixes) if (isDirectory(path) !== present) return false;
     for (const path of this.absentFromListing) if (existsSync(path)) return false;
     for (const [dir, listing] of this.listings) {
-      if (stamp(dir)?.identity !== listing.identity || listedChildren(dir) !== listing.children) return false;
-      if (listing.manifest === null && existsSync(join(dir, "package.json"))) return false;
+      if (listedChildren(dir) !== listing.children) return false;
     }
     return true;
   };

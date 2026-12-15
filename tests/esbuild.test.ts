@@ -37,6 +37,7 @@ test("a build rejects SQL modules resolved from different input versions", async
     if ("error" in next) throw next.error;
     assert.match(next.code, /phone/);
   } finally {
+    await releaseConnections();
     rmSync(root, { recursive: true, force: true });
   }
 });

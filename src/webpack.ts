@@ -31,7 +31,7 @@ type Compilation = { errors?: Error[]; hooks?: { finishModules?: { tap(options: 
 type Compiler = {
   watching?: { invalidate(): void };
   hooks?: {
-    shouldEmit?: { tap(name: string, callback: (compilation: Compilation) => false | undefined): void };
+    shouldEmit?: { tap(options: { name: string; stage: number }, callback: (compilation: Compilation) => false | undefined): void };
     done?: { tap(name: string, callback: (stats: { compilation: Compilation }) => void): void };
     watchRun?: { tap(name: string, callback: () => void): void };
     watchClose?: { tap(name: string, callback: () => void): void };
@@ -41,12 +41,12 @@ const checked = new WeakSet<object>();
 const compilers = new WeakSet<object>();
 const failed = new WeakSet<object>();
 
-function trackCompiler(compiler: Compiler): void {
+function trackCompiler(compiler: Compiler, finishBuild: (build: object) => boolean): void {
   if (compilers.has(compiler)) return;
   compilers.add(compiler);
   let retry: NodeJS.Timeout | undefined;
   const cancel = () => { if (retry) clearTimeout(retry); retry = undefined; };
-  compiler.hooks?.shouldEmit?.tap("reylo", (compilation) => failed.has(compilation) ? false : undefined);
+  compiler.hooks?.shouldEmit?.tap({ name: "reylo", stage: Number.MIN_SAFE_INTEGER }, (compilation) => checked.has(compilation) && !check(compilation, finishBuild) ? false : undefined);
   compiler.hooks?.done?.tap("reylo", ({ compilation }) => {
     if (!failed.has(compilation) || !compiler.watching) return;
     cancel();
@@ -54,6 +54,16 @@ function trackCompiler(compiler: Compiler): void {
   });
   compiler.hooks?.watchRun?.tap("reylo", cancel);
   compiler.hooks?.watchClose?.tap("reylo", cancel);
+}
+
+function check(compilation: Compilation, finishBuild: (build: object) => boolean): boolean {
+  if (failed.has(compilation)) return false;
+  if (finishBuild(compilation)) return true;
+  const error = new Error("reylo: project or package inputs changed during the build; try again.");
+  if (!compilation.errors) throw error;
+  failed.add(compilation);
+  compilation.errors.push(error);
+  return false;
 }
 
 /**
@@ -103,14 +113,9 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
     const finish = compilation?.hooks?.finishModules;
     if (compilation && finish && !checked.has(compilation)) {
       checked.add(compilation);
-      if (this._compiler) trackCompiler(this._compiler);
+      if (this._compiler) trackCompiler(this._compiler, t.finishBuild);
       finish.tap({ name: "reylo", stage: Number.MAX_SAFE_INTEGER }, () => {
-        if (!t.finishBuild(compilation)) {
-          const error = new Error("reylo: project or package inputs changed during the build; try again.");
-          if (!compilation.errors) throw error;
-          failed.add(compilation);
-          compilation.errors.push(error);
-        }
+        check(compilation, t.finishBuild);
       });
     }
     return t.bundledModule(this.resourcePath, sql, root, compilation);

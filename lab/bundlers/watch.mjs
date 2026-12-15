@@ -25,8 +25,10 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
       output: { path: root, filename: "out.js" },
       module: { rules: [{ test: /\.sql$/, use: fileURLToPath(import.meta.resolve("reylo/webpack")) }] },
       ...(startup && { plugins: [{ apply(compiler) {
+        if (startup.late) compiler.hooks.shouldEmit.tap("allow", () => true);
         compiler.hooks.compilation.tap("create-during-build", compilation => {
-          compilation.hooks.finishModules.tapPromise("create-during-build", startup.buildEnd);
+          const hook = startup.late ? compilation.hooks.processAssets : compilation.hooks.finishModules;
+          hook.tapPromise("create-during-build", startup.buildEnd);
         });
       } }] }),
     });
@@ -60,7 +62,7 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "rspack", "rspack startup", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -113,6 +115,7 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       cache: name === "rollup" ? { entry, plugin } : undefined,
       startup: startup && {
         name: "create-during-build",
+        late: name.includes("late"),
         async buildEnd() {
           if (builds) return;
           if (name === "rolldown excluded existing startup") writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./phone.db\n");
@@ -123,6 +126,7 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     });
     t.after(async () => {
       await close();
+      await releaseConnections();
       rmSync(repo, { recursive: true, force: true });
     });
     const expect = async (column, settle = true) => {

@@ -255,6 +255,18 @@ function mockAnalysis(t: TestContext, entry?: string, duringEmit?: () => unknown
   return Object.assign(project, { mock: mocked.mock });
 }
 
+test("an unbounded SQL load rechecks workspace membership after emission", async (t) => {
+  const root = pkg({ workspaces: ["packages/*"] });
+  const app = pkg({ dependencies: { pg: "*", db: "workspace:*" } }, {}, join(root, "packages", "app"));
+  const member = join(root, "packages", "db");
+  mockAnalysis(t, undefined, () => pkg({ name: "db", dependencies: { postgres: "*" } }, {}, member));
+  try {
+    const result = await bundledModule(join(app, "query.sql"), "select 1", app);
+    if ("error" in result) throw result.error;
+    assert.equal(result.code, "pgDriver,postgresJsDriver");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a manifest created or removed during emission refreshes drivers and watches", async (t) => {
   for (const present of [false, true]) for (const fails of [false, true]) await t.test(`${present ? "removed" : "created"}, emission ${fails ? "fails" : "succeeds"}`, async (t) => {
     const root = mkdtempSync(join(tmpdir(), "reylo-driver-race-"));
@@ -1235,7 +1247,7 @@ test("Vite client transforms watch external workspace listings without importing
   const server = await viteClient(app);
   try {
     const load = async () => (await server.transformRequest("/q.sql")).code;
-    assert.match(await load(), /\["pgDriver"\]/);
+    assert.match(await load(), /\["pgDriver","postgresJsDriver"\]/);
     const expect = async (pattern: RegExp) => {
       for (const deadline = Date.now() + 5000; ; await sleep(50)) {
         const code = await load();
@@ -1243,7 +1255,6 @@ test("Vite client transforms watch external workspace listings without importing
         if (Date.now() > deadline) assert.fail(`expected ${pattern}, got ${code}`);
       }
     };
-    await expect(/\["pgDriver","postgresJsDriver"\]/);
     rmSync(db, { recursive: true });
     await expect(/\["pgDriver"\]/);
     add();
