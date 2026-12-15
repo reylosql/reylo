@@ -368,7 +368,11 @@ test("the language server checks again after an edit to an env file when the cac
   // svc reads an env file outside the tsconfig's directory, which only the mapper watches.
   writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./svc.db\n");
   writeFileSync(join(root, "svc/.reylo.yaml"), "env: [../../outside/svc.env]\n");
-  const host = await hosts["the language server"]!(root, outside);
+  // The editor reports the root's .env and the mapper's signals alone, not the record the mapper
+  // writes again once the cache is gone, so an edit to svc's env file reaches the server only
+  // through the signal.
+  const signals = () => [join(root, "reylo", ".cache", "type-check"), ...fallbackSignals()].flatMap((dir) => walk(dir)).filter((file) => file.endsWith(".signal"));
+  const host = await editor(root, () => [join(root, ".env"), ...signals()]);
   try {
     await host.settle([]);
     writeFileSync(join(outside, "svc.env"), "DATABASE_URL=file:./other.db\n");
