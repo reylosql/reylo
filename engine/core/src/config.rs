@@ -44,20 +44,20 @@ pub struct Project {
     /// The `.env` files the importer and every other host read, relative to the project file
     /// (`.env.local`, then `.env`, when absent); the first that sets a variable wins, and the
     /// process environment wins over all of them.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed_from_environment")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed_from_environment")]
     pub env: Option<Vec<String>>,
     /// Whether a parameter the statement does not type is `unknown` (`true`) rather than an error.
     /// The key was `strict` until 2026-10-20 and `strict_params`, the other way round, until 0.8.0.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub allow_untyped_params: Option<bool>,
     /// Whether a Postgres array column may hold nested arrays (`true`): typed at any depth, and
     /// nothing refused. Off, it is typed with one dimension, and a value of more is refused.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub allow_nested_arrays: Option<bool>,
     /// Whether each statement the importer builds ends with a sqlcommenter comment naming its
     /// `.sql` file (`/*file='queries%2Fget_user.sql'*/`), which a database's monitoring reads as
     /// the statement's tags. On when absent.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub sqlcommenter: Option<bool>,
     /// The directory of the project's own files, beside the project file (`reylo` when absent):
     /// `schema.sql`, the migrations in `migrations/`, the lock `reylo.lock`, and the cache in
@@ -110,7 +110,7 @@ pub struct Js {
     /// `reylo generate typescript` writes take, and what the type check prepares a SQLite
     /// statement on, in place of the ones the app declares. The names are checked by the type
     /// check, which knows each dialect's (src/installed-drivers.ts).
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub drivers: Option<Vec<String>>,
 }
 
@@ -135,7 +135,7 @@ pub struct Migrate {
     /// Whether `reylo migrate new` prepends a lock-free `do $$` pre-check before split Postgres
     /// `check` and `set not null` constraints (`not valid`), failing the first migration before
     /// any constraint is dropped or added when existing rows break it. On when absent.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub strict_checks: Option<bool>,
 }
 
@@ -210,26 +210,26 @@ where
 #[serde(deny_unknown_fields)]
 pub struct Exclude {
     /// Postgres's schemas.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub schemas: Vec<String>,
     /// Tables, and views and sequences, which share their names.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub tables: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub triggers: Vec<String>,
     /// Functions, each name every overload of it.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub functions: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub procedures: Vec<String>,
     /// Postgres's publications.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub publications: Vec<String>,
     /// Postgres's event triggers.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub event_triggers: Vec<String>,
     /// MySQL's events.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "typed_list")]
     pub events: Vec<String>,
 }
 
@@ -263,46 +263,46 @@ pub struct Codecs {
     /// An exact decimal: Postgres's `numeric` and MySQL's `DECIMAL`. A `number` refuses
     /// a value a double cannot hold; a decimal library, named by its package, is that library's
     /// value, from the app's own install.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub decimal: Option<DecimalCodec>,
     /// Bytes: Postgres's `bytea`, MySQL's `BINARY`, `VARBINARY` and `BLOB`, and SQLite's
     /// `BLOB`. A `string` is their base64.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub bytes: Option<BytesCodec>,
     /// A date: `date` and MySQL's `DATE`. SQLite has no date type, and enforces no declared
     /// type that names one, so no SQLite column takes this codec, nor `time`'s or `datetime`'s.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub date: Option<DateCodec>,
     /// A time of day with no zone: Postgres's `time`. One that keeps its offset (`timetz`)
     /// keeps its text.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub time: Option<TimeCodec>,
     /// A date and time of day as a wall clock reads, with no zone: Postgres's `timestamp`,
     /// MySQL's `DATETIME` and `TIMESTAMP`.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub datetime: Option<DateTimeCodec>,
     /// An instant: Postgres's `timestamptz`.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub instant: Option<InstantCodec>,
     /// A duration: Postgres's `interval`, MySQL's `TIME`. A
     /// `Temporal.Duration` refuses one whose parts differ in sign, which it cannot hold.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub duration: Option<DurationCodec>,
     /// A set of members: MySQL's `SET`, a `Set` by default, or an `Array` of its members.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub set: Option<SetCodec>,
     /// A vector of floats: pgvector's `vector` and `halfvec` and MySQL's `VECTOR`, an array of
     /// numbers by default, or a `TypedArray`: a `Float32Array`, and for a `halfvec` a
     /// `Float16Array`.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub vector: Option<VectorCodec>,
     /// A geometry: PostGIS's `geometry` and `geography`, and MySQL's `GEOMETRY`.
     /// `GeoJSON` is a GeoJSON geometry, with its SRID as an `srid` member.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub geometry: Option<GeometryCodec>,
     /// A network address: Postgres's `inet` and `cidr`. `ip-address` is that library's
     /// `Address4` or `Address6`, from the app's own install.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub inet: Option<InetCodec>,
 }
 
@@ -436,7 +436,7 @@ pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     if blank(text) {
         return Ok(Project::default());
     }
-    let masked = Masked::new(text);
+    let masked = Masked::new(text, variables);
     let project: Project = masked.parse(text, variables)?;
     // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
     validate_generators(text, &project.generators).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
@@ -458,8 +458,8 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
     if blank(text) {
         return Ok(None);
     }
-    let masked = Masked::new(text);
     let variables = Variables { environment: Some(environment), files: None };
+    let masked = Masked::new(text, variables);
     let files = masked.parse::<Env>(text, variables)?.env;
     let Some(files) = files else { return Ok(None) };
     let mut read = Vec::with_capacity(files.len());
@@ -693,9 +693,22 @@ struct Masked {
 }
 
 impl Masked {
-    fn new(text: &str) -> Masked {
-        // The Private Use Area holds 6,400 characters; a text holding every one would be no project file.
-        let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !text.contains(*c));
+    fn new(text: &str, variables: Variables) -> Masked {
+        // The marks are two characters the reader meets nowhere else: not in the text, not spelled
+        // by its escapes (`\uE000`, `\U0000E000`), and not in a value a variable holds, so that
+        // every mark a value holds is one the masking put there. The Private Use Area holds 6,400
+        // characters; a file meeting every one would be no project file.
+        let pua = |c: &char| ('\u{E000}'..='\u{F8FF}').contains(c);
+        let values = [variables.environment, variables.files].into_iter().flatten().flat_map(|vars| vars.values());
+        let mut met: std::collections::HashSet<char> = text.chars().chain(values.flat_map(|v| v.chars())).filter(pua).collect();
+        for (at, _) in text.match_indices('\\') {
+            let after = &text[at + 1..];
+            let digits = if after.starts_with('u') { 4 } else if after.starts_with('U') { 8 } else { continue };
+            if let Some(c) = after.get(1..1 + digits).and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32).filter(pua) {
+                met.insert(c);
+            }
+        }
+        let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !met.contains(c));
         let (open, close) = (free.next().unwrap_or('\u{F8FE}'), free.next().unwrap_or('\u{F8FF}'));
         fn braces(text: &str, base: usize, out: &mut Vec<(usize, bool)>) {
             for var in substitute::file_vars(text) {
@@ -1155,6 +1168,9 @@ mod tests {
         // A generator's arguments are each text, and a whole command a variable holds is a list.
         let p = at("generators:\n  g: [node, gen.js, --strict, ${STRICT:-true}, ${EXTRA:-}]\n  h: ${H}\n", &[("H", "[sh, -c, echo]")]).unwrap();
         assert_eq!((p.generators["g"].as_slice(), p.generators["h"].as_slice()), (["node", "gen.js", "--strict", "true", ""].map(String::from).as_slice(), ["sh", "-c", "echo"].map(String::from).as_slice()));
+        // A character an escape spells, or a variable's value holds, is kept as it is, whatever marks the braces.
+        let p = at("dir: \"\\uE000scratch\\U0000E001\"\nurl: ${U}\nmigrate:\n  exclude:\n    tables: ${T}\n", &[("U", "\u{E003}${X}"), ("T", "[a\u{E002}b]")]).unwrap();
+        assert_eq!((p.dir.as_deref(), p.url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("\u{E000}scratch\u{E001}"), Some("\u{E003}${X}"), ["a\u{E002}b".to_string()].as_slice()));
         // A key is never a variable's.
         let e = at("${KEY}: true\n", &[("KEY", "sqlcommenter")]).unwrap_err();
         assert!(e.message.starts_with("unknown field `${KEY}`"), "{}", e.message);
