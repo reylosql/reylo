@@ -275,6 +275,11 @@ func inputs(args []string) ([]*dir, error) {
 		dirs = append(dirs, d)
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].path < dirs[j].path })
+	for _, d := range dirs {
+		if err := proj.untoldFor(d.path); err != nil {
+			return nil, err
+		}
+	}
 	return dirs, nil
 }
 

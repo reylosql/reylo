@@ -68,6 +68,16 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 	if got, err := read(); err != nil || !slices.Equal(got, []string{"app/reylo/q.sql"}) {
 		t.Errorf("with dir from .env: read %v, %v", got, err)
 	}
+	// An env file the env key names by an absolute path is read where it is, not below the project.
+	vars := filepath.Join(root, "elsewhere", "vars.env")
+	writeFile(t, vars, "REYLO_GO_TEST_DIR=db\n")
+	writeFile(t, filepath.Join(root, "app", ".env"), "")
+	writeFile(t, filepath.Join(root, "app", ".reylo.yaml"), "env: [${REYLO_GO_TEST_ENV_FILE}]\ndir: ${REYLO_GO_TEST_DIR}\n")
+	t.Setenv("REYLO_GO_TEST_ENV_FILE", vars)
+	if got, err := read(); err != nil || !slices.Equal(got, []string{"app/reylo/q.sql"}) {
+		t.Errorf("with dir from an env file named by its absolute path: read %v, %v", got, err)
+	}
+	writeFile(t, filepath.Join(root, "app", ".reylo.yaml"), "dir: ${REYLO_GO_TEST_DIR:-reylo}\n")
 	t.Setenv("REYLO_GO_TEST_DIR", "reylo")
 	if got, err := read(); err != nil || !slices.Equal(got, []string{"app/db/schema.sql"}) {
 		t.Errorf("with dir from the environment: read %v, %v", got, err)
@@ -89,5 +99,27 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 		if _, err := read(); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("with %q: %v", text, err)
 		}
+	}
+	// A project the search reads no file of is no reason to refuse it, though it lies below one it reads.
+	writeFile(t, filepath.Join(root, "app", ".reylo.yaml"), "dir: db\n")
+	writeFile(t, filepath.Join(root, "app", "web", "package.json"), "{}")
+	writeFile(t, filepath.Join(root, "app", "web", ".reylo.yaml"), "dir: ${REYLO_GO_TEST_NO_DIR}\n")
+	writeFile(t, filepath.Join(root, "app", "web", "src", "index.ts"), "")
+	if got, err := read(); err != nil || !slices.Equal(got, []string{"app/reylo/q.sql"}) {
+		t.Errorf("with a nested project of no statements naming a variable nothing sets: read %v, %v", got, err)
+	}
+	writeFile(t, filepath.Join(root, "app", "web", "src", "q.sql"), "select 1;\n")
+	if _, err := read(); err == nil || !strings.Contains(err.Error(), `"dir" names ${REYLO_GO_TEST_NO_DIR}`) {
+		t.Errorf("with a statement in a nested project naming a variable nothing sets: %v", err)
+	}
+}
+
+func writeFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

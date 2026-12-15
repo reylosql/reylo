@@ -2,6 +2,7 @@ package gen
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,10 @@ type projects struct {
 	config string            // REYLO_CONFIG, from the working directory
 	stops  []string          // the home directory, as written and with its links resolved
 	of     map[string]string // a project file or package directory, and its Reylo directory ("" for none)
+	// untold are the projects whose Reylo directory can't be told, by the same key, and why: a
+	// variable nothing sets in their dir, or one their file can't be read without. A search that read
+	// their files would read their migrations as queries, so it is refused if it reads any (untoldFor).
+	untold map[string]error
 	// dir reads a project file's text as the engine does, its variables read from the environment
 	// and the .env files it names beside root: its dir, nil where it names none, and whether the file
 	// is one the engine reads.
@@ -43,7 +48,7 @@ type projects struct {
 }
 
 func newProjects() *projects {
-	p := &projects{of: map[string]string{}, dir: engineDir}
+	p := &projects{of: map[string]string{}, untold: map[string]error{}, dir: engineDir}
 	if c := os.Getenv("REYLO_CONFIG"); c != "" {
 		p.config, _ = filepath.Abs(c)
 	}
@@ -154,23 +159,49 @@ func (p *projects) find(from string) string {
 // reylo in a tree with neither is read.
 func (p *projects) isReyloDir(dir string) (bool, error) {
 	parent := filepath.Dir(dir)
-	file := p.find(parent)
-	key := file
-	if key == "" {
-		key = p.projectDir(parent)
-	}
+	file, key := p.key(parent)
 	if key == "" {
 		return false, nil
 	}
 	home, ok := p.of[key]
 	if !ok {
 		var err error
-		if home, err = p.reyloDir(file, parent); err != nil {
+		var u *unsetError
+		if home, err = p.reyloDir(file, parent); errors.As(err, &u) {
+			p.untold[key] = err
+		} else if err != nil {
 			return false, err
 		}
 		p.of[key] = home
 	}
 	return home == dir, nil
+}
+
+// key is the project file of the project the directory from belongs to ("" for none), and the key
+// that project is kept by: that file, else its project package's directory, else "" outside any
+// project.
+func (p *projects) key(from string) (file, key string) {
+	file = p.find(from)
+	if file != "" {
+		return file, file
+	}
+	return "", p.projectDir(from)
+}
+
+// untoldFor is why a search that read the files in dir can't go on: they are a project's whose
+// Reylo directory can't be told. A project the search reads no file of is no reason to refuse it.
+func (p *projects) untoldFor(dir string) error {
+	if len(p.untold) == 0 {
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if _, key := p.key(abs); key != "" {
+		return p.untold[key]
+	}
+	return nil
 }
 
 // reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
@@ -217,6 +248,12 @@ func (p *projects) root(from, file string) string {
 	return from
 }
 
+// unsetError is the refusal of a project file that names a variable nothing sets, which a search
+// raises only once it reads a file of that project (untoldFor).
+type unsetError struct{ message string }
+
+func (e *unsetError) Error() string { return e.message }
+
 // unset is the engine's account of a key whose value names variables nothing sets.
 type unset struct {
 	Key   string   `json:"key"`
@@ -231,9 +268,9 @@ func refused(key string, names, envFiles []string) error {
 		named[i] = "${" + n + "}"
 	}
 	if key == "env" {
-		return fmt.Errorf("\"env\" names %s, which the environment does not set", strings.Join(named, ", "))
+		return &unsetError{fmt.Sprintf("\"env\" names %s, which the environment does not set", strings.Join(named, ", "))}
 	}
-	return fmt.Errorf("\"%s\" names %s, which neither the environment nor %s sets", key, strings.Join(named, ", "), strings.Join(envFiles, " nor "))
+	return &unsetError{fmt.Sprintf("\"%s\" names %s, which neither the environment nor %s sets", key, strings.Join(named, ", "), strings.Join(envFiles, " nor "))}
 }
 
 // engineDir reads a project file's dir through the engine's envFiles and config requests, as the
@@ -281,7 +318,11 @@ func engineDir(text, root string) (*string, bool, error) {
 	}
 	files := map[string]string{}
 	for _, f := range envFiles {
-		for name, value := range readEnvFile(filepath.Join(root, f)) {
+		// A path the env key writes whole is read as written, as the engine's Path::join reads it.
+		if !filepath.IsAbs(f) {
+			f = filepath.Join(root, f)
+		}
+		for name, value := range readEnvFile(f) {
 			if _, ok := files[name]; !ok {
 				files[name] = value
 			}
