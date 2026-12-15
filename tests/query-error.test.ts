@@ -430,7 +430,7 @@ test("the option savepoint takes a boolean, on every database but ClickHouse, wh
   await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
 });
 
-test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and refuses a client outside one or that can't say", async () => {
+test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and on one connection outside a transaction is a transaction of its own", async () => {
   const Database = driver("better-sqlite3");
   const sqlite3 = driver("sqlite3");
   const { createClient } = driver("@libsql/client");
@@ -444,12 +444,13 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
   const ending = write("insert or rollback into m values (1)");
   const other = write("insert into m values (7)");
   const async3 = new sqlite3.Database(":memory:");
-  const exec3 = (s: string) => new Promise<void>((resolve, reject) => async3.exec(s, (e: Error | null) => (e ? reject(e) : resolve())));
-  for (const [label, db, sync] of [
-    ["node:sqlite", new DatabaseSync(":memory:"), true],
-    ["better-sqlite3", new Database(":memory:"), true],
+  const exec3 = (text: string) => new Promise<void>((resolve, reject) => async3.exec(text, (e: Error | null) => (e ? reject(e) : resolve())));
+  for (const [label, db, exec, sync] of [
+    ["node:sqlite", new DatabaseSync(":memory:"), undefined, true],
+    ["better-sqlite3", new Database(":memory:"), undefined, true],
+    ["sqlite3", async3, exec3, false],
   ] as const) {
-    const run = (s: string) => (db as any).exec(s);
+    const run = async (text: string) => (exec ? await exec(text) : (db as any).exec(text));
     await run(setup);
     await run("begin");
     assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
@@ -461,20 +462,20 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
     // The database rolled the whole transaction back, the savepoint with it: the error stands.
     assert.ok((await ending.try(db, {}, { savepoint: true })).error, label);
     assert.equal(await count.run(db), 0, label);
-    // Outside a transaction it's refused, and a write sent beside it stays.
-    const [refused] = await Promise.allSettled([one.try(db, {}, { savepoint: true }), other.run(db)]);
-    assert.equal(refused.status === "rejected" && refused.reason.name, "SavepointError", label);
-    assert.match(refused.status === "rejected" ? refused.reason.message : "", /needs a transaction/, label);
-    if (sync) assert.throws(() => one.trySync(db as never, {}, { savepoint: true }), { name: "SavepointError" }, label);
-    assert.equal(await count.run(db), 1, `${label}: the write beside it stays, and the refused one never ran`);
-    (db as any).close();
+    // Outside a transaction the savepoint is a transaction of its own, which keeps its statement and nothing of a failed one.
+    assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
+    assert.ok((await partial.try(db, {}, { savepoint: true })).error, label);
+    assert.equal(await count.run(db), 1, label);
+    if (sync) {
+      // A client that answers at once holds the savepoint's statements together, so a write sent beside them stays.
+      const [dup] = await Promise.all([one.try(db, {}, { savepoint: true }), other.run(db)]);
+      assert.ok(dup.error, label);
+      assert.equal(await count.run(db), 2, `${label}: the write beside it stays`);
+      (db as any).close();
+    }
   }
-  // sqlite3 can't say whether it's in a transaction, so it's refused inside one too.
-  await exec3(`${setup}; begin`);
-  await assert.rejects(one.try(async3, {}, { savepoint: true }), { name: "SavepointError", message: /can't say whether it is in one/ });
-  await exec3("commit");
   await new Promise((resolve) => async3.close(resolve));
-  // libSQL's client runs each statement on its own outside a transaction.
+  // libSQL's client runs each statement on its own outside a transaction, so its savepoint is gone by the next.
   const client = createClient({ url: pathToFileURL(join(dir, "l.db")).href });
   try {
     await client.execute(setup);

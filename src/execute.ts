@@ -532,39 +532,20 @@ export class SavepointError extends Error {
  * Each database's savepoint, by its name: taking it, rolling back to it, and releasing it where the
  * database releases one (SQL Server keeps each until its transaction ends). `outside` reads the error
  * of a savepoint taken outside a transaction, which Postgres and SQL Server refuse. MySQL takes one
- * and keeps nothing of it, so there the savepoint is rolled back to at once (`kept`), which fails
- * where it is gone. SQLite takes one outside a transaction as a transaction of its own, which another
- * call's statement sent meanwhile on a shared client would fall into, and refuses nothing that would
- * tell: there the client says whether it is in a transaction (`inTransaction`), and one that can't
- * say is refused. `ends` is a database that ends a whole
+ * and keeps nothing of it, and a SQLite client that runs each statement in a session of its own
+ * (libSQL's) loses it, so there the savepoint is rolled back to at once (`kept`), which fails where it
+ * is gone. On one SQLite connection outside a transaction, the savepoint is a transaction of its own,
+ * as SQLite defines it. `ends` is a database that ends a whole
  * transaction on some errors (a MySQL deadlock, SQLite's `OR ROLLBACK`, SQL Server's `XACT_ABORT`),
  * taking the savepoint with it, so that a rollback to it that then fails leaves the statement's error
  * to stand; Postgres never does, so there that failure is the call's.
  */
-const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true; inTransaction?(c: AnyClient): boolean | undefined; ends?: true } } = {
+const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true; ends?: true } } = {
   postgres: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outside: (e) => e?.code === "25P01" },
   mysql: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true, ends: true },
-  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, inTransaction: sqliteInTransaction, ends: true },
+  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true, ends: true },
   sqlserver: { take: (n) => `save transaction ${n}`, undo: (n) => `rollback transaction ${n}`, outside: (e) => e?.number === 628, ends: true },
 };
-
-/**
- * Whether a SQLite client is in a transaction, as it says itself: better-sqlite3's, bun:sqlite's and
- * Turso's `inTransaction`, node:sqlite's `isTransaction` and a Knex transaction's, and libSQL's
- * transaction, which has `commit()` where its client has `transaction()`. Undefined where the client
- * can't say (sqlite3, the sqlite package).
- */
-function sqliteInTransaction(c: AnyClient): boolean | undefined {
-  if (typeof c.inTransaction === "boolean") return c.inTransaction;
-  if (typeof c.isTransaction === "boolean") return c.isTransaction;
-  if (typeof c.commit === "function" && typeof c.rollback === "function" && typeof c.execute === "function" && typeof c.transaction !== "function") return true;
-  return undefined;
-}
-
-/** The refusal of a client that is outside a transaction, or can't say whether it is in one. */
-function noTransaction(state: boolean | undefined): SavepointError {
-  return new SavepointError(state === false ? NEEDS_TRANSACTION : "{ savepoint: true } needs a transaction, and this client can't say whether it is in one: pass the client of a transaction (better-sqlite3, node:sqlite, bun:sqlite, libSQL's transaction(), or a Knex or Drizzle transaction).");
-}
 
 /** The error of a rollback to the savepoint that failed after the statement did. */
 const undoFailed = (error: unknown, failed: unknown) => new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(error)}) failed too: ${messageOf(failed)}`, { cause: failed });
@@ -582,7 +563,8 @@ const inTurn = new WeakMap<object, Promise<void>>();
  * transaction carries on, and the call ends as the statement did. A postgres.js transaction rejects
  * its `begin()` with any statement that failed in it, caught or not, so there the statement runs in
  * the transaction's own `savepoint()`. Every other client gets the statements themselves, by the path
- * the statement takes, and a client outside a transaction is refused on every database. Where the
+ * the statement takes, and a client outside a transaction is refused where the database keeps no
+ * savepoint there (on one SQLite connection, it is a transaction of its own). Where the
  * database ended the transaction itself (a MySQL deadlock, SQLite's
  * `OR ROLLBACK`, SQL Server's `XACT_ABORT`), the savepoint went with it, and the statement's error
  * stands. A connection's savepoints are a stack, so where an app starts several calls at once on one
@@ -658,10 +640,6 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
   const steps = savepointSteps(query);
   const name = `reylo_${++savepoints}`;
   const send = (text: string) => execute(client as never, statementOnly(query, text));
-  if (steps.inTransaction) {
-    const state = steps.inTransaction(c);
-    if (state !== true) throw noTransaction(state);
-  }
   try {
     await send(steps.take(name));
   } catch (error) {
@@ -704,10 +682,6 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
   const steps = savepointSteps(query);
   const name = `reylo_${++savepoints}`;
   const send = (text: string) => executeSync(client as never, statementOnly(query, text));
-  if (steps.inTransaction) {
-    const state = steps.inTransaction(unwrapped(query, client));
-    if (state !== true) throw noTransaction(state);
-  }
   try {
     send(steps.take(name));
     if (steps.kept) send(steps.undo(name));

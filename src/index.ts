@@ -644,7 +644,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     if (takes === "sync" && rest.slice(1).some((a) => a !== undefined)) throw new TypeError(`${where}${method} takes the parameters and its options, { savepoint }, alone.`);
     const given = takes === "none" ? { signal: undefined, savepoint: false } : optionsOf(options, dialect, takes === "sync" ? method : undefined);
     // A savepoint among the parameters of a statement that takes none of that name was meant as an option, and would hold nothing.
-    if (takes !== "none" && params !== null && typeof params === "object" && typeof (params as { savepoint?: unknown }).savepoint === "boolean" && !def.params.includes("savepoint")) {
+    if (takes !== "none" && params !== null && typeof params === "object" && Object.hasOwn(params, "savepoint") && typeof (params as { savepoint?: unknown }).savepoint === "boolean" && !def.params.includes("savepoint")) {
       throw new TypeError(`${where}The statement takes no parameter named savepoint: pass it in the options after the parameters, as ${method.replace("()", "")}(db, ${def.params.length ? "{ ... }" : "{}"}, { savepoint: true }).`);
     }
     // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
