@@ -1030,8 +1030,8 @@ import userPosts from "./user_posts.sql";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const params = { user_id: 1 };
-const signal = AbortSignal.timeout(5000);
-for await (const post of stream(pool, userPosts, params, { pageSize: 512, signal })) {
+const options = { pageSize: 512, signal: AbortSignal.timeout(5000) };
+for await (const post of stream(pool, userPosts, params, options)) {
   console.log(post);
 }
 ```
