@@ -1653,26 +1653,22 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     };
     // A table in double quotes isn't known to be copied where its engine keeps no rows of its own.
     let sure = !quoted || mysql_engines(db).await?.get(&table.to_lowercase()).is_some_and(|e| holds_rows(e));
-    // A try MySQL left unanswered says nothing of how the statement runs, which runs as written.
-    let untried = |table: String| Watched { hazards: vec![], unknown: vec![Hazard { what: format!("may block reads and writes to {table} while it reads every row: it couldn't be tried"), table }] };
-    match db.script(&with_lock("none")).await {
+    match db.script(&with_lock("none")).await? {
         Ok(()) => return Ok(Watched::default()),
-        Err(e) if online_refused(&e) => {}
-        Err(e) if unanswered(&e) => return run(db.0, m).await.map(|()| untried(table)),
+        Err(Refusal(e)) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
-        Err(_) => return run(db.0, m).await.map(|()| Watched::default()),
+        Err(Refusal(_)) => return run(db.0, m).await.map(|()| Watched::default()),
     }
-    match db.script(&with_lock("shared")).await {
+    match db.script(&with_lock("shared")).await? {
         Ok(()) if !sure => Ok(Watched { hazards: vec![], unknown: vec![Hazard { what: format!("may block writes to {table} while it reads every row: its engine may keep no rows of its own"), table }] }),
         Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }].into()),
-        Err(e) if online_refused(&e) => {
+        Err(Refusal(e)) if online_refused(&e) => {
             let options = mysql_reading(db).await?;
             let rebuilds = rebuilds_keys(db, &table, written, options).await?;
             run(db.0, m).await?;
             Ok(if !rebuilds { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] }.into())
         }
-        Err(e) if unanswered(&e) => run(db.0, m).await.map(|()| untried(table)),
-        Err(_) => run(db.0, m).await.map(|()| Watched::default()),
+        Err(Refusal(_)) => run(db.0, m).await.map(|()| Watched::default()),
     }
 }
 
@@ -1688,17 +1684,12 @@ async fn locked_watched(db: &mut Tries<'_>, m: &Migration, statements: &[crate::
     let options = mysql_reading(db).await?;
     let engines = mysql_engines(db).await?;
     // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own.
-    // Unanswered, it would leave every try's answer in doubt: the file's tries end with it.
-    let old_alter = match db.rows("select cast(@@session.old_alter_table as char) as o").await {
-        Ok(rows) => rows.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")),
-        Err(e) if unanswered(&e) => return Err(e),
-        Err(_) => false,
-    };
+    let old_alter = db.rows("select cast(@@session.old_alter_table as char) as o").await?.is_ok_and(|rows| rows.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")));
     // A name no table or view of the database has.
     let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !engines.contains_key(c)).expect("a free name");
     // Each table's engine, and whether it has a primary key of its own: without one, InnoDB takes its
     // first unique index on columns that are never null as the table's, which it can't drop in place.
-    let keyed: BTreeSet<String> = db.rows("select table_name as t from information_schema.table_constraints where table_schema = database() and constraint_type = 'PRIMARY KEY'").await?.iter().map(|r| r.text("t").to_lowercase()).collect();
+    let keyed: BTreeSet<String> = db.rows("select table_name as t from information_schema.table_constraints where table_schema = database() and constraint_type = 'PRIMARY KEY'").await??.iter().map(|r| r.text("t").to_lowercase()).collect();
     let engine_of = |key: &str| engines.get(key).map(|e| (e.as_str(), keyed.contains(key)));
     let mut found = Watched::default();
     // The tables an earlier statement may have made another of, or given the name to another, or taken
@@ -1763,7 +1754,7 @@ async fn locked_watched(db: &mut Tries<'_>, m: &Migration, statements: &[crate::
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
-            Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
+            Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
                 Ok(copied) => {
                     faithful = copied.faithful;
                     let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
@@ -1772,32 +1763,29 @@ async fn locked_watched(db: &mut Tries<'_>, m: &Migration, statements: &[crate::
                     // as a foreign key to a column the copy alone has changed: the table as it was before
                     // the file is tried instead, and only what MySQL copies it for is taken.
                     if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
-                        db.exec(&copy_of(&copy, &table)).await?;
+                        db.exec(&copy_of(&copy, &table)).await??;
                         answer = probe(db, &copy, t, refused, false).await?.0.filter(|blocks| *blocks);
                     }
                     answer
                 }
-                // Where MySQL left the copy unanswered, it says nothing of the table; where no copy
-                // can be made to try it on, it is taken to block.
-                Err(e) if unanswered(&e) => None,
-                Err(_) => t.own.is_none().then_some(true),
+                // Where MySQL refuses a copy to try it on, it is taken to block.
+                Err(Refusal(_)) => t.own.is_none().then_some(true),
             },
             // One the grammar doesn't read is tried as its text.
             None => match read_text(&s.text, &copy, options) {
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
-                Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
+                Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await? {
                     Ok(copied) => {
                         faithful = copied.faithful;
-                        let answer = match db.script(&tried).await {
+                        let answer = match db.script(&tried).await? {
                             Ok(()) => (!own).then_some(false),
-                            Err(e) => (online_refused(&e) && !copied.stricter).then_some(true),
+                            Err(Refusal(e)) => (online_refused(&e) && !copied.stricter).then_some(true),
                         };
-                        db.exec(&format!("drop table {copy}")).await?;
+                        db.exec(&format!("drop table {copy}")).await??;
                         answer
                     }
-                    Err(e) if unanswered(&e) => None,
-                    Err(_) => Some(true),
+                    Err(Refusal(_)) => Some(true),
                 },
             },
         };
@@ -1928,13 +1916,13 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
 /// whatever else the table has: an index built.
 async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Error> {
     let copies = |blocks: bool| (blocks && !stricter).then_some(true);
-    let answer = match db.script(&t.instant).await {
+    let answer = match db.script(&t.instant).await? {
         Ok(()) => ((!t.in_place).then_some(false), false),
-        Err(e) if online_refused(&e) => match &t.own {
+        Err(Refusal(e)) if online_refused(&e) => match &t.own {
             Some(in_place) => {
-                let before = innodb_ids(db, copy).await;
-                match db.script(in_place).await {
-                    Err(e) if online_refused(&e) => (copies(refused), false),
+                let before = innodb_ids(db, copy).await?;
+                match db.script(in_place).await? {
+                    Err(Refusal(e)) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
                         Some(true) => (Some(true), false),
@@ -1942,10 +1930,8 @@ async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter:
                         // id of its own, in each partition there before: a partition only added or
                         // dropped reads no other's row. Where the ids can't be read, it is taken to read
                         // every row; another engine makes in place only what reads no row.
-                        Some(false) => match (before, innodb_ids(db, copy).await) {
-                            // A read MySQL left unanswered says nothing of what the change did.
-                            (Err(_), _) | (_, Err(_)) => (None, false),
-                            (Ok(Some(before)), Ok(Some(after))) => {
+                        Some(false) => match (before, innodb_ids(db, copy).await?) {
+                            (Some(before), Some(after)) => {
                                 // An index dropped takes its id away; one built, or built again, brings one. Where
                                 // InnoDB doesn't list a partition's indexes, the table's id says only whether it
                                 // was rebuilt: a change tried in place only to see whether it reads no row keeps
@@ -1957,36 +1943,30 @@ async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter:
                                     _ => (copies(true), false),
                                 }
                             }
-                            _ => match innodb(db, copy).await {
-                                Ok(false) => (Some(false), false),
-                                Ok(true) => (copies(true), false),
-                                Err(_) => (None, false),
-                            },
+                            _ if !innodb(db, copy).await? => (Some(false), false),
+                            _ => (copies(true), false),
                         },
                     },
-                    Err(_) => (None, false),
+                    Err(Refusal(_)) => (None, false),
                 }
             }
             None => (copies(true), false),
         },
         // The copy has none of the table's foreign keys, nor what an earlier statement made.
-        Err(_) => (None, true),
+        Err(Refusal(_)) => (None, true),
     };
-    db.exec(&format!("drop table {copy}")).await?;
+    db.exec(&format!("drop table {copy}")).await??;
     Ok(answer)
 }
 
 /// The ids InnoDB gives `table` of the database and each of its indexes, by each of its partitions (or
 /// the table where it has none): an index MySQL builds, builds again or rebuilds with the table has a
 /// new one. A partition's indexes InnoDB doesn't list, which are then none. None where they can't be
-/// read, as without the PROCESS privilege, or of another engine; an error where MySQL left the read
-/// unanswered, which says nothing of the table ([`unanswered`]).
+/// read: refused, as without the PROCESS privilege, or of another engine.
 async fn innodb_ids(db: &mut Tries<'_>, table: &str) -> Result<Option<BTreeMap<String, (String, BTreeSet<String>)>>, Error> {
     let name = format!("concat(database(), '/', '{table}')");
-    let rows = match db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await {
-        Ok(rows) => rows,
-        Err(e) if unanswered(&e) => return Err(e),
-        Err(_) => return Ok(None),
+    let Ok(rows) = db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await? else {
+        return Ok(None);
     };
     let mut ids: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     for r in &rows {
@@ -1998,13 +1978,9 @@ async fn innodb_ids(db: &mut Tries<'_>, table: &str) -> Result<Option<BTreeMap<S
     Ok((!ids.is_empty()).then_some(ids))
 }
 
-/// Whether `table` of the database is InnoDB's; an error where MySQL left the read unanswered.
+/// Whether `table` of the database is InnoDB's: not where MySQL refuses the read.
 async fn innodb(db: &mut Tries<'_>, table: &str) -> Result<bool, Error> {
-    match db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await {
-        Ok(rows) => Ok(rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB"))),
-        Err(e) if unanswered(&e) => Err(e),
-        Err(_) => Ok(false),
-    }
+    Ok(db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await?.is_ok_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB"))))
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -2023,15 +1999,18 @@ struct Copied {
 /// one, the copy keeps only its primary key and the indexes MySQL won't drop, as an AUTO_INCREMENT
 /// column's, since an index only adds to what MySQL copies a table for, and the table may no longer
 /// have one the copy has. A check is the copy's under a name of its own, matched by what it checks.
-/// A copy that can't be made is dropped, so that the next try finds its name free; one MySQL left
-/// unanswered says nothing of the table ([`unanswered`]).
-async fn make_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<Copied, Error> {
-    db.exec(&copy_of(copy, table)).await?;
+/// MySQL's refusal to make the copy is the table's own answer. A copy that fails after it is made is
+/// dropped, and its failure, which ends the file's tries, goes on; where the drop fails, its failure
+/// does: a copy left behind would answer every later try.
+async fn make_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<Result<Copied, Refusal>, Error> {
+    if let Err(refusal) = db.exec(&copy_of(copy, table)).await? {
+        return Ok(Err(refusal));
+    }
     let copied = replay_on_copy(db, copy, table, changes, known).await;
     if copied.is_err() {
-        let _ = db.exec(&format!("drop table if exists {copy}")).await;
+        db.exec(&format!("drop table if exists {copy}")).await??;
     }
-    copied
+    copied.map(Ok)
 }
 
 /// [`make_copy`]'s copy `copy`, just made, given the earlier statements' changes.
@@ -2040,7 +2019,7 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
     // Each index's columns whose drops the copy was left without, by every statement so far.
     let mut gone: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Each of the table's checks by the copy's name for it, and the checks an earlier statement added.
-    let mut checks = check_names(db, copy, table).await;
+    let mut checks = check_names(db, copy, table).await?;
     let mut added: BTreeSet<String> = BTreeSet::new();
     for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses: Vec<Replay> = Vec::new();
@@ -2078,7 +2057,7 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
                 }
             }
             let has = match &replay.only_if {
-                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
+                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await??.is_empty(),
                 _ => true,
             };
             if has {
@@ -2105,7 +2084,7 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
             }
         };
         let all: Vec<&Replay> = clauses.iter().collect();
-        if !all.is_empty() && taken(db.exec(&alter(&all)).await)? {
+        if !all.is_empty() && db.exec(&alter(&all)).await?.is_ok() {
             follow(&mut gone, &all);
         } else if !all.is_empty() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
@@ -2120,7 +2099,7 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
                     continue;
                 }
                 last = kept.len();
-                if kept.is_empty() || taken(db.exec(&alter(&kept)).await)? {
+                if kept.is_empty() || db.exec(&alter(&kept)).await?.is_ok() {
                     took = true;
                     follow(&mut gone, &kept);
                     copied.stricter |= all.iter().any(|r| !keep(r) && r.keeps);
@@ -2129,14 +2108,15 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
                     let dropped: Vec<String> = all.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
                     if !dropped.is_empty() {
                         let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                        for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await? {
+                        for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await?? {
                             parts.entry(r.text("i").to_lowercase()).or_default().push(r.text("c").to_lowercase());
                         }
                         for (index, columns) in parts {
                             let without = gone.entry(index.clone()).or_default();
                             without.extend(columns.iter().filter(|c| dropped.contains(c)).cloned());
                             if columns.iter().all(|c| without.contains(c)) {
-                                taken(db.exec(&format!("alter table {copy} drop index `{}`", index.replace('`', "``"))).await)?;
+                                // One MySQL refuses to drop stays on the copy.
+                                let _ = db.exec(&format!("alter table {copy} drop index `{}`", index.replace('`', "``"))).await?;
                                 gone.remove(&index);
                             }
                         }
@@ -2161,11 +2141,13 @@ async fn replay_on_copy(db: &mut Tries<'_>, copy: &str, table: &str, changes: Op
 
 /// Each check of `table` by its name in lowercase, with the name the copy `copy` has for it, matched by
 /// what it checks and whether it is enforced; None where they can't be read.
-async fn check_names(db: &mut Tries<'_>, copy: &str, table: &str) -> Option<BTreeMap<String, String>> {
+async fn check_names(db: &mut Tries<'_>, copy: &str, table: &str) -> Result<Option<BTreeMap<String, String>>, Error> {
     if table.contains('\\') {
-        return None;
+        return Ok(None);
     }
-    let rows = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await.ok()?;
+    let Ok(rows) = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await? else {
+        return Ok(None);
+    };
     let (mut theirs, mut ours) = (Vec::new(), Vec::new());
     for r in &rows {
         let entry = (r.text("n").to_string(), r.text("c").to_string());
@@ -2173,36 +2155,20 @@ async fn check_names(db: &mut Tries<'_>, copy: &str, table: &str) -> Option<BTre
     }
     let mut names = BTreeMap::new();
     for (name, clause) in theirs {
-        let at = ours.iter().position(|(_, c)| *c == clause)?;
+        let Some(at) = ours.iter().position(|(_, c)| *c == clause) else { return Ok(None) };
         names.insert(name.to_lowercase(), ours.remove(at).0);
     }
-    Some(names)
+    Ok(Some(names))
 }
 
 /// Drops each index of `copy` but its primary key that MySQL lets it.
 async fn strip(db: &mut Tries<'_>, copy: &str) -> Result<(), Error> {
-    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await;
-    let names = match names {
-        Ok(names) => names,
-        Err(e) => {
-            db.exec(&format!("drop table {copy}")).await?;
-            return Err(e);
-        }
-    };
+    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await??;
     for r in names {
-        taken(db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await)?;
+        // One MySQL refuses to drop, as an AUTO_INCREMENT column's, stays.
+        let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await?;
     }
     Ok(())
-}
-
-/// Whether MySQL took a change of a copy, which it may refuse; an error where it left the change
-/// unanswered, which says nothing of what it would take ([`unanswered`]).
-fn taken(ran: Result<(), Error>) -> Result<bool, Error> {
-    match ran {
-        Ok(()) => Ok(true),
-        Err(e) if unanswered(&e) => Err(e),
-        Err(_) => Ok(false),
-    }
 }
 
 /// Makes an empty copy of `table` named `copy`.
@@ -2212,7 +2178,7 @@ fn copy_of(copy: &str, table: &str) -> String {
 
 /// The tables and views of a MySQL database, each name in lowercase, with its engine.
 async fn mysql_engines(db: &mut Tries<'_>) -> Result<BTreeMap<String, String>, Error> {
-    Ok(db.rows("select table_name as t, coalesce(engine, '') as e from information_schema.tables where table_schema = database()").await?.iter().map(|r| (r.text("t").to_lowercase(), r.text("e").to_string())).collect())
+    Ok(db.rows("select table_name as t, coalesce(engine, '') as e from information_schema.tables where table_schema = database()").await??.iter().map(|r| (r.text("t").to_lowercase(), r.text("e").to_string())).collect())
 }
 
 /// Whether a MySQL engine keeps a table's rows itself, so that a table made again has each copied: a
@@ -2620,7 +2586,7 @@ fn read_text(statement: &str, copy: &str, options: syntax::mysql::Options) -> Op
 /// How the session reads a statement: its `sql_mode`, and the server's version, which says what of an
 /// executable comment is read.
 async fn mysql_reading(db: &mut Tries<'_>) -> Result<syntax::mysql::Options, Error> {
-    let rows = db.rows("select @@session.sql_mode as m, version() as v").await?;
+    let rows = db.rows("select @@session.sql_mode as m, version() as v").await??;
     let Some(r) = rows.first() else { return Ok(syntax::mysql::Options::default()) };
     let mode = |name: &str| r.text("m").split(',').any(|m| m == name);
     let mut version = r.text("v").split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
@@ -2638,7 +2604,7 @@ async fn rebuilds_keys(db: &mut Tries<'_>, table: &str, statement: &str, options
     // The table as the server resolves the name, by its own rules for a name's case; the name as
     // hex, which every `sql_mode` reads alike, compared by the column's own collation.
     let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
-    let rows = db.rows(&format!("select (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?;
+    let rows = db.rows(&format!("select (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await??;
     Ok(rows.first().is_some_and(|r| r.text("d") != "0"))
 }
 
@@ -2668,36 +2634,70 @@ const ASKS: u32 = 8;
 /// read of them can lose a deadlock to another session's DDL, or find the tablespace missing of a
 /// FULLTEXT index another session drops meanwhile. MySQL's DDL is atomic, so a statement it fails
 /// changed nothing, and what the tries read and change is the shadow's own: asking again gets the
-/// statement's own answer, not the moment's. One that fails every time, or that someone stopped, says
-/// nothing of the statement, and a try that meets it is inconclusive ([`unanswered`]). The file's own
-/// run takes the session itself, as `deploy` runs it.
+/// statement's own answer, not the moment's.
+///
+/// What a statement gets is typed by who answered it ([`Asked`]): its result or MySQL's [`Refusal`],
+/// which is all a try reads, or [`Unanswered`], which ends the file's tries with an error, so that the
+/// dry run says they couldn't be tried. Every try takes the outer result with `?`, so no fallback and
+/// no verdict can meet an unanswered statement. The file's own run takes the session itself, as
+/// `deploy` runs it.
 struct Tries<'a>(&'a mut Db);
 
+/// MySQL's refusal of a try's statement for what it says: its own answer, which a try reads.
+#[derive(Debug)]
+struct Refusal(Error);
+
+/// A try's statement MySQL left unanswered: it failed for the server's state every time it was asked,
+/// or someone stopped it ([`unanswered`]). It says nothing of the statement, and where the shadow
+/// stands after it isn't known, so it ends the file's tries.
+#[derive(Debug)]
+struct Unanswered(Error);
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Error {
+        refusal.0
+    }
+}
+
+impl From<Unanswered> for Error {
+    fn from(unanswered: Unanswered) -> Error {
+        unanswered.0
+    }
+}
+
+/// What a try's statement got from MySQL: once it answered, the statement's result or its refusal.
+type Asked<T> = Result<Result<T, Refusal>, Unanswered>;
+
 impl Tries<'_> {
-    async fn rows(&mut self, sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+    async fn rows(&mut self, sql: &str) -> Asked<Vec<crate::db::Row>> {
         self.asked(async |db: &mut Db| db.rows(sql).await).await
     }
 
-    async fn exec(&mut self, sql: &str) -> Result<(), Error> {
+    async fn exec(&mut self, sql: &str) -> Asked<()> {
         self.asked(async |db: &mut Db| db.exec(sql).await).await
     }
 
-    async fn script(&mut self, sql: &str) -> Result<(), Error> {
+    async fn script(&mut self, sql: &str) -> Asked<()> {
         self.asked(async |db: &mut Db| db.script(sql).await).await
     }
 
-    async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, Error>) -> Result<T, Error> {
-        let mut wait = std::time::Duration::from_millis(20);
-        for _ in 1..ASKS {
-            match step(&mut *self.0).await {
-                Err(e) if of_the_moment(&e) => {
-                    self.0.sleep(wait).await?;
-                    wait *= 2;
-                }
-                answer => return answer,
+    async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, Error>) -> Asked<T> {
+        let (mut asks, mut wait) = (1, std::time::Duration::from_millis(20));
+        loop {
+            let e = match step(&mut *self.0).await {
+                Ok(answer) => return Ok(Ok(answer)),
+                Err(e) => e,
+            };
+            if !unanswered(&e) {
+                return Ok(Err(Refusal(e)));
             }
+            if !of_the_moment(&e) || asks == ASKS {
+                return Err(Unanswered(e));
+            }
+            self.0.sleep(wait).await.map_err(Unanswered)?;
+            wait *= 2;
+            asks += 1;
         }
-        step(&mut *self.0).await
     }
 }
 
@@ -2797,7 +2797,7 @@ fn unquote(name: &str) -> String {
 
 /// The base tables of a MySQL database, each name in lowercase.
 async fn mysql_tables(db: &mut Tries<'_>) -> Result<BTreeSet<String>, Error> {
-    Ok(db.rows("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'").await?.iter().map(|r| r.text("t").to_lowercase()).collect())
+    Ok(db.rows("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE'").await??.iter().map(|r| r.text("t").to_lowercase()).collect())
 }
 
 /// What a MySQL `alter table` that blocks writes does to `table`, as a sentence's predicate; under
@@ -3842,14 +3842,15 @@ mod tests {
 
     /// A statement of a try that MySQL fails for the moment is asked again until it answers, as a read of
     /// InnoDB's tables that finds a tablespace missing or loses a deadlock. One MySQL refuses for what it
-    /// says, one with a number MySQL 8.4 doesn't list, or the client's own, is the answer at once; one
-    /// someone stopped is never started again; and one that fails for the moment every time fails. The
-    /// last two are unanswered, which leaves a try inconclusive.
+    /// says, one with a number MySQL 8.4 doesn't list, or the client's own, is its refusal at once; one
+    /// someone stopped is never started again; and one that fails for the moment every time is left
+    /// unanswered.
     #[tokio::test(flavor = "current_thread")]
     async fn a_try_asks_again_what_mysql_failed_for_the_moment() {
         let mut db = Db::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
         let failed = |code: Option<&str>| Error { code: code.map(String::from), ..Error::new(String::new()) };
-        for (fails, code, asks, answers) in [(2, Some("1812"), 3, true), (1, Some("1213"), 2, true), (1, Some("1845"), 1, false), (1, Some("3959"), 1, false), (1, Some("6999"), 1, false), (1, None, 1, false), (1, Some("1317"), 1, false), (1, Some("1053"), 1, false), (ASKS, Some("1205"), ASKS, false)] {
+        let cases = [(2, Some("1812"), 3, "answered"), (1, Some("1213"), 2, "answered"), (1, Some("1845"), 1, "refused"), (1, Some("3959"), 1, "refused"), (1, Some("6999"), 1, "refused"), (1, None, 1, "refused"), (1, Some("1317"), 1, "unanswered"), (1, Some("1053"), 1, "unanswered"), (ASKS, Some("1205"), ASKS, "unanswered")];
+        for (fails, code, asks, says) in cases {
             let mut asked = 0;
             let answer = Tries(&mut db)
                 .asked(async |_: &mut Db| {
@@ -3857,13 +3858,104 @@ mod tests {
                     if asked <= fails { Err(failed(code)) } else { Ok(()) }
                 })
                 .await;
-            assert_eq!((asked, answer.is_ok()), (asks, answers), "{code:?}");
-        }
-        for (code, says) in [("1812", true), ("1213", true), ("1317", true), ("1845", false), ("3959", false), ("6999", false)] {
-            assert_eq!(unanswered(&failed(Some(code))), says, "{code}");
+            let got = match answer {
+                Ok(Ok(())) => "answered",
+                Ok(Err(Refusal(_))) => "refused",
+                Err(Unanswered(_)) => "unanswered",
+            };
+            assert_eq!((asked, got), (asks, says), "{code:?}");
         }
         // What is stopped is the server's state, MySQL lists it so.
         assert!(STOPPED.iter().all(|n| reylo_engine::server_errors::MYSQL_SERVER.iter().any(|&(listed, _)| listed == *n)));
+    }
+
+    /// A MySQL session that answers each statement as `answer` says, with no server, and keeps every
+    /// statement it was sent; a wait between asks takes no time.
+    struct Scripted {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>,
+    }
+
+    impl crate::db::Session for Scripted {
+        fn dialect(&self) -> Dialect {
+            Dialect::Mysql
+        }
+
+        fn rows<'a>(&'a mut self, sql: &'a str) -> crate::db::Answer<'a, Vec<crate::db::Row>> {
+            self.sent.lock().unwrap().push(sql.to_string());
+            let answer = (self.answer)(sql);
+            Box::pin(async move { answer })
+        }
+
+        fn exec<'a>(&'a mut self, sql: &'a str) -> crate::db::Answer<'a, ()> {
+            let ran = self.rows(sql);
+            Box::pin(async move { ran.await.map(drop) })
+        }
+
+        fn exec_with<'a>(&'a mut self, sql: &'a str, _: &'a [&'a str]) -> crate::db::Answer<'a, ()> {
+            self.exec(sql)
+        }
+
+        fn sleep<'a>(&'a mut self, _: u64) -> crate::db::Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The catalog of a database with one InnoDB table, `users`, with a primary key, as the tries read
+    /// it; every other statement runs.
+    fn users_only(sql: &str) -> Option<Result<Vec<crate::db::Row>, Error>> {
+        let row = |pairs: &[(&str, &str)]| crate::db::Row::new(pairs.iter().map(|(c, _)| c.to_string()).collect(), pairs.iter().map(|(_, v)| Some(v.to_string())).collect());
+        let rows = if sql.contains("table_type = 'BASE TABLE'") || sql.contains("constraint_type = 'PRIMARY KEY'") {
+            vec![row(&[("t", "users")])]
+        } else if sql.contains("coalesce(engine, '') as e") {
+            vec![row(&[("t", "users"), ("e", "InnoDB")])]
+        } else {
+            return None;
+        };
+        Some(Ok(rows))
+    }
+
+    /// The file `sql`, watched on a session that answers as `answer` says: its result, and how many
+    /// copies its tries made.
+    async fn watched_on(sql: &str, answer: fn(&str) -> Result<Vec<crate::db::Row>, Error>) -> (Result<Watched, Error>, usize) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut db = Db::Host(Box::new(Scripted { sent: sent.clone(), answer }));
+        let file = Migration { name: "locked".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+        let watched = run_watched(&mut db, &file).await;
+        let copies = sent.lock().unwrap().iter().filter(|s| s.starts_with("create table __reylo_lock_probe_0 like")).count();
+        (watched, copies)
+    }
+
+    /// A try MySQL stops ends the file's tries: an instant try killed on a copy that took an earlier
+    /// statement's change is never tried again on a copy of the table as it was, which may answer
+    /// otherwise (`row_format`, compressed there and dynamic on the copy).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopped_try_ends_the_file_s_tries() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.contains("algorithm=instant") {
+                return Err(Error { code: Some("1317".into()), ..Error::new("Query execution was interrupted".into()) });
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, copies) = watched_on("lock tables users write; alter table users rename index a to b; alter table users add column n int; unlock tables", answer).await;
+        assert_eq!(watched.err().and_then(|e| e.code).as_deref(), Some("1317"));
+        assert_eq!(copies, 1);
+    }
+
+    /// A copy whose cleanup MySQL leaves unanswered ends the file's tries: a later try never meets the copy
+    /// left behind, which MySQL would refuse to make again, read as one that can't be copied.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_left_behind_ends_the_file_s_tries() {
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            let waited = || Err(Error { code: Some("1205".into()), ..Error::new("Lock wait timeout exceeded; try restarting transaction".into()) });
+            if sql.starts_with("alter table __reylo_lock_probe_0 rename index") || sql.starts_with("drop table if exists __reylo_lock_probe_0") {
+                return waited();
+            }
+            users_only(sql).unwrap_or(Ok(vec![]))
+        }
+        let (watched, copies) = watched_on("lock tables users write; alter table users rename index a to b; alter table users add column n int; alter table users add column m int; unlock tables", answer).await;
+        assert_eq!(watched.err().and_then(|e| e.code).as_deref(), Some("1205"));
+        assert_eq!(copies, 1);
     }
 
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`
