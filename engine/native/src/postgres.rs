@@ -616,7 +616,7 @@ impl Program for Postgres {
                     Ok(Started { client, driver, version, date_style }) => {
                         let setup = lock_wait(&client).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection::new(Driven::new(client, driver, date_style), url, bridge, setup));
+                        self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(Driven::new(client, driver, date_style), url, bridge, setup) });
                         json!({ "status": "opened", "conn": self.next, "version": server_version(&version) })
                     }
                     Err(failure) => failure,
