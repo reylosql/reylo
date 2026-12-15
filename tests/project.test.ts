@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { projectFileReader } from "../src/migrate-host.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -332,6 +333,57 @@ test("a key the library does not know, and a variable nothing sets, are errors t
   // A scheme reylo does not read names no dialect.
   const odd = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: ./dev.db\n" });
   assert.match(resolveProject(e, odd, {}).error!, /^Cannot tell the database from the URL \("direct_url" in \.reylo\.yaml\)/);
+});
+
+test("a variable reads as engine/core/src/variable-cases.json says, as the engine reads it", () => {
+  // The engine's `substitute` is held to the same cases (engine/core/src/substitute.rs).
+  const cases: { case: string; text: string; vars: Record<string, string>; value: string; read: string[]; unset: string[] }[] = JSON.parse(readFileSync(new URL("../engine/core/src/variable-cases.json", import.meta.url), "utf8"));
+  for (const c of cases) assert.deepEqual(interpolate(c.text, (name) => (Object.hasOwn(c.vars, name) ? c.vars[name] : undefined)), { value: c.value, read: c.read, unset: c.unset }, c.case);
+});
+
+// Every key of the library's, each reading a variable from the environment, the env files it names, or a fallback.
+const EVERY_KEY = {
+  "package.json": "{}",
+  ".reylo.yaml": "direct_url: file:./x.db\nenv: [.env.${STAGE}, .env]\nallow_untyped_params: ${LOOSE:-false}\nallow_nested_arrays: ${NESTED}\nsqlcommenter: ${COMMENTS:-true}\ndir: ${REYLO_DIR:-db}\njs:\n  codecs:\n    decimal: ${DECIMAL}\nmigrate:\n  exclude:\n    tables: [${EXTRA_TABLE:-audit_*}]\n  strict_checks: ${STRICT}\nshadow_url: ${SHADOW_URL}\ngenerators:\n  py: [uvx, gen, --token, ${TOKEN}]\n",
+  ".env.test": "LOOSE=true\nDECIMAL=number\n",
+  ".env": "LOOSE=false\nNESTED=true\nSTRICT=false\n",
+};
+
+/** What `resolveProject` makes of EVERY_KEY, through `reader`, and of files that name variables nothing sets. */
+function readsEveryKey(reader: Parameters<typeof resolveProject>[0]) {
+  const root = tree(EVERY_KEY);
+  const r = resolveProject(reader, root, { STAGE: "test", COMMENTS: "false" });
+  assert.equal(r.error, undefined);
+  // Booleans and an enum, the first file to set a variable winning, the environment over every file.
+  assert.deepEqual([r.strictParams, r.allowNestedArrays, r.sqlcommenter, r.codecs], [false, true, false, { decimal: "number" }]);
+  assert.equal(r.cache, join(root, "db", ".cache"));
+  assert.deepEqual(r.exclude, { tables: ["audit_*"] });
+  assert.ok(r.watched.includes(join(root, ".env.test")));
+  // `shadow_url` and the generator's token need variables nothing sets, and the type check reads neither.
+  // One it reads is refused, naming it.
+  const project = (yaml: string) => tree({ "package.json": "{}", ".reylo.yaml": `direct_url: file:./x.db\n${yaml}` });
+  assert.equal(resolveProject(reader, project("dir: ${REYLO_DIR}\n"), {}).error, '.reylo.yaml: "dir" names ${REYLO_DIR}, which neither the environment nor .env.local nor .env sets.');
+  // `migrate.exclude` is the migrations' to read and refuse, never the type check's.
+  const exclude = resolveProject(reader, project("migrate:\n  exclude:\n    tables: [${EXTRA_TABLE}]\n"), {});
+  assert.equal(exclude.error, undefined);
+  assert.equal(exclude.need("migrate.exclude"), '.reylo.yaml: "migrate.exclude.tables" names ${EXTRA_TABLE}, which neither the environment nor .env.local nor .env sets.');
+  assert.equal(exclude.need("dir"), undefined);
+  // What a variable holds is a value of its own key, read as that key's type, so it can't write a key, one that runs a command least of all.
+  assert.equal(resolveProject(reader, project("migrate: { strict_checks: ${S:-true} }\n"), { S: 'true, schema: "$(touch pwned)"' }).error, ".reylo.yaml:2:27: migrate.strict_checks: invalid type: map, expected a boolean");
+  // A quoted variable nothing sets is named as a bare one is.
+  assert.equal(resolveProject(reader, project('js:\n  codecs:\n    decimal: "${DECIMAL}"\n'), {}).error, '.reylo.yaml: "js.codecs.decimal" names ${DECIMAL}, which neither the environment nor .env.local nor .env sets.');
+  // The env files are named from the environment alone.
+  assert.equal(resolveProject(reader, root, {}).error, '.reylo.yaml: "env" names ${STAGE}, which the environment does not set.');
+  // A boolean that needs a variable nothing sets refuses the file, naming it.
+  assert.equal(resolveProject(reader, project("allow_untyped_params: ${LOOSE}\n"), {}).error, '.reylo.yaml: "allow_untyped_params" names ${LOOSE}, which neither the environment nor .env.local nor .env sets.');
+}
+
+test("every key reads its variables from the environment and the env files the environment names", async () => {
+  readsEveryKey(await engine("postgres"));
+});
+
+test("the deploy's WebAssembly module reads the project file's variables as the engine does", async () => {
+  readsEveryKey((await projectFileReader()) as Parameters<typeof resolveProject>[0]);
 });
 
 test("a $(command) in direct_url is replaced by what it prints, once per process, percent-encoded in the user or password", { skip: posixShell }, async () => {

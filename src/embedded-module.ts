@@ -208,11 +208,14 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   // engine/migrate/src/commands.rs): read as no lock, it would run the migrations in name order.
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), ...project.markers, lockPath, oldPath, schemaPath];
+  // The project's own files and its env files, whose variables may name the directory or what the deploy leaves out.
+  const watched = [...new Set([...project.watched, lockPath, oldPath, schemaPath])];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
-  // A project file that couldn't be read may name another directory, whose migrations these aren't.
-  if (project.unread !== undefined) return { dirs, error: project.unread, watched };
+  // A project file that couldn't be read may name another directory, whose migrations these aren't,
+  // as may a `dir` that names a variable nothing sets.
+  const unread = project.unread ?? project.need("dir");
+  if (unread !== undefined) return { dirs, error: unread, watched };
   const both = declaredBeside(project, schemaPath);
   if (both !== undefined) return { dirs, error: both, watched };
   if (!existsSync(migrationsDir)) return { dirs, watched };
@@ -295,11 +298,14 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
   const lockPath = join(dir, "reylo.lock");
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), ...project.markers, lockPath, oldPath, schemaPath];
+  // The project's own files and its env files, whose variables may name the directory or what the deploy leaves out.
+  const watched = [...new Set([...project.watched, lockPath, oldPath, schemaPath])];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
-  // A project file that couldn't be read may name another directory, whose migrations these aren't.
-  if (project.unread !== undefined) return { dirs, watched, error: project.unread };
+  // A project file that couldn't be read may name another directory, whose migrations these aren't,
+  // as may a `dir` that names a variable nothing sets; and the deploy reads `migrate.exclude` too.
+  const unread = project.unread ?? project.need("dir") ?? project.need("migrate.exclude");
+  if (unread !== undefined) return { dirs, watched, error: unread };
   const both = declaredBeside(project, schemaPath);
   if (both !== undefined) return { dirs, watched, error: both };
   if (!existsSync(migrationsDir)) return { dirs, watched };
