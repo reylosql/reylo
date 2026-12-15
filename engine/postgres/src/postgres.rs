@@ -153,6 +153,11 @@ pub const CHECKS_QUERY: &str = concat!(
     " OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.int2'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.int4'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.float4'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.float8'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.numeric'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.uuid'::pg_catalog.regtype::pg_catalog.oid]) \
         OR t.typcategory OPERATOR(pg_catalog.=) 'A'::pg_catalog.\"char\")"
 );
+// A CHECK's conkey lists the attributes it reads. Zero is a reference
+// to the entire row, so it covers every column, including on a child.
+macro_rules! check_reads { ($attnum:literal) => { concat!(
+    "(", $attnum, " OPERATOR(pg_catalog.=) ANY (k.conkey) OR '0'::pg_catalog.int2 OPERATOR(pg_catalog.=) ANY (k.conkey))"
+) } }
 // The query of the rows [`REFUSES_NULL_QUERY`] documents, with `$enforced` the condition a CHECK meets to count.
 macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
     "WITH RECURSIVE rels(name, oid) AS (SELECT DISTINCT x.name, c.oid FROM ",
@@ -175,7 +180,8 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
           UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
           SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull), \
         ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
-          WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) d.attrelid AND d.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) ",
+          WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) d.attrelid AND ",
+    check_reads!("d.attnum"), " ",
     $enforced,
     "), \
         ARRAY(WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
@@ -191,8 +197,9 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       a.attnotnull OR c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) OR EXISTS (SELECT 1 FROM domains d JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) d.oid \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum AND t.typnotnull), \
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
-        WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) \
-          AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" ",
+        WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) c.oid AND ",
+    check_reads!("a.attnum"),
+    " AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" ",
     $enforced,
     "), \
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
@@ -240,8 +247,9 @@ macro_rules! part_refusals_query { ($enforced:literal) => { concat!(
       FROM rels r JOIN tree t ON t.root OPERATOR(pg_catalog.=) r.oid AND t.rel OPERATOR(pg_catalog.<>) t.root \
       JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.rel AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" \
       JOIN pg_catalog.pg_constraint k ON k.conrelid OPERATOR(pg_catalog.=) t.rel AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
-      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.rel AND a.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) \
-      WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ",
+      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.rel AND ",
+    check_reads!("a.attnum"),
+    " WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ",
     $enforced
 ) } }
 pub(crate) const PART_REFUSALS_QUERY: &str = part_refusals_query!("AND k.conenforced ");

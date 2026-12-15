@@ -43,3 +43,9 @@ create table subfolders (label text, tags text[] check (array_position(tags, nul
 alter table subfolders inherit folders;
 insert into folders values ('{a}');
 insert into subfolders (tags) values ('{b}');
+
+-- A CHECK that reads the entire row can constrain any part of it.
+create table batches (id int, items text[]) partition by list (id);
+create table current_batch partition of batches default;
+alter table current_batch add check (not (to_jsonb(current_batch.*) @> '{"items":[null]}'));
+insert into batches values (1, '{a}');
