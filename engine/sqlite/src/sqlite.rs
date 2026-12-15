@@ -530,14 +530,14 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
 /// The tables of the host's schema whose own schema calls a function of the host's
 /// ([`tree::Tree::host_tables`]), by the names the replay of it gives them, from the answers the
 /// analysis read; none where the host can't say its schema, which the analysis refuses first.
-pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<String>> {
+pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<(String, tree::HostTable)>> {
     let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
     let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(Vec::new()) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
     let t = tree::analyze(&ddl, "select 1", "select 1", &[], listed(host_functions.as_deref()).as_deref()).ok();
-    Some(t.map(|t| t.host_tables.into_keys().collect()).unwrap_or_default())
+    Some(t.map(|t| t.host_tables.into_iter().collect()).unwrap_or_default())
 }
 
 /// Whether a WITH query reads itself: an arm of its statement has a FROM item SQLite marks as the
@@ -5469,6 +5469,13 @@ mod tests {
             ] {
                 assert_eq!(analyze_ddl(sql, &schema, extras).analysis.capabilities.unwrap(), capabilities, "{sql}");
             }
+        }
+        // A check of the tables runs no default.
+        let defaults = ["create table ids (id text default (app_id()), n integer)".to_string()];
+        for sql in ["select * from pragma_integrity_check", "pragma quick_check"] {
+            let analysis = analyze_ddl(sql, &defaults, &Extras::default()).analysis;
+            assert_eq!(analysis.capabilities.unwrap(), any_table(false, false, false), "{sql}");
+            assert_eq!(analysis.read_only, sql.starts_with("select"), "{sql}");
         }
     }
 

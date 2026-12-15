@@ -200,6 +200,23 @@ test("analyze says a SQLite write runs the functions its tables' schemas call, t
   assert.deepEqual(defaulted!.capabilities, unread);
 });
 
+test("analyze says a SQLite delete runs the defaults and CHECKs of the rows a key's action updates, its own table's too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("app_valid", { deterministic: true }, (data) => (data === null ? 0 : 1));
+  db.exec(`
+    create table node (id integer primary key, parent_id integer default (app_root()) references node (id) on delete set default);
+    create table parent (id integer primary key);
+    create table child (id integer primary key, parent_id integer references parent on delete cascade, data text check (app_valid(data)));
+  `);
+  db.close();
+  const [reset, cascaded] = await same(`file:${file}`, ["delete from node where id = :id", "delete from parent where id = :id"]);
+  // Deleting a node sets its children's parent_id to the default, which calls app_root().
+  assert.deepEqual(reset!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+  // A delete that cascades runs no CHECK of the rows it deletes.
+  assert.deepEqual(cascaded!.capabilities, { tables: { child: "write", parent: "write" } });
+});
+
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_capabilities", `
     create table users (id int8 primary key generated always as identity, email text not null);

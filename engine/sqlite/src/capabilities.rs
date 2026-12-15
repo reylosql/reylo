@@ -57,7 +57,7 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
     // writes a row, by the table's schema. A read runs one of the schema's only in a virtual
     // generated column, which SQLite allows a deterministic function alone, or as a PRAGMA that
     // checks the tables does.
-    if t.host_calls || t.dml.as_ref().is_some_and(|dml| t.host_tables.get(&dml.table).is_some_and(|host| dml.kind != "delete" || host.deletes)) {
+    if t.host_calls || t.dml.as_ref().is_some_and(|dml| t.host_tables.get(&dml.table).is_some_and(|host| host.runs(dml.kind == "delete"))) {
         unread(&mut capabilities);
     }
     for name in &t.unsafe_calls {
@@ -113,7 +113,7 @@ fn module(module: &str, t: &Tree, capabilities: &mut Capabilities) -> bool {
     if let Some(name) = module.strip_prefix("pragma_") {
         // A PRAGMA's table form takes an argument only where it says what to read
         // ([`ARGUMENT_PRAGMAS`]), which sets nothing.
-        return pragma(name, false, !t.host_tables.is_empty(), capabilities);
+        return pragma(name, false, t.host_tables.values().any(|host| host.checks), capabilities);
     }
     if matches!(module.as_str(), "dbstat" | "sqlite_dbpage") {
         capabilities.unknown_tables();
@@ -143,7 +143,7 @@ const ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "
 /// What a PRAGMA does, by its name and whether it is given a value, written as a command (`PRAGMA
 /// x`, `PRAGMA x = v`, `PRAGMA x(v)`) or read as a table (`pragma_x`, `pragma_x(v)`), which runs
 /// the command; and whether it may write a table it cannot name. `host_schema` says a table's
-/// schema calls a function of the host's, which a check of the CHECKs and indexes runs.
+/// CHECK, index or generated column calls a function of the host's, which a check of the tables runs.
 fn pragma(name: &str, value: bool, host_schema: bool, capabilities: &mut Capabilities) -> bool {
     // A value sets something: on the connection (`foreign_keys`), or in the file (`user_version`,
     // `journal_mode`); one that says what to read is no setting.
@@ -174,7 +174,7 @@ pub fn of_command(sql: &str, kind: &str, t: &Tree) -> Capabilities {
         "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => capabilities.transaction = true,
         "pragma" => {
             let read = t.pragma.as_ref();
-            pragma(read.map_or("", |p| p.name.as_str()), read.is_some_and(|p| p.value), !t.host_tables.is_empty(), &mut capabilities);
+            pragma(read.map_or("", |p| p.name.as_str()), read.is_some_and(|p| p.value), t.host_tables.values().any(|host| host.checks), &mut capabilities);
         }
         // A plan: no rows of a table.
         "explain" => {}
@@ -232,11 +232,29 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let insert = analysis.kind == Some(StatementKind::Insert);
     let cascades = !insert || crate::sqlite::may_cascade(analysis, host)?;
     let acts = |action: Option<String>| action.is_some_and(|a| matches!(a.as_str(), "cascade" | "set null" | "set default"));
+    // How a table is reached: by the statement, whose own table [`of_statement`] judged, or by a
+    // key's action, which deletes its rows (ON DELETE CASCADE) or updates them.
+    #[derive(Clone, Copy, PartialEq)]
+    enum By {
+        Statement,
+        Deleting,
+        Updating,
+    }
     let mut reached: Vec<String> = Vec::new();
-    let mut host_tables: Option<Vec<String>> = None;
-    let direct = written.clone();
-    let mut queue = written;
-    while let Some(table) = queue.pop() {
+    let mut host_tables = None;
+    let mut queue: Vec<(String, By)> = written.into_iter().map(|t| (t, By::Statement)).collect();
+    while let Some((table, by)) = queue.pop() {
+        // A row an action writes runs what its table's schema calls, as the statement's own do,
+        // and a table the statement writes may be reached again by an action of another kind.
+        if by != By::Statement {
+            if host_tables.is_none() {
+                host_tables = Some(crate::sqlite::host_tables(host)?);
+            }
+            if host_tables.iter().flatten().any(|(t, host)| is(t, &table) && host.runs(by == By::Deleting)) {
+                unread(&mut capabilities);
+                return Some(Some(capabilities));
+            }
+        }
         if reached.iter().any(|t| is(t, &table)) {
             continue;
         }
@@ -245,17 +263,6 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         if tagged("trigger").any(|row| text(row, 1).is_some_and(|t| is(&t, &table))) {
             unread(&mut capabilities);
             return Some(Some(capabilities));
-        }
-        // A table an action writes, whose schema calls a function of the host's, as the
-        // statement's own table's does ([`of_statement`]).
-        if !direct.iter().any(|t| is(t, &table)) {
-            if host_tables.is_none() {
-                host_tables = Some(crate::sqlite::host_tables(host)?);
-            }
-            if host_tables.iter().flatten().any(|t| is(t, &table)) {
-                unread(&mut capabilities);
-                return Some(Some(capabilities));
-            }
         }
         for row in tagged("key") {
             let (Some(child), Some(parent)) = (text(row, 1), text(row, 2)) else { continue };
@@ -266,8 +273,10 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
             // A change to a key the table holds sets off the key's action in the tables that refer
             // to it, or its check, which reads them.
             if cascades && is(&parent, &table) {
-                if acts(text(row, 3)) || acts(text(row, 4)) {
-                    queue.push(child.clone());
+                let (on_update, on_delete) = (text(row, 3), text(row, 4));
+                if acts(on_update.clone()) || acts(on_delete.clone()) {
+                    let by = if !acts(on_update) && on_delete.as_deref() == Some("cascade") { By::Deleting } else { By::Updating };
+                    queue.push((child.clone(), by));
                 } else {
                     capabilities.touch(child.clone(), Access::Read);
                 }

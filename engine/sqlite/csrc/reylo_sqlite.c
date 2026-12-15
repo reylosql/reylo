@@ -1117,7 +1117,8 @@ static int callsHost(ExprList *pList, Expr *pExpr){
 
 /* Each table of the schema whose schema calls a function of the host's, which SQLite runs as it
 ** writes a row of the table, with no authorizer to ask (statementAuth): in a default, a CHECK or a
-** generated column, or in an index's key or its WHERE, which it runs as it deletes a row too. */
+** generated column, or in an index's key or its WHERE, which it runs as it deletes a row too; and
+** whether a check of the tables runs one, which evaluates CHECKs and indexes. */
 static void hostTables(sqlite3_str *s){
   int iDb, i;
   sqlite3_str_appendchar(s, 1, '{');
@@ -1127,18 +1128,20 @@ static void hostTables(sqlite3_str *s){
     for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
       Table *pTab = (Table*)sqliteHashData(e);
       Index *pIdx;
-      int bWrite, bDelete = 0;
+      int bWrite, bCheck, bDelete = 0;
       if( !IsOrdinaryTable(pTab) ) continue;
       for(pIdx=pTab->pIndex; pIdx && !bDelete; pIdx=pIdx->pNext) bDelete = callsHost(pIdx->aColExpr, pIdx->pPartIdxWhere);
       for(i=0; i<pTab->nCol && !bDelete; i++){
         Column *pCol = &pTab->aCol[i];
         if( pCol->colFlags & COLFLAG_GENERATED ) bDelete = callsHost(0, sqlite3ColumnExpr(pTab, pCol));
       }
-      bWrite = bDelete || callsHost(pTab->pCheck, 0);
+      bCheck = bDelete || callsHost(pTab->pCheck, 0);
+      bWrite = bCheck;
       for(i=0; i<pTab->nCol && !bWrite; i++) bWrite = callsHost(0, sqlite3ColumnExpr(pTab, &pTab->aCol[i]));
       if( !bWrite ) continue;
       key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
       kv_bool(s, "deletes", bDelete);
+      kv_bool(s, "checks", bCheck);
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
   }
