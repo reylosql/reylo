@@ -474,7 +474,30 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
       (db as any).close();
     }
   }
+  // Outside a transaction the release commits, so a deferred foreign key fails there: the error is the statement's, and no transaction is left open.
+  await exec3("pragma foreign_keys = on; create table child (id integer references m (a) deferrable initially deferred)");
+  const orphan = write("insert into child values (99)");
+  assert.equal((await orphan.try(async3, {}, { savepoint: true })).error?.code?.startsWith("SQLITE_CONSTRAINT"), true);
+  await exec3("begin; commit");
+  const nodeDb = new DatabaseSync(":memory:");
+  nodeDb.exec(`${setup}; pragma foreign_keys = on; create table child (id integer references m (a) deferrable initially deferred)`);
+  assert.equal(orphan.trySync(nodeDb, {}, { savepoint: true }).error?.code?.startsWith("SQLITE_CONSTRAINT"), true);
+  assert.equal(nodeDb.isTransaction, false);
+  nodeDb.close();
   await new Promise((resolve) => async3.close(resolve));
+  // A Knex pool lends one connection for the whole of it, whatever else checks one out meanwhile.
+  const knex = driver("knex")({ client: "better-sqlite3", connection: { filename: join(dir, "k.db") }, useNullAsDefault: true, pool: { min: 0, max: 2 } });
+  try {
+    await knex.raw(setup);
+    const results = await Promise.all([one.try(knex, {}, { savepoint: true }), one.try(knex, {}, { savepoint: true }), knex.raw("select 1"), other.try(knex, {}, { savepoint: true })]);
+    assert.deepEqual([results[0], results[1]].map((r) => r.error?.code ?? "added").sort(), ["SQLITE_CONSTRAINT_PRIMARYKEY", "added"]);
+    assert.equal(results[3].error, undefined);
+    assert.equal(await count.run(knex), 2);
+    await knex.transaction(async (trx: any) => assert.ok((await partial.try(trx, {}, { savepoint: true })).error));
+    assert.equal(await count.run(knex), 2);
+  } finally {
+    await knex.destroy();
+  }
   // libSQL's client runs each statement on its own outside a transaction, so its savepoint is gone by the next.
   const client = createClient({ url: pathToFileURL(join(dir, "l.db")).href });
   try {

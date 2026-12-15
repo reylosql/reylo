@@ -574,6 +574,9 @@ const inTurn = new WeakMap<object, Promise<void>>();
  */
 export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
   const c = unwrapped(query, client);
+  // A wrapper lends one connection for the whole of it (a Knex instance's pool would hand each statement its own).
+  const held = lent(query, c, (connection) => inSavepoint(query, connection, run, signal) as Promise<unknown[]>, signal);
+  if (held) return held as Promise<T>;
   // A client that answers at once runs the savepoint, the statement and its release with nothing
   // between them, so no other call's statement can fall inside it.
   if (query.runtime.answersAtOnce?.(c, query)) {
@@ -654,9 +657,12 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
       throw new SavepointError(NEEDS_TRANSACTION, { cause: error });
     }
   }
-  let result: T;
   try {
-    result = await run(client);
+    const result = await run(client);
+    // On one SQLite connection outside a transaction the release commits, and may be what fails (a
+    // deferred foreign key), as the statement alone would have.
+    if (steps.release) await send(steps.release(name));
+    return result;
   } catch (error) {
     try {
       await send(steps.undo(name));
@@ -667,14 +673,6 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
     }
     throw error;
   }
-  if (steps.release) {
-    try {
-      await send(steps.release(name));
-    } catch (error) {
-      throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
-    }
-  }
-  return result;
 }
 
 /** `inSavepoint` on a client that answers at once (`.runSync()`, `.trySync()`), whose calls can't overlap. */
@@ -689,9 +687,10 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
     if (error instanceof TypeError) throw error;
     throw new SavepointError(`The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
   }
-  let result: T;
   try {
-    result = run();
+    const result = run();
+    if (steps.release) send(steps.release(name));
+    return result;
   } catch (error) {
     try {
       send(steps.undo(name));
@@ -702,12 +701,6 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
     }
     throw error;
   }
-  try {
-    if (steps.release) send(steps.release(name));
-  } catch (error) {
-    throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
-  }
-  return result;
 }
 
 function savepointSteps(query: QueryModule) {
