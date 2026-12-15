@@ -7096,6 +7096,19 @@ impl Finding {
 #[cfg(feature = "cli")]
 const COUNTED: u64 = 1_000_000;
 
+/// What a dry run says of `pending` where its shadow couldn't try the first of them, for `why`: each
+/// one's locks, drops and the rows it holds to a constraint go unchecked, the ones after because they
+/// run on what the first left. A risk under each, never a migration left out, and none that fails the
+/// dry run: a try that couldn't run is a warning, as a lock try that couldn't is.
+#[cfg(feature = "cli")]
+fn untried(pending: &[Migration], why: &str) -> Vec<(String, Finding)> {
+    let unchecked = "so what it blocks, drops and holds rows to is unchecked";
+    let Some(first) = pending.first() else { return vec![] };
+    let mut out = vec![(first.name.clone(), Finding::said(format!("couldn't be tried on a shadow, {unchecked}: {}", why.lines().next().unwrap_or_default())))];
+    out.extend(pending[1..].iter().map(|m| (m.name.clone(), Finding::said(format!("couldn't be tried on a shadow after {}, {unchecked}", first.name)))));
+    out
+}
+
 /// How long a read of the database's rows may take, in milliseconds, before it is left unsaid.
 #[cfg(feature = "cli")]
 const READ_MS: u32 = 5000;
@@ -7108,8 +7121,10 @@ const READ_MS: u32 = 5000;
 async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration]) -> Result<Vec<(String, Finding)>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(Step::of));
-    if shadows.open(lane).await?.is_err() {
-        return Ok(vec![]);
+    // The check replayed this history already, so a shadow that fails to take it now failed for the
+    // moment: every pending migration is said to be untried, never left out.
+    if let Err((step, why)) = shadows.open(lane).await? {
+        return Ok(untried(pending, &format!("the shadow failed at {step}: {why}")));
     }
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
@@ -7140,7 +7155,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut filled: Vec<(String, String)> = Vec::new();
     let mut timed = false;
     let mut out = Vec::new();
-    for m in pending {
+    for (k, m) in pending.iter().enumerate() {
         let pg_cron = shadows.before(lane, &m.sql).await?;
         let watched = match crate::held::written(&m.sql, d) {
             Ok(()) => match crate::held::readable(shadows.db(lane)).await {
@@ -7155,8 +7170,13 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         };
         let watched = match watched {
             Ok(found) => found,
-            // The check already tried each pending migration: one that fails here says nothing more.
-            Err(_) => break,
+            // The check already ran each pending migration, so one that fails here failed for the
+            // moment (another session's lock, a lost connection): it and the ones after it, which
+            // run on what it left, are said to be untried, never left out.
+            Err(e) => {
+                out.extend(untried(&pending[k..], &e.message));
+                break;
+            }
         };
         if d == Dialect::Mysql {
             crate::locks::mysql_make_tables(&m.sql, &mut made);
@@ -15349,6 +15369,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// A dry run whose shadow couldn't try a pending migration says so under it, with why, and under each
+    /// one after it, which run on what it left: none is left out, and none fails the dry run.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_dry_run_says_which_migrations_it_couldnt_try() {
+        let pending: Vec<Migration> = ["20260102000000_a", "20260103000000_b", "20260104000000_c"].iter().map(|name| Migration { name: name.to_string(), time: String::new(), path: PathBuf::new(), sql: String::new() }).collect();
+        let said = |found: Vec<(String, Finding)>| found.into_iter().map(|(name, f)| { assert!(!f.fails); format!("{name}: {}", f.what) }).collect::<Vec<_>>();
+        assert_eq!(
+            said(untried(&pending[1..], "Lock wait timeout exceeded; try restarting transaction\nmore")),
+            [
+                "20260103000000_b: couldn't be tried on a shadow, so what it blocks, drops and holds rows to is unchecked: Lock wait timeout exceeded; try restarting transaction",
+                "20260104000000_c: couldn't be tried on a shadow after 20260103000000_b, so what it blocks, drops and holds rows to is unchecked",
+            ]
+        );
+        assert_eq!(said(untried(&pending[2..], "the shadow failed at 20260101000000_base: connection closed")), ["20260104000000_c: couldn't be tried on a shadow, so what it blocks, drops and holds rows to is unchecked: the shadow failed at 20260101000000_base: connection closed"]);
+        assert!(untried(&[], "nothing").is_empty());
+    }
 
     #[test]
     fn an_owner_s_privilege_reads_as_what_happened_to_it() {

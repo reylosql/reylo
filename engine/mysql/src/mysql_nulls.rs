@@ -464,7 +464,7 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
             right,
         } => all(&[&**left, &**right]),
         Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => answering(left),
-        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => answering(expr),
+        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::BitwiseNot, expr } => answering(expr),
         Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
         Expr::InList { expr, .. } | Expr::Between { expr, .. } => answering(expr),
         Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),

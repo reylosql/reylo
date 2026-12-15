@@ -338,7 +338,7 @@ func TestProjectCases(t *testing.T) {
 	if !slices.Equal(ownConfig, table.OwnConfig) {
 		t.Fatalf("ownConfig is %v, and project-cases.json says %v", ownConfig, table.OwnConfig)
 	}
-	p := &projects{of: map[string]string{}}
+	p := &projects{of: map[string]resolved{}}
 	at := func(root string, rel *string) string {
 		if rel == nil {
 			return ""

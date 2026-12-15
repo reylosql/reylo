@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import fs, { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import fs, { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { localMapperSignal, mapperSignal, recordWritable } from "../src/mapper-signal.ts";
+import { isNetworkPath, localMapperSignal, mapperSignal, recordWritable, watchedPath } from "../src/mapper-signal.ts";
 
 test("a bounded signal bank retains live paths across close and collision", () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-signal-test-"));
@@ -226,4 +226,51 @@ test("a deleted fallback bank is recreated private and remains reusable", () => 
       try { assert.equal(dirname(second.path), dir); } finally { second.close(); }
     } finally { first.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a signal's directory is named as TypeScript's watcher names it", (t) => {
+  // TypeScript reads no path Windows may reach over the network, and resolves none.
+  for (const path of ["\\\\server\\share\\x", "//server/share/x", "\\\\?\\C:\\x", "//./pipe/x", "\\??\\C:\\x", "/??"]) {
+    assert.ok(isNetworkPath(path), path);
+    assert.equal(watchedPath(path), path);
+  }
+  for (const path of ["C:\\x", "C:/x", "/tmp/x", "\\x", "/?/x", "/??x"]) assert.ok(!isNetworkPath(path), path);
+  const root = mkdtempSync(join(tmpdir(), "reylo-signal-watched-"));
+  const drives: string[] = [];
+  try {
+    const real = realpathSync.native(root);
+    mkdirSync(join(root, "target"));
+    // A link to the directory, a junction on Windows: its target, by its real path.
+    symlinkSync(join(root, "target"), join(root, "link"), process.platform === "win32" ? "junction" : "dir");
+    assert.equal(watchedPath(join(root, "link")), join(real, "target"));
+    // A directory that is not there stays as written.
+    assert.equal(watchedPath(join(root, "missing")), join(root, "missing"));
+    if (process.platform !== "win32") return;
+    // The temporary directory by its long name, the final path of the open directory, where the
+    // environment names it by an 8.3 short one (RUNNER~1 on a runner).
+    assert.equal(watchedPath(tmpdir()), realpathSync.native(tmpdir()));
+    // A subst drive: its own volume's path, as TypeScript resolves it.
+    for (const letter of "QRSTUVWXYZ") {
+      if (spawnSync("subst", [`${letter}:`, join(root, "target")], { encoding: "utf8" }).status !== 0) continue;
+      drives.push(letter);
+      assert.equal(watchedPath(`${letter}:\\`), join(real, "target"));
+      break;
+    }
+    assert.ok(drives.length, "no drive letter was free for subst");
+    // A drive mapped to a share stays as written, as TypeScript keeps it: its real path is the share.
+    const share = `\\\\localhost\\${real.slice(0, 1)}$${real.slice(2)}`;
+    for (const letter of "PONMLKJIHG") {
+      if (spawnSync("net", ["use", `${letter}:`, share], { encoding: "utf8" }).status !== 0) continue;
+      drives.push(`net ${letter}`);
+      assert.equal(watchedPath(`${letter}:\\target`), `${letter}:\\target`);
+      break;
+    }
+    if (!drives.some((drive) => drive.startsWith("net "))) t.diagnostic(`no drive could be mapped to ${share}`);
+  } finally {
+    for (const drive of drives) {
+      if (drive.startsWith("net ")) spawnSync("net", ["use", `${drive.slice(4)}:`, "/delete", "/y"]);
+      else spawnSync("subst", [`${drive}:`, "/D"]);
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });

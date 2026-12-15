@@ -1728,7 +1728,8 @@ impl<'a> B<'a> {
             ["not2", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::BangNot, expr: Box::new(self.expr(c[1])?) }),
             ["'~'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr: Box::new(self.expr(c[1])?) }),
             ["'-'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(self.expr(c[1])?) }),
-            ["'+'", "SimpleExpr"] => Ok(Expr::UnaryOp { op: UnaryOperator::Plus, expr: Box::new(self.expr(c[1])?) }),
+            // MySQL's parser drops a unary plus: `+'1'` is the string '1', and `GROUP BY +2` a position.
+            ["'+'", "SimpleExpr"] => self.expr(c[1]),
             ["SimpleExpr", "\"||\"", "SimpleExpr"] => Ok(Expr::BinaryOp { left: Box::new(self.operand(c[0])?), op: BinaryOperator::StringConcat, right: Box::new(self.operand(c[2])?) }),
             ["SubSelect"] => Ok(Expr::Subquery(Box::new(self.subquery(c[0])?))),
             // A parenthesized operand spends two levels, as a subquery does.
@@ -1741,20 +1742,32 @@ impl<'a> B<'a> {
                 v.push(self.expr(c[3])?);
                 Ok(Expr::Tuple(v))
             }
+            // MySQL reads `{d …}`, `{t …}` and `{ts …}`, the name in lower case (quoted or not), as a
+            // date, a time or a timestamp only around a string, in any parentheses: any other escape
+            // is the expression inside it, as `{d 2}` is the number 2.
             ["'{'", "Identifier", "Expression", "'}'"] => {
-                let kind = self.tx(c[1]).to_ascii_lowercase();
+                let kind = self.ident(c[1])?.value;
                 let e = self.expr(c[2])?;
-                match (kind.as_str(), e) {
-                    ("fn", Expr::Function(f)) => Ok(Expr::Function(Function { uses_odbc_syntax: true, ..f })),
-                    (k @ ("d" | "t" | "ts"), Expr::Value(value)) => {
-                        let data_type = match k {
-                            "d" => DataType::Date,
-                            "t" => DataType::Time(None, TimezoneInfo::None),
-                            _ => DataType::Timestamp(None, TimezoneInfo::None),
-                        };
-                        Ok(Expr::TypedString(TypedString { data_type, value, uses_odbc_syntax: true }))
+                let data_type = match kind.as_str() {
+                    "d" => Some(DataType::Date),
+                    "t" => Some(DataType::Time(None, TimezoneInfo::None)),
+                    "ts" => Some(DataType::Timestamp(None, TimezoneInfo::None)),
+                    _ => None,
+                };
+                let typed = {
+                    let mut string = &e;
+                    while let Expr::Nested(inner) = string {
+                        string = inner;
                     }
-                    (_, e) => Ok(e),
+                    match (data_type, string) {
+                        (Some(data_type), Expr::Value(value)) if matches!(value.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) | Value::NationalStringLiteral(_)) => Some(TypedString { data_type, value: value.clone(), uses_odbc_syntax: true }),
+                        _ => None,
+                    }
+                };
+                match (typed, e) {
+                    (Some(typed), _) => Ok(Expr::TypedString(typed)),
+                    (None, Expr::Function(f)) if kind.eq_ignore_ascii_case("fn") => Ok(Expr::Function(Function { uses_odbc_syntax: true, ..f })),
+                    (None, e) => Ok(e),
                 }
             }
             ["\"EXISTS\"", "SubSelect"] => Ok(Expr::Exists { subquery: Box::new(self.subquery(c[1])?), negated: false }),

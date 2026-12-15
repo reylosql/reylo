@@ -1,11 +1,11 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, inSavepoint, inSavepointSync, isSignal, optionsOf, refuseSync, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
-import { errorsAt, MODULE } from "./query-internals.ts";
+import { COUNTED, errorsAt, MODULE } from "./query-internals.ts";
 import { watcherOf, type StandardWatchV1 } from "./standard-watch.ts";
 import type { Structured } from "./rows.ts";
 import { lastOfEach, type RowBuilder } from "./row.ts";
@@ -15,7 +15,7 @@ import { allReaders, numbersInJson, READ_KINDS, withKinds, writeJson, installPos
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
-import type { AbortSignal, RunOptions } from "./execute.ts";
+import type { AbortSignal, RunOptions, SyncOptions } from "./execute.ts";
 import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
@@ -23,12 +23,12 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { CLAUSE, columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
+import { CLAUSE, columnsOf, countClause, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
-export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
+export { limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
 
-export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
+export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor, SyncOptions } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export type { StandardWatchV1 } from "./standard-watch.ts";
@@ -142,15 +142,18 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
    * After them, `{ signal }` cancels the statement: it rejects with `signal.reason`, unless the
-   * database finished the statement first.
+   * database finished the statement first, and `{ savepoint: true }` runs it in a savepoint of the
+   * transaction it is given, so that where it fails nothing it did stays and the transaction carries
+   * on (on Postgres, where an error aborts it).
    */
-  run(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<Materialize<Row, C>>;
+  run(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
-   * `db.transaction(fn)`, whose function cannot await.
+   * `db.transaction(fn)`, whose function cannot await. After the parameters, `{ savepoint: true }`
+   * runs it in a savepoint, as `run` does.
    */
-  runSync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): Materialize<Row, C>;
+  runSync(client: SyncClientFor<D>, ...args: SyncArgs<Params>): Materialize<Row, C>;
   /**
    * Runs the statement as `run` does, and resolves to `{ value }`, or to `{ error }` where the
    * database raised an error: its code from the database's own list, and the constraint, table or
@@ -158,19 +161,19 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Reylo cannot run on, a value Reylo refuses, and a statement `{ signal }` cancelled, which rejects
    * with `signal.reason`.
    */
-  try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
+  try(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
-  trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
+  trySync(client: SyncClientFor<D>, ...args: SyncArgs<Params>): TryResult<Materialize<Row, C>, E>;
   /**
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
-   * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
-   * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
-   * takes a query on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages or locks its
-   * rows itself.
+   * The statement runs as its file writes it, inside a query that filters, sorts or pages its rows,
+   * so the new query has this one's parameters and row; `count(query)` counts them. It takes a query
+   * on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages
+   * or locks its rows itself.
    *
    * @preview A new release may change it.
    */
-  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? Cs : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
+  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<Row>, ...Clause<Row>[]] : never) : never): this;
   /**
    * Watches the statement on a client that keeps a query's result live (Standard Watch,
    * `~standard.watch`): the parameters as `.run()` takes them, then the client's own options, and
@@ -249,8 +252,27 @@ export function batch<const T extends readonly Batchable<any, any, Cardinality, 
   }
 }
 
-/** What a query with clauses returns, by its last clause: one number after a count, each where it may be either. */
-type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
+/**
+ * Counts the rows a query returns, as a query of one number: `await count(posts.extend(where\`…\`)).run(db, params)`.
+ * The count keeps the query's filters and leaves out its sorts, which change no count. It takes a
+ * query on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that pages
+ * them: count the query before `limit()` and `offset()`.
+ *
+ * @preview A new release may change it.
+ */
+export function count<Params, Row, D extends "postgres" | "mysql" | "sqlite", E>(query: Query<Params, Row, "many", D, E>): Query<Params, number, "one", D, E> {
+  // A clause given beside the query, as a count was once given beside its clauses, would count no
+  // filter at all. Any other argument is a callback's, as `queries.map(count)` passes an index.
+  for (let i = 1; i < arguments.length; i++) {
+    if (isClause(arguments[i])) throw new TypeError("count() takes the query alone, with its clauses given to .extend() first: count(posts.extend(where`…`)).");
+  }
+  // The query's own copy of reylo builds the count, from the clause handed to it, so that a bundle
+  // holds the SQL writer only where it imports count().
+  const counted = (query as { readonly [COUNTED]?: (clause: Clause) => Query<Params, number, "one", D, E> } | null | undefined)?.[COUNTED];
+  if (typeof counted === "function") return counted(countClause());
+  if (query !== null && typeof query === "object" && MODULE in query) throw new TypeError("count() takes a query built by this version of reylo or a later one, and this query's copy of reylo is older: install one version of reylo.");
+  throw new TypeError("count() takes a query and counts the rows it returns: count(posts), or count(posts.extend(where`…`)).");
+}
 
 /**
  * A query's columns, each as `$` and its name, for a filter or a sort: those of a row of named
@@ -280,7 +302,8 @@ export type WatchArgs<Params, Options> = {} extends Params
   : [params: Params, ...StandardWatchV1.OptionsArg<Options>];
 
 /** The parameters argument, then the options (`{ signal }`): the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
-export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
+export type SyncArgs<Params> = {} extends Params ? [params?: Params, options?: SyncOptions] : [params: Params, options?: SyncOptions];
+export type RunArgs<Params, D extends Dialect = Dialect> = {} extends Params ? [params?: Params, options?: RunOptions<D>] : [params: Params, options?: RunOptions<D>];
 
 export type QueryDefinition = {
   dialect: Dialect;
@@ -344,7 +367,7 @@ export type QueryDefinition = {
   cardinality?: Cardinality;
   /** Whether the result is the one column's values rather than rows that hold them, as a build step writes where the statement gives the column no name: the query's `Row` is that value's type. */
   value?: boolean;
-  /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`. */
+  /** Whether the statement writes nothing: the engine's verdict in a module a build step writes, and the author's own word in a query defined by hand, which the run time trusts as given. The query's `readOnly`. */
   readOnly?: boolean;
   /** The checks of a typed JSON, structured or cast parameter, `checks` from "reylo": a build step passes them where the statement has one, so that an app none of whose statements has one bundles none of them. */
   checks?: Checks;
@@ -469,7 +492,21 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   return queryOf<Params, Row, C, D>(module);
 }
 
-/** The query object of a module: `define`'s, and one with clauses. */
+/**
+ * The module of `module` with `clauses`, or the count around it. A count returns a column of its own,
+ * read by the process's reader of its kind, which the count installs; a column no installed reader
+ * reads is refused rather than read as its text. A clause returns the columns the query was defined with.
+ */
+function withClauses<D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]): QueryModule<D> {
+  const extended = extendModule(module, clauses);
+  if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
+    for (const clause of clauses) if (clause[CLAUSE].readers) installReaders(clause[CLAUSE].readers);
+    checkReaders(extended.columns, installedReaders(), extended.source);
+  }
+  return extended;
+}
+
+/** The query object of a module: `define`'s, one with clauses, and a count. */
 function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   const { dialect, runtime } = module;
   const cardinality = (module.cardinality ?? "many") as C;
@@ -491,14 +528,16 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       query: standardQuery(module, (rows) => materialize(rows as Row[])) as ReturnType<typeof standardQuery<D, Materialize<Row, C>>> & { readonly cardinality: C },
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
-    run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
+    run: ((client: ClientFor<D>, params?: Params, options?: RunOptions<D>) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
     runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
-      argumentsOf(".runSync()", params, rest, false);
+      const { savepoint } = argumentsOf(".runSync()", params, rest, "sync");
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
-          if (!runtime.executeSync) throw refuseSync(`a ${dialect} statement has none`);
-          return materialize(runtime.executeSync(client, module, values) as Row[]);
+          const executeSync = runtime.executeSync;
+          if (!executeSync) throw refuseSync(`a ${dialect} statement has none`);
+          const rows = () => executeSync(client, module, values) as Row[];
+          return materialize(savepoint ? inSavepointSync(module, client as never, rows) : rows());
         } catch (error) {
           throw named(error);
         }
@@ -506,7 +545,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       const tracing = listening();
       return tracing ? tracing.traceSync(runOnce, trace(client, values, true)) : runOnce();
     }) as Query<Params, Row, C, D>["runSync"],
-    try: ((client: ClientFor<D>, params?: Params, options?: RunOptions) =>
+    try: ((client: ClientFor<D>, params?: Params, options?: RunOptions<D>) =>
       call(client, params, options).then(
         (value) => ({ value }),
         async (error) => {
@@ -520,9 +559,9 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       )) as Query<Params, Row, C, D>["try"],
     trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
       // A call made wrong is thrown, as `.runSync()` throws it, never returned as the database's error.
-      argumentsOf(".trySync()", params, rest, false);
+      argumentsOf(".trySync()", params, rest, "sync");
       try {
-        return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
+        return { value: query.runSync(client, ...([params, rest[0]] as SyncArgs<Params>)) };
       } catch (error) {
         const read = runtime.readErrorSync?.(error);
         if (read) return { error: read };
@@ -531,28 +570,21 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }) as Query<Params, Row, C, D>["trySync"],
     // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
     extend: ((...clauses: unknown[]) => {
-      if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
-      // A count returns a column of its own, read by the process's reader of its kind, which the
-      // clause installs, whichever clause's assembler wrote the query; a column no installed reader
-      // reads is refused rather than read as its text, as an older copy of reylo's count would be.
-      // Every other clause returns the columns the query was defined with.
-      const extended = extendModule(module, clauses);
-      if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
-        for (const clause of clauses) if (clause[CLAUSE].readers) installReaders(clause[CLAUSE].readers);
-        checkReaders(extended.columns, installedReaders(), extended.source);
-      }
-      return queryOf(extended);
+      if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit and offset from "reylo".`);
+      // An earlier copy of reylo's count() was a clause, which counted its query from inside `.extend()`.
+      if (clauses.some((clause) => clause[CLAUSE].stage === "count")) throw new TypeError(`${where}.extend() takes no count: count() takes the query it counts, as count(posts.extend(where\`…\`)).`);
+      return queryOf(withClauses(module, clauses));
     }) as unknown as Query<Params, Row, C, D>["extend"],
     watch: watchOn as Query<Params, Row, C, D>["watch"],
     bindClient: ((client: ClientFor<D>) =>
       Object.assign(
         (params?: Params, ...rest: unknown[]) => {
           try {
-            argumentsOf("the function .bindClient() returns", params, rest, false, true);
+            argumentsOf("the function .bindClient() returns", params, rest, "none", true);
           } catch (error) {
             return Promise.reject(error);
           }
-          return run(client, params ?? ({} as Params), undefined);
+          return run(client, params ?? ({} as Params), undefined, false);
         },
         { watch: (params?: Params, options?: unknown) => watchOn(client, params, options) },
       )) as Query<Params, Row, C, D>["bindClient"],
@@ -588,26 +620,33 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     return watch.subscribe(query as never, params, options);
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, `.run()` and `.try()` with the options after the parameters.
-  function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
-    let signal: AbortSignal | undefined;
+  function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions<D> | undefined): Promise<Materialize<Row, C>> {
+    let given: ReturnType<typeof optionsOf>;
     try {
-      signal = argumentsOf(".run()", params, [options], true);
+      given = argumentsOf(".run()", params, [options], "run");
     } catch (error) {
       return Promise.reject(error);
     }
-    return run(client, params ?? ({} as Params), signal);
+    return run(client, params ?? ({} as Params), given.signal, given.savepoint);
   }
-  // What follows the client in every way to run the statement: the parameters, then the options,
-  // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
+  // What follows the client in every way to run the statement: the parameters, then the options:
+  // `.run()` and `.try()` take a signal and a savepoint, and `.runSync()` and `.trySync()` a savepoint
+  // alone. The function `.bindClient()` returns refuses them, and a signal among the
   // parameters, rather than run a statement nothing can cancel as though it could be. The function
   // `.bindClient()` returns is also a callback (`inputs.map(q.bindClient(db))`), so it refuses only an argument
   // that carries a signal, and lets a caller's index and array through.
-  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takes: "run" | "sync" | "none", callback = false): ReturnType<typeof optionsOf> {
     const options = rest[0];
-    if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
-      throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
+    const takesOptions = takes === "run";
+    if (takes === "none" && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
+      throw new TypeError(`${where}Only .run(), .try(), .runSync() and .trySync() take options after the parameters: ${method} takes the parameters alone.`);
     }
-    const signal = takesOptions ? signalOf(options) : undefined;
+    if (takes === "sync" && rest.slice(1).some((a) => a !== undefined)) throw new TypeError(`${where}${method} takes the parameters and its options, { savepoint }, alone.`);
+    const given = takes === "none" ? { signal: undefined, savepoint: false } : optionsOf(options, dialect, takes === "sync" ? method : undefined);
+    // A savepoint among the parameters of a statement that takes none of that name was meant as an option, and would hold nothing.
+    if (takes !== "none" && params !== null && typeof params === "object" && Object.hasOwn(params, "savepoint") && typeof (params as { savepoint?: unknown }).savepoint === "boolean" && !def.params.includes("savepoint")) {
+      throw new TypeError(`${where}The statement takes no parameter named savepoint: pass it in the options after the parameters, as ${method.replace("()", "")}(db, ${def.params.length ? "{ ... }" : "{}"}, { savepoint: true }).`);
+    }
     // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
     if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
       throw new TypeError(
@@ -616,18 +655,18 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
           : `${where}The statement takes no parameter named signal, and ${method} takes no signal: only .run() and .try() do.`,
       );
     }
-    return signal;
+    return given;
   }
   function carriesSignal(a: unknown): boolean {
-    return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
+    return isSignal(a) || (a !== null && typeof a === "object" && (Object.hasOwn(a, "signal") || Object.hasOwn(a, "savepoint")));
   }
   // `.run()`, `.try()` and the function `.bindClient()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
-  function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined): Promise<Materialize<Row, C>> {
+  function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, savepoint: boolean): Promise<Materialize<Row, C>> {
     const tracing = listening();
-    if (!tracing) return runOnce(client, params, signal);
+    if (!tracing) return runOnce(client, params, signal, savepoint);
     const context = trace(client, params as Record<string, unknown>, false);
-    return tracing.tracePromise(() => runOnce(client, params, signal, context), context);
+    return tracing.tracePromise(() => runOnce(client, params, signal, savepoint, context), context);
   }
   function trace(client: unknown, params: Record<string, unknown>, sync: boolean): QueryTrace {
     return { query: query as unknown as QueryTrace["query"], client, params, sync };
@@ -635,10 +674,11 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   // A synchronous client answers before run returns, but its rows and its error still come
   // back through the promise, so run means the same on every client.
   // A signal already aborted sends nothing (src/execute.ts, `takeSignal`, for one that aborts later).
-  function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, context?: QueryTrace): Promise<Materialize<Row, C>> {
+  function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, savepoint: boolean, context?: QueryTrace): Promise<Materialize<Row, C>> {
     try {
       if (signal?.aborted) return Promise.reject(signal.reason);
-      const rows = execute(client, module, params as Record<string, unknown>, signal);
+      const statement = (c: ClientFor<D>) => execute(c, module, params as Record<string, unknown>, signal);
+      const rows = savepoint ? inSavepoint(module, client as never, statement as never, signal) as Promise<unknown[]> : statement(client);
       return Array.isArray(rows)
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
@@ -679,5 +719,11 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   }
   // A stream may come from another bundle, with different ParameterError and DecodeError classes.
   Object.defineProperty(query, MODULE, { value: Object.assign(module, { named }) });
+  Object.defineProperty(query, COUNTED, {
+    value: (clause: unknown) => {
+      if (!isClause(clause) || clause[CLAUSE].stage !== "count") throw new TypeError(`${where}A query's count takes the clause of count() from "reylo".`);
+      return queryOf(withClauses(module, [clause]));
+    },
+  });
   return query as Query<Params, Row, C, D> & QueryColumns<Row>;
 }

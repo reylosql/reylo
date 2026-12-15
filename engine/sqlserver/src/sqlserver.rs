@@ -6,7 +6,8 @@
 //! columns nullable, `count(*)` among them. The engine takes it as it is and narrows it where a
 //! rule of its own holds ([`crate::nulls`]); it reads a `sqlparser` tree of the statement for how
 //! many rows it returns ([`crate::cardinality`]) and which parameters may be null
-//! ([`crate::params`]).
+//! ([`crate::params`]), and asks the server whose an aggregate in a subquery is where the tree
+//! cannot tell ([`crate::levels`]).
 //!
 //! A file is a batch: one `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `MERGE`, its rows the
 //! `SELECT`'s or the `OUTPUT` clause's, or several statements with variables, `IF`, `WHILE` and
@@ -136,8 +137,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
-    // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
-    // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
+    // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
+    // ([`crate::levels`]), the unique keys of the tables its row count turns on
+    // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
@@ -154,14 +156,20 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Some(result)
     };
     let described = describe(&rewritten.sql);
-    let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
+    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    // Whose a subquery's aggregates are, where its text cannot tell: whether the server refuses
+    // them in the subquery's WHERE as no outer reference's, with error 147.
+    let levels = crate::levels::Levels::new(parsed, |asked| {
+        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{asked}")), declared.clone()], Scope::Statement)?;
+        Some(rows.is_ok_and(|rows| rows.iter().any(|r| int(r.get(13)) == 147)))
+    });
+    let mut plan = parsed.map(|s| crate::nulls::plan(s, &levels)).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
     let probe = plan.probe.as_deref().map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
-    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
@@ -202,7 +210,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len());
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    // Every aggregate a rule asked the server to place, placed: until then each read as the outer
+    // query's, and a rule bounded nothing by it.
+    levels.settled()?;
     // Each item's shape, in the column the item is: a `*` is the columns the others leave.
     let shapes = crate::analysis::by_column(json_plan.columns.clone(), &crate::analysis::places(&json_plan.widths, described.len()), described.len(), None);
     let columns: Vec<Column> = described
@@ -648,7 +659,7 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
 /// name of one part, bare, in brackets or in double quotes, compared without case.
-fn names_cte(ctes: &[String], name: &str) -> bool {
+pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
     let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
         Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
         _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
@@ -729,6 +740,27 @@ mod tests {
         assert_eq!((a.columns[0].nullable, a.columns[1].nullable), (false, true));
         assert_eq!(a.kind, Some(StatementKind::Select));
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_rollup_over_a_key_returns_its_row_and_the_total() {
+        let customers = |sql: &str| {
+            analyzed(sql, &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            })
+        };
+        for sql in ["select id, count(*) as n from dbo.customers where id = 1 group by rollup(id)", "select id, count(*) as n from dbo.customers where id = 1 group by cube(id)"] {
+            let a = customers(sql);
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+            assert_eq!(a.cardinality, Cardinality::Many, "{sql}");
+        }
+        assert_eq!(customers("select id, count(*) as n from dbo.customers where id = 1 group by id").cardinality, Cardinality::AtMostOne);
     }
 
     #[test]
