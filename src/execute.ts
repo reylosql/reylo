@@ -11,7 +11,6 @@
 
 import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
-import type { StandardQueryV1 } from "./standard-query.ts";
 import { describe, given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
 import { namedFields, schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
@@ -302,8 +301,6 @@ export type QueryModule<D extends Dialect = Dialect> = {
 export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
   /** What this driver takes, as the refusal of any other client names it. */
   readonly label: string;
-  /** A cursor takes its own connection. A driver without one never substitutes a buffered run. */
-  stream?(client: unknown, module: QueryModule, query: StandardQueryV1.Query, params: unknown, options: StreamOptions | undefined, named: (error: unknown) => unknown): AsyncIterable<unknown>;
   /** The rows of the statement on `c`, or undefined where `c` is not this driver's. */
   run?(c: AnyClient, prepared: P): Promise<unknown[]> | undefined;
   /** Whether `c` is this driver's and answers at once (SQLite's synchronous clients), which `runSync` then runs on. */
@@ -353,8 +350,6 @@ function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => 
  */
 export type Runtime<D extends Dialect = Dialect> = {
   readonly dialect: D;
-  /** Which clients can own a cursor, independent of whether the build included its driver. */
-  cursorPool?(client: unknown): boolean;
   /** The rows of the bound statement on `c`, or undefined where `c` is none of this database's clients that answer through a promise. */
   run(c: AnyClient, query: QueryModule<D>, bound: Bound): Promise<unknown[] | undefined>;
   /** How `c` runs bound statements as one batch, by the first of the module's drivers that runs one there (`executeBatch`), or undefined where none does. */
@@ -403,8 +398,6 @@ export type AbortSignal = {
   addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
   removeEventListener(type: "abort", listener: () => void): void;
 };
-
-export type StreamOptions = { readonly signal?: AbortSignal | undefined; readonly pageSize?: number | undefined };
 
 /** What `.run()` and `.try()` take after the parameters. */
 export type RunOptions = {

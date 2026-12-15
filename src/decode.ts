@@ -31,7 +31,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, readsExactJson, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, checkedOut, driversOf, EFFECT_SQL, isSignal, knexDriver, signalOf, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
@@ -399,11 +399,12 @@ function pairedAnew(fields: readonly Field[], columns: Columns | undefined, rena
  * the declared one (a column a migration retyped or replaced) is read by its type. Postgres gives an
  * array of every rank one oid, so an array's kind is compared without its rank. A row type's oid
  * (`record`, a shared catalog's) says nothing of its fields, and the declaration does; nor does a
- * type the database created, which the declaration names.
+ * type the database created, which the declaration names. A cursor cannot look up those types
+ * while the portal is open, so it requires a known built-in.
  */
-function fits(f: Field, c: Columns[number]): boolean {
+export function fits(f: Field, c: Columns[number], requireBuiltin = false): boolean {
   const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
-  return b === undefined || rankless(b.kind) === rankless(c[1]);
+  return b === undefined ? !requireBuiltin : rankless(b.kind) === rankless(c[1]);
 }
 
 const rankless = (kind: Kind): Kind => {
@@ -517,7 +518,7 @@ function pgTypes(key: object, exact = false) {
 }
 type PgTypes = ReturnType<typeof pgTypes>;
 
-const refuseBinary = () =>
+export const refuseBinary = () =>
   new TypeError(`Reylo cannot read this pg client's results: it was set up with binary: true (or pg.defaults.binary), which pg 8 reads wrong (an int8 comes back as another number). Reylo decodes every value from the server's text; leave binary off.`);
 
 // pg's native client (pg.native, over pg-native) ignores the `types` a query passes, so Reylo's
@@ -634,7 +635,7 @@ async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { di
 }
 
 /** A decoder table that keeps every value its text: the catalog's rows, whatever the app registered. */
-const asText = { getTypeParser: () => (x: string) => x };
+export const asText = { getTypeParser: () => (x: string) => x };
 
 /**
  * Neon's neon(), a function in every version, with transaction(): an object with a query() and a
@@ -1264,7 +1265,7 @@ type NodeProcess = { argv?: string[]; cwd(): string; getBuiltinModule?(id: strin
  * (Node 20.16 and Bun) rather than an import, so that a bundler finds nothing to resolve or warn
  * about in an app without it; from the app's entry script, then from its working directory.
  */
-function appPackage<T>(name: string, why: string): T {
+export function appPackage<T>(name: string, why: string): T {
   const proc = (globalThis as { process?: NodeProcess }).process;
   const createRequire = proc?.getBuiltinModule?.("node:module")?.createRequire;
   if (!proc || !createRequire) throw new TypeError(`${why}, which it loads through Node's process.getBuiltinModule, and this runtime has none.`);
@@ -1468,205 +1469,9 @@ export const pgliteDriver: PostgresDriver = {
 };
 
 /** pg's Client, PoolClient and Pool, and Neon's and @vercel/postgres's, which are pg's shape. */
-const pgLabel = "query(text, values) as on pg, Neon's Pool and Client, and @vercel/postgres";
-function runPg(c: Client, p: Prepared) {
-  if (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function"))) {
-    return queryPg(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite));
-  }
-  return undefined;
-}
-export const pgDriver: PostgresDriver = { label: pgLabel, run: runPg };
-
-type Page = { rows: (string | null)[][]; fields: { name: string; dataTypeID: number }[] | undefined };
-type Cursor = {
-  read(size: number, callback: (error: unknown, rows: Page["rows"], result?: Page) => void): void;
-  close(): Promise<void>;
-  on(event: "error", fail: (error: unknown) => void): void;
-};
-type CursorClass = new (text: string, values: readonly unknown[], options: { rowMode: "array"; types: typeof asText }) => Cursor;
-let Cursor: CursorClass | undefined;
-
-/** The pg Pool alone, not a Client or PoolClient whose other queries would queue behind the portal. */
-function cursorPool(client: unknown): client is { connect(): Promise<Client> } {
-  if (!client || typeof client !== "object" || !("Client" in client)) return false;
-  const pool = client as AnyClient;
-  const proto = pool.Client?.prototype;
-  return typeof pool.connect === "function" && typeof pool.idleCount === "number" && typeof proto?.getTypeParser === "function" && !("neonConfig" in proto);
-}
-
-/** Aim for 4 MiB on the next fetch, using the last page's wire width. */
-function nextSize(rows: Page["rows"]): number {
-  const { Buffer } = globalThis as unknown as { Buffer: { byteLength(value: string): number } };
-  let bytes = 0;
-  for (const row of rows) for (const value of row) bytes += 4 + (value === null ? 0 : Buffer.byteLength(value));
-  return Math.max(1, Math.min(8192, Math.floor(4194304 * rows.length / Math.max(bytes, 1))));
-}
-
-/** The cursor owns the checkout until it closes. close() queues behind a blocked read, so on
- * cancellation discard the checkout instead, even while the consumer is suspended at a yield. */
-async function openCursor(client: Client, cursor: Cursor, signal: AbortSignal | undefined, module: QueryModule, named: (error: unknown) => unknown) {
-  if (signal?.aborted) {
-    client.release();
-    throw signal.reason;
-  }
-  if (client.binary) {
-    client.release();
-    throw refuseBinary();
-  }
-  // A query_timeout timer on a custom submittable can fire after the checkout has gone back.
-  if (client.pipeline || client.connectionParameters?.query_timeout || typeof client.connection?.execute !== "function") {
-    client.release();
-    throw new TypeError(".stream() needs a pg Pool without pipeline or query_timeout.");
-  }
-  if (client.getTransactionStatus && client.getTransactionStatus() !== "I") {
-    client.release(true);
-    throw new TypeError(".stream() needs an idle connection, not an open transaction.");
-  }
-  let released = false;
-  let failure: { error: unknown } | undefined;
-  let interrupt: ((error: unknown) => void) | undefined;
-  function release(destroy = false) {
-    if (released) return;
-    released = true;
-    signal?.removeEventListener("abort", abort);
-    client.off("error", fail);
-    client.release(destroy);
-  }
-  function fail(error: unknown) {
-    if (released) return;
-    failure = { error };
-    interrupt?.(error);
-    release(true);
-  }
-  function check() {
-    if (signal?.aborted) throw signal.reason;
-    if (failure) throw failure.error;
-  }
-  function abort() {
-    fail(signal!.reason);
-  }
-  async function wait<T>(operation: Promise<T>) {
-    try {
-      const value = await new Promise<T>((resolve, reject) => {
-        interrupt = reject;
-        operation.then(resolve, reject);
-      });
-      check();
-      return value;
-    } catch (error) {
-      release(true);
-      throw error;
-    } finally {
-      interrupt = undefined;
-    }
-  }
-  client.on("error", fail);
-  cursor.on("error", fail);
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    // Check for a disconnected client even while waiting on a lock. SET LOCAL lasts only
-    // until the rollback and costs no round trip on a read with no signal.
-    if (signal) await wait(client.query("begin read only; set local client_connection_check_interval = '50ms'"));
-    // Standard Query encodes values without a connection. Check this session's money locale
-    // on the checkout itself, before the portal would block another query.
-    if (module.runtime.before) await wait(module.runtime.before(client, module));
-    check();
-    client.query(cursor);
-  } catch (error) {
-    release(true);
-    throw signal?.aborted && signal.reason === error ? error : named(error);
-  }
-  return {
-    check,
-    read(size: number) {
-      check();
-      // The promise form of read() loses the field metadata. Even the callback omits it
-      // on a read past the end, where the driver returns just an empty array.
-      return wait(new Promise<Page>((resolve, reject) => {
-        cursor.read(size, (error, rows, result) => error ? reject(error) : resolve({ rows, fields: result?.fields }));
-      }));
-    },
-    async close() {
-      if (released) return;
-      try {
-        await wait(cursor.close());
-        if (signal) await wait(client.query("rollback"));
-      } finally {
-        release();
-      }
-    },
-  };
-}
-
-/** Only an app with pg-cursor needs the cursor alongside pg's usual query(). */
-export const pgCursorDriver: PostgresDriver = {
-  label: pgLabel,
-  run: runPg,
-  async *stream(pool, module, query, params, options, named) {
-    const where = module.source ? `${module.source}: ` : "";
-    const columns = module.columns;
-    if (module.readOnly !== true || query.dialect !== "postgres" || query.cardinality !== "many" || !columns) throw new TypeError(`${where}.stream() takes a read-only, many-row Postgres query with known columns.`);
-    if (!cursorPool(pool)) throw new TypeError(`${where}.stream() takes a pg Pool.`);
-    if (isSignal(params)) throw new TypeError(`${where}Pass { signal } after the parameters, not an AbortSignal in their place.`);
-    if (params !== null && typeof params === "object") {
-      for (const key of ["signal", "pageSize"]) {
-        if (Object.hasOwn(params, key) && !module.params.includes(key)) throw new TypeError(`${where}Pass ${key} in the options after the parameters, not among them.`);
-      }
-    }
-    if (options !== undefined && (!options || typeof options !== "object" || isSignal(options) || Object.keys(options).some((key) => key !== "signal" && key !== "pageSize"))) {
-      throw new TypeError(`${where}.stream() takes { pageSize, signal } after the parameters.`);
-    }
-    const signal = signalOf({ signal: options?.signal });
-    if (signal?.aborted) throw signal.reason;
-    const pageSize = options?.pageSize;
-    // A zero row count in the Postgres protocol means *all* rows.
-    if (pageSize !== undefined && (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 8192)) throw new RangeError(`${where}pageSize must be an integer from 1 to 8192.`);
-    let values;
-    try {
-      values = query.encode(params);
-    } catch (error) {
-      throw named(error);
-    }
-    Cursor ??= appPackage<CursorClass>("pg-cursor", "Reylo streams on a pg Pool with the app's own pg-cursor package");
-    const cursor = new Cursor(query.text, values, { rowMode: "array", types: asText });
-    if (signal?.aborted) throw signal.reason;
-    const client = await checkedOut(pool.connect(), signal, (c) => c.release());
-    const connection = await openCursor(client, cursor, signal, module, named);
-    try {
-      let size = pageSize ?? 128;
-      let first = true;
-      for (;;) {
-        const { rows, fields } = await connection.read(size);
-        // A short page arrives after ReadyForQuery. End the transaction before the consumer can pause.
-        const done = rows.length < size;
-        if (done) await connection.close();
-        if (first) {
-          // No catalog query can run on this checkout while the portal is open. Refuse a
-          // type its oid cannot verify, rather than decode a changed column by its old type.
-          if (!fields || fields.length !== columns.length || fields.some(({ name, dataTypeID: oid }, i) => name !== columns[i]![0] || ROW_OIDS.has(oid) || !builtin(oid) || !fits({ name, oid }, columns[i]!))) {
-            throw new TypeError(`${where}.stream() needs unchanged columns of built-in Postgres types.`);
-          }
-          first = false;
-        }
-        if (!rows.length) return;
-        let decoded;
-        try {
-          decoded = query.decode(rows) as unknown[];
-        } catch (error) {
-          throw named(error);
-        }
-        for (const row of decoded) {
-          connection.check();
-          yield row;
-        }
-        connection.check();
-        if (done) return;
-        size = pageSize ?? nextSize(rows);
-      }
-    } finally {
-      await connection.close();
-    }
-  },
+export const pgDriver: PostgresDriver = {
+  label: "query(text, values) as on pg, Neon's Pool and Client, and @vercel/postgres",
+  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
 };
 
 /** Neon's neon() function: from 1.0 its query(text, params, options); before, the function itself, called with them. Its unsafe() builds a fragment for a template instead of running anything. */
@@ -1878,7 +1683,6 @@ const missingDimensions = (source?: string): never => {
 /** Postgres's half of the run time (src/execute.ts, `Runtime`), which `definePostgresQuery` passes. */
 export const postgres: Runtime<"postgres"> = {
   dialect: "postgres",
-  cursorPool,
   run: runPostgres,
   batch: batchPostgres,
   before: beforePostgres,
@@ -1890,6 +1694,6 @@ export const postgres: Runtime<"postgres"> = {
 };
 
 /** Every Postgres driver, in the order they are tried, which `defineQuery` passes; a module passes the ones its project installs (src/loader.ts, `moduleDrivers`). */
-export const postgresDrivers: readonly DriverClient<"postgres", any>[] = [effectDriver, slonikDriver, drizzlePostgresDriver, knexDriver, pgPromiseDriver, pgliteDriver, pgCursorDriver, neonDriver, postgresJsDriver, bunPostgresDriver];
+export const postgresDrivers: readonly DriverClient<"postgres", any>[] = [effectDriver, slonikDriver, drizzlePostgresDriver, knexDriver, pgPromiseDriver, pgliteDriver, pgDriver, neonDriver, postgresJsDriver, bunPostgresDriver];
 
 export { DecodeError, parseArray } from "./values.ts";

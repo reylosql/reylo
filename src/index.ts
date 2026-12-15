@@ -5,16 +5,17 @@ import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
+import { errorsAt, MODULE } from "./query-internals.ts";
 import { watcherOf, type StandardWatchV1 } from "./standard-watch.ts";
 import type { Structured } from "./rows.ts";
 import { lastOfEach, type RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
 import { allValueChecks, type ValueChecks } from "./value-checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allReaders, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
-import type { AbortSignal, PgQueryClient, RunOptions, StreamOptions } from "./execute.ts";
+import type { AbortSignal, RunOptions } from "./execute.ts";
 import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
@@ -31,6 +32,7 @@ export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlCl
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export type { StandardWatchV1 } from "./standard-watch.ts";
+export { stream } from "./stream.ts";
 export { checks } from "./checks.ts";
 export { codecRuntime, type CodecRuntime } from "./codecs.ts";
 export { postgresTypes } from "./postgres-types.ts";
@@ -144,11 +146,6 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    */
   run(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<Materialize<Row, C>>;
   /**
-   * Reads a many-row Postgres query one row at a time, on a pg Pool with pg-cursor installed.
-   * After the parameters, `{ pageSize, signal }` sets the rows per fetch and cancels the read.
-   */
-  stream(pool: [D, C] extends ["postgres", "many"] ? PgPool : never, ...args: StreamArgs<Params>): AsyncIterable<Row>;
-  /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
    * `db.transaction(fn)`, whose function cannot await.
@@ -184,26 +181,14 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    */
   watch<W extends StandardWatchV1<D>>(client: W & StandardWatchV1.InferRequires<W, this>, ...args: WatchArgs<Params, StandardWatchV1.InferOptions<W, this>>): StandardWatchV1.InferResult<W, this>;
   /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. On a client that watches queries, `get.watch({ id: 1 })` watches it too. */
-  bindClient<W extends ClientFor<D> & StandardWatchV1<D>>(client: W): BoundClient<Params, Row, C> & BoundWatch<Params, W, this> & BoundStream<Params, Row, C, D, W>;
-  bindClient<T extends ClientFor<D>>(client: T): BoundClient<Params, Row, C> & BoundStream<Params, Row, C, D, T>;
+  bindClient<W extends ClientFor<D> & StandardWatchV1<D>>(client: W): BoundClient<Params, Row, C> & BoundWatch<Params, W, this>;
+  bindClient(client: ClientFor<D>): BoundClient<Params, Row, C>;
   /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bindParams({ id: 1 }), …])`, and `.watch(client)` watches. */
   bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D, OrderOf<this>>;
 }
 
 /** The function `.bindClient()` returns: the statement run on its client. */
 export type BoundClient<Params, Row, C extends Cardinality> = (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
-
-type PgPool = PgQueryClient & {
-  readonly idleCount: number;
-  connect(): Promise<{ release(destroy?: boolean): void; readonly neonConfig?: never }>;
-};
-type StreamArgs<P> = {} extends P ? [params?: P, options?: StreamOptions] : [params: P, options?: StreamOptions];
-type BoundStream<P, Row, C, D, T> = Dialect extends D ? {} : [D, C, T] extends ["postgres", "many", PgPool] ? { stream(...args: StreamArgs<P>): AsyncIterable<Row> } : {};
-
-/** Reads the rows of a many-row Postgres query on a pg Pool, as `query.stream(pool, params, options)` does. */
-export function stream<P, Row>(pool: PgPool, query: Pick<Query<P, Row, "many", "postgres">, "dialect" | "~reylo" | "stream">, ...args: StreamArgs<NoInfer<P>>): AsyncIterable<Row> {
-  return query.stream(pool, ...args);
-}
 
 /** The `.watch()` of the function `.bindClient()` returns on a client that watches queries: the query watched on it. */
 export interface BoundWatch<Params, W extends StandardWatchV1, Q extends StandardTypedV1> {
@@ -480,16 +465,13 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   return queryOf<Params, Row, C, D>(module);
 }
 
-/** The key of each query's module, which its clauses are assembled over (src/clauses.ts): a registered symbol, so that a query another copy of reylo built has one too. */
-const MODULE: unique symbol = Symbol.for("reylo.module") as never;
-
 /** The query object of a module: `define`'s, and one with clauses. */
 function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   const { dialect, runtime } = module;
   const cardinality = (module.cardinality ?? "many") as C;
-  const cursorPool = cardinality === "many" && runtime.cursorPool;
   // Reylo's own errors about the query start with its file.
   const where = module.source ? `${module.source}: ` : "";
+  const named = errorsAt(where);
   const def = { sql: module.sql, params: module.params, source: module.source, value: module.value };
   const query: Query<Params, Row, C, D> = {
     dialect,
@@ -506,7 +488,6 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
-    stream: streamOn as Query<Params, Row, C, D>["stream"],
     runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
       argumentsOf(".runSync()", params, rest, false);
       const values = (params ?? {}) as Record<string, unknown>;
@@ -561,7 +542,6 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
           return run(client, params ?? ({} as Params), undefined);
         },
         { watch: (params?: Params, options?: unknown) => watchOn(client, params, options) },
-        cursorPool && cursorPool(client) ? { stream: streamOn.bind(null, client) } : undefined,
       )) as Query<Params, Row, C, D>["bindClient"],
     bindParams: ((params?: Params) => {
       // `.watch()` hands the client the parameters as they were given, `undefined` where they were left out.
@@ -588,11 +568,6 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       return tracing.tracePromise(() => read(context), context);
     },
   });
-  function streamOn(client: unknown, params?: Params, options?: StreamOptions) {
-    const cursor = cursorPool && module.drivers?.find((driver) => driver.stream)?.stream;
-    if (!cursor) throw new TypeError(`${where}.stream() needs a many-row Postgres query built with pg-cursor.`);
-    return cursor(client, module, query["~standard"].query, params, options, named);
-  }
   // `.watch()`, and the `.watch()` of a query with its client or its parameters bound. The client owns
   // everything about watching, so its own errors and its result pass through as they are.
   function watchOn(client: unknown, params: Params | undefined, options: unknown): unknown {
@@ -609,15 +584,15 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }
     return run(client, params ?? ({} as Params), signal);
   }
-  // What follows the client in a buffered run: the parameters, then the options,
-  // which `.run()` and `.try()` take. The others refuse them, and a signal among the
+  // What follows the client in every way to run the statement: the parameters, then the options,
+  // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
   // parameters, rather than run a statement nothing can cancel as though it could be. The function
   // `.bindClient()` returns is also a callback (`inputs.map(q.bindClient(db))`), so it refuses only an argument
   // that carries a signal, and lets a caller's index and array through.
   function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
     const options = rest[0];
     if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
-      throw new TypeError(`${where}${method} takes the parameters alone. Pass options to .run() or .try().`);
+      throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
     }
     const signal = takesOptions ? signalOf(options) : undefined;
     // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
@@ -625,7 +600,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       throw new TypeError(
         takesOptions
           ? `${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`
-          : `${where}The statement takes no parameter named signal, and ${method} takes no signal. Pass { signal } to .run() or .try().`,
+          : `${where}The statement takes no parameter named signal, and ${method} takes no signal: only .run() and .try() do.`,
       );
     }
     return signal;
@@ -673,18 +648,6 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       warnRetyped(def.source, changed);
     }
     return rows;
-  }
-  // Reylo's errors about a parameter's value or a column's value take the file, as the row counts'
-  // below do. The driver's own errors, and Reylo's about the client, pass through as they are.
-  function named(error: unknown): unknown {
-    if (where && (error instanceof ParameterError || error instanceof DecodeError) && !error.message.startsWith(where)) {
-      const message = error.message;
-      error.message = where + message;
-      // V8 writes the stack when it is first read, with the message as it is then; a stack written
-      // earlier (read before, or on Bun) still has the old message in its first line.
-      if (typeof error.stack === "string" && !error.stack.includes(error.message)) error.stack = error.stack.replace(message, () => error.message);
-    }
-    return error;
   }
   const element = def.value ? onlyValue : (row: unknown) => row;
   function materialize(rows: Row[]): Materialize<Row, C> {

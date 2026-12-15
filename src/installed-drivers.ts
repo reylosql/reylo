@@ -253,10 +253,7 @@ export function installedDrivers(dialect: Dialect, app: string | null, options: 
       else if (!input.listings.has(path)) watched.add(path);
     }
   }
-  // pg-cursor augments pg, not another driver to name in js.drivers. As with the drivers
-  // themselves, keep the capability when nothing tells us what the app has.
-  const drivers = keep.map(([driver]) => driver === "pgDriver" && (read === undefined || has("pg-cursor")) ? "pgCursorDriver" : driver);
-  return { drivers, watched: [...watched], missing: [...missing], ...(result?.paths ?? { directories: [], listings: new Map(), manifestDirs: [] }) };
+  return { drivers: keep.map(([driver]) => driver), watched: [...watched], missing: [...missing], ...(result?.paths ?? { directories: [], listings: new Map(), manifestDirs: [] }) };
 }
 
 /** Resolve owners afresh: a nearer manifest can appear under a cached package. */

@@ -54,7 +54,7 @@ const HELD: Record<Dialect, string[]> = {
 };
 
 /** "reylo/module", which a module a build step writes imports, from the sources. */
-const ALIAS = { "reylo/module": join(ROOT, "src", "module.ts") };
+const ALIAS = { "reylo/module": join(ROOT, "src", "module.ts"), reylo: join(ROOT, "src", "index.ts") };
 
 /** The module a build step writes for a statement of one int column, on each dialect's usual driver alone: pg, mysql2, better-sqlite3. */
 const MODULE: Record<Dialect, string> = {
@@ -83,9 +83,17 @@ test("a bundle of a query holds its dialect's drivers, and no other dialect's no
   }
 });
 
-test("a bundle holds js.codecs and Postgres's rarer types where a module passes them", async () => {
-  const cursor = await bundle(MODULE.postgres.replaceAll("pgDriver", "pgCursorDriver"));
+test("only a bundle that imports stream holds the Postgres cursor", async () => {
+  const read = MODULE.postgres.replace('cardinality: "one"', 'cardinality: "many", readOnly: true');
+  const ordinary = await bundle(`import { batch } from "reylo"; export { batch };\n${read}`);
+  assert.ok(!ordinary.files.includes("src/stream.ts"));
+  assert.doesNotMatch(ordinary.text, /pg-cursor|client_connection_check_interval/);
+  const cursor = await bundle(`import { stream } from "reylo";\n${read}\nexport const rows = pool => stream(pool, q);`);
+  assert.ok(cursor.files.includes("src/stream.ts"));
   assert.match(cursor.text, /client_connection_check_interval/);
+});
+
+test("a bundle holds js.codecs and Postgres's rarer types where a module passes them", async () => {
   const coded = await bundle(`import { definePostgresQuery, codecRuntime, readTimestamptz, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select now() as at", params: [], columns: [["at", "timestamptz"]], codecs: { at: "instant" }, codecRuntime, readers: { timestamptz: readTimestamptz }, drivers: [pgDriver] });`);
   assert.ok(coded.files.includes("src/codecs.ts"));
   const typed = await bundle(`import { definePostgresQuery, postgresTypes, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select point(1, 2) as p", params: [], columns: [["p", "point"]], postgresTypes, drivers: [pgDriver] });`);
