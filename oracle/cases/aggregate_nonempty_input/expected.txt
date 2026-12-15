@@ -98,6 +98,8 @@ outer_having.sql: at_most_one () -> { s: int8?, j: json int32[] }
 outer_in_from_subquery.sql: many () -> { j: json any[]? }
 outer_in_values.sql: many () -> { s: int8? }
 outer_ungrouped.sql: many () -> { s: int8?, j: json int32[]? }
+probe_outer_aggregate_grouped.sql: many () -> { j: jsonb { m: string? }? }
+probe_outer_aggregate_lateral.sql: many () -> { j: jsonb { m: any }? }
 right_join_source.sql: one () -> { j: json int32[], s: int8 }
 rollup.sql: many () -> { tier: int4?, s: int8?, a: int4[]? }
 scalar_no_from.sql: many () -> { id: int4, one: int8, j: json int32[] } key (id)

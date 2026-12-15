@@ -3844,10 +3844,15 @@ impl Reader<'_> {
         };
         let lockstep = select_lockstep(select, self.dialect, self.trust);
         // The subquery's own aggregates have a row where its groups do; one of a query around it
-        // has a row where that query's do.
+        // has a row where that query's do. A probe's own SELECT may hold the FROM items of queries
+        // around the one it stands for, so an aggregate of theirs in a subquery is placed at its
+        // top, whose GROUP BY is no group of that aggregate's ([`Trust::probe`]).
         let nonempty = match self.nonempty.is_empty() {
             true => Vec::new(),
-            false => self.nonempty.iter().copied().chain([self.dialect == Dialect::Postgres && nonempty_input(select, self.trust, &|f| level.owns(f))]).collect(),
+            false => {
+                let around = self.nonempty.iter().enumerate().map(|(at, &fact)| fact && !(self.trust.probe && at == 0));
+                around.chain([self.dialect == Dialect::Postgres && nonempty_input(select, self.trust, &|f| level.owns(f))]).collect()
+            }
         };
         let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new(), untested: false, aggregating: 0 };
         let value = inner_reader.read(inner);
@@ -6456,6 +6461,9 @@ mod tests {
         assert!(!probed("SELECT json_agg(n) FROM todos HAVING count(*) > 0"));
         assert!(probed("SELECT json_agg(n) FROM todos GROUP BY owner_id"));
         assert!(probed("SELECT (SELECT json_agg(x) FROM (VALUES (1), (2)) v (x))"));
+        // A probe may hold a query around the one it stands for in its FROM, whose aggregate in a
+        // subquery is then placed at its top.
+        assert!(!probed("SELECT (SELECT json_agg(t.n)) FROM todos t GROUP BY t.owner_id"));
         // A `count` or a comparison a user also defined proves nothing.
         for name in ["count", ">"] {
             let shadowed = Trust { shadowed: HashSet::from([name.to_string()]), ..Trust::default() };

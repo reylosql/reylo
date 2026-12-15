@@ -1114,9 +1114,13 @@ impl Builder<'_> {
 
     /// Whether a plain aggregate where the walk stands has a row in every group: the query that owns
     /// it ([`Builder::owner`]) holds one in each ([`Frame::nonempty`]). One owned by a query around
-    /// a subquery reads that query's rows, whatever the subquery's groups hold.
+    /// a subquery reads that query's rows, whatever the subquery's groups hold. A probe's own SELECT
+    /// may hold the FROM items of queries around the one it stands for, so an aggregate of theirs in
+    /// a subquery is placed at its top, whose GROUP BY is no group of that aggregate's
+    /// ([`crate::infer::Trust::probe`]).
     fn has_rows(&self, f: &protobuf::FuncCall) -> bool {
-        serde_json::to_value(f).ok().and_then(|call| self.owner(&call)).is_some_and(|at| self.stack[at].nonempty)
+        let depth = self.stack.len() - 1;
+        serde_json::to_value(f).ok().and_then(|call| self.owner(&call)).is_some_and(|at| self.stack[at].nonempty && !(self.trust.probe && at == 0 && depth > 0))
     }
 
     /// Whether every group the aggregates of a SELECT nested where the walk stands read holds a
@@ -2567,6 +2571,12 @@ mod tests {
         assert!(field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p"));
         assert!(!field("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title) FROM (VALUES (1)) v (x))) AS o FROM posts p"));
+        // A probe may hold a query around the one it stands for in its FROM, whose aggregate in a
+        // subquery is then placed at its top: the probe's GROUP BY is no group of that aggregate's.
+        let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
+        let probe = Trust { probe: true, ..Trust::default() };
+        let probed = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &probe, &columns);
+        assert!(matches!(&probed.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", probed.columns);
     }
 
     #[test]
