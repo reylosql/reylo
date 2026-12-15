@@ -8,20 +8,13 @@ export class SelectorWatch {
   // without postponing an already scheduled check during sustained churn.
   private static readonly live = new Set<SelectorWatch>();
   private static readonly settling = new Map<number, NodeJS.Timeout>();
-  private static lastRestart = 0;
   private static settle(): void {
     if (process.platform !== "darwin" || !this.live.size) return;
-    this.lastRestart = Date.now();
     for (const delay of [100, 1_000]) {
-      if (this.settling.has(delay)) continue;
+      const existing = this.settling.get(delay);
+      if (existing && delay === 100) continue;
+      if (existing) clearTimeout(existing);
       const check = () => {
-        const remaining = delay === 1_000 ? delay - (Date.now() - this.lastRestart) : 0;
-        if (remaining > 0) {
-          const timer = setTimeout(check, remaining);
-          timer.unref();
-          this.settling.set(delay, timer);
-          return;
-        }
         this.settling.delete(delay);
         for (const watch of this.live) watch.reconcile();
       };

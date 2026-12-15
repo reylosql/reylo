@@ -54,10 +54,12 @@ test("selector changes survive a restarted macOS watch stream", (t) => {
     const lateDir = join(root, "late");
     mkdirSync(lateDir);
     late.add([join(lateDir, "project.yaml")]);
+    const clock = t.mock.method(Date, "now", () => -60_000).mock;
     t.mock.timers.tick(200);
     writeFileSync(file, "fourth value\n");
     t.mock.timers.tick(850);
     assert.equal(changes, 4, "the trailing check follows the final restart");
+    clock.restore();
 
     const nested = join(root, "nested", "parent");
     const target = join(nested, "project.yaml");
