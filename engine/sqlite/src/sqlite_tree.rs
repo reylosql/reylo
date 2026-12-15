@@ -992,9 +992,10 @@ mod tests {
         ];
         // What a statement reads and writes, which the module's own SQL would stand in for.
         let reading = |t: &Tree| {
-            let mut tables: Vec<&String> = t.tables.keys().collect();
+            let (mut tables, mut virtual_tables): (Vec<&String>, Vec<&String>) = (t.tables.keys().collect(), t.virtual_tables.keys().collect());
             tables.sort();
-            format!("{:?} {:?} {:?} {:?} {tables:?}", t.dml.as_ref().map(|d| (&d.kind, &d.table)), t.statement.as_ref().map(|s| s.from.iter().map(|f| &f.table).collect::<Vec<_>>()), names(t), t.pragma.as_ref().map(|p| &p.name))
+            virtual_tables.sort();
+            format!("{:?} {:?} {:?} {:?} {tables:?} {virtual_tables:?}", t.dml.as_ref().map(|d| (&d.kind, &d.table)), t.statement.as_ref().map(|s| s.from.iter().map(|f| &f.table).collect::<Vec<_>>()), names(t), t.pragma.as_ref().map(|p| &p.name))
         };
         let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (steps, sql, table) in schemas {
