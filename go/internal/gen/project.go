@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"github.com/reylosql/reylo/go/internal/engine"
 )
@@ -35,9 +36,10 @@ type projects struct {
 	config string            // REYLO_CONFIG, from the working directory
 	stops  []string          // the home directory, as written and with its links resolved
 	of     map[string]string // a project file or package directory, and its Reylo directory ("" for none)
-	// dir reads a project file's text as the engine does: its dir, nil where it names none, and
-	// whether the file is one the engine reads.
-	dir func(text string) (*string, bool, error)
+	// dir reads a project file's text as the engine does, its variables read from the environment
+	// and the .env files it names beside root: its dir, nil where it names none, and whether the file
+	// is one the engine reads.
+	dir func(text, root string) (*string, bool, error)
 }
 
 func newProjects() *projects {
@@ -185,9 +187,12 @@ func (p *projects) reyloDir(file, from string) (string, error) {
 		if err != nil {
 			return "", nil
 		}
-		dir, read, err := p.dir(string(text))
-		if err != nil || !read {
-			return "", err
+		dir, read, err := p.dir(string(text), root)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", file, err)
+		}
+		if !read {
+			return "", nil
 		}
 		if dir != nil {
 			name = *dir
@@ -212,20 +217,66 @@ func (p *projects) root(from, file string) string {
 	return from
 }
 
-// engineDir reads a project file's dir through the engine's config request.
-func engineDir(text string) (*string, bool, error) {
-	out, err := engine.Call("sqlite", map[string]string{"op": "config", "text": text})
-	if err != nil {
+// engineDir reads a project file's dir through the engine's envFiles and config requests, as the
+// engine reads it itself (Project::resolve_from in engine/native/src/project.rs): its variables from
+// the environment, then the .env files it names beside root, the first to set one winning, which the
+// env key itself names from the environment alone. A dir that names a variable nothing sets is
+// refused, as the engine refuses it.
+func engineDir(text, root string) (*string, bool, error) {
+	environment := map[string]string{}
+	for _, pair := range os.Environ() {
+		if name, value, ok := strings.Cut(pair, "="); ok && name != "" {
+			environment[name] = value
+		}
+	}
+	ask := func(request map[string]any, answer any) error {
+		out, err := engine.Call("sqlite", request)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(out, answer); err != nil {
+			return fmt.Errorf("reading the engine's answer to a project file: %w", err)
+		}
+		return nil
+	}
+	var listed struct {
+		Status string    `json:"status"`
+		Env    *[]string `json:"env"`
+	}
+	if err := ask(map[string]any{"op": "envFiles", "text": text, "environment": environment}, &listed); err != nil {
 		return nil, false, err
+	}
+	if listed.Status != "envFiles" {
+		return nil, false, nil
+	}
+	envFiles := []string{".env.local", ".env"}
+	if listed.Env != nil {
+		envFiles = *listed.Env
+	}
+	files := map[string]string{}
+	for _, f := range envFiles {
+		for name, value := range readEnvFile(filepath.Join(root, f)) {
+			if _, ok := files[name]; !ok {
+				files[name] = value
+			}
+		}
 	}
 	var answer struct {
 		Status string `json:"status"`
 		Config struct {
-			Dir *string `json:"dir"`
+			Dir   *string             `json:"dir"`
+			Unset map[string][]string `json:"unset"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal(out, &answer); err != nil {
-		return nil, false, fmt.Errorf("reading the engine's answer to a project file: %w", err)
+	if err := ask(map[string]any{"op": "config", "text": text, "environment": environment, "files": files}, &answer); err != nil {
+		return nil, false, err
+	}
+	if names := answer.Config.Unset["dir"]; len(names) > 0 {
+		named := make([]string, len(names))
+		for i, n := range names {
+			named[i] = "${" + n + "}"
+		}
+		return nil, false, fmt.Errorf("\"dir\" names %s, which neither the environment nor %s sets", strings.Join(named, ", "), strings.Join(envFiles, " nor "))
 	}
 	return answer.Config.Dir, answer.Status == "config", nil
 }

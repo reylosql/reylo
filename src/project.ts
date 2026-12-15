@@ -3,8 +3,8 @@
 // `REYLO_CONFIG` names another file. It is read by the engine so that every reylo tool reads the
 // same YAML the same way, with the variables of the environment: the process environment first,
 // then the `.env` files the project file names under `env` (by default `.env.local`, then `.env`,
-// beside it), each `${VAR}` substituted in its text before it is parsed (engine/core/src/config.rs),
-// and a key that needs one nothing sets refused where it is read. A `$(command)` in `direct_url` is
+// beside it), each `${VAR}` substituted in the value YAML reads it in and read as that key's type
+// (engine/core/src/config.rs), and a key that needs one nothing sets refused where it is read. A `$(command)` in `direct_url` is
 // replaced by what the command prints, so that a secret can come from a password manager or a cloud's token command instead of
 // a file. The URL's scheme names the dialect. The connection is the shadow database of
 // `reylo migrate deploy --dry-run -- <command>` inside that command, else

@@ -6,8 +6,9 @@
 //! A host finds the file (beside the project's `package.json`), reads it and hands over its text
 //! with the variables of the environment and of the `.env` files it names ([`read`]); what else the
 //! file names outside itself (the database, a `$(command)`) is the host's to resolve. Each `${VAR}`
-//! is substituted in the text before it is parsed, so that a value read from the environment can be
-//! a boolean or a list as well as text. There is no dialect key: the URL's scheme names the dialect.
+//! is substituted in the value YAML reads it in, and takes that key's type, so that a value read from
+//! the environment can be a boolean or a list as well as text. There is no dialect key: the URL's
+//! scheme names the dialect.
 //! A key the library does not know is an error, so a typo does not pass for a default; the `api`
 //! and `rest` sections, which the importer does not read, are accepted as they are, and a top-level
 //! `$schema` (the JSON Schema an editor validates the file against) is ignored.
@@ -144,41 +145,59 @@ impl Migrate {
     }
 }
 
-/// Deserializes `generators:` as `name -> argv list`, turning v0.11's removed `{ command, options }`
-/// mapping form into a targeted migration error instead of serde's generic sequence error.
+/// Deserializes `generators:` as `name -> argv list`, each command read where it stands, so that an
+/// error is placed at it: a list, or a variable that holds one; v0.11's removed `{ command, options }`
+/// mapping form is a targeted migration error instead of serde's generic one.
 fn deserialize_generators<'de, D>(deserializer: D) -> Result<BTreeMap<String, Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RawGenerator {
-        Command(Vec<String>),
-        /// A command a variable holds, as a list.
-        Text(String),
-        Legacy(serde_json::Map<String, serde_json::Value>),
-    }
-    let raw = BTreeMap::<String, RawGenerator>::deserialize(deserializer)?;
-    let mut out = BTreeMap::new();
-    for (name, entry) in raw {
-        match entry {
-            RawGenerator::Command(cmd) => {
-                out.insert(name, cmd);
-            }
-            RawGenerator::Text(text) => {
-                let typed = held::<Vec<String>>(&text, false).map_err(serde::de::Error::custom)?;
-                let command = typed.ok_or_else(|| serde::de::Error::custom(format!("generators.{name}: a command is a list, as `{name}: [node, scripts/gen.ts]`")))?;
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    struct Generators;
+    impl<'de> Visitor<'de> for Generators {
+        type Value = BTreeMap<String, Vec<String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of generators")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                let command = map.next_value_seed(Command(&name))?;
                 out.insert(name, command);
             }
-            RawGenerator::Legacy(map) => {
-                let _ = map.len();
-                return Err(serde::de::Error::custom(format!(
-                    "generators.{name}: the `{{ command, options }}` form was removed; write the command as a list and pass options as CLI flags, as `{name}: [node, scripts/gen.ts, --out, src/out.ts]`"
-                )));
-            }
+            Ok(out)
         }
     }
-    Ok(out)
+    struct Command<'a>(&'a str);
+    impl<'de> DeserializeSeed<'de> for Command<'_> {
+        type Value = Vec<String>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Vec<String>, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Command<'_> {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a command, as a list: `{}: [node, scripts/gen.ts]`", self.0)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Vec<String>, A::Error> {
+            Vec::<String>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<String>, E> {
+            if !masked(v) {
+                return Err(E::invalid_type(de::Unexpected::Str(v), &self));
+            }
+            held::<Vec<String>>(v, false).map_err(E::custom)?.ok_or_else(|| E::invalid_type(de::Unexpected::Unit, &self))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Vec<String>, A::Error> {
+            let name = self.0;
+            Err(de::Error::custom(format!("the `{{ command, options }}` form was removed; write the command as a list and pass options as CLI flags, as `{name}: [node, scripts/gen.ts, --out, src/out.ts]`")))
+        }
+    }
+    deserializer.deserialize_any(Generators)
 }
 
 /// The objects Reylo Migrate leaves out of every read, as it leaves out a migration tool's history:
@@ -419,8 +438,9 @@ pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     }
     let masked = Masked::new(text);
     let project: Project = masked.parse(text, variables)?;
+    // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
+    validate_generators(text, &project.generators).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
     let mut project = masked.substituted(project, variables)?;
-    validate_generators(text, &project.generators)?;
     project.unset.retain(|_, names| !names.is_empty());
     Ok(project)
 }
@@ -444,7 +464,7 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
     let Some(files) = files else { return Ok(None) };
     let mut read = Vec::with_capacity(files.len());
     for file in files {
-        let held = substitute::substitute(&masked.unmasked(&file), &|name| environment.get(name).cloned());
+        let held = substituted(&file, masked.open, masked.close, &|name| environment.get(name).cloned());
         if !held.unset.is_empty() {
             return Err(unset_error("env", &held.unset, 0, 0));
         }
@@ -508,55 +528,115 @@ thread_local! {
     static READING: std::cell::RefCell<Option<Reading>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The text YAML reads `text` as, of which `held` is a value that holds a variable, read as `T`, or
-/// `None` where it holds nothing; a value with no variable is `T` itself. A value that needs a
-/// variable nothing sets, or isn't a `T`, is the error to give.
+/// Whether `s`, a value the parse read, holds a variable the file writes, in a parse under way.
+fn masked(s: &str) -> bool {
+    READING.with(|reading| reading.borrow().as_ref().is_some_and(|reading| s.contains(reading.open)))
+}
+
+/// `held`, a value the parse read that holds a variable, read as `T`, or `None` where it holds
+/// nothing: what a variable that is the whole value holds is read as YAML reads a `T`, and a value
+/// that holds a variable beside other text is that text, read as a `T` with no YAML of its own. A
+/// value that needs a variable nothing sets, or isn't a `T`, is the error to give.
 fn held<T: serde::de::DeserializeOwned>(held: &str, environment_only: bool) -> Result<Option<T>, String> {
-    let resolved = READING.with(|reading| {
+    let read = READING.with(|reading| {
         let reading = reading.borrow();
         let reading = reading.as_ref()?;
-        if !held.contains(reading.open) {
-            return None;
-        }
-        let unmasked = held.replace(reading.open, "{").replace(reading.close, "}");
         let get = |name: &str| reading.environment.get(name).cloned().or_else(|| if environment_only { None } else { reading.files.get(name).cloned() });
-        Some(substitute::substitute(&unmasked, &get))
+        Some((substituted(held, reading.open, reading.close, &get), whole(held, reading.open, reading.close)))
     });
-    let text = match resolved {
-        Some(read) if !read.unset.is_empty() => {
-            READING.with(|reading| {
-                if let Some(reading) = reading.borrow_mut().as_mut() {
-                    reading.unset = read.unset;
-                }
-            });
-            return Err(UNSET.to_string());
+    let Some((read, whole)) = read else { return T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(held)).map(Some).map_err(|e| e.to_string()) };
+    if !read.unset.is_empty() {
+        READING.with(|reading| {
+            if let Some(reading) = reading.borrow_mut().as_mut() {
+                reading.unset = read.unset;
+            }
+        });
+        return Err(UNSET.to_string());
+    }
+    if whole {
+        // A position in what the variable holds is no position in the file.
+        return serde_yaml::from_str::<Option<T>>(&read.text).map_err(|e| e.to_string().split(" at line ").next().unwrap_or_default().to_string());
+    }
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&read.text)).map(Some).map_err(|e| e.to_string())
+}
+
+/// Where the variable that opens at `at` in `s` ends, its braces masked as `open` and `close`.
+fn token_end(s: &str, at: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in s[at..].char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at + i + c.len_utf8());
+            }
         }
-        Some(read) => read.text,
-        None => held.to_string(),
-    };
-    serde_yaml::from_str::<Option<T>>(&text).map_err(|e| message(&e))
+    }
+    None
+}
+
+/// Whether `s` is one variable and nothing else.
+fn whole(s: &str, open: char, close: char) -> bool {
+    s.strip_prefix('$').is_some_and(|rest| rest.starts_with(open)) && token_end(s, 0, open, close) == Some(s.len())
+}
+
+/// `s`, a value the parse read, with each variable the file writes in it, its braces masked as `open`
+/// and `close`, replaced by its value: a `${…}` that YAML's escapes wrote, or one a value holds, is
+/// text, as is a variable whose braces YAML read apart.
+fn substituted(s: &str, open: char, close: char, get: &dyn Fn(&str) -> Option<String>) -> substitute::Substituted {
+    let unmask = |t: &str| t.replace(open, "{").replace(close, "}");
+    let mut out = substitute::Substituted::default();
+    let mut from = 0;
+    let mut search = 0;
+    while let Some(n) = s[search..].find(open) {
+        let at = search + n;
+        let start = at.saturating_sub(1);
+        let Some(end) = s[..at].ends_with('$').then(|| token_end(s, at, open, close)).flatten() else {
+            search = at + open.len_utf8();
+            continue;
+        };
+        out.text.push_str(&unmask(&s[from..start]));
+        let token = unmask(&s[start..end]);
+        match substitute::vars(&token).as_slice() {
+            [var] if var.at == 0 && var.written.len() == token.len() => match substitute::value(var, get) {
+                Ok((value, read)) => {
+                    out.text.push_str(&value);
+                    out.read.extend(read);
+                }
+                Err(names) => {
+                    out.text.push_str(&token);
+                    out.unset.extend(names);
+                }
+            },
+            _ => out.text.push_str(&token),
+        }
+        from = end;
+        search = end;
+    }
+    out.text.push_str(&unmask(&s[from..]));
+    out
 }
 
 /// A key's value that isn't text, read as its type; where it is text that holds a variable, the
 /// variable's value is read as that type ([`held`]).
 fn typed<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    d.deserialize_any(Typed::<T> { optional: true, environment_only: false, of: std::marker::PhantomData })
+    d.deserialize_any(Typed::<T> { environment_only: false, of: std::marker::PhantomData })
 }
 
 /// [`typed`], with a variable read from the environment alone: the `env` key's.
 fn typed_from_environment<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    d.deserialize_any(Typed::<T> { optional: true, environment_only: true, of: std::marker::PhantomData })
+    d.deserialize_any(Typed::<T> { environment_only: true, of: std::marker::PhantomData })
 }
 
-/// [`typed`], for a list that is empty when absent.
-fn typed_list<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    d.deserialize_any(Typed::<T> { optional: false, environment_only: false, of: std::marker::PhantomData })?.ok_or_else(|| serde::de::Error::custom("invalid type: null, expected a list"))
+/// [`typed`], for a list that is empty when absent, or empty.
+fn typed_list<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(d.deserialize_any(Typed::<T> { environment_only: false, of: std::marker::PhantomData })?.unwrap_or_default())
 }
 
 /// Reads a value as `T` from whatever the parse found, so that a variable in it is read in place, and
 /// the parse places any error at the value.
 struct Typed<T> {
-    optional: bool,
     environment_only: bool,
     of: std::marker::PhantomData<T>,
 }
@@ -567,14 +647,13 @@ impl<'de, T: serde::de::DeserializeOwned> serde::de::Visitor<'de> for Typed<T> {
         f.write_str("a value")
     }
     fn visit_unit<E: serde::de::Error>(self) -> Result<Option<T>, E> {
-        if self.optional { Ok(None) } else { T::deserialize(serde::de::value::UnitDeserializer::<E>::new()).map(Some) }
+        Ok(None)
     }
     fn visit_none<E: serde::de::Error>(self) -> Result<Option<T>, E> {
         self.visit_unit()
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Option<T>, E> {
-        let holds = READING.with(|reading| reading.borrow().as_ref().is_some_and(|reading| v.contains(reading.open)));
-        if holds {
+        if masked(v) {
             return held::<T>(v, self.environment_only).map_err(E::custom);
         }
         T::deserialize(serde::de::value::StrDeserializer::<E>::new(v)).map(Some)
@@ -594,8 +673,8 @@ impl<'de, T: serde::de::DeserializeOwned> serde::de::Visitor<'de> for Typed<T> {
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Option<T>, A::Error> {
         T::deserialize(serde::de::value::SeqAccessDeserializer::new(seq)).map(Some)
     }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Option<T>, A::Error> {
-        T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Option<T>, A::Error> {
+        Err(serde::de::Error::invalid_type(serde::de::Unexpected::Map, &self))
     }
     fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Option<T>, A::Error> {
         T::deserialize(serde::de::value::EnumAccessDeserializer::new(data)).map(Some)
@@ -731,11 +810,10 @@ impl Masked {
         let everywhere = |name: &str| environment(name).or_else(|| variables.files.and_then(|f| f.get(name).cloned()));
         let mut unset: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut text = |key: &str, s: &str| {
-            let written = self.unmasked(s);
             if COMMAND_KEYS.contains(&key) {
-                return written;
+                return self.unmasked(s);
             }
-            let read = substitute::substitute(&written, if key == "env" { &environment } else { &everywhere });
+            let read = substituted(s, self.open, self.close, if key == "env" { &environment } else { &everywhere });
             let names = unset.entry(key.to_string()).or_default();
             for name in read.unset {
                 if !names.contains(&name) {
@@ -1106,6 +1184,31 @@ mod tests {
         let text = "url: \u{1F600}${X}\ndialect: x\n";
         let e = at(text, &[]).unwrap_err();
         assert_eq!(&text[e.start..e.end], "dialect");
+        // A list left empty is empty, written so or held so.
+        let p = at("migrate:\n  exclude:\n    tables:\n    schemas: ${S}\n    functions: [${F}]\n", &[("S", ""), ("F", "f")]).unwrap();
+        assert_eq!((p.migrate.exclude.tables.len(), p.migrate.exclude.schemas.len(), p.migrate.exclude.functions.as_slice()), (0, 0, ["f".to_string()].as_slice()));
+        // Only a variable the file writes is read: never one a value holds, or one YAML's escapes write.
+        let p = at("migrate:\n  exclude: { tables: ${T} }\ndir: \"\\x24{HOME}\"\n", &[("T", "['a_${X}']"), ("HOME", "/home")]).unwrap();
+        assert_eq!((p.migrate.exclude.tables.as_slice(), p.dir.as_deref()), (["a_${X}".to_string()].as_slice(), Some("${HOME}")));
+        assert!(p.unset.is_empty());
+        // A variable beside other text in a key that isn't text is that text, never YAML of its own.
+        for text in ["migrate:\n  strict_checks: '${S:-true} # off'\n", "js:\n  drivers: '[pg, ${D:-mysql2}]'\n", "js:\n  codecs:\n    decimal: { number: }\n"] {
+            assert!(at(text, &[]).is_err(), "{text}");
+        }
+        // A whole command a variable holds is a list, and nothing set names its key.
+        let e = at("generators:\n  g: ${CMD}\n", &[]).unwrap_err();
+        assert_eq!((e.unset.as_ref().map(|u| u.key.as_str()), text_of(&e)), (Some("generators.g"), "${CMD}".to_string()));
+        let e = at("generators:\n  g: ${CMD}\n", &[("CMD", "sh -c x")]).unwrap_err();
+        assert!(e.message.starts_with("generators.g: "), "{}", e.message);
+        let e = at("generators:\n  g: hello\n", &[]).unwrap_err();
+        assert!(e.message.starts_with("generators.g: invalid type: string \"hello\""), "{}", e.message);
+        // A command's program set empty refuses only the generator that runs it.
+        assert_eq!(at("generators:\n  g: [${PROG}, x]\n", &[("PROG", "")]).unwrap().generators["g"], ["", "x"]);
+    }
+
+    /// The text of the file an error is placed at, for the file `generators:\n  g: ${CMD}\n`.
+    fn text_of(e: &ConfigError) -> String {
+        "generators:\n  g: ${CMD}\n"[e.start..e.end].to_string()
     }
 
     #[test]

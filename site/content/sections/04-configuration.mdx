@@ -34,7 +34,7 @@ migrate:
   strict_checks: ${STRICT_CHECKS:-true}
 ```
 
-An unset variable with no fallback fails only when a command reads that key. Non-text keys such as booleans, lists, or codec names fail on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
+An unset variable with no fallback fails only when a command reads that key. A variable that is a whole boolean, list, or codec name fails on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
 
 ## `direct_url`
 
