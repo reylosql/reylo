@@ -22,7 +22,7 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
+import { CLAUSE, columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
 export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
@@ -459,7 +459,6 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     jsonWriter: def.jsonWriter,
     valueChecks: def.valueChecks,
     dimensions: def.dimensions,
-    readers: def.readers,
   };
   return queryOf<Params, Row, C, D>(module);
 }
@@ -530,12 +529,12 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     extend: ((...clauses: unknown[]) => {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
       // A count returns a column of its own, read by the process's reader of its kind, which the
-      // clause installs; a column no installed reader reads is refused rather than read as its text,
-      // as an older copy of reylo's count would be. Every other clause returns the columns the query
-      // was defined with.
+      // clause installs, whichever clause's assembler wrote the query; a column no installed reader
+      // reads is refused rather than read as its text, as an older copy of reylo's count would be.
+      // Every other clause returns the columns the query was defined with.
       const extended = extendModule(module, clauses);
       if (extended.dialect === "postgres" && extended.columns !== (module.composed?.base ?? module).columns) {
-        if (extended.readers) installReaders(extended.readers);
+        for (const clause of clauses) if (clause[CLAUSE].readers) installReaders(clause[CLAUSE].readers);
         checkReaders(extended.columns, installedReaders(), extended.source);
       }
       return queryOf(extended);

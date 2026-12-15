@@ -11,7 +11,7 @@
 
 import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
-import { describe, given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind, type Readers } from "./values.ts";
+import { describe, given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
 import { namedFields, schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
@@ -281,8 +281,6 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly checks?: Checks | undefined;
   /** The hold of an array column to its dimensions (src/values.ts, `withinDimensions`), which a build step passes where a Postgres column holds an array. */
   readonly dimensions?: typeof withinDimensions | undefined;
-  /** Postgres's readers of the kinds its columns hold whose text is not the value itself (src/values.ts, `installReaders`), which cover every one of them: a build step passes them, and a clause that makes a column of its own (`count()`'s) passes that column's. */
-  readonly readers?: Readers | undefined;
   /** The checks of a parameter's value by its kind (src/value-checks.ts), each of which a build step passes where a parameter needs it. */
   readonly valueChecks?: ValueChecks | undefined;
   /** The dialect's half of the run time, which its define function passes (src/index.ts). */
