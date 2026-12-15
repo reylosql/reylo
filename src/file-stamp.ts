@@ -1,4 +1,5 @@
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export type FileStamp = { identity: string; version: string };
 
@@ -8,6 +9,20 @@ export function workspaceDirectory(name: string): boolean {
 }
 
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
+
+/** Watchers may name the same input through different symlinks or Windows short names.
+ * Resolve a missing input through its nearest existing ancestor. */
+export function canonical(path: string): string {
+  const rest: string[] = [];
+  for (let at = resolve(path); ; at = dirname(at)) {
+    try {
+      return join(realpathSync.native(at), ...rest);
+    } catch {
+      if (dirname(at) === at) return resolve(path);
+      rest.unshift(basename(at));
+    }
+  }
+}
 
 /** A build writing ordinary files in a workspace must not change its listing. */
 export function listedChildren(dir: string): string | undefined {

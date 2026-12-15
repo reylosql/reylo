@@ -56,7 +56,7 @@ enum Format {
     Yaml,
     /// Its parameters and what `.run()` resolves to ([`crate::typescript`]).
     TypeScript,
-    /// Its module for sqlx, as `reylo generate rust-sqlx` writes it.
+    /// Its module for sqlx, as `reylo generate -g rust-sqlx` writes it.
     Rust,
 }
 

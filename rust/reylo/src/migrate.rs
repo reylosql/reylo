@@ -32,12 +32,24 @@ pub struct Migrator {
     schema: Option<&'static str>,
     /// The project file's `migrate.exclude` as the build read it, JSON.
     exclude: &'static str,
+    /// Whether [`run`](Migrator::run) compares the database with what the migrations and the last
+    /// run left, as `reylo migrate deploy` does without `--no-drift-check`.
+    drift_check: bool,
 }
 
 impl Migrator {
     #[doc(hidden)]
     pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>, exclude: &'static str) -> Migrator {
-        Migrator { home, files, lock, schema, exclude }
+        Migrator { home, files, lock, schema, exclude, drift_check: true }
+    }
+
+    /// Whether [`run`](Migrator::run) compares the database with what the migrations and the last
+    /// run left, which it does unless told otherwise. Off, as `reylo migrate deploy --no-drift-check`,
+    /// it runs what is pending on a database that holds another app's objects too: it still refuses a
+    /// migration edited, removed or reordered since the database ran it, which it reads from the
+    /// history, never from the database's schema.
+    pub const fn drift_check(self, on: bool) -> Migrator {
+        Migrator { drift_check: on, ..self }
     }
 
     /// Runs `reylo migrate deploy` on the pool's database: each locked migration it hasn't run, in
@@ -121,6 +133,7 @@ impl Migrator {
             })),
             exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
             strict_checks: true,
+            drift_check: self.drift_check,
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on
         // whichever session the pooler gave it, and stop the next run.

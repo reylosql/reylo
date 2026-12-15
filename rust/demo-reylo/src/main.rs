@@ -295,5 +295,92 @@ async fn main() -> Result<(), sqlx::Error> {
     let sad = users_by_moods::Query { moods }.run(&pool).await?;
     assert_eq!(sad.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
     println!("32. declared    {plain:?} {found:?} {sad:?}");
+
+    // Structured parameters: `::rows(…)` and `::row(…)`, defaults by `?`, wire codecs and overrides.
+    let mut tx = pool.begin().await?;
+    let inserted = insert_users::Query {
+        users: vec![
+            insert_users::User {
+                id: 10,
+                name: "grace".into(),
+                nickname: None,
+                mood: Some(insert_users::Mood::Ok),
+                balance: None,
+            },
+            insert_users::User {
+                id: 11,
+                name: "linus".into(),
+                nickname: Some("torvalds".into()),
+                mood: None,
+                balance: Some("42.50".parse().expect("decimal")),
+            },
+        ],
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!(inserted.len(), 2);
+    assert_eq!((inserted[0].id, inserted[0].nickname.as_deref(), inserted[0].balance.to_string().as_str()), (10, None, "0.00"));
+    assert_eq!((inserted[1].id, inserted[1].nickname.as_deref(), inserted[1].balance.to_string().as_str()), (11, Some("torvalds"), "42.50"));
+    let added_posts = insert_posts::Query {
+        posts: vec![
+            insert_posts::Post { author_id: 10, title: "defaulted".into(), tags: None, status: None },
+            insert_posts::Post { author_id: 10, title: "explicit".into(), tags: Some(vec![]), status: Some("published".into()) },
+            insert_posts::Post { author_id: 11, title: "tagged".into(), tags: Some(vec![Some("rust".into()), None]), status: None },
+        ],
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!(
+        added_posts.iter().map(|p| (p.title.as_str(), p.tags.clone(), p.status)).collect::<Vec<_>>(),
+        vec![
+            ("defaulted", vec![], insert_posts::Status::Draft),
+            ("explicit", vec![], insert_posts::Status::Published),
+            ("tagged", vec![Some("rust".into()), None], insert_posts::Status::Draft),
+        ]
+    );
+    let custom = insert_custom_users::Query {
+        users: vec![CustomUserRow { id: 12, name: "alan".into() }],
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!(custom.iter().map(|r| (r.id, r.name.as_str())).collect::<Vec<_>>(), [(12, "alan")]);
+    tx.rollback().await?;
+
+    let ts: reylo::sqlx::types::chrono::DateTime<reylo::sqlx::types::chrono::Utc> = "2026-10-15T12:34:56.78Z".parse().expect("ts");
+    let echoed = read_rows::Query {
+        rows: vec![
+            read_rows::RowInput {
+                id: 1,
+                raw: vec![0x00, 0x01, 0xff],
+                score: f64::INFINITY,
+                pin: PgPoint { x: 1.5, y: -2.0 },
+                when_at: ts,
+                meta: read_rows::Meta { tag: "a".into() },
+            },
+            read_rows::RowInput {
+                id: 2,
+                raw: vec![],
+                score: f64::NAN,
+                pin: PgPoint { x: 0.0, y: 0.0 },
+                when_at: ts,
+                meta: read_rows::Meta { tag: "b".into() },
+            },
+        ],
+    }
+    .run(&pool)
+    .await?;
+    assert_eq!((echoed[0].id, echoed[0].raw.as_slice(), echoed[0].score, &echoed[0].pin, echoed[0].when_at, echoed[0].meta["tag"].as_str()), (1, &[0x00, 0x01, 0xff][..], f64::INFINITY, &PgPoint { x: 1.5, y: -2.0 }, ts, Some("a")));
+    assert!(echoed[1].raw.is_empty() && echoed[1].score.is_nan() && echoed[1].meta["tag"] == "b");
+
+    let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
+    assert_eq!((single.id, single.name.as_str()), (7, "ada"));
+
+    let vec_rows = read_vec_rows::Query {
+        vectors: vec![read_vec_rows::Vector { id: 1, emb: pgvector::Vector::from(vec![-0.0, 1.5, -3.0]) }],
+    }
+    .run(&pool)
+    .await?;
+    assert_eq!((vec_rows[0].id, vec_rows[0].emb.to_vec()), (1, vec![-0.0, 1.5, -3.0]));
+    println!("33. ::rows      {} inserted, {} echoed", inserted.len(), echoed.len());
     Ok(())
 }

@@ -255,6 +255,9 @@ mod domain_arrays {}
 #[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, halves = :halves, embeddings = :embeddings where id = 1")]
 mod set_domain_arrays {}
 
+#[reylo::query("insert into items :items::rows(id int4 not null, name text not null, status text not null, price numeric) returning id, name, price")]
+mod insert_items {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main PgPool)
@@ -304,6 +307,13 @@ $(migrate_main PgPool)
     .await?;
     assert_eq!(changed, 1);
     assert_eq!(domain_arrays::Query.run(&mut *tx).await?.expect("a row"), a);
+    // Structured parameters (`::rows`) work on sqlx 0.8 even without sqlx's `json` feature enabled.
+    let added = insert_items::Query {
+        items: vec![insert_items::Item { id: 10, name: "c".into(), status: "draft".into(), price: Some("9.99".parse()?) }],
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!((added[0].id, added[0].name.as_str(), added[0].price.map(|d| d.to_string()).as_deref()), (10, "c", Some("9.99")));
     tx.rollback().await?;
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its Postgres queries and migrated a database");
     Ok(())
@@ -332,6 +342,9 @@ cat > "$project/src/main.rs" <<EOF
 #[reylo::query("select word from words where id = :id")]
 mod word {}
 
+#[reylo::query("insert into words :words::rows(id int not null, word varchar(20) not null)")]
+mod insert_words {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main MySqlPool)
@@ -339,6 +352,11 @@ $(migrate_main MySqlPool)
     // sqlx 0.8 reads no text of a binary collation into a String; Reylo's decoder does.
     let word: String = word::Query { id: 1 }.run(&pool).await?.expect("hello").word;
     assert_eq!(word, "Hello");
+    let mut tx = pool.begin().await?;
+    let added = insert_words::Query { words: vec![insert_words::Word { id: 2, word: "World".into() }] }.run(&mut *tx).await?;
+    let stored: String = word::Query { id: 2 }.run(&mut *tx).await?.expect("world").word;
+    tx.rollback().await?;
+    assert_eq!((added, stored.as_str()), (1, "World"));
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its MySQL queries and migrated a database");
     Ok(())
 }

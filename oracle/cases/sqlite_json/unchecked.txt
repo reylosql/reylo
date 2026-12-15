@@ -1,1 +1,4 @@
-blob_cast_value.sql: JSON cannot hold BLOB values
+blob_cast_value.sql: the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_array.sql: the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_group_object.sql: the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_object.sql: the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB

@@ -12,6 +12,7 @@
   --font-text: 'IBM Plex Sans', 'IBM Plex Sans Fallback', sans-serif;
   --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
   --font-hand: 'Caveat', 'Caveat Fallback';
+  --font-serif: 'Newsreader', 'Iowan Old Style', Georgia, serif;
 }
 
 /* ── Reylo: neutral greys and one yellow ──────────────────────────────────────
@@ -1809,19 +1810,47 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 /* ── Reylo Migrate's landing page (components/migrate-landing.tsx) ─────────────
    A page of its own at /migrate, outside the docs' layout: a nav; a type-led hero, the mark large
    and faint behind it; one row per feature, its words beside a terminal or an editor, the sides
-   alternating; an install line again; and a foot. The editors and terminals stay dark on either
-   theme, as an editor and a terminal are. */
+   alternating; an install line again; and a foot. Every editor and terminal window follows the
+   active light or dark theme. */
 .ml {
-  --ml-win: hsl(0 0% 8.5%);
-  --ml-win-bar: hsl(0 0% 9.5%);
-  --ml-win-border: hsl(0 0% 17%);
-  --ml-win-fg: hsl(0 0% 86%);
-  --ml-win-dim: hsl(0 0% 45%);
+  --ml-win: hsl(0 0% 99%);
+  --ml-win-bar: hsl(0 0% 96%);
+  --ml-win-border: var(--color-fd-border);
+  --ml-win-fg: #24292e;
+  --ml-win-dim: #6a737d;
+  --ml-win-bar-fg: #57606a;
+  --ml-win-dot: hsl(0 0% 82%);
+  --ml-win-shadow: 0 22px 54px -22px rgb(15 23 42 / 0.16), 0 1px 2px rgb(15 23 42 / 0.05);
+  --ml-win-pop: #ffffff;
+  --ml-win-pop-border: hsl(0 0% 84%);
+  --ml-win-pop-shadow: 0 12px 30px -8px rgb(15 23 42 / 0.16), 0 1px 3px rgb(15 23 42 / 0.06);
+  --ml-tab-fg: #57606a;
+  --ml-tab-hover: #24292e;
+  --ml-tab-on-bg: hsl(0 0% 90%);
+  --ml-tab-on-fg: #111827;
   min-height: 100vh;
   overflow-x: clip;
   background: var(--color-fd-background);
   color: var(--color-fd-foreground);
   font-family: var(--font-text);
+}
+
+.dark .ml {
+  --ml-win: hsl(0 0% 8.5%);
+  --ml-win-bar: hsl(0 0% 9.5%);
+  --ml-win-border: hsl(0 0% 17%);
+  --ml-win-fg: hsl(0 0% 86%);
+  --ml-win-dim: hsl(0 0% 45%);
+  --ml-win-bar-fg: hsl(0 0% 63%);
+  --ml-win-dot: hsl(0 0% 20%);
+  --ml-win-shadow: 0 30px 80px -20px rgb(0 0 0 / 0.55);
+  --ml-win-pop: hsl(0 0% 11%);
+  --ml-win-pop-border: hsl(0 0% 22%);
+  --ml-win-pop-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  --ml-tab-fg: hsl(0 0% 63%);
+  --ml-tab-hover: hsl(0 0% 92%);
+  --ml-tab-on-bg: hsl(0 0% 14%);
+  --ml-tab-on-fg: hsl(0 0% 98%);
 }
 
 .ml code {
@@ -2188,7 +2217,7 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   border-radius: 0.875rem;
   background: var(--ml-win);
   color: var(--ml-win-fg);
-  box-shadow: 0 30px 80px -20px rgb(0 0 0 / 0.55);
+  box-shadow: var(--ml-win-shadow);
   overflow: hidden;
 }
 
@@ -2201,7 +2230,7 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   border-bottom: 1px solid var(--ml-win-border);
   background: var(--ml-win-bar);
   font: 500 0.78rem/1 var(--font-code);
-  color: hsl(0 0% 63%);
+  color: var(--ml-win-bar-fg);
 }
 
 .ml-bar svg {
@@ -2222,7 +2251,7 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   width: 11px;
   height: 11px;
   border-radius: 50%;
-  background: hsl(0 0% 20%);
+  background: var(--ml-win-dot);
 }
 
 /* A terminal holds the height of its whole session, so the row never grows as it plays. */
@@ -2255,47 +2284,47 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 }
 
 .ml-c {
-  color: hsl(0 0% 98%);
+  color: #1f2328;
 }
 
 .ml-ok {
-  color: hsl(150 40% 60%);
+  color: #1a7f37;
 }
 
 .ml-er {
-  color: hsl(2 70% 68%);
+  color: #cf222e;
 }
 
 .ml-wn {
-  color: #fbc40e;
+  color: #9a6700;
 }
 
 /* The words a line changes in place, as the CLI highlights them: the old on red, the new on green. */
 .ml-rm {
-  color: #ffafaf;
-  background: #5f0000;
+  color: #82071e;
+  background: #ffebe9;
 }
 
 .ml-ad {
-  color: #afffaf;
-  background: #005f00;
+  color: #116329;
+  background: #dafbe1;
 }
 
 .ml-mu {
-  color: hsl(0 0% 63%);
+  color: #6a737d;
 }
 
 /* The CLI's cyan, for a spinner's frame and the keywords of the SQL it prints. */
 .ml-cy {
-  color: hsl(186 62% 62%);
+  color: #0550ae;
 }
 
 .ml-kw {
-  color: #f97583;
+  color: #d73a49;
 }
 
 .ml-ty {
-  color: #9ecbff;
+  color: #005cc5;
 }
 
 .ml-cur {
@@ -2304,8 +2333,54 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   height: 1.15em;
   margin-left: 1px;
   vertical-align: -0.2em;
-  background: #fbc40e;
+  background: hsl(39 94% 42%);
   animation: ml-blink 1s steps(1) infinite;
+}
+
+.dark .ml-c {
+  color: hsl(0 0% 98%);
+}
+
+.dark .ml-ok {
+  color: hsl(150 40% 60%);
+}
+
+.dark .ml-er {
+  color: hsl(2 70% 68%);
+}
+
+.dark .ml-wn {
+  color: #fbc40e;
+}
+
+.dark .ml-rm {
+  color: #ffafaf;
+  background: #5f0000;
+}
+
+.dark .ml-ad {
+  color: #afffaf;
+  background: #005f00;
+}
+
+.dark .ml-mu {
+  color: hsl(0 0% 63%);
+}
+
+.dark .ml-cy {
+  color: hsl(186 62% 62%);
+}
+
+.dark .ml-kw {
+  color: #f97583;
+}
+
+.dark .ml-ty {
+  color: #9ecbff;
+}
+
+.dark .ml-cur {
+  background: #fbc40e;
 }
 
 @keyframes ml-blink {
@@ -2347,18 +2422,34 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 }
 
 .ml-add {
-  background: rgb(46 160 67 / 0.15);
+  background: rgb(46 160 67 / 0.12);
 }
 
 .ml-add::before {
-  color: hsl(150 40% 60%);
+  color: #1a7f37;
 }
 
 .ml-del {
-  background: rgb(248 81 73 / 0.13);
+  background: rgb(248 81 73 / 0.11);
 }
 
 .ml-del::before {
+  color: #cf222e;
+}
+
+.dark .ml-add {
+  background: rgb(46 160 67 / 0.15);
+}
+
+.dark .ml-add::before {
+  color: hsl(150 40% 60%);
+}
+
+.dark .ml-del {
+  background: rgb(248 81 73 / 0.13);
+}
+
+.dark .ml-del::before {
   color: hsl(2 70% 68%);
 }
 
@@ -2380,16 +2471,16 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   padding: calc(0.1875rem + 0.4px) 0.5rem calc(0.1875rem - 0.4px);
   border-radius: 0.375rem;
   font-size: 0.75rem;
-  color: hsl(0 0% 63%);
+  color: var(--ml-tab-fg);
 }
 
 .ml-tabs button:hover {
-  color: hsl(0 0% 92%);
+  color: var(--ml-tab-hover);
 }
 
 .ml-tabs button.on {
-  background: hsl(0 0% 14%);
-  color: hsl(0 0% 98%);
+  background: var(--ml-tab-on-bg);
+  color: var(--ml-tab-on-fg);
 }
 
 .ml-sql {
@@ -2874,9 +2965,11 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   visibility: visible;
 }
 
-/* Static tabbed windows (`Drivers` and `SchemaKinds`, neither of which turns by itself) hug the
-   chosen tab's height instead of holding blank space for the tallest hidden tab. */
-.ml-kinds .ml-stack > .ml-sql:not([data-on]) {
+/* Static tabbed windows (`Drivers`, `SchemaKinds`, and `DialectMigrations`, none of which turns
+   by itself) hug the chosen tab's height instead of holding blank space or scroll height for a
+   taller hidden tab. */
+.ml-kinds .ml-stack > .ml-sql:not([data-on]),
+.ml-dialects .ml-stack > .ml-sql:not([data-on]) {
   display: none;
 }
 
@@ -2905,13 +2998,8 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   color: var(--ml-win-dim);
 }
 
-/* The diff row's migrations: about nine lines tall, whichever tab shows, each scrolling past that
-   (SQLite's rebuild runs to 25 lines), so the row stays the size of the others. */
-.ml-dialects .ml-stack {
-  max-height: 13rem;
-  overflow-y: auto;
-}
-
+/* The diff row's migrations hug the active dialect's content (no fixed scroll clamp or ghost height
+   from taller hidden tabs) and wrap long statements cleanly. */
 .ml-dialects .ml-sql {
   min-height: 0;
   white-space: pre-wrap;

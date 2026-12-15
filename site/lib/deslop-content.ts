@@ -109,56 +109,56 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     label: 'Prisma',
     group: 'orm',
     file: 'orm/prisma.md',
-    scope: 'Prisma 6 / 7 — Postgres, MySQL, SQLite',
+    scope: 'Prisma 6 / 7',
   },
   {
     slug: 'drizzle',
     label: 'Drizzle',
     group: 'orm',
     file: 'orm/drizzle.md',
-    scope: 'Drizzle ORM 0.3x–0.4x — Postgres, MySQL, SQLite',
+    scope: 'Drizzle ORM 0.3x–0.4x',
   },
   {
     slug: 'kysely',
     label: 'Kysely',
     group: 'orm',
     file: 'orm/kysely.md',
-    scope: 'Kysely 0.27–0.29 — Postgres, MySQL, SQLite',
+    scope: 'Kysely 0.27–0.29',
   },
   {
     slug: 'knex',
     label: 'Knex',
     group: 'orm',
     file: 'orm/knex.md',
-    scope: 'Knex 2–3 — Postgres, MySQL, SQLite',
+    scope: 'Knex 2–3',
   },
   {
     slug: 'typeorm',
     label: 'TypeORM',
     group: 'orm',
     file: 'orm/typeorm.md',
-    scope: 'TypeORM 0.3 / 1.1 — Postgres, MySQL, SQLite',
+    scope: 'TypeORM 0.3 / 1.1',
   },
   {
     slug: 'sequelize',
     label: 'Sequelize',
     group: 'orm',
     file: 'orm/sequelize.md',
-    scope: 'Sequelize 6 — Postgres, MySQL, SQLite',
+    scope: 'Sequelize 6',
   },
   {
     slug: 'mikro-orm',
     label: 'MikroORM',
     group: 'orm',
     file: 'orm/mikro-orm.md',
-    scope: 'MikroORM 5–6 — Postgres, MySQL, SQLite',
+    scope: 'MikroORM 5–6',
   },
   {
     slug: 'reylo',
     label: 'Reylo',
     group: 'orm',
     file: 'orm/reylo.md',
-    scope: 'Reylo .sql imports & Migrate — Postgres, MySQL, SQLite',
+    scope: 'Reylo .sql imports & Migrate',
   },
   // Drivers (8)
   {
@@ -167,7 +167,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/pg.md',
-    scope: 'node-postgres 8.x — Postgres',
+    scope: 'node-postgres 8.x',
   },
   {
     slug: 'postgres-js',
@@ -175,7 +175,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/postgres-js.md',
-    scope: 'postgres 3.x / 4.2 — Postgres',
+    scope: 'postgres 3.x / 4.2',
   },
   {
     slug: 'mysql2',
@@ -183,7 +183,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/mysql2.md',
-    scope: 'mysql2 3.x / mysql2/promise — MySQL',
+    scope: 'mysql2 3.x / mysql2/promise',
   },
   {
     slug: 'better-sqlite3',
@@ -191,7 +191,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/better-sqlite3.md',
-    scope: 'better-sqlite3 13.x — SQLite',
+    scope: 'better-sqlite3 13.x',
   },
   {
     slug: 'node-sqlite',
@@ -199,7 +199,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/node-sqlite.md',
-    scope: 'Node built-in DatabaseSync — SQLite',
+    scope: 'Node built-in DatabaseSync',
   },
   {
     slug: 'libsql',
@@ -207,7 +207,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/libsql.md',
-    scope: '@libsql/client — Turso & libSQL',
+    scope: '@libsql/client 0.18 (Turso)',
   },
   {
     slug: 'supabase-js',
@@ -215,7 +215,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: true,
     group: 'driver',
     file: 'driver/supabase-js.md',
-    scope: '@supabase/supabase-js 2.x — PostgREST & Postgres',
+    scope: '@supabase/supabase-js 2.x (PostgREST)',
   },
   {
     slug: 'planetscale',
@@ -223,7 +223,7 @@ export const DESLOP_PACKS: readonly DeslopPackMeta[] = [
     monoLabel: false,
     group: 'driver',
     file: 'driver/planetscale.md',
-    scope: '@planetscale/database 1.19 / 2.0 — Vitess MySQL',
+    scope: '@planetscale/database 1.19 / 2.0 (Vitess)',
   },
   // Dialects (2)
   {

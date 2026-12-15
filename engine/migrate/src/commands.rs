@@ -45,6 +45,10 @@ pub struct Options {
     /// `check` and `set not null` constraints (`not valid`), from `migrate.strict_checks` (`true`
     /// by default).
     pub strict_checks: bool,
+    /// Whether a deploy compares the database with what its migrations and Reylo's last run left
+    /// (`true` but for `deploy --no-drift-check`): off, it runs what is pending on a database that
+    /// holds another app's objects too, checking the history against the files alone.
+    pub drift_check: bool,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -305,6 +309,7 @@ struct HostState {
 tokio::task_local! {
     static HOST_RUN: std::cell::RefCell<HostState>;
     static NAMED_URL: NamedUrl;
+    static DRIFT_CHECK: bool;
 }
 
 /// Which database `--url` named, for the commands a run suggests.
@@ -324,6 +329,14 @@ pub async fn named_url<F: std::future::Future>(named: NamedUrl, f: F) -> F::Outp
     NAMED_URL.scope(named, f).await
 }
 
+/// Runs `f` as a deploy that checks for drift where `opts` say so ([`Options::drift_check`]), so
+/// that each deploy it suggests skips the check where this one did: run as printed, it takes the
+/// road this run found, where a checked deploy would refuse the other app's objects. Boxed, so that
+/// the stack of what awaits it holds none of the run.
+fn checking_drift<F: std::future::Future>(opts: &Options, f: F) -> impl std::future::Future<Output = F::Output> {
+    DRIFT_CHECK.scope(opts.drift_check, Box::pin(f))
+}
+
 /// The commands that read or change the database the command suggesting them ran on.
 const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo run"];
 
@@ -334,8 +347,14 @@ const IN_DEVELOPMENT: [&str; 5] = ["reylo migrate dev", "reylo migrate new", "re
 /// `command` as a fix prints it: with `--url <url>` where `--url` named the database it runs on,
 /// after the command's name for `reylo run`, whose SQL comes last. After a development command, that
 /// is every command; after any other, each of [`ON_ITS_DATABASE`] but where the fix is for a
-/// development database (`development`), and never one of [`IN_DEVELOPMENT`].
+/// development database (`development`), and never one of [`IN_DEVELOPMENT`]. A deploy it suggests
+/// for the database a deploy with `--no-drift-check` ran on skips the check too ([`checking_drift`]).
 fn on_its_database(command: &str, development: bool) -> String {
+    let unchecked = !development && DRIFT_CHECK.try_with(|c| !*c).unwrap_or(false);
+    let command = &match command.strip_prefix("reylo migrate deploy") {
+        Some(rest) if unchecked && (rest.is_empty() || rest.starts_with(' ')) && !rest.split_whitespace().any(|w| w == "--no-drift-check") => format!("reylo migrate deploy --no-drift-check{rest}"),
+        _ => command.to_string(),
+    };
     let named = |names: &[&'static str]| -> Option<&'static str> { names.iter().copied().find(|n| command == *n || command.strip_prefix(*n).is_some_and(|rest| rest.starts_with(' '))) };
     let carries = match NAMED_URL.try_with(|n| *n) {
         Ok(NamedUrl::Development) => named(&ON_ITS_DATABASE).or_else(|| named(&IN_DEVELOPMENT)),
@@ -1290,8 +1309,16 @@ const PENDING: &str = "pending";
 /// the fingerprint can go on where the stamp is still the schema's ([`unchanged_since_cut_off`]). The
 /// query reads no more than a few thousand catalog rows, and needs nothing a server may be built
 /// without; MySQL commits each statement, so the schema is read before each migration there ([`Runs`]),
-/// and its mark is bare.
-struct SchemaStamp(Option<String>);
+/// and its mark is bare. A run that reads no schema, a deploy that doesn't check for drift, marks
+/// nothing: its rows have no fingerprint, so a run of it cut off leaves what one that ended leaves.
+enum SchemaStamp {
+    /// The query whose rows stamp the schema.
+    Query(String),
+    /// A bare mark: [`PENDING`] alone.
+    Bare,
+    /// No mark at all.
+    Unmarked,
+}
 
 impl SchemaStamp {
     /// The query, for `db`. On Postgres, the count and the sum of the row versions in each catalog of
@@ -1321,34 +1348,38 @@ impl SchemaStamp {
                 );
                 let union = db.rows(&sql).await?.first().map(|r| r.text("q").to_string()).unwrap_or_default();
                 let roles = "select 'role:' || r.oid || ':' || r.rolname as s from pg_roles r where r.oid in (select d.refobjid from pg_shdepend d join pg_database b on b.oid = d.dbid where b.datname = current_database() union select datdba from pg_database where datname = current_database())";
-                let stamp = SchemaStamp(Some(if union.is_empty() { roles.to_string() } else { format!("{union} union all {roles}") }));
+                let stamp = SchemaStamp::Query(if union.is_empty() { roles.to_string() } else { format!("{union} union all {roles}") });
                 // Read once here, outside any migration's transaction: a catalog the session can't
                 // read (a server may revoke `pg_shdepend` from everyone) leaves a bare mark rather than
                 // failing the migration it is read in.
-                Ok(if stamp.mark(db).await.is_ok() { stamp } else { SchemaStamp(None) })
+                Ok(if stamp.mark(db).await.is_ok() { stamp } else { SchemaStamp::Bare })
             }
-            Dialect::Sqlite => Ok(SchemaStamp(Some("select type || char(1) || name || char(1) || tbl_name || char(1) || coalesce(sql, '') as s from sqlite_schema".into()))),
-            Dialect::Sqlserver => Ok(SchemaStamp(Some(
+            Dialect::Sqlite => Ok(SchemaStamp::Query("select type || char(1) || name || char(1) || tbl_name || char(1) || coalesce(sql, '') as s from sqlite_schema".into())),
+            Dialect::Sqlserver => Ok(SchemaStamp::Query(
                 "select concat_ws(char(1), o.object_id, o.type collate database_default, o.name collate database_default, convert(varchar(30), o.modify_date, 126)) as s from sys.objects o where o.is_ms_shipped = 0
                  union all select concat_ws(char(1), 's', schema_id, name collate database_default) from sys.schemas
                  union all select concat_ws(char(1), 't', user_type_id, name collate database_default) from sys.types where is_user_defined = 1
                  union all select concat_ws(char(1), 'd', object_id, name collate database_default, convert(varchar(30), modify_date, 126)) from sys.triggers where parent_class = 0"
                     .into(),
-            ))),
-            Dialect::Mysql => Ok(SchemaStamp(None)),
+            )),
+            Dialect::Mysql => Ok(SchemaStamp::Bare),
         }
     }
 
-    /// The pending mark of the schema now.
-    async fn mark(&self, db: &mut Db) -> Result<String, Error> {
-        let Some(sql) = &self.0 else { return Ok(PENDING.to_string()) };
+    /// The pending mark of the schema now, none for a run that reads no schema.
+    async fn mark(&self, db: &mut Db) -> Result<Option<String>, Error> {
+        let sql = match self {
+            SchemaStamp::Query(sql) => sql,
+            SchemaStamp::Bare => return Ok(Some(PENDING.to_string())),
+            SchemaStamp::Unmarked => return Ok(None),
+        };
         let mut rows: Vec<String> = db.rows(sql).await?.iter().map(|r| r.text("s").to_string()).collect();
         rows.sort();
         let mut digest = crate::cache::Sha256::new();
         for row in &rows {
             digest.part(row.as_bytes());
         }
-        Ok(format!("{PENDING}:{}", crate::cache::hex(&digest.finish())))
+        Ok(Some(format!("{PENDING}:{}", crate::cache::hex(&digest.finish()))))
     }
 }
 
@@ -1356,7 +1387,7 @@ impl SchemaStamp {
 /// stand for one.
 #[doc(hidden)]
 pub async fn pending_mark(db: &mut Db) -> Result<String, Error> {
-    SchemaStamp::of(db).await?.mark(db).await
+    Ok(SchemaStamp::of(db).await?.mark(db).await?.unwrap_or_else(|| PENDING.to_string()))
 }
 
 /// Whether a fingerprint is a pending mark ([`PENDING`]).
@@ -1373,7 +1404,7 @@ async fn unchanged_since_cut_off(db: &mut Db, stored: &str) -> bool {
     }
     // A stamp that can't be read shows nothing.
     match SchemaStamp::of(db).await {
-        Ok(stamp) => stamp.mark(db).await.is_ok_and(|now| now == stored),
+        Ok(stamp) => stamp.mark(db).await.is_ok_and(|now| now.as_deref() == Some(stored)),
         Err(_) => false,
     }
 }
@@ -1427,11 +1458,15 @@ struct Runs {
     stamp: Option<SchemaStamp>,
     /// On a deploy, how many applied rows the history holds, as the run read it and added to it.
     applied: Option<usize>,
+    /// Whether the run reads the schema it leaves. A deploy that doesn't check for drift reads none:
+    /// its rows carry no mark and no fingerprint ([`SchemaStamp::Unmarked`]), so a later deploy that
+    /// checks finds nothing to compare, and says so, whether or not this run was cut off.
+    reads: bool,
 }
 
 impl Runs {
     fn new() -> Runs {
-        Runs { unread: None, stamp: None, applied: None }
+        Runs { unread: None, stamp: None, applied: None, reads: true }
     }
 
     /// Runs `m` and records it; a failure says whether nothing of it is in place, as [`run_undone`]'s
@@ -1441,7 +1476,7 @@ impl Runs {
             self.finish(db).await;
         }
         if self.stamp.is_none() {
-            self.stamp = Some(SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None)));
+            self.stamp = Some(if self.reads { SchemaStamp::of(db).await.unwrap_or(SchemaStamp::Bare) } else { SchemaStamp::Unmarked });
         }
         let before = if may_retype(&m.sql, db.dialect()) { column_stats(db).await.ok() } else { None };
         let result = run_undone(db, m, self.stamp.as_ref(), self.applied).await;
@@ -1468,7 +1503,9 @@ impl Runs {
     /// migration that failed.
     async fn finish(&mut self, db: &mut Db) {
         if let Some(name) = self.unread.take() {
-            let _ = store_fingerprint(db, &name).await;
+            if self.reads {
+                let _ = store_fingerprint(db, &name).await;
+            }
         }
     }
 }
@@ -1766,9 +1803,13 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         if let Some(stamp) = record {
             // Outside a transaction, a stamp that can't be read leaves a bare mark, which the next run
             // refuses until the fingerprint is stored.
-            let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+            let mark = stamp.mark(db).await.unwrap_or_else(|_| Some(PENDING.to_string()));
             let history = history_table(db).await.map_err(Ran::Partly)?;
-            db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {}", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, &m.name]).await.map_err(Ran::Partly)?;
+            let recorded = match &mark {
+                Some(mark) => db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {}", now_sql(d, &history), db.param(1), db.param(2)), &[mark.as_str(), m.name.as_str()]).await,
+                None => db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = null where name = {}", now_sql(d, &history), db.param(1)), &[m.name.as_str()]).await,
+            };
+            recorded.map_err(Ran::Partly)?;
         }
         return Ok(());
     }
@@ -1845,7 +1886,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         }
         if let Some(stamp) = record {
             let mark = stamp.mark(db).await?;
-            insert_row(db, m, true, Some(&mark)).await?;
+            insert_row(db, m, true, mark.as_deref()).await?;
         }
         // SQLite's commit answers busy while another connection reads, in a journal that isn't WAL.
         if d == Dialect::Sqlite {
@@ -1890,11 +1931,11 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
         return Err(e);
     }
     if let Some(stamp) = record {
-        let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+        let mark = stamp.mark(db).await.unwrap_or_else(|_| Some(PENDING.to_string()));
         let history = history_table(db).await.map_err(Ran::Partly)?;
         // Only the row this run started, still marked so: one gone or finished meanwhile means
         // something else settled it, and the run says what it ran rather than record it twice.
-        let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), crate::db::literal(&mark), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
+        let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), mark.as_deref().map_or("null".to_string(), crate::db::literal), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
         if marked.is_empty() {
             return Err(Ran::Partly(Error::new(format!("Migration {} ran, but another run recorded it first", m.name))));
         }
@@ -3257,19 +3298,23 @@ fn index_column(item: &str) -> Option<&str> {
 /// Marks the started rows of `names` applied, as the run that started them would have, each with the
 /// pending mark of the schema now, then stores its fingerprint on the last of them: a run cut off
 /// between the two leaves a mark the next one goes on from, never an applied row with nothing to
-/// compare.
-async fn record_finished(db: &mut Db, names: &[String], log: Log<'_>) -> Result<(), Error> {
+/// compare. A deploy that doesn't check for drift (`reads` false) reads no schema, and leaves them
+/// with none.
+async fn record_finished(db: &mut Db, names: &[String], reads: bool, log: Log<'_>) -> Result<(), Error> {
     let d = db.dialect();
     let history = history_table(db).await?;
-    let stamp = SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None));
-    let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+    let stamp = if reads { SchemaStamp::of(db).await.unwrap_or(SchemaStamp::Bare) } else { SchemaStamp::Unmarked };
+    let mark = stamp.mark(db).await.unwrap_or_else(|_| Some(PENDING.to_string()));
     for name in names {
-        db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null", now_sql(d, &history), db.param(1), db.param(2)), &[&mark, name.as_str()]).await?;
+        match &mark {
+            Some(mark) => db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null", now_sql(d, &history), db.param(1), db.param(2)), &[mark.as_str(), name.as_str()]).await?,
+            None => db.exec_with(&format!("update {history} set applied_at = {}, fingerprint = null where name = {} and applied_at is null", now_sql(d, &history), db.param(1)), &[name.as_str()]).await?,
+        }
         log(&note(format!("Recorded {name}, which Postgres finished after an interrupted run")));
     }
     match names.last() {
-        Some(last) => store_fingerprint(db, last).await,
-        None => Ok(()),
+        Some(last) if reads => store_fingerprint(db, last).await,
+        _ => Ok(()),
     }
 }
 
@@ -4048,10 +4093,15 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     }
     // init.sql, which `init` writes, holds the whole schema and runs only on an empty database. On
     // SQLite it runs in a transaction like any migration, so its own commit would end that transaction
-    // before its row is written: it is held to the same.
-    for p in pending.iter().filter(|f| f.name != INIT || d == Dialect::Sqlite) {
+    // before its row is written: it is held to the same. So is it on a deploy that doesn't check for
+    // drift, which doesn't hold it to an empty database: on MySQL a part of it could stay behind.
+    for p in pending.iter().filter(|f| f.name != INIT || d == Dialect::Sqlite || !opts.drift_check) {
         if let Some(why) = atomicity_problem(&p.sql, d) {
-            problems.push(Problem::new("not-atomic", format!("Migration {} can't run in a single transaction", p.name)).note(why));
+            let mut problem = Problem::new("not-atomic", format!("Migration {} can't run in a single transaction", p.name)).note(why);
+            if p.name == INIT && d != Dialect::Sqlite {
+                problem = problem.note(format!("A deploy with --no-drift-check doesn't know this database is empty, so it holds {INIT} to this too: part of it could stay behind."));
+            }
+            problems.push(problem);
         }
     }
     if db.is_turso() {
@@ -4076,7 +4126,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // whose change is in place, and the schema can't always say: a truncate, or a swap of two names,
     // leaves it as it was. Nothing runs until someone says which: a deploy refuses here, and the dry
     // run says so beside whatever else it finds.
-    let cut_off = history.iter().find(|r| !r.applied).filter(|_| commits_each_statement(db)).map(|r| cut_off_problem(r, &files, &dir, running, db));
+    let cut_off = history.iter().find(|r| !r.applied).filter(|_| commits_each_statement(db)).map(|r| cut_off_problem(r, &files, &dir, running, db, opts));
     if let (Some(problem), None) = (&cut_off, &server) {
         return Ok(Plan { problems: with_stamp(vec![problem.clone()]), ..Plan::default() });
     }
@@ -4089,8 +4139,13 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // An index a cut-off `create index concurrently` left invalid is dropped before its migration
     // runs again, so it is compared as gone.
     let leftovers = leftovers(db, &history).await?;
-    let live: Vec<String> = catalog(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect();
-    let stored = applied.last().and_then(|r| r.fingerprint.clone());
+    // A deploy told not to check for drift (`--no-drift-check`, on a database another app's objects
+    // share) compares nothing of the database with the migrations, so it reads none of its schema:
+    // what it holds besides is no business of theirs. A dry run still replays the history, so it
+    // reads the schema it tries the pending migrations against.
+    let compare = opts.drift_check;
+    let live: Vec<String> = if compare || server.is_some() { catalog(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect() } else { vec![] };
+    let stored = applied.last().and_then(|r| r.fingerprint.clone()).filter(|_| compare);
     // A run cut off after a migration committed, before it read the schema the migration left: one
     // that left the schema as it is goes on.
     let unread = stored.as_deref().is_some_and(is_pending);
@@ -4128,9 +4183,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             None => vec![],
         },
         (Some(true), _) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
+        // With no fingerprint to compare, the server alone says which named index it finished.
+        (None, _) if !compare && d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
         _ => vec![],
     };
-    let unchanged = if finished.is_empty() { unchanged } else { Some(true) };
+    let unchanged = if finished.is_empty() || !compare { unchanged } else { Some(true) };
     let pending: Vec<Migration> = pending.into_iter().filter(|m| !finished.iter().any(|f| f.name == m.name)).collect();
     let finished_names: Vec<String> = finished.iter().map(|m| m.name.clone()).collect();
     // What every check after it holds the pending migrations to has run it: they run after it.
@@ -4164,7 +4221,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
         // A first run is on an empty database: there is no history to say what else this one holds.
-        if history.is_empty() && holds_a_schema(&live) {
+        if compare && history.is_empty() && holds_a_schema(&live) {
             let problem = Problem::new("schema-without-history", "This database has a schema but no migration history")
                 .fix("If the migrations make this schema, record them without running them", &["reylo migrate history push"])
                 .fix("If they don't, start the migrations from this database", &["reylo migrate init"]);
@@ -4183,7 +4240,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // which, and one that landed is recorded, as the row it started says it ran.
         let started: Vec<String> = history.iter().filter(|r| !r.applied).map(|r| r.name.clone()).collect();
         let deploys = pending.clone();
-        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, d };
+        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, compare, d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
@@ -4208,6 +4265,8 @@ struct Run<'a> {
     /// Why the pending migrations couldn't be tried on this database's own partitions, which a
     /// shadow couldn't take ([`fails_on_children`]).
     untried: Option<String>,
+    /// Whether the live database is held to the replay of its history ([`Options::drift_check`]).
+    compare: bool,
     d: Dialect,
 }
 
@@ -4236,7 +4295,7 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(error)]),
     };
-    if !crate::catalog::same_schema(run.live, &checkpoint) {
+    if run.compare && !crate::catalog::same_schema(run.live, &checkpoint) {
         return drift(shadows, target, run, &checkpoint).await;
     }
     shadows.push(b_lane, run.pending.iter().map(Step::of));
@@ -5621,7 +5680,7 @@ enum Attempt {
 }
 
 async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
-    with_lock!(db, opts, log, |held| deploy_locked(db, opts, log, &held))
+    checking_drift(opts, async { with_lock!(db, opts, log, |held| deploy_locked(db, opts, log, &held)) }).await
 }
 
 async fn deploy_locked(db: &mut Db, opts: &Options, log: Log<'_>, held: &Held) -> Result<i32, Error> {
@@ -5704,7 +5763,7 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
     };
     let read = history.iter().filter(|r| r.applied).count();
     // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
-    let mut runs = Runs { unread: plan.resumed.clone(), applied: Some(read), ..Runs::new() };
+    let mut runs = Runs { unread: plan.resumed.clone(), applied: Some(read), reads: opts.drift_check, ..Runs::new() };
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
     let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
@@ -5761,15 +5820,16 @@ async fn ready_run(db: &mut Db, opts: &Options, log: Log<'_>, applied: &[serde_j
     // index such a run left invalid dropped first.
     if !plan.finished.is_empty() {
         drop_leftovers(db, &plan.leftovers, log).await?;
-        record_finished(db, &plan.finished, log).await?;
+        record_finished(db, &plan.finished, opts.drift_check, log).await?;
     }
     let history = read_history(db).await?;
-    if plan.unchanged.is_none() && history.iter().any(|r| r.applied) {
+    if plan.unchanged.is_none() && opts.drift_check && history.iter().any(|r| r.applied) {
         log(&uncompared_line());
     }
     if plan.pending.is_empty() {
-        // A fingerprint that can't be compared is stored again, for the next run to compare.
-        if plan.unchanged.is_none() {
+        // A fingerprint that can't be compared is stored again, for the next run to compare. A run
+        // that compares nothing reads no schema to store, where nothing is pending.
+        if plan.unchanged.is_none() && opts.drift_check {
             if let Some(last) = history.iter().rfind(|r| r.applied) {
                 ensure_history(db).await?;
                 store_fingerprint(db, &last.name).await?;
@@ -6453,7 +6513,7 @@ fn started_file<'a>(row: &HistoryRow, files: &'a [Migration], d: Dialect) -> Opt
 /// is run by hand first, while the row still holds every deploy back, so nothing the migrations run
 /// after it runs before it. Then history push settles it: it records the migration where its change
 /// is in place, or the schema can't show it, and takes it out to run again where it never ran.
-fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db) -> Problem {
+fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db, opts: &Options) -> Problem {
     let d = db.dialect();
     if running {
         return Problem::new("migrate-running", "Another reylo migrate run is using this database").note(format!("It may be applying {} now: try again once it finishes.", row.name));
@@ -6465,10 +6525,16 @@ fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bo
     if file.is_none() {
         problem = problem.note(format!("Its file changed or is missing. Restore this SQL to {path} first:")).sql(&row.sql);
     }
-    problem
+    let problem = problem
         .fix("If it's a data change, such as a truncate, and it didn't run, run it first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
         .fix("Then record it from the schema without running it", &["reylo migrate history push --url <url>"])
-        .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.")
+        .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.");
+    // History push compares the whole database, which a deploy that doesn't check for drift was
+    // told another app shares.
+    match opts.drift_check {
+        true => problem,
+        false => problem.note("History push compares the whole database: on one another app shares, list every object of that app under migrate.exclude first."),
+    }
 }
 
 /// Whether the database commits each DDL statement on its own: MySQL, and Aurora DSQL, which runs
@@ -6527,7 +6593,7 @@ pub async fn dry_run_then(opts: &Options, command: Option<&[String]>, log: Log<'
         Some((path, _)) => ["", "-wal", "-shm", "-journal"].iter().map(|x| PathBuf::from(format!("{}{x}", path.display()))).filter(|p| !p.exists()).collect(),
         None => vec![],
     };
-    let result = dry_run_on(opts, command, &mut made, log).await;
+    let result = checking_drift(opts, dry_run_on(opts, command, &mut made, log)).await;
     for path in &made {
         let _ = std::fs::remove_file(path);
     }
@@ -6541,7 +6607,8 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         Err(code) => return Ok(code),
     };
     swept_note(&server, swept, log);
-    let unmodeled = crate::catalog::unmodeled(&mut db, false).await;
+    // What Reylo can't compare matters only to a run that compares.
+    let unmodeled = if opts.drift_check { crate::catalog::unmodeled(&mut db, false).await } else { Ok(vec![]) };
     let result = check(&mut db, Some(&mut server), opts).await;
     let result = match result {
         // A MySQL run cut off is said beside what the late check finds, which it doesn't touch.
@@ -6585,9 +6652,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         _ => None,
     };
     // A database ahead of the files was held to its fingerprint alone, never to a replay of its
-    // history, so the build's shadow is held to its schema.
+    // history, so the build's shadow is held to its schema; but for a run that doesn't check for
+    // drift, which leaves another app's objects out of everything it compares.
     let live = match (command, &result) {
-        (Some(_), Ok(plan)) if !plan.ahead.is_empty() => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
+        (Some(_), Ok(plan)) if !plan.ahead.is_empty() && opts.drift_check => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
         _ => None,
     };
     db.close().await;
@@ -6615,7 +6683,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     }
     if !plan.ahead.is_empty() {
         log(&ahead_line(&plan.ahead));
-    } else if !plan.ran.is_empty() {
+    } else if !plan.ran.is_empty() && opts.drift_check {
         log(&format!("{} This database matches its migrations", paint("green", "✓")));
     }
     if plan.unchanged == Some(false) {
@@ -9096,7 +9164,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         if let Some(r) = before_rows.iter().find(|r| !r.applied && !started_file(r, &files, d).is_some_and(listed)) {
             let problem = match started_file(r, &files, d) {
                 Some(f) => Problem::new("cut-off-unlocked", format!("An interrupted deploy started {}, which the lock doesn't list", f.name)).note("History push records only what the lock lists, so it leaves this run's row until the lock lists that file."),
-                None => cut_off_problem(r, &files, &shown(&opts.dir), false, db),
+                None => cut_off_problem(r, &files, &shown(&opts.dir), false, db, opts),
             };
             return Ok(refuse(&[problem], log));
         }
@@ -9785,7 +9853,7 @@ async fn lock_from_history_locked(db: &mut Db, server: &mut Server, opts: &Optio
     if let Some(r) = history.iter().find(|r| !r.applied) {
         // On MySQL and Aurora DSQL, dev would run it again whether or not its change is in place.
         problems.push(if commits_each_statement(db) {
-            cut_off_problem(r, &files, &shown(&opts.dir), false, db)
+            cut_off_problem(r, &files, &shown(&opts.dir), false, db, opts)
         } else {
             Problem::new("run-cut-off", "A migration run on this database was interrupted").fix("Finish it first", &["reylo migrate dev"])
         });
@@ -15357,7 +15425,7 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         let home = root.join(dir);
-        let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true };
+        let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true, drift_check: true };
         (opts, Temporary(root))
     }
 
@@ -15389,6 +15457,28 @@ mod tests {
                 assert_eq!(on_its_database(command, true), format!("{command} --url <url>"), "the development database is the one named");
             }
             assert_eq!(on_its_database("reylo migrate new <name>", false), "reylo migrate new <name> --url <url>", "new reads the development database too");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deploy_with_no_drift_check_suggests_deploys_with_it() {
+        let (mut opts, _root) = temporary_project(&[]);
+        assert_eq!(checking_drift(&opts, async { on_its_database("reylo migrate deploy", false) }).await, "reylo migrate deploy", "a checked deploy");
+        opts.drift_check = false;
+        checking_drift(&opts, async {
+            assert_eq!(on_its_database("reylo migrate deploy", false), "reylo migrate deploy --no-drift-check");
+            assert_eq!(on_its_database("reylo migrate deploy --dry-run", false), "reylo migrate deploy --no-drift-check --dry-run");
+            assert_eq!(on_its_database("reylo migrate deploy --no-drift-check", false), "reylo migrate deploy --no-drift-check", "named once");
+            for command in ["reylo migrate status", "reylo migrate history push", "reylo migrate deployed"] {
+                assert_eq!(on_its_database(command, false), command, "only a deploy takes the flag");
+            }
+            assert_eq!(on_its_database("reylo migrate deploy", true), "reylo migrate deploy", "a fix for a development database");
+            named_url(NamedUrl::Other, async {
+                assert_eq!(on_its_database("reylo migrate deploy --url <url>", false), "reylo migrate deploy --no-drift-check --url <url>");
+                assert_eq!(on_its_database("reylo migrate deploy", false), "reylo migrate deploy --no-drift-check --url <url>");
+            })
+            .await;
         })
         .await;
     }

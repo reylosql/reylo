@@ -8,7 +8,7 @@
 //
 // Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.ts";
-import { ParameterError, type Kind } from "./values.ts";
+import { ParameterError, readNumber, type Kind, type Readers } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
 
@@ -47,8 +47,8 @@ export interface Fragment<Need = any> {
 /** Where a clause goes in the query around the statement. */
 export type Stage = "where" | "order" | "limit" | "offset" | "count";
 
-/** What `.extend` hands a clause's `assemble`: each clause of the query, in the order they were given. */
-export type ClauseBody = { readonly stage: Stage; readonly fragment?: Fragment; readonly n?: number; readonly assemble: Assemble };
+/** What `.extend` hands a clause's `assemble`: each clause of the query, in the order they were given. `readers` are Postgres's readers of the column the clause makes, which `.extend` installs whichever clause's `assemble` writes the query. */
+export type ClauseBody = { readonly stage: Stage; readonly fragment?: Fragment; readonly n?: number; readonly assemble: Assemble; readonly readers?: Readers };
 
 /** The query module of `module` with `clauses`: the one function every clause carries. */
 export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]) => QueryModule<D>;
@@ -133,7 +133,8 @@ export function offset(n: number): Clause {
  * @preview A new release may change it.
  */
 export function count(): Clause<unknown, "count"> {
-  return { [CLAUSE]: { stage: "count", assemble } };
+  // A count on Postgres is a float, whose text is read as a number.
+  return { [CLAUSE]: { stage: "count", assemble, readers: { float: readNumber } } };
 }
 
 /** Whether a value is a clause: what `.extend` takes. */

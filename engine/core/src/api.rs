@@ -361,9 +361,11 @@ fn holds_no_statement(sql: &str, dialect: Dialect) -> bool {
 impl Analysis {
     /// An error, before the statement runs, where a document it builds holds a value its database
     /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's
-    /// or parameter's, unless the statement has an error already.
+    /// or parameter's, beside any other error, since one that leaves the statement typed (a
+    /// parameter alone as a sort key) leaves this one true too, and once, where the database's own
+    /// engine has not said it already.
     fn refuse_unwritten(&mut self, sql: &str, dialect: Dialect) {
-        if !self.diagnostics.is_empty() {
+        if self.diagnostics.iter().any(|d| d.code == crate::schema::UNWRITTEN) {
             return;
         }
         let domains = &self.domains;

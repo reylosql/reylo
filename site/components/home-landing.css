@@ -1,8 +1,8 @@
 /* ── Reylo's homepage (components/home-landing.tsx) ───────────────────────────
    On the Migrate landing's styles (`.ml-*` in app/global.css): its nav, install, windows and foot,
    with what the homepage adds: the star pill and its note, the hero's pair of windows, the docs'
-   inference card outside the docs, with a table's declaration on hover, and the features. The windows stay dark on
-   either theme, as an editor is; the cards follow the theme, as the docs' do. */
+   inference card outside the docs, with a table's declaration on hover, and the features. Both the
+   windows and the cards follow the active light or dark theme, as the docs' do. */
 
 .rh {
   /* Code's size and a whole-pixel line for it (see "Whole-pixel lines" below). */
@@ -82,19 +82,18 @@
   overflow-x: auto;
 }
 
-/* Each token in its colour by day and by night, as the docs' code; a window is dark on either theme. */
+/* Each token in its colour by day and by night, following the active theme in cards and windows alike. */
 .rh-tok {
   color: var(--l);
 }
 
-.dark .rh-tok,
-.ml-win .rh-tok {
+.dark .rh-tok {
   color: var(--d);
 }
 
 .ml-win > .rh-code {
   padding: 1.25rem 1.5rem;
-  color: #e1e4e8;
+  color: var(--ml-win-fg);
 }
 
 /* ── The docs' inference card ──
@@ -451,17 +450,136 @@
   }
 }
 
-/* The install and "Read the docs" side by side, and the button under the command only where the
-   column is too narrow for both. */
+/* The install and "Read the docs" side by side, aligned along their bottom edge so inline method
+   labels above the command box keep the primary button level with the command box itself. */
 .rh .ml-hero .ml-big {
   flex-direction: row;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
 }
 
 .rh .ml-hero .ml-box,
 .rh .ml-hero .ml-cmd {
   align-self: auto;
+  max-width: 100%;
+}
+
+/* Quiet inline method labels to the upper-left of the install command (no outer tab-box chrome;
+   soft neutral pill on the active label only). */
+.rh-install-labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding-left: 2px;
+}
+
+.rh-install-labels button {
+  /* +0.5px top / -0.5px bottom centres Geist Mono labels inside the pill (verified via ink-align.mjs). */
+  padding: 4px 9px 3px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font: 500 0.75rem/1rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.rh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 95%);
+  color: var(--color-fd-foreground);
+}
+
+.rh-install-labels button.on {
+  background: hsl(0 0% 91.5%);
+  color: var(--color-fd-headings);
+}
+
+.dark .rh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 12%);
+  color: var(--color-fd-foreground);
+}
+
+.dark .rh-install-labels button.on {
+  background: hsl(0 0% 15.5%);
+  color: var(--color-fd-headings);
+}
+
+.rh-install-labels button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
+/* Grid stack holds the widest command's width on desktop so switching methods never shifts the primary button. */
+.rh-cmd-stack {
+  display: inline-grid;
+  text-align: left;
+  min-width: 0;
+}
+
+.rh-cmd-item {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.rh-cmd-item[data-on] {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* Multi-method CLI installs (`curl` one-liner) size comfortably beside the primary button in split heroes and CTAs. */
+.ml-hero .rh-install-multi .ml-cmd {
+  font-size: 0.9375rem;
+}
+
+.ml-end .rh-install-multi .ml-cmd {
+  font-size: 1.0625rem;
+}
+
+@media (max-width: 699px) {
+  .rh-install-multi .ml-box,
+  .rh-install-multi .ml-cmd {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .rh-install-multi .ml-cmd {
+    gap: 0.625rem;
+    padding: 0 0.375rem 0 0.875rem;
+    font-size: 0.75rem;
+  }
+
+  .rh-install-labels {
+    gap: 2px;
+  }
+
+  .rh-install-labels button {
+    padding: 4px 7px 3px;
+    font-size: 0.6875rem;
+  }
+
+  .rh-cmd-stack {
+    display: block;
+    flex: 1 1 0%;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .rh-cmd-stack::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rh-cmd-item {
+    display: none;
+  }
+
+  .rh-cmd-item[data-on] {
+    display: inline;
+  }
 }
 
 /* get_author.sql, and under it, indented, the main.ts that imports it (the Migrate hero's pair), with
@@ -485,10 +603,10 @@
   top: calc(2.375rem + 1.25rem + 5 * var(--rh-lh) + 4px);
   left: calc(1.5rem + 6ch - 0.875rem - 1px);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  border: 1px solid hsl(0 0% 22%);
+  border: 1px solid var(--ml-win-pop-border);
   border-radius: 0.5rem;
-  background: hsl(0 0% 11%);
-  box-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
 }
 
 .rh-hover .rh-code {
@@ -574,9 +692,13 @@
 }
 
 .rh-squiggle {
-  text-decoration: underline wavy hsl(2 80% 62%);
+  text-decoration: underline wavy #cf222e;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.3em;
+}
+
+.dark .rh-squiggle {
+  text-decoration-color: hsl(2 80% 62%);
 }
 
 /* Under the error's line, a character in from where the misspelling starts. */
@@ -586,12 +708,12 @@
   left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem);
   max-width: calc(100% - 2rem);
   padding: 0.5rem 0.875rem;
-  border: 1px solid hsl(0 0% 22%);
+  border: 1px solid var(--ml-win-pop-border);
   border-radius: 0.5rem;
-  background: hsl(0 0% 11%);
-  box-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-  color: #e1e4e8;
+  color: var(--ml-win-fg);
 }
 
 .rh-diag-src {
@@ -620,6 +742,10 @@
 .rh-added {
   margin-inline: -0.875rem;
   padding-inline: 0.875rem;
+  background: rgb(46 160 67 / 0.14);
+}
+
+.dark .rh-added {
   background: rgb(46 160 67 / 0.2);
 }
 

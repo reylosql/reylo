@@ -40,6 +40,8 @@ Commands:
     --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed
                            against that shadow
+    --no-drift-check       Don't check the database for changes outside its
+                           migrations, for one shared with another app
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
   release                  Free this database from an interrupted run (Aurora
@@ -349,6 +351,17 @@ $ reylo migrate deploy
 
 Nothing was changed.
 ```
+
+To deploy into a database shared with another app, pass `--no-drift-check` to skip schema-drift checks. Edited, missing, or reordered migrations are still refused:
+
+```terminal
+$ reylo migrate deploy --no-drift-check
+Applying to postgres://db.example.com/app
+  ✓ 20261104140347_add_bio.sql  applied · 12 ms
+✓ Applied 1 migration
+```
+
+With `--dry-run`, pending migrations still run on a shadow without comparing the database. Both apps need distinct object names, since the shadow never holds the other app's objects. Your schema must stand alone, and a database holding another Reylo project's history is refused. On MySQL, `--no-drift-check` refuses a multi-statement `init.sql` because DDL commits per statement. Write the starting schema as one-statement migrations; to replace an `init.sql` that databases already ran, lock the new files with `reylo migrate dev --url <empty-db>`, then run `reylo migrate history push --url <db>` on each of those databases. To settle an interrupted MySQL deploy, follow the recovery steps the refusal prints. Since `history push` compares the whole database, list the other app's objects under `migrate.exclude` before running it on a shared MySQL database.
 
 If the database ran every migration in your files plus newer ones after them, `deploy` warns and runs nothing:
 

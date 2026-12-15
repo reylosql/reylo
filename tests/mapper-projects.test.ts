@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fs from "node:fs";
 import module from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import url from "node:url";
 import { pathToFileURL } from "node:url";
@@ -390,6 +391,55 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
   }
 });
 
+for (const warm of [false, true]) test(`a ${warm ? "warm selector" : "cold config"} tsc watch settles after a single project change`, async () => {
+  const root = tree();
+  rmSync(join(root, "svc/.reylo.yaml"));
+  if (warm) {
+    mkdirSync(join(root, "svc/reylo/migrations"), { recursive: true });
+    assert.deepEqual(tsc(root), []);
+    rmSync(join(root, "svc/go.mod"));
+  }
+  writeFileSync(join(root, "main.ts"), MAIN.replace("export const b: string", "export const b: number"));
+  const { default: getExePath } = await import(pathToFileURL(join(ROOT, "node_modules/typescript/lib/getExePath.js")).href);
+  const compiler = getExePath({ fs, module, path, url });
+  const child = spawn(compiler, ["-p", "tsconfig.json", "--runExternalCode", "--watch", "--preserveWatchOutput", "--pretty", "false"], { cwd: root, env: { ...process.env, TS_WATCH_DEBUG: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  let output = "";
+  let history = "";
+  child.stdout.on("data", (data) => { output += data; history += data; });
+  child.stderr.on("data", (data) => { output += data; history += data; });
+  const until = async (pattern: RegExp) => {
+    const deadline = Date.now() + 30_000;
+    while (!pattern.test(output)) {
+      if (child.exitCode !== null || Date.now() >= deadline) assert.fail(`watch did not report ${pattern}: ${history}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    output = "";
+  };
+  try {
+    await until(/Found 0 errors/);
+    if (warm) writeFileSync(join(root, "svc/go.mod"), "module example.com/svc\n");
+    else writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
+    await until(/Found 1 error/);
+    const signals = () => {
+      const dir = join(root, "reylo/.cache/type-check");
+      return Object.fromEntries(readdirSync(dir).filter((file) => file.endsWith(".signal")).sort().map((file) => [file, readFileSync(join(dir, file), "utf8")]));
+    };
+    const before = signals();
+    if (warm) assert.ok(Object.keys(before).length > 0, history);
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.doesNotMatch(output, /File change detected|Starting incremental compilation/, history);
+    if (warm) assert.deepEqual(signals(), before, history);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null && process.platform === "win32" && child.pid) {
+      const stopped = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { encoding: "utf8" });
+      if (stopped.status !== 0) child.kill();
+    } else if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the mapper watches ownership candidates in a shared directory and refuses a misplaced project file", async () => {
   const root = tree();
   rmSync(join(root, "svc/go.mod"));
@@ -422,15 +472,135 @@ test("an unwritable mapper signal cannot reuse an old incremental identity", asy
   const signal = first.watchedFiles.find((file) => file.endsWith(".signal"));
   assert.ok(signal);
   await mapper.closeProject!({ projectHandle: "app" });
-  rmSync(signal);
-  mkdirSync(signal);
+  const slots = Array.from({ length: 16 }, (_, i) => signal.replace(/\.\d+\.signal$/, `.${i}.signal`));
+  for (const slot of slots) { rmSync(slot, { force: true }); mkdirSync(slot); }
   const fallback = await open();
   assert.ok(!fallback.watchedFiles.includes(signal));
   await mapper.closeProject!({ projectHandle: "app" });
   const again = await open();
   assert.notEqual(again.configIdentity, fallback.configIdentity);
   await mapper.closeProject!({ projectHandle: "app" });
-  rmSync(signal, { recursive: true });
+  for (const slot of slots) rmSync(slot, { recursive: true });
+});
+
+test("an absent signal behind a link into an ignored directory uses the fallback", async () => {
+  const root = tree();
+  const target = join(root, "node_modules", ".hidden", "project");
+  mkdirSync(target, { recursive: true });
+  symlinkSync(target, join(root, "reylo"), "junction");
+  const mapper = mapperHandlers();
+  try {
+    const opened = await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") }) as { watchedFiles: string[] };
+    const signal = opened.watchedFiles.find((file) => file.endsWith(".signal"));
+    assert.ok(signal);
+    assert.ok(!signal.startsWith(join(root, "reylo")));
+    assert.ok(!signal.startsWith(target));
+    await mapper.closeProject!({ projectHandle: "app" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a signal behind a cache link uses the resolved path", async () => {
+  const root = tree();
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), "reylo-cache-link-")));
+  const target = join(parent, "project");
+  mkdirSync(target);
+  symlinkSync(target, join(root, "reylo"), "junction");
+  const mapper = mapperHandlers();
+  try {
+    const opened = await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") }) as { watchedFiles: string[] };
+    const signal = opened.watchedFiles.find((file) => file.endsWith(".signal"));
+    assert.ok(signal);
+    assert.ok(signal.startsWith(target), signal);
+    await mapper.closeProject!({ projectHandle: "app" });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("mapper signal paths stay bounded across openings and do not reset live watches", async () => {
+  const root = tree();
+  const mapper = mapperHandlers();
+  const configFileName = join(root, "tsconfig.json");
+  const files = new Set<string>();
+  try {
+    for (let i = 0; i < 40; i++) {
+      const projectHandle = `project-${i}`;
+      const opened = await mapper.openProject!({ projectHandle, configFileName }) as { watchedFiles: string[] };
+      const signal = opened.watchedFiles.find((file) => file.endsWith(".signal"));
+      assert.ok(signal);
+      files.add(signal);
+      const existed = existsSync(signal);
+      await mapper.closeProject!({ projectHandle });
+      assert.equal(existsSync(signal), existed);
+    }
+    assert.ok(files.size <= 16, String(files.size));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a writable signal does not hide a directory that cannot update its record", async (t) => {
+  const root = tree();
+  const mapper = mapperHandlers();
+  const open = async () => await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") }) as { configIdentity: string };
+  try {
+    await open();
+    await mapper.closeProject!({ projectHandle: "app" });
+    const original = fs.openSync;
+    const mock = t.mock.method(fs, "openSync", ((...args: Parameters<typeof fs.openSync>) => {
+      if (String(args[0]).startsWith(root) && String(args[0]).endsWith(".probe")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      return original(...args);
+    }) as typeof fs.openSync).mock;
+    syncBuiltinESMExports();
+    try {
+      const first = await open();
+      await mapper.closeProject!({ projectHandle: "app" });
+      const second = await open();
+      assert.notEqual(first.configIdentity, second.configIdentity);
+      await mapper.closeProject!({ projectHandle: "app" });
+    } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a signal recreates the cache ignore file if it was removed", async () => {
+  const root = tree();
+  const mapper = mapperHandlers();
+  const ignore = join(root, "reylo", ".cache", ".gitignore");
+  try {
+    await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") });
+    assert.ok(existsSync(ignore));
+    rmSync(ignore);
+    writeFileSync(join(root, ".env.local"), "PORT=3000\n");
+    for (const deadline = Date.now() + 5000; !existsSync(ignore); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > deadline) assert.fail("the cache ignore file was not restored");
+    }
+    await mapper.closeProject!({ projectHandle: "app" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an unwritable cache ignore file prevents reuse of its record identity", async (t) => {
+  const root = tree();
+  const mapper = mapperHandlers();
+  const ignore = join(root, "reylo", ".cache", ".gitignore");
+  const open = async () => await mapper.openProject!({ projectHandle: "app", configFileName: join(root, "tsconfig.json") }) as { configIdentity: string; watchedFiles: string[] };
+  try {
+    await open();
+    await mapper.closeProject!({ projectHandle: "app" });
+    rmSync(ignore);
+    const original = fs.writeFileSync;
+    const mock = t.mock.method(fs, "writeFileSync", ((...args: Parameters<typeof fs.writeFileSync>) => {
+      if (String(args[0]) === ignore) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      return original(...args);
+    }) as typeof fs.writeFileSync).mock;
+    syncBuiltinESMExports();
+    try {
+      const first = await open();
+      assert.ok(!first.watchedFiles.some((file) => file.startsWith(join(root, "reylo")) && file.endsWith(".signal")));
+      await mapper.closeProject!({ projectHandle: "app" });
+      const second = await open();
+      assert.notEqual(first.configIdentity, second.configIdentity);
+      await mapper.closeProject!({ projectHandle: "app" });
+    } finally { mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("tsc types a .sql file another package holds with that package's project, and refuses a project file below its manifest there", () => {
@@ -555,16 +725,16 @@ test("the language server watches a new project boundary in a previously shared 
     await new Promise((resolve) => setTimeout(resolve, 100));
     changed(record!);
     assert.deepEqual(await diagnostics(() => true), []);
-    const signal = files().find((name) => name.endsWith(".signal"));
-    assert.ok(signal);
-    const before = readFileSync(signal, "utf8");
+    const before = new Map(files().filter((name) => name.endsWith(".signal")).map((name) => [name, readFileSync(name, "utf8")]));
     writeFileSync(join(root, "svc/package.json"), "{}\n");
     writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
-    for (let i = 0; readFileSync(signal, "utf8") === before; i++) {
+    let signals: string[] = [];
+    for (let i = 0; !signals.length; i++) {
+      signals = files().filter((name) => name.endsWith(".signal") && readFileSync(name, "utf8") !== before.get(name));
       assert.ok(i < 100, "the mapper did not signal the selector change");
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!signals.length) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    changed(signal);
+    changed(...signals);
     assert.deepEqual(await diagnostics((m) => m.length > 0), ["Type 'string' is not assignable to type 'number'."]);
   } finally {
     await lsp.close();

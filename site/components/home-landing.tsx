@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom';
 import data from 'virtual:home-examples';
 import { CompareTable } from './compare-table';
 import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
-import { Foot, Install, Nav } from './home-chrome';
-import { DATABASES, HOSTS } from './host-logos';
+import { Crosshairs, Foot, Install, NEWS, Nav, StickyAnnouncementBar, type InstallMethod } from './home-chrome';
+import { DIALECT_LOGOS } from './dialect-logos';
+import { HOSTS } from './host-logos';
 import { HowItWorksDiagram } from './how-it-works-diagram';
 import {
   DialectMigrations,
@@ -39,10 +40,17 @@ import './home-blueprint.css';
 
 type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'sqlserver';
 
-/** The blog post (content/blog) the announcement banner links: the latest launch, which a patch release never replaces. */
-export const NEWS = { href: '/blog/reylo-0-11-0', title: 'Reylo v0.11 — Codecs, generators, and preview support for SQL Server' };
+export { NEWS };
 
 const HERO_TAGLINE = 'A SQL-first toolkit for inference, codegen, and migrations';
+
+/** Primary homepage install methods: cross-system CLI first (`curl`, Homebrew, PowerShell), plus npm. */
+const HOME_INSTALLS: readonly InstallMethod[] = [
+  { label: 'curl', command: 'curl -fsSL https://reylo.dev/install.sh | sh' },
+  { label: 'Homebrew', command: 'brew install reylosql/tap/reylo' },
+  { label: 'PowerShell', command: 'irm https://reylo.dev/install.ps1 | iex', prompt: '>' },
+  { label: 'npm', command: 'npm i reylo' },
+];
 
 /** The examples the homepage shows, by the Inference section's anchors, in its order. Named parameters are left out: `:name` is Reylo's addition to SQL, not what Reylo infers. */
 const SHOWN = [
@@ -85,7 +93,6 @@ const DIALECT_NAMES: Record<Dialect, DialectName> = { postgres: 'Postgres', mysq
 
 type Beat = {
   id: string;
-  divider?: boolean;
   heading: ReactNode;
   note?: ReactNode;
   width?: 'code' | 'medium' | 'wide';
@@ -93,39 +100,6 @@ type Beat = {
 };
 
 /* ── Blueprint chrome ───────────────────────────────────────────────────── */
-
-/** Sticky full-width release banner sitting at the very top of the page, above the main navigation bar. */
-function StickyAnnouncementBar() {
-  return (
-    <div className="rh-top-banner" role="region" aria-label="Latest release">
-      <a className="rh-top-banner-link" href={NEWS.href}>
-        <span className="rh-new-chip">
-          <span>New</span>
-        </span>
-        <span className="rh-top-banner-title">{NEWS.title}</span>
-        <span className="rh-top-banner-arrow" aria-hidden="true">
-          →
-        </span>
-      </a>
-    </div>
-  );
-}
-
-/** Precision `+` drafting crosshairs placed on the exact left and right vertical rail intersections. */
-function Crosshairs({ bottom = false }: { bottom?: boolean }) {
-  return (
-    <>
-      <span className="rh-xhair rh-xhair-tl" aria-hidden="true" />
-      <span className="rh-xhair rh-xhair-tr" aria-hidden="true" />
-      {bottom && (
-        <>
-          <span className="rh-xhair rh-xhair-bl" aria-hidden="true" />
-          <span className="rh-xhair rh-xhair-br" aria-hidden="true" />
-        </>
-      )}
-    </>
-  );
-}
 
 /** Glowing Reylo emblem with near gold and far amber bloom. */
 function GlowingMark() {
@@ -164,10 +138,44 @@ function Hero({ agentPrompt }: { agentPrompt?: string }) {
         <h1 className="rh-bp-word">Reylo</h1>
         <p className="rh-bp-tagline">{HERO_TAGLINE}</p>
         <div className="rh-hero-actions">
-          <Install centered agentPrompt={agentPrompt} />
+          <Install methods={HOME_INSTALLS} centered agentPrompt={agentPrompt} primaryAgentPrompt />
         </div>
       </div>
     </header>
+  );
+}
+
+/** Supported databases shown directly beneath the hero inside the blueprint rails. */
+const HERO_DATABASES: readonly { name: keyof typeof DIALECT_LOGOS; href: string; preview?: boolean }[] = [
+  { name: 'Postgres', href: '/docs/postgres' },
+  { name: 'MySQL', href: '/docs/mysql' },
+  { name: 'SQLite', href: '/docs/sqlite' },
+  { name: 'SQL Server', href: '/docs/sqlserver', preview: true },
+  { name: 'ClickHouse', href: '/docs/clickhouse', preview: true },
+];
+
+function DatabaseStrip() {
+  return (
+    <div className="rh-bp-band rh-bp-dbs" role="region" aria-label="Supported databases">
+      <Crosshairs />
+      <span className="rh-bp-dbs-label">Works with</span>
+      <div className="rh-bp-dbs-list">
+        {HERO_DATABASES.map(({ name, href, preview }) => {
+          const logo = DIALECT_LOGOS[name];
+          return (
+            <a key={name} href={href} className="rh-bp-db">
+              <svg viewBox={logo.viewBox} fill="currentColor" aria-hidden="true">
+                {logo.paths.map((d) => (
+                  <path key={d} d={d} />
+                ))}
+              </svg>
+              <span>{name}</span>
+              {preview && <span className="rh-bp-db-preview">Preview</span>}
+            </a>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -285,8 +293,9 @@ function OverviewCards() {
 
 /**
  * Highlighted lines, as lib/home-examples.ts tokenized them, each token in its colour by day and by
- * night (`.rh-tok` picks one; a window, dark on either theme, takes the night's). A table's name,
- * where `tables` holds its declaration, is underlined, and shows the declaration on hover or focus.
+ * night (`.rh-tok` follows the active light or dark theme across cards and windows). A table's
+ * name, where `tables` holds its declaration, is underlined, and shows the declaration on hover or
+ * focus.
  */
 function Code({ lines, tables }: { lines: Line[]; tables?: Record<string, Line[]> }) {
   const hover = useContext(HoverContext);
@@ -641,21 +650,17 @@ function Drivers() {
   );
 }
 
-/** The databases and hosts in two even desktop rows (6 + 5); on phones, CSS collapses them into a 3-up database row over a 2×4 host grid. */
-const LOGOS = [
-  ...DATABASES.map((logo) => ({ logo, kind: 'db' as const })),
-  ...HOSTS.map((logo) => ({ logo, kind: 'host' as const })),
-];
-const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
+/** The cloud database hosts in two even desktop rows (4 + 4); databases sit directly beneath the hero. */
+const HOST_ROWS = [HOSTS.slice(0, 4), HOSTS.slice(4)];
 
 function Logos() {
   return (
-    <section className="rh-logos" aria-label="Supported databases and hosts">
+    <section className="rh-logos" aria-label="Supported database hosts">
       <div className="rh-logos-rows">
-        {LOGO_ROWS.map((row, i) => (
+        {HOST_ROWS.map((row, i) => (
           <div key={i} className="rh-logos-row">
-            {row.map(({ logo: t, kind }) => (
-              <span key={t.name} className={kind === 'db' ? 'rh-logo-db' : 'rh-logo-host'} title={t.name}>
+            {row.map((t) => (
+              <span key={t.name} className="rh-logo-host" title={t.name}>
                 <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
                   {t.paths.map((d) => (
                     <path key={d} d={d} />
@@ -703,7 +708,7 @@ function MigrateWorkflowTabs() {
 const BEATS: Beat[] = [
   {
     id: 'overview',
-    heading: 'Reylo is a SQL-first toolkit consisting of two parts: the Reylo Engine for type inference from SQL and Reylo Migrate for SQL-first schema and migrations.',
+    heading: 'Reylo is a SQL-first toolkit with two parts: Reylo Engine and Reylo Migrate.',
     width: 'wide',
     visual: <OverviewCards />,
   },
@@ -725,7 +730,7 @@ const BEATS: Beat[] = [
     width: 'medium',
     visual: (
       <div className="rh-diagram-plain">
-        <HowItWorksDiagram />
+        <HowItWorksDiagram generic />
       </div>
     ),
   },
@@ -766,14 +771,13 @@ const BEATS: Beat[] = [
   },
   {
     id: 'databases',
-    heading: 'Connect to Postgres, MySQL, SQLite, and SQL Server on any host.',
-    note: 'Query inference also supports ClickHouse in preview. SQL Server is in preview across queries and migrations.',
+    heading: 'Run on any database host.',
+    note: 'Connect to Postgres, MySQL, SQLite, or SQL Server wherever you run it — self-hosted or managed.',
     width: 'wide',
     visual: <Logos />,
   },
   {
     id: 'migrate',
-    divider: true,
     heading: 'It does schema and migrations, too.',
     note: (
       <>
@@ -834,15 +838,15 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
         {/* Continuous full-page architectural rails (1024px = 16 × 64px exact). */}
         <div className="rh-bp-rails">
           <Hero agentPrompt={agentPrompt} />
+          <DatabaseStrip />
 
           <main className="rh-bp-flow">
             {BEATS.map((beat, idx) => (
-              <section key={beat.id} id={beat.id} className={`rh-bp-band rh-bp-beat rh-beat-${beat.width ?? 'code'}${beat.divider ? ' rh-bp-migrate-start' : ''}`}>
+              <section key={beat.id} id={beat.id} className={`rh-bp-band rh-bp-beat rh-beat-${beat.width ?? 'code'}`}>
                 <Crosshairs />
                 <span className="rh-bp-index" aria-hidden="true">
                   {String(idx + 1).padStart(2, '0')}
                 </span>
-                {beat.divider && <span className="rh-bp-blade" aria-hidden="true" />}
                 <div className="rh-beat-head">
                   <h2 className="rh-beat-h">{beat.heading}</h2>
                   {beat.note && <p className="rh-beat-note">{beat.note}</p>}
@@ -858,7 +862,7 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
             <span className="rh-bp-end-glow" aria-hidden="true" />
             <div className="rh-bp-end-inner">
               <h2>Ship faster with Reylo</h2>
-              <Install centered />
+              <Install methods={HOME_INSTALLS} centered />
             </div>
           </section>
         </div>
