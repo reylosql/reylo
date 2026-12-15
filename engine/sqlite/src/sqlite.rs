@@ -6260,7 +6260,7 @@ mod tests {
             "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
             "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
             "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-            "CREATE UNIQUE INDEX ft_body on ft_content(c0)",
+            "CREATE UNIQUE INDEX \"ft\u{1}body\" on ft_content(c0)",
             "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
             "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
             "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
@@ -6319,6 +6319,7 @@ mod tests {
             "select rowid, body from ft where ft match :q",
             "insert into ft (body) values (:b) returning rowid",
             "select id from ft_content where c0 = :c",
+            "insert into ft_content (c0) values (:c) on conflict (c0) do nothing",
             "select id, minx from rt where maxx > :x",
             "select _shape, name from g",
             "select docid, body from f3 where f3 match :q",
@@ -6352,6 +6353,20 @@ mod tests {
         assert_eq!(notes(&rows), ["no such column: nope".to_string(), format!("The schema replay skipped statement {step}: fts5: error creating shadow table ft_config: there is already an index named ft_config")]);
         assert!(a(&rows, "select block from ft_data where id = :id").diagnostics.is_empty());
         assert_eq!(a(&rows, "select id from ft_content where c0 = :c").cardinality, "at_most_one");
+        // A content table made after its FTS table is named as one of its shadow tables, which
+        // SQLite makes only with the schema writable: a function its CHECK calls is stubbed there too.
+        let late = [
+            "CREATE VIRTUAL TABLE late USING fts5(body, content=late_content, content_rowid=id)",
+            "CREATE TABLE 'late_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'late_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'late_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'late_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE TABLE late_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
+        ];
+        for rows in [late.to_vec(), vacuum(&late)] {
+            let written = a(&rows, "insert into late_content (body) values (:b) returning id");
+            assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+        }
     }
 
     #[test]

@@ -1316,6 +1316,28 @@ static void functionError(sqlite3_str *errors, const char *zName){
   closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
 }
 
+/* Runs a replay step, its error in *pzErr. A CHECK, an index's expression or a generated column
+** that calls a function the host's connection does not have (an extension the application loads,
+** such as sqlite-jsonschema's jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading
+** the table never calls it: SQLite resolves those expressions when it creates them. The function is
+** the application's, so the replay stubs it, as it stubs the host's own, and runs the step again. A
+** statement that calls it itself is still refused by functionAuth. */
+/* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK that
+** calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
+static int replayStep(const char *zDdl, char **pzErr){
+  static const char zNoFunction[] = "no such function: ";
+  const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
+  int nTry, rc = SQLITE_OK;
+  for(nTry=0; nTry<16; nTry++){
+    rc = sqlite3_exec(gDb, zDdl, 0, 0, pzErr);
+    if( rc==SQLITE_OK || *pzErr==0 || strncmp(*pzErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
+    if( sqlite3FindFunction(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
+     || sqlite3_create_function_v2(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
+    sqlite3_free(*pzErr); *pzErr = 0;
+  }
+  return rc;
+}
+
 /* Whether a replay step that failed is no failure: the statement creates one of SQLite's own
 ** tables, which sqlite_schema lists like any other. The replay has made sqlite_sequence itself
 ** with the first AUTOINCREMENT table, and a virtual table's shadow tables with the virtual table;
@@ -1334,7 +1356,7 @@ static int internalTable(const char *zDdl, const char *zErr){
     /* Defensive mode makes the schema read-only whatever this says; replayAuth stays on. */
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 1, (int*)0);
-    ok = sqlite3_exec(gDb, zDdl, 0, 0, &zErr2)==SQLITE_OK;
+    ok = replayStep(zDdl, &zErr2)==SQLITE_OK;
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0);
     if( !ok && zErr2 ){
@@ -1375,10 +1397,19 @@ static int replayAuth(void *pArg, int code, const char *z1, const char *z2, cons
   return SQLITE_OK;
 }
 
-/* Writes a row of one column to the string pArg, ended by a character no SQL holds. */
-static int columnRow(void *pArg, int nCol, char **azVal, char **azCol){
+/* Statements, as rows of one column add them (statementRow). */
+typedef struct Statements Statements;
+struct Statements {
+  char **azSql;
+  int n;
+};
+static int statementRow(void *pArg, int nCol, char **azVal, char **azCol){
+  Statements *p = (Statements*)pArg;
+  char **azSql = sqlite3_realloc64(p->azSql, sizeof(char*)*(sqlite3_uint64)(p->n+1));
   (void)nCol; (void)azCol;
-  sqlite3_str_appendf((sqlite3_str*)pArg, "%s\1", azVal[0]);
+  if( azSql==0 ) return 1;
+  p->azSql = azSql;
+  p->azSql[p->n++] = sqlite3_mprintf("%s", azVal[0]);
   return 0;
 }
 
@@ -1390,30 +1421,31 @@ static int columnRow(void *pArg, int nCol, char **azVal, char **azCol){
 ** until the module has made its own. The indexes that were on them are then made again. A step that
 ** fails for another reason leaves the replay as it was, with the error it last failed with in *pzErr. */
 static int shadowsReplaced(const char *zDdl, char **pzErr){
-  sqlite3_str *indexes;
-  char *zIndexes, *z, *zEnd;
-  int made = 0, dropped;
+  Statements indexes = {0, 0};
+  int i, made = 0, dropped;
   if( gModuleTable==0 ) return 0;
-  indexes = sqlite3_str_new(0);
   sqlite3_exec(gDb, "SAVEPOINT reylo_shadows", 0, 0, 0);
   while( !made && gModuleTable ){
     char *zIndex = sqlite3_mprintf("SELECT sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name=%Q COLLATE nocase", gModuleTable);
     char *zDrop = sqlite3_mprintf("DROP TABLE main.\"%w\"", gModuleTable);
-    sqlite3_exec(gDb, zIndex, columnRow, indexes, 0);
+    sqlite3_exec(gDb, zIndex, statementRow, &indexes, 0);
     dropped = sqlite3_exec(gDb, zDrop, 0, 0, 0)==SQLITE_OK;
     sqlite3_free(zIndex); sqlite3_free(zDrop);
     if( !dropped ) break;
     sqlite3_free(*pzErr); *pzErr = 0;
     sqlite3_exec(gDb, "SAVEPOINT reylo_step", 0, 0, 0);
-    made = sqlite3_exec(gDb, zDdl, 0, 0, pzErr)==SQLITE_OK;
+    made = replayStep(zDdl, pzErr)==SQLITE_OK;
     if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_step", 0, 0, 0);
     sqlite3_exec(gDb, "RELEASE reylo_step", 0, 0, 0);
   }
-  zIndexes = sqlite3_str_finish(indexes);
-  for(z=zIndexes; made && z && (zEnd = strchr(z, '\1'))!=0; z=zEnd+1){ *zEnd = 0; sqlite3_exec(gDb, z, 0, 0, 0); }
+  for(i=0; i<indexes.n; i++){
+    char *zErr = 0;
+    if( made ) replayStep(indexes.azSql[i], &zErr);
+    sqlite3_free(zErr); sqlite3_free(indexes.azSql[i]);
+  }
+  sqlite3_free(indexes.azSql);
   if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_shadows", 0, 0, 0);
   sqlite3_exec(gDb, "RELEASE reylo_shadows", 0, 0, 0);
-  sqlite3_free(zIndexes);
   return made;
 }
 
@@ -1607,25 +1639,10 @@ static int openSchema(
   reylo_trigger_hook = triggerHook;
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
-    int nTry, rcExec = SQLITE_OK;
+    int rcExec;
     const int nHeaders = gnHeaders;
-    /* A CHECK, an index's expression or a generated column that calls a function the host's
-    ** connection does not have (an extension the application loads, such as sqlite-jsonschema's
-    ** jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading the table never
-    ** calls it: SQLite resolves those expressions when it creates them. The function is the
-    ** application's, so the replay stubs it, as it stubs the host's own, and runs the statement
-    ** again. A statement that calls it itself is still refused by functionAuth. */
-    /* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK
-    ** that calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
-    static const char zNoFunction[] = "no such function: ";
     sqlite3_free(gModuleTable); gModuleTable = 0;
-    for(nTry=0; nTry<16; nTry++){
-      rcExec = sqlite3_exec(gDb, azDdl[i], 0, 0, &zErr);
-      if( rcExec==SQLITE_OK || zErr==0 || strncmp(zErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
-      if( sqlite3FindFunction(gDb, &zErr[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
-       || sqlite3_create_function_v2(gDb, &zErr[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
-      sqlite3_free(zErr); zErr = 0;
-    }
+    rcExec = replayStep(azDdl[i], &zErr);
     /* A trigger is wanted for its header alone, which it has given. */
     if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !shadowsReplaced(azDdl[i], &zErr) && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
       sqlite3_str_appendchar(errors, 1, '{');
