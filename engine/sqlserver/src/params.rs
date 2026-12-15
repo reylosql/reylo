@@ -70,7 +70,7 @@ pub fn openjson(sql: &str, index: usize) -> bool {
     use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
-    let Ok(mut tokens) = Tokenizer::new(&MsSqlDialect {}, sql).tokenize() else { return false };
+    let Ok(mut tokens) = Tokenizer::new(&MsSqlDialect {}, &crate::batch::text(sql)).tokenize() else { return false };
     tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
     let name = format!("@p_{}", index + 1);
     tokens.iter().enumerate().any(|(i, token)| {
