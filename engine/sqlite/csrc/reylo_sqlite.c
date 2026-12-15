@@ -1514,9 +1514,9 @@ static void connectVirtualTables(void){
   sqlite3_free(zRead);
 }
 
-/* Everything openSchema builds a replay from, written so that no two inputs write the same key:
-** the counts, then each function and statement with its text's length before it. A host that lists
-** no functions (nHost negative) builds the replay one that lists none does. */
+/* Everything openSchema builds a replay from, written so that no two inputs write the same key: the
+** counts, then each field followed by a NUL byte, which no field can hold. A host that lists no
+** functions (nHost negative) builds the replay one that lists none does. */
 static char *replayKey(
   const char *const *azDdl, int nDdl, const char *const *azFn, const int *aFnArg, int nFn,
   const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, int *pnKey
@@ -1524,15 +1524,17 @@ static char *replayKey(
   sqlite3_str *k = sqlite3_str_new(0);
   int i;
   if( nHost<0 ) nHost = 0;
-  sqlite3_str_appendf(k, "%d %d %d;", nFn, nHost, nDdl);
-  for(i=0; i<nFn; i++){ sqlite3_str_appendf(k, "%d %d:", aFnArg[i], (int)strlen(azFn[i])); sqlite3_str_appendall(k, azFn[i]); }
-  for(i=0; i<nHost; i++){
-    sqlite3_str_appendf(k, "%d ", aHostArg[i]);
-    sqlite3_str_appendchar(k, 1, zHostType[i]);
-    sqlite3_str_appendf(k, " %d:", (int)strlen(azHost[i]));
-    sqlite3_str_appendall(k, azHost[i]);
+  sqlite3_str_appendf(k, "%d %d %d", nFn, nHost, nDdl);
+  sqlite3_str_appendchar(k, 1, 0);
+  for(i=0; i<nFn; i++){
+    sqlite3_str_appendall(k, azFn[i]); sqlite3_str_appendchar(k, 1, 0);
+    sqlite3_str_appendf(k, "%d", aFnArg[i]); sqlite3_str_appendchar(k, 1, 0);
   }
-  for(i=0; i<nDdl; i++){ sqlite3_str_appendf(k, "%d:", (int)strlen(azDdl[i])); sqlite3_str_appendall(k, azDdl[i]); }
+  for(i=0; i<nHost; i++){
+    sqlite3_str_appendall(k, azHost[i]); sqlite3_str_appendchar(k, 1, 0);
+    sqlite3_str_appendf(k, "%d %c", aHostArg[i], zHostType[i]); sqlite3_str_appendchar(k, 1, 0);
+  }
+  for(i=0; i<nDdl; i++){ sqlite3_str_appendall(k, azDdl[i]); sqlite3_str_appendchar(k, 1, 0); }
   *pnKey = sqlite3_str_length(k);
   if( sqlite3_str_errcode(k)!=SQLITE_OK ){ sqlite3_free(sqlite3_str_finish(k)); return 0; }
   return sqlite3_str_finish(k);
