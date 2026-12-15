@@ -477,6 +477,57 @@ test("analyze leaves a later Postgres extension out of both earlier endpoints", 
   assert.deepEqual(compare("20261213000000_hash"), []);
 });
 
+test("analyze keeps the same extension baseline after applying a generated Postgres migration", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_generated", "create extension hstore; create table items (id int)");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "reylo");
+  const dir = join(home, "migrations");
+  const schema = join(home, "schema.sql");
+  const migrate = (...args: string[]) => {
+    const run = reylo(root, ["migrate", ...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err + run.out);
+  };
+  migrate("init");
+  writeFileSync(schema, readFileSync(schema, "utf8") + "\nalter table public.items add price int;\n");
+  migrate("new", "price");
+  migrate("dev");
+  const price = readdirSync(dir).find(f => f.endsWith("_price.sql"))!;
+  writeFileSync(join(root, "digest.sql"), "select public.digest('data'::text, 'sha256'::text)");
+  writeFileSync(join(root, "store.sql"), "select public.hstore('a'::text, 'b'::text)");
+  const compare = () => {
+    const run = reylo(root, ["analyze", "digest.sql", "store.sql", "--url", url, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 1, run.err || run.out);
+    const report = JSON.parse(run.out);
+    assert.equal(report.checked, 1);
+    assert.deepEqual(report.unchecked.map((u: { file: string }) => u.file), ["digest.sql"]);
+    assert.match(report.unchecked[0].before[0].message, /digest/);
+    assert.match(report.unchecked[0].after[0].message, /digest/);
+    return report;
+  };
+  const before = compare();
+  writeFileSync(schema, readFileSync(schema, "utf8") + "\ncreate extension pgcrypto;\n");
+  migrate("new", "hash");
+  const hash = readdirSync(dir).find(f => f.endsWith("_hash.sql"))!;
+  assert.match(readFileSync(join(dir, hash), "utf8"), /create extension if not exists pgcrypto/i);
+  assert.deepEqual(compare(), before);
+  migrate("dev");
+  assert.deepEqual(compare(), before);
+  // The live extension and IF NOT EXISTS alone can't say when it arrived.
+  const reader = new URL(url);
+  reader.username = `reylo_compare_history_${process.pid}`;
+  await sql.unsafe(`create role ${reader.username} login createdb`);
+  try {
+    const denied = reylo(root, ["analyze", "digest.sql", "--url", reader.href, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(denied.status, 2, denied.out || denied.err);
+    assert.match(denied.err, /extensions.*history/i);
+    assert.equal(denied.out, "");
+  } finally {
+    await sql.unsafe(`drop role ${reader.username}`);
+  }
+});
+
 test("analyze keeps the previous deployer's default grants on that role", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_previous");
   const login = `reylo_current_${process.pid}`;
@@ -546,6 +597,15 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
     const run = compare(shadow);
     assert.equal(run.status, 0, run.err || run.out);
     assert.deepEqual(JSON.parse(run.out), { checked: 1, changes: [], unchecked: [] });
+  }
+  await sql.unsafe(`alter default privileges for role ${previous} revoke select on tables from ${reader}`);
+  for (const initSql of [
+    `create table items (id int); set local role ${previous}; select 1`,
+    `set role ${previous}; select 1; reset role; create table items (id int)`,
+  ]) {
+    writeFileSync(init, initSql);
+    const run = compare(builder.href);
+    assert.equal(run.status, 0, run.err || run.out);
   }
 });
 

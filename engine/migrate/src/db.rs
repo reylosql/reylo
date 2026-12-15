@@ -2421,16 +2421,30 @@ pub(crate) enum Runner<'a> {
     CurrentUser(&'a [&'a str]),
 }
 
-/// A SET ROLE statement, not a mention in a comment or a string.
+/// A role's defaults matter only when the migration creates an object
+/// as that role. Each migration restores the settings it started with.
 #[cfg(feature = "cli")]
-fn selects_role(texts: &[&str], role: &str) -> bool {
+fn creates_as(texts: &[&str], role: &str) -> bool {
     use syntax::postgres::protobuf::{self, node::Node as N};
     texts.iter().any(|sql| {
-        let Ok(parsed) = syntax::postgres::parse(sql, 0) else { return false };
-        parsed.protobuf.stmts.iter().any(|raw| {
-            let Some(N::VariableSetStmt(set)) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) else { return false };
-            matches!(set.name.as_str(), "role" | "session_authorization")
-                && matches!(set.args.first().and_then(|a| a.node.as_ref()), Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) if s.sval == role)
+        let mut selected = false;
+        crate::sql::split_statements(sql, Dialect::Postgres).iter().any(|s| {
+            let head = crate::sql::head(s, 1);
+            if selected && matches!(head.as_str(), "CREATE" | "IMPORT") {
+                return true;
+            }
+            if !matches!(head.as_str(), "SET" | "RESET") && !selected {
+                return false;
+            }
+            let Ok(parsed) = syntax::postgres::parse(&s.text, 0) else { return false };
+            match parsed.protobuf.stmts.first().and_then(|raw| raw.stmt.as_ref()?.node.as_ref()) {
+                Some(N::VariableSetStmt(set)) if matches!(set.name.as_str(), "role" | "session_authorization") => {
+                    selected = matches!(set.args.first().and_then(|a| a.node.as_ref()), Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) if s.sval == role);
+                    false
+                }
+                Some(N::SelectStmt(select)) => selected && select.into_clause.is_some(),
+                _ => false,
+            }
         })
     })
 }
@@ -2568,7 +2582,7 @@ impl Server {
                         let defaults = |role: &str| rows.iter().filter(|r| r.text("owner") == role)
                             .map(|r| (r.get("schema"), r.text("kind"), r.text("acl"))).collect::<std::collections::BTreeSet<_>>();
                         if builder != path.text("actor") && maintenance.text("superuser") != "on"
-                            && defaults(builder) != defaults(path.text("actor")) && selects_role(replay, builder) {
+                            && defaults(builder) != defaults(path.text("actor")) && creates_as(replay, builder) {
                             return Err(Error::new(format!("The shadow_url role {} can't stand in for the project and keep its own default privileges when a migration selects it. Use a different shadow login.", ident(builder))));
                         }
                         rows.retain(|r| r.flag("mine") || r.text("owner") != builder);

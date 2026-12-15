@@ -5371,6 +5371,39 @@ struct Comparison<'a> {
     replay: &'a [&'a str],
 }
 
+/// Extensions the target has now but a shadow of the selected prefix
+/// mustn't start with. A later unconditional CREATE rules out a preinstall.
+/// For IF NOT EXISTS (which migrate new writes), distinguish an applied
+/// migration from a draft using the SQL recorded on this database.
+#[cfg(feature = "cli")]
+async fn comparison_extensions(db: &mut Db, server: &Server, history: &[&str], leave: &mut Vec<String>) -> Result<(), Error> {
+    let mut conditional = BTreeSet::new();
+    for (name, touch) in extension_first_touches(history) {
+        let name = name.to_lowercase();
+        if leave.contains(&name) || crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
+            continue;
+        }
+        match touch {
+            Touch::Created => leave.push(name),
+            Touch::CreatedIfMissing if !server.platform_extension(&name) && server.extension_schema(&name).is_some() => {
+                conditional.insert(name);
+            }
+            _ => {}
+        }
+    }
+    if !conditional.is_empty() {
+        let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
+        let applied: Vec<_> = rows.iter().filter(|r| r.applied).map(|r| r.sql.as_str()).collect();
+        for (name, touch) in extension_first_touches(&applied) {
+            let name = name.to_lowercase();
+            if conditional.contains(&name) && matches!(touch, Touch::Created | Touch::CreatedIfMissing) {
+                leave.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cli")]
 async fn shadow_server_for(db: &mut Db, opts: &Options, comparison: Option<Comparison<'_>>) -> Result<Server, Error> {
     use crate::db::Runner;
@@ -5389,14 +5422,7 @@ async fn shadow_server_for(db: &mut Db, opts: &Options, comparison: Option<Compa
     }
     let mut leave = left_extensions(&server, opts);
     if let Some(c) = comparison.filter(|c| db.dialect() == Dialect::Postgres && c.replay.len() < c.history.len()) {
-        // A later unconditional CREATE means the extension couldn't
-        // have been preinstalled. An IF NOT EXISTS in a draft doesn't.
-        for name in extensions_begun_without(c.history) {
-            let name = name.to_lowercase();
-            if !leave.contains(&name) && !crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
-                leave.push(name);
-            }
-        }
+        comparison_extensions(db, &server, c.history, &mut leave).await?;
     }
     server.leave_extensions(leave);
     server.leave_schemas(created_schemas(opts));
