@@ -273,6 +273,8 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     const narrowed = await built(root, "narrowed", code + "where t.title = :title");
     assert.deepEqual(narrowed["~standard"].query.encode({ term: "a", title: ROW_1.title }), ["a", ROW_1.title]);
     assert.deepEqual(plain(await narrowed.run(db.pool, { term: "a".repeat(4001), title: ROW_1.title })), [{ code: 97 }]);
+    const independent = await built(root, "independent", "select unicode(:term + N'x') as code, (select 1 as id for json path) as doc");
+    assert.deepEqual(independent["~standard"].query.encode({ term: "a" }), ["a"]);
     // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
     const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
     assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /SQL Server declaration/);
@@ -288,12 +290,26 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
 });
 
 test("SQL Server: varchar parameters count bytes in the database's code page", { skip: sqlserverLive, timeout: 120_000 }, async () => {
-  for (const [collation, letter, limit] of [["French_CI_AS", "é", 8000], ["Cyrillic_General_100_CI_AS", "Ж", 8000], ["Latin1_General_100_CI_AS_SC_UTF8", "é", 4000]] as const) {
+  for (const [collation, letter, limit] of [["French_CI_AS", "é", 8000], ["Cyrillic_General_100_CI_AS", "Ж", 8000], ["Japanese_CI_AS", "あ", 4000], ["Latin1_General_100_CI_AS_SC_UTF8", "é", 4000]] as const) {
     const db = await sqlserverDatabase("reylo_sqlserver_bytes", undefined, {}, collation);
     try {
       const text = await built(project(db.url), "bytes", "select datalength(:x + 'x') as bytes");
       assert.deepEqual(await text.run(db.pool, { x: letter.repeat(limit) }), { bytes: 8000 });
-      await assert.rejects(text.run(db.pool, { x: letter.repeat(limit + 1) }), /varchar\(8000\).*varchar\(max\)/);
+      const request = db.pool.request();
+      await assert.rejects(text.run(request, { x: letter.repeat(limit + 1) }), /varchar\(8000\).*varchar\(max\)/);
+      assert.deepEqual(Object.keys(request.parameters), []);
+      if (collation === "Japanese_CI_AS") {
+        await db.pool.request().query("create table log_entries (id int)");
+        const write = await built(project(db.url), "write", "insert into log_entries values (1); select datalength(:x + 'x') as bytes");
+        const controller = new AbortController();
+        const pending = write.run(request, { x: letter.repeat(3000) }, { signal: controller.signal });
+        controller.abort();
+        await assert.rejects(pending, (e) => e === controller.signal.reason);
+        assert.deepEqual(Object.keys(request.parameters), []);
+        assert.equal((await db.pool.request().query("select count(*) as n from log_entries")).recordset[0].n, 0);
+        const pair = await built(project(db.url), "pair", "select datalength(:a + 'x') as a, datalength(:b + 'x') as b");
+        assert.deepEqual(await pair.run(request, { a: letter.repeat(3000), b: "ｱ".repeat(7999) }), { a: 6001, b: 8000 });
+      }
     } finally {
       await db.drop();
     }

@@ -75,10 +75,15 @@ function utf8Length(s: string): number {
   return n;
 }
 
+/** The length mssql uses for MAX, also when only its TYPES object was imported. */
+function maxLength(types: MssqlTypes): number {
+  return (types.MAX as unknown as number) ?? 65535;
+}
+
 /** The SQL type of a parameter's engine type, by its label and size, as `mssql`'s factory makes it, for the value `v` it binds. */
-function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: string, bindLength?: number): unknown {
+function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: string, bindLength?: number, encodedBytes?: number): unknown {
   const name = bareName(t);
-  const max = (types.MAX as unknown as number) ?? 65535;
+  const max = maxLength(types);
   // A time's scale, from its tick: `1/1000` is 3 digits past the second.
   const tick = (t as { tick?: string }).tick;
   const scale = tick === "1" ? 0 : tick?.match(/^1\/1(0+)$/)?.[1]?.length;
@@ -123,10 +128,10 @@ function mssqlType(types: MssqlTypes, t: EngineType, v: unknown, parameter: stri
       }
       // tedious writes one byte per UTF-16 code unit on the single-byte Windows and OEM pages.
       const units = unicode || (t.kind === "string" && (t.encoding?.startsWith("windows-") || t.encoding?.startsWith("IBM")));
-      const measured = typeof v === "string" ? (units ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0;
+      const measured = encodedBytes ?? (typeof v === "string" ? (units ? v.length : utf8Length(v)) : v instanceof Uint8Array ? v.byteLength : 0);
       if (bindLength !== undefined && measured > bindLength) {
         const wide = unicode ? "nvarchar" : binary ? "varbinary" : "varchar";
-        const exceeds = !unicode && !binary && t.kind === "string" && !t.encoding ? "may exceed" : "exceeds";
+        const exceeds = encodedBytes === undefined && !unicode && !binary && t.kind === "string" && !t.encoding ? "may exceed" : "exceeds";
         throw new ParameterError(`Parameter "${parameter}" ${exceeds} ${name}(${bindLength}). A longer declaration could change the result type: cast the parameter to ${wide}(max) in the query.`);
       }
       if (measured <= (length ?? 1)) {
@@ -356,24 +361,50 @@ function decimalScale(t: EngineType): { scale: number; money: boolean } | undefi
 }
 
 /** A SQL Server statement's rows on an `mssql` pool, transaction or request, or undefined on any other client. */
-async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, values, names }: Bound): Promise<unknown[] | undefined> {
+async function runSqlserver(c: Client, query: QueryModule<"sqlserver">, { text, values, names, signal }: Bound): Promise<unknown[] | undefined> {
   const request = requestOf(c);
   if (!request) return undefined;
   const options = optionsOf(request);
   if (options?.useUTC === false) throw new TypeError(`reylo reads SQL Server's dates and times in UTC, and this pool reads them in the process's time zone: create it with options.useUTC left on, its default.`);
   const types = query.libraries?.mssql as MssqlTypes | undefined;
+  const uncertain: number[] = [];
   for (const [i, name] of names.entries()) {
-    const t = query.inputs?.[name]?.type;
+    const input = query.inputs?.[name];
+    const t = input?.type;
     const v = values[i];
+    // On other code pages, e.g. CP932, the text may fit even if its UTF-8 encoding wouldn't.
+    if (input?.bindLength !== undefined && t?.kind === "string" && !t.encoding && typeof v === "string" &&
+        (bareName(t) === "varchar" || bareName(t) === "char") && v.length <= input.bindLength && utf8Length(v) > input.bindLength) {
+      uncertain.push(i);
+    }
     const decimal = t !== undefined ? decimalScale(t) : undefined;
-    if (decimal && typeof v === "string" && !floatKeeps(v, decimal.scale, decimal.money) && !(await writesExactDecimals(c))) {
+    if (decimal && typeof v === "string" && !floatKeeps(v, decimal.scale, decimal.money)) {
+      const exact = await writesExactDecimals(c);
+      if (signal?.aborted) throw signal.reason;
+      if (exact) continue;
       throw new TypeError(`Parameter "${name}" is a SQL Server ${bareName(t!)}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     }
+  }
+  // Measure ambiguous values together as the driver encodes them, without touching the caller's Request.
+  const lengths: number[] = [];
+  if (uncertain.length && types?.VarChar && typeof request.parent?.request === "function") {
+    const probe = request.parent.request();
+    probe.arrayRowMode = true;
+    const varchar = types.VarChar(maxLength(types));
+    const columns = uncertain.map((i) => {
+      probe.input(`p_${i + 1}`, varchar, values[i]);
+      return `convert(int, datalength(@p_${i + 1}))`;
+    });
+    const row = (await probe.query(`select ${columns.join(", ")}`)).recordset?.[0];
+    if (signal?.aborted) throw signal.reason;
+    uncertain.forEach((i, j) => {
+      if (Number.isInteger(row?.[j]) && row[j] >= 0) lengths[i] = row[j];
+    });
   }
   // Check every declaration before adding any inputs to a caller's Request.
   const declarations = names.map((name, i) => {
     const input = query.inputs?.[name];
-    const declaration = types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength) : undefined;
+    const declaration = types !== undefined && input !== undefined ? mssqlType(types, input.type, values[i], name, input.bindLength, lengths[i]) : undefined;
     if (declaration === undefined && input?.bindLength !== undefined) throw new ParameterError(`Parameter "${name}" needs its SQL Server declaration: rebuild this query with mssql.`);
     return declaration;
   });

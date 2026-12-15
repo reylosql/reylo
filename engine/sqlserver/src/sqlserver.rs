@@ -138,25 +138,31 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The second round, asked at once: the statement's result, the probe of the columns its
     // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
     // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
-    let described = host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), declared.clone()], Scope::Statement);
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
-    // When syntax alone doesn't settle it, compare the result at the widest binding in this
-    // same round. The outer describe can't see the types of values nested inside JSON.
-    let mut wider = Vec::new();
-    if json_plan.probes.is_empty() {
-        for declaration in wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i])) {
-            wider.push(host.query(FIRST_RESULT_SET, vec![json!(rewritten.sql), json!(declaration)], Scope::Statement));
+    let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
+    let mut unchanged = !wider.is_empty();
+    // Compare every describe the result depends on, including the values inside a JSON
+    // document: its outer column stays nvarchar(max) even when a field's type changes.
+    let mut describe = |sql: &str| {
+        let ask = |params: Value| host.query(FIRST_RESULT_SET, vec![json!(sql), params], Scope::Statement);
+        let result = ask(declared.clone());
+        let others: Vec<_> = wider.iter().map(|d| ask(json!(d))).collect();
+        let result = result?;
+        for other in others {
+            unchanged &= matches!((&result, &other?), (Ok(a), Ok(b)) if a == b && a.iter().all(|r| r.get(13).is_none_or(Value::is_null)));
         }
-    }
+        Some(result)
+    };
+    let described = describe(&rewritten.sql);
     let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
-    let probe = plan.probe.as_ref().map(|probe| host.query(FIRST_RESULT_SET, vec![json!(probe), declared.clone()], Scope::Statement));
+    let probe = plan.probe.as_deref().map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
+    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
     let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
-    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{p}")), declared.clone()], Scope::Statement)).collect();
+    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
     // as a `use`, may move the batch to another database's tables.
@@ -192,10 +198,6 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             None => message,
         };
         return refuse(vec![whole(sql, message, 6, code)]);
-    }
-    let mut unchanged = !wider.is_empty();
-    for result in wider {
-        unchanged &= result?.is_ok_and(|other| other == rows);
     }
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
