@@ -323,10 +323,12 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
   writeFileSync(join(dir, "init.sql"), "create schema tenant; create table tenant.items (tenant_id int); create table public.items (public_id int)");
   writeFileSync(join(dir, "20261212000000_price.sql"), "alter table items add price int");
   writeFileSync(join(dir, "20261213000000_hide.sql"), "revoke usage on schema tenant from current_user");
+  writeFileSync(join(dir, "20261214000000_visible.sql"), "alter table public.items add price int");
   const shadow = new URL(url);
   shadow.username = builder;
+  const analyze = (migration: string, ...files: string[]) => reylo(root, ["analyze", ...files, "--url", target.href, "--migration", migration], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
   const compare = (migration: string, ...files: string[]) => {
-    const run = reylo(root, ["analyze", ...files, "--url", target.href, "--migration", migration], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
+    const run = analyze(migration, ...files);
     assert.equal(run.status, 0, run.err || run.out);
     return JSON.parse(run.out).changes;
   };
@@ -342,10 +344,23 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
     assert.equal(hide.columns[0].after.name, "public_id");
     assert.equal(hide.columns[1].before.name, "price");
     assert.equal(hide.columns[1].after, null);
+    const [visible] = compare("20261214000000_visible", "lookup.sql");
+    assert.equal(visible.columns[0].after.name, "price");
   };
   check();
   writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
   check();
+  // A superuser still sees tenant.items even after revoking its own USAGE.
+  shadow.href = url;
+  assert.equal(compare("20261212000000_price", "lookup.sql")[0].columns[0].after.name, "price");
+  for (const migration of ["20261214000000_visible", "20261213000000_hide"]) {
+    const run = analyze(migration, "lookup.sql");
+    assert.equal(run.status, 2, run.err || run.out);
+    assert.match(run.err, /superuser.*tenant.*shadow_url/);
+    assert.equal(run.out, "");
+  }
+  writeFileSync(join(dir, "20261213000000_hide.sql"), "grant usage on schema tenant to public; revoke usage on schema tenant from current_user");
+  assert.deepEqual(compare("20261213000000_hide", "lookup.sql"), []);
 });
 
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
