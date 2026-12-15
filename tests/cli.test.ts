@@ -497,8 +497,8 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   // A second deployment begins with pgcrypto already installed.
   const other = await postgresDatabase("reylo_compare_provisioned", "create extension pgcrypto");
   t.after(other.drop);
-  const deploy = () => {
-    const run = reylo(root, ["migrate", "deploy", "--url", other.url], { env: { REYLO_NO_CACHE: "1" } });
+  const deploy = (target = other.url) => {
+    const run = reylo(root, ["migrate", "deploy", "--url", target], { env: { REYLO_NO_CACHE: "1" } });
     assert.equal(run.status, 0, run.err + run.out);
   };
   deploy();
@@ -537,6 +537,34 @@ test("analyze keeps the same extension baseline after applying a generated Postg
   const [digest] = JSON.parse(installed.out).unchecked;
   assert.match(digest.before[0].message, /digest/);
   assert.deepEqual(digest.after, []);
+  // A single deploy only fingerprints its last migration. A report
+  // shared by both possible starting schemas still answers the question.
+  for (const provisioned of [false, true]) {
+    const batch = await postgresDatabase("reylo_compare_batch", provisioned ? "create extension pgcrypto" : "");
+    try {
+      deploy(batch.url);
+      const [row] = await batch.sql`select fingerprint from __reylo_migrations where name = ${price}`;
+      assert.match(row.fingerprint, /^pending/);
+      const run = (query: string) => reylo(root, ["analyze", "--sql", query, "--url", batch.url, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
+      const items = run("select * from items");
+      assert.equal(items.status, 0, items.err || items.out);
+      const report = JSON.parse(items.out);
+      assert.equal(report.checked, 1);
+      assert.equal(report.changes[0].columns[0].after.name, "price");
+      const dependent = run("select public.digest('data'::text, 'sha256'::text)");
+      assert.equal(dependent.status, 2, dependent.out || dependent.err);
+      assert.match(dependent.err, /pgcrypto.*fingerprint/i);
+      assert.equal(dependent.out, "");
+    } finally {
+      await batch.drop();
+    }
+  }
+  // The same target can have started with one extension but not both.
+  writeFileSync(schema, readFileSync(schema, "utf8") + "\ncreate extension citext;\n");
+  migrate("new", "text");
+  migrate("dev");
+  deploy();
+  preinstalled();
   for (const fingerprint of ["unrelated", null]) {
     await other.sql`update __reylo_migrations set fingerprint = ${fingerprint}`;
     const unknown = reylo(root, ["analyze", "digest.sql", "--url", other.url, "--migration", price], { env: { REYLO_NO_CACHE: "1" } });
@@ -610,21 +638,20 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
     assert.equal(run.status, 2, run.err || run.out);
     assert.match(run.err, /permission denied for table items/);
   }
-  // Here the builder would have to be both the project role and the
-  // explicitly selected creator, whose defaults differ.
+  // A read-only role switch must not stop a comparison.
+  writeFileSync(init, `set local role ${previous}; do $$ begin perform 1; end $$; reset role; create table items (id int); grant select on items to ${reader}`);
+  const readOnly = compare(builder.href);
+  assert.equal(readOnly.status, 0, readOnly.err || readOnly.out);
+  // The builder and the project login must each keep their defaults,
+  // including when a procedure creates the table.
   writeFileSync(init, `grant create on schema public to ${previous}; set local role "${previous}"; create table items (id int)`);
-  for (const shadow of [url, ""]) {
+  for (const shadow of shadows) {
     const run = compare(shadow);
     assert.equal(run.status, 0, run.err || run.out);
   }
-  const conflict = compare(builder.href);
-  assert.equal(conflict.status, 2);
-  assert.match(conflict.err, /shadow_url.*role/i);
-  assert.equal(conflict.out, "");
   writeFileSync(init, `grant create on schema public to ${previous}; set local role ${previous}; do $$ begin create table items (id int); end $$`);
   const procedural = compare(builder.href);
-  assert.equal(procedural.status, 2);
-  assert.match(procedural.err, /shadow_url.*role/i);
+  assert.equal(procedural.status, 0, procedural.err || procedural.out);
   writeFileSync(init, "create table items (id int)");
   await sql.unsafe(`alter default privileges for role ${login} grant select on tables to ${reader}`);
   for (const shadow of shadows) {

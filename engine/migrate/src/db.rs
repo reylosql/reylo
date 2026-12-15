@@ -2416,38 +2416,9 @@ async fn pg_substitute_path(target: &mut Db, startup: &Row) -> Result<String, Er
 /// A comparison replays as the current project role, regardless of who
 /// last deployed to the database supplying its settings.
 #[cfg(feature = "cli")]
-pub(crate) enum Runner<'a> {
+pub(crate) enum Runner {
     HistoryOwner,
-    CurrentUser(&'a [&'a str]),
-}
-
-/// A role's defaults matter only when the migration creates an object
-/// as that role. Each migration restores the settings it started with.
-#[cfg(feature = "cli")]
-fn creates_as(texts: &[&str], role: &str) -> bool {
-    use syntax::postgres::protobuf::{self, node::Node as N};
-    texts.iter().any(|sql| {
-        let mut selected = false;
-        crate::sql::split_statements(sql, Dialect::Postgres).iter().any(|s| {
-            let head = crate::sql::head(s, 1);
-            // A procedure or prepared statement can create objects too.
-            if selected && matches!(head.as_str(), "CREATE" | "IMPORT" | "DO" | "CALL" | "EXECUTE") {
-                return true;
-            }
-            if !matches!(head.as_str(), "SET" | "RESET") && !selected {
-                return false;
-            }
-            let Ok(parsed) = syntax::postgres::parse(&s.text, 0) else { return false };
-            match parsed.protobuf.stmts.first().and_then(|raw| raw.stmt.as_ref()?.node.as_ref()) {
-                Some(N::VariableSetStmt(set)) if matches!(set.name.as_str(), "role" | "session_authorization") => {
-                    selected = matches!(set.args.first().and_then(|a| a.node.as_ref()), Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) if s.sval == role);
-                    false
-                }
-                Some(N::SelectStmt(select)) => selected && select.into_clause.is_some(),
-                _ => false,
-            }
-        })
-    })
+    CurrentUser,
 }
 
 #[cfg(feature = "cli")]
@@ -2458,7 +2429,7 @@ impl Server {
         Self::open_for(target, url, shadow_url, Runner::HistoryOwner).await
     }
 
-    pub(crate) async fn open_for(target: &mut Db, url: &str, shadow_url: Option<&str>, runner: Runner<'_>) -> Result<Server, Error> {
+    pub(crate) async fn open_for(target: &mut Db, url: &str, shadow_url: Option<&str>, runner: Runner) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
         if shadow_url.is_some() && target.is_dsql() {
             return Err(Error::new("Aurora DSQL takes no shadow_url, since Reylo makes a temporary cluster for its checks: unset shadow_url".into()));
@@ -2499,7 +2470,7 @@ impl Server {
                 };
                 let mine = target.rows(&props("datname = current_database()")).await?.into_iter().next();
                 // The maintenance database's, which the refusal of an unknown locale names.
-                let maintenance = pg_rows(&admin, "select current_user as actor, current_setting('is_superuser') as superuser, datcollate as collate from pg_database where datname = current_database()").await?.into_iter().next().unwrap_or_default();
+                let maintenance = pg_rows(&admin, "select current_user as actor, datcollate as collate from pg_database where datname = current_database()").await?.into_iter().next().unwrap_or_default();
                 let own = maintenance.text("collate");
                 // A libc locale is named as the shadow server's system names it, which another
                 // system may spell otherwise (Linux's `en_US.utf8` is macOS's `en_US.UTF-8`).
@@ -2574,18 +2545,11 @@ impl Server {
                 settings.push(format!("{setting}={}", if names { "on" } else { "off" }));
                 let privileges = match runner {
                     Runner::HistoryOwner => default_privileges(target).await?,
-                    Runner::CurrentUser(replay) => {
+                    Runner::CurrentUser => {
                         let mut rows = target.rows(&default_privileges_query("pg_get_userbyid(d.defaclrole) = current_user")).await?;
                         // A separate login standing in for the project takes
-                        // the project's defaults, not its own as well. It
-                        // can't do both jobs if a migration selects it too.
+                        // the project's defaults, not its own as well.
                         let builder = maintenance.text("actor");
-                        let defaults = |role: &str| rows.iter().filter(|r| r.text("owner") == role)
-                            .map(|r| (r.get("schema"), r.text("kind"), r.text("acl"))).collect::<std::collections::BTreeSet<_>>();
-                        if builder != path.text("actor") && maintenance.text("superuser") != "on"
-                            && defaults(builder) != defaults(path.text("actor")) && creates_as(replay, builder) {
-                            return Err(Error::new(format!("The shadow_url role {} can't stand in for the project and keep its own default privileges when a migration selects it. Use a different shadow login.", ident(builder))));
-                        }
                         rows.retain(|r| r.flag("mine") || r.text("owner") != builder);
                         default_privileges_of(rows)
                     }
@@ -2789,22 +2753,42 @@ impl Server {
         }
     }
 
-    /// A superuser bypasses schema grants, including ones a later migration
-    /// restores before either endpoint is read. Let it make the database,
-    /// then use the project's own login throughout replay and analysis.
+    /// A superuser bypasses schema grants. A role the project can switch
+    /// to must keep its own grants, even in procedural SQL. In either case
+    /// the builder creates the shadow but the project login runs the SQL.
     pub(crate) async fn comparison_shadow(&mut self, target: &mut Db, target_url: &str) -> Result<Option<Shadow>, Error> {
         let Server::Postgres { admin, url, privileges, copy_privileges, .. } = self else { return Ok(None) };
-        if url == target_url || pg_rows(admin, "select 1 where pg_catalog.current_setting('is_superuser') = 'on'").await?.is_empty() {
+        if url == target_url {
             return Ok(None);
         }
         let identity = "select current_user as actor, session_user as login, reset_val as path
                         from pg_catalog.pg_settings where name = 'search_path' and pg_catalog.current_setting('is_superuser') = 'off'";
         let roles = target.rows(identity).await?;
         let Some(role) = roles.first() else { return Ok(None) };
-        // The administrator installs the defaults on behalf of the
-        // project's roles. No grant belongs to the administrator implicitly.
-        if *copy_privileges && !privileges.is_empty() {
-            *privileges = default_privileges_of(target.rows(&default_privileges_query("false")).await?);
+        let creator = pg_rows(admin, "select current_user as actor, pg_catalog.current_setting('is_superuser') as superuser").await?;
+        let builder = creator.first().ok_or_else(|| Error::new("couldn't identify the shadow login".into()))?;
+        let superuser = builder.text("superuser") == "on";
+        let mut inherits = false;
+        if !superuser {
+            let selectable = format!("select pg_catalog.pg_has_role(current_user, oid, 'USAGE') as inherits
+                from pg_catalog.pg_roles where rolname = {} and rolname <> current_user and
+                pg_catalog.pg_has_role(session_user, oid, case when pg_catalog.current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)", literal(builder.text("actor")));
+            let membership = target.rows(&selectable).await?;
+            let Some(member) = membership.first() else { return Ok(None) };
+            inherits = member.flag("inherits");
+        }
+        // Give each role its own defaults. An ordinary builder may not
+        // set the project's, so install those as the project itself.
+        let mut project_defaults = vec![];
+        if *copy_privileges {
+            if superuser {
+                *privileges = default_privileges_of(target.rows(&default_privileges_query("false")).await?);
+            } else {
+                let rows = target.rows(&default_privileges_query("pg_get_userbyid(d.defaclrole) = current_user")).await?;
+                let (mine, others) = rows.into_iter().partition(|r| r.flag("mine"));
+                project_defaults = default_privileges_of(mine);
+                *privileges = default_privileges_of(others);
+            }
         }
         let mut shadow = self.pg_shadow(None).await?;
         let prepared = async {
@@ -2812,14 +2796,29 @@ impl Server {
             // server. A role of the same name elsewhere isn't this role.
             let name = &shadow.name;
             if target.rows(&format!("select 1 from pg_catalog.pg_database where datname = {}", literal(name))).await?.is_empty() {
+                if !superuser {
+                    return Err(Error::new("The shadow_url role is also a project role. Use a different shadow login on the other server.".into()));
+                }
                 return Err(Error::new("A superuser on another server can't reproduce this login's schema access. Set shadow_url to a non-superuser on that server.".into()));
             }
             let login = ident(role.text("login"));
             let actor = ident(role.text("actor"));
             // As in a direct replay, let Postgres resolve the original path
             // after each change of role or grants, not against today's schemas.
-            shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[role.text("path")]).await?;
-            shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
+            if superuser {
+                shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[role.text("path")]).await?;
+                shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
+            } else {
+                if !inherits {
+                    shadow.db.exec(&format!("grant create on database \"{name}\" to {actor}; grant create on schema public to {actor}")).await?;
+                }
+                shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
+                for grant in &project_defaults {
+                    shadow.db.exec(grant).await?;
+                }
+                shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[role.text("path")]).await?;
+                shadow.db.exec(&format!("begin; set local role none; alter role session_user in database \"{name}\" set search_path from current; commit")).await?;
+            }
             shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
             if !shadow.db.rows(identity).await?.first().is_some_and(|r| r.text("actor") == role.text("actor") && r.text("login") == role.text("login")) {
                 return Err(Error::new("The shadow connection didn't select the project's role. Set the role in the database URL.".into()));

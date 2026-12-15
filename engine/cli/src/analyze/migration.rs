@@ -56,11 +56,17 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         }
         Ok(descriptors)
     };
-    let comparison = crate::in_scope(opts.exclude.clone(), database.given, false, compare_migrations(opts, range, read));
-    let (before, after) = match comparison.await {
-        Ok(pair) => pair,
+    let describe = |before, after| report(target, before, after);
+    let comparison = crate::in_scope(opts.exclude.clone(), database.given, false, compare_migrations(opts, range, read, describe));
+    let (report, code) = match comparison.await {
+        Ok(result) => result,
         Err(e) => return fail(&e.message),
     };
+    println!("{report}");
+    code
+}
+
+fn report(target: &Target, before: Vec<StatementDescriptor>, after: Vec<StatementDescriptor>) -> (Value, i32) {
     let mut changes = Vec::new();
     let mut unchecked = Vec::new();
     for ((input, old), new) in target.inputs.iter().zip(before).zip(after) {
@@ -77,8 +83,7 @@ pub(super) async fn compare(target: &Target, range: &str) -> i32 {
         }
     }
     let checked = target.inputs.len() - unchecked.len();
-    println!("{}", json!({"checked": checked, "changes": changes, "unchecked": unchecked}));
-    i32::from(!unchecked.is_empty())
+    (json!({"checked": checked, "changes": changes, "unchecked": unchecked}), i32::from(!unchecked.is_empty()))
 }
 
 /// A database-qualified name can resolve to the same live object at both ends.

@@ -6,6 +6,8 @@ use crate::catalog::{catalog, difference, HISTORY_TABLE, RUN_TABLE};
 use crate::db::{shown_url, Breach, Breaks, Db, Ran, Scripts, Server};
 use crate::lock;
 #[cfg(feature = "cli")]
+use crate::db::Runner;
+#[cfg(feature = "cli")]
 use crate::replay::{Shadows, Step};
 use crate::sql::{atomicity_problem, changes_data, runs_alone, split_statements, unreplayable};
 use crate::{time, Dialect, Error};
@@ -5362,7 +5364,7 @@ async fn with_shadows(mut db: Db, opts: &Options) -> Result<(Db, Server, usize),
 /// The server the shadows of `db` are made on, set up as the project's files say.
 #[cfg(feature = "cli")]
 async fn shadow_server(db: &mut Db, opts: &Options) -> Result<Server, Error> {
-    let server = shadow_server_for(db, opts, None).await?;
+    let server = shadow_server_for(db, opts, Runner::HistoryOwner).await?;
     let leave = left_extensions(&server, opts);
     Ok(with_extensions(server, opts, leave))
 }
@@ -5379,16 +5381,53 @@ fn with_extensions(mut server: Server, opts: &Options, leave: Vec<String>) -> Se
     server
 }
 
+/// Each possible starting schema says which extensions to leave out of
+/// the shadow. A normal comparison has just one.
+#[cfg(feature = "cli")]
+struct ExtensionBaselines {
+    omit: Vec<Vec<String>>,
+    unknown: Vec<String>,
+}
+
+#[cfg(feature = "cli")]
+impl ExtensionBaselines {
+    fn known(omit: Vec<String>) -> Self {
+        Self { omit: vec![omit], unknown: vec![] }
+    }
+
+    fn uncertain(&self) -> Error {
+        Error::new(format!("Can't tell whether {} was already installed. No earlier schema fingerprint matches the migration files.", self.unknown.join(", ")))
+    }
+
+    // A shadow server can lack an extension. Two identical shadows
+    // wouldn't establish agreement.
+    async fn verify(&self, shadows: &mut Shadows<'_>, lane: usize, omit: &[String]) -> Result<(), Error> {
+        if self.unknown.is_empty() {
+            return Ok(());
+        }
+        if shadows.open(lane).await?.is_err() {
+            return Err(self.uncertain());
+        }
+        let installed = shadows.db(lane).rows("select extname as name from pg_catalog.pg_extension").await?;
+        for name in &self.unknown {
+            if installed.iter().any(|r| r.text("name") == name) == omit.contains(name) {
+                return Err(self.uncertain());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A later CREATE rules out a preinstall, but IF NOT EXISTS can be a
 /// no-op on one deployment and install the extension on another. Where
 /// that migration ran, hold the earlier replay to this database's own
-/// fingerprint. Never run SQL from the database or past the selected end.
+/// fingerprint. Return any extensions that fingerprint couldn't settle.
+/// Never run SQL from the database or past the selected end.
 #[cfg(feature = "cli")]
-async fn comparison_server(db: &mut Db, opts: &Options, files: &[Migration], start: usize, replay: &[&str]) -> Result<Server, Error> {
-    let server = shadow_server_for(db, opts, Some(replay)).await?;
-    let mut leave = left_extensions(&server, opts);
+async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], start: usize, replay: &[&str]) -> Result<ExtensionBaselines, Error> {
+    let mut leave = left_extensions(server, opts);
     if db.dialect() != Dialect::Postgres {
-        return Ok(with_extensions(server, opts, leave));
+        return Ok(ExtensionBaselines::known(leave));
     }
     // init describes the starting schema. Anything created before the
     // first endpoint is already present when the comparison starts.
@@ -5412,7 +5451,7 @@ async fn comparison_server(db: &mut Db, opts: &Options, files: &[Migration], sta
         }
     }
     if conditional.is_empty() {
-        return Ok(with_extensions(server, opts, leave));
+        return Ok(ExtensionBaselines::known(leave));
     }
     leave.retain(|name| !conditional.contains(name));
     let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
@@ -5429,40 +5468,53 @@ async fn comparison_server(db: &mut Db, opts: &Options, files: &[Migration], sta
         }
     }
     if unknown.is_empty() {
-        return Ok(with_extensions(server, opts, leave));
+        return Ok(ExtensionBaselines::known(leave));
     }
-    let uncertain = || Error::new(format!("Can't tell whether {} was already installed. No earlier schema fingerprint matches the migration files.", unknown.join(", ")));
-    let (count, fingerprint) = rows.iter().filter(|r| r.applied).zip(&files[..limit])
-        .take_while(|(r, f)| r.name == f.name && same_statements(&r.sql, &f.sql, Dialect::Postgres))
-        .enumerate().filter_map(|(i, (r, _))| r.fingerprint.as_deref().filter(|v| !is_pending(v)).map(|v| (i + 1, v)))
-        .last().ok_or_else(uncertain)?;
-
-    // Try the two common baselines, never an exponential search over
-    // subsets. A mixed or otherwise unreproducible baseline is an error.
+    // An ordinary deploy records only its final fingerprint. Without
+    // an earlier one, compare every possible baseline, including mixed
+    // installs. Bound that work at four candidate schemas, not 2^N.
     let mut without = leave.clone();
     without.extend_from_slice(&unknown);
-    for (installed, omit) in [(true, leave), (false, without)] {
-        let Some(lines) = comparison_catalog(db, opts, &files[..count], &replay[..count], omit.clone()).await? else { continue };
-        // An extension outside the catalog (an excluded schema, for
-        // example) can't be distinguished by a fingerprint.
+    let mut omit = vec![leave.clone(), without];
+    if unknown.len() == 2 {
         for name in &unknown {
-            let prefix = format!("extension {name} schema=");
-            if lines.iter().any(|line| line.starts_with(&prefix)) != installed {
-                return Err(uncertain());
-            }
-        }
-        if fingerprint_of(db, &lines).await? == fingerprint {
-            return Ok(with_extensions(server, opts, omit));
+            let mut mixed = leave.clone();
+            mixed.push(name.clone());
+            omit.push(mixed);
         }
     }
-    Err(uncertain())
+    let baselines = ExtensionBaselines { omit, unknown };
+    let checkpoint = rows.iter().filter(|r| r.applied).zip(&files[..limit])
+        .take_while(|(r, f)| r.name == f.name && same_statements(&r.sql, &f.sql, Dialect::Postgres))
+        .enumerate().filter_map(|(i, (r, _))| r.fingerprint.as_deref().filter(|v| !is_pending(v)).map(|v| (i + 1, v)))
+        .last();
+    if let Some((count, fingerprint)) = checkpoint {
+        for omit in &baselines.omit {
+            let Some(lines) = comparison_catalog(db, opts, &files[..count], &replay[..count], omit.clone()).await? else { continue };
+            // An extension outside the catalog (an excluded schema, for
+            // example) can't be distinguished by a fingerprint.
+            if baselines.unknown.iter().any(|name| {
+                let prefix = format!("extension {name} schema=");
+                lines.iter().any(|line| line.starts_with(&prefix)) == omit.contains(name)
+            }) {
+                break;
+            }
+            if fingerprint_of(db, &lines).await? == fingerprint {
+                return Ok(ExtensionBaselines::known(omit.clone()));
+            }
+        }
+    }
+    if baselines.unknown.len() > 2 {
+        return Err(baselines.uncertain());
+    }
+    Ok(baselines)
 }
 
 /// Check only the schema, not the user's queries. A superuser can hand
 /// its shadow to the project login, so each trial needs its own server.
 #[cfg(feature = "cli")]
 async fn comparison_catalog(db: &mut Db, opts: &Options, files: &[Migration], replay: &[&str], omit: Vec<String>) -> Result<Option<Vec<String>>, Error> {
-    let server = shadow_server_for(db, opts, Some(replay)).await?;
+    let server = shadow_server_for(db, opts, Runner::CurrentUser).await?;
     let mut server = with_extensions(server, opts, omit);
     let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, replay).await;
     let result = async {
@@ -5476,15 +5528,9 @@ async fn comparison_catalog(db: &mut Db, opts: &Options, files: &[Migration], re
 }
 
 #[cfg(feature = "cli")]
-async fn shadow_server_for(db: &mut Db, opts: &Options, comparison: Option<&[&str]>) -> Result<Server, Error> {
-    use crate::db::Runner;
-    let copy = !sets_default_privileges(opts);
-    let runner = match comparison {
-        Some(replay) => Runner::CurrentUser(if copy { replay } else { &[] }),
-        None => Runner::HistoryOwner,
-    };
+async fn shadow_server_for(db: &mut Db, opts: &Options, runner: Runner) -> Result<Server, Error> {
     let mut server = Server::open_for(db, &opts.url, opts.shadow_url.as_deref(), runner).await?;
-    server.copy_default_privileges(copy);
+    server.copy_default_privileges(!sets_default_privileges(opts));
     if let Some(on) = api_began(db).await? {
         server.began_with(on);
     }
@@ -6874,9 +6920,11 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
 /// Analyze the same inputs at the two ends of a range of migration files. The
 /// live database supplies the server settings, never the starting schema.
 /// `read` must leave the shadow unchanged and release it before returning:
-/// replay continues on the same database for the second reading.
+/// replay continues on the same database for the second reading. Where
+/// several starting schemas are possible, only a report they agree on
+/// can be returned.
 #[cfg(feature = "cli")]
-pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl AsyncFn(String) -> Result<T, Error>) -> Result<(T, T), Error> {
+pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str, read: impl AsyncFn(String) -> Result<T, Error>, report: impl Fn(T, T) -> R) -> Result<R, Error> {
     let problems = |issues: &[Problem]| {
         let mut lines = Vec::new();
         print_problems(issues, &mut |line| lines.push(line.to_string()));
@@ -6925,28 +6973,46 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
         let replay: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
-        let mut server = comparison_server(&mut db, &opts, &files, start, &replay).await?;
-        let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &replay).await;
-        let lane = shadows.comparison_lane(&mut db).await?;
-        let mut endpoint = async |steps: &[Migration]| {
-            shadows.push(lane, steps.iter().map(Step::of));
-            shadows.mark(lane);
-            if let Err((name, why)) = shadows.open(lane).await? {
-                return Err(Error::new(format!("{name} failed on the shadow database: {why}")));
+        let server = shadow_server_for(&mut db, &opts, Runner::CurrentUser).await?;
+        let baselines = comparison_extensions(&mut db, &server, &opts, &files, start, &replay).await?;
+        let mut first = Some(server);
+        let mut agreed = None;
+        for omit in &baselines.omit {
+            let server = match first.take() {
+                Some(server) => server,
+                None => shadow_server_for(&mut db, &opts, Runner::CurrentUser).await?,
+            };
+            let mut trial = with_extensions(server, &opts, omit.clone());
+            let mut shadows = Shadows::new(&mut trial, &opts.url, &opts.root, &opts.cache, &replay).await;
+            let result: Result<R, Error> = async {
+                let lane = shadows.comparison_lane(&mut db).await?;
+                baselines.verify(&mut shadows, lane, omit).await?;
+                let mut endpoint = async |steps: &[Migration]| {
+                    shadows.push(lane, steps.iter().map(Step::of));
+                    shadows.mark(lane);
+                    if let Err((name, why)) = shadows.open(lane).await? {
+                        return Err(Error::new(format!("{name} failed on the shadow database: {why}")));
+                    }
+                    if let Some(target) = &version {
+                        let shadow = server_version(shadows.db(lane)).await?;
+                        if &shadow != target {
+                            return Err(Error::new(format!("The shadow server is {shadow}, and this database's is {target}.")));
+                        }
+                    }
+                    read(shadows.url(lane).await?).await
+                };
+                let (before, after) = prefix.split_at(start);
+                Ok(report(endpoint(before).await?, endpoint(after).await?))
+            }.await;
+            shadows.finish().await;
+            trial.close().await;
+            let answer = result?;
+            if agreed.as_ref().is_some_and(|previous| previous != &answer) {
+                return Err(baselines.uncertain());
             }
-            if let Some(target) = &version {
-                let shadow = server_version(shadows.db(lane)).await?;
-                if &shadow != target {
-                    return Err(Error::new(format!("The shadow server is {shadow}, and this database's is {target}.")));
-                }
-            }
-            read(shadows.url(lane).await?).await
-        };
-        let (before, after) = prefix.split_at(start);
-        let pair = async { Ok((endpoint(before).await?, endpoint(after).await?)) }.await;
-        shadows.finish().await;
-        server.close().await;
-        pair
+            agreed = Some(answer);
+        }
+        agreed.ok_or_else(|| baselines.uncertain())
     }.await;
     db.close().await;
     result
