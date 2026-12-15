@@ -11,7 +11,7 @@ import { readMysqlError, readPostgresError, readSqliteError } from "../src/query
 import { queryErrorType } from "../src/module-types.ts";
 import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
-import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
+import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, sqlserverLive, postgresDatabase, mysqlDatabase, sqlserverDatabase, driver, handWritten, languageServer } from "./helpers.ts";
 import { pgPool } from "./stand-ins.ts";
 
 // `.try()` and the database's error it reads from each driver's own (src/query-error.ts). The
@@ -384,18 +384,131 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
   }
 });
 
-test("the option savepoint is Postgres's alone, and takes a boolean", async () => {
+test("the option savepoint takes a boolean, on every database but ClickHouse, which has no transactions", async () => {
   const pg = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "none" });
-  const my = defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", sql: "select 1", params: [], cardinality: "none" });
   const lite = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "none" });
+  const house = defineQuery<{}, never, "none", "clickhouse">({ dialect: "clickhouse", sql: "select 1", params: [], cardinality: "none" });
   const never = pgPool(async () => assert.fail("nothing is sent"));
-  // @ts-expect-error MySQL keeps its transaction open after an error, and takes no savepoint option.
-  await assert.rejects(my.try({} as MysqlClient, {}, { savepoint: true }), /The option savepoint is Postgres's alone: on mysql, an error leaves its transaction open\./);
-  // @ts-expect-error SQLite's neither.
-  await assert.rejects(lite.run(new DatabaseSync(":memory:"), {}, { savepoint: true }), /The option savepoint is Postgres's alone/);
+  // @ts-expect-error ClickHouse has no transactions.
+  await assert.rejects(house.try({} as never, {}, { savepoint: true }), /The option savepoint needs a transaction, and ClickHouse has none\./);
   // @ts-expect-error A boolean.
   await assert.rejects(pg.try(never, {}, { savepoint: "yes" }), /The option savepoint takes a boolean; got string\./);
   await assert.rejects(pg.run(never, {}, { other: true } as never), /The options after the parameters take signal and savepoint; got "other"\./);
+  // The synchronous methods take a savepoint and no signal.
+  const db = new DatabaseSync(":memory:");
+  // @ts-expect-error No signal.
+  assert.throws(() => lite.runSync(db, {}, { signal: new AbortController().signal }), /\.runSync\(\) takes no signal: only \.run\(\) and \.try\(\) do\./);
+  assert.throws(() => lite.trySync(db, {}, { other: true } as never), /The options after the parameters take savepoint alone; got "other"\./);
+  assert.deepEqual(lite.trySync(db, {}, { savepoint: true }), { value: undefined });
+  db.close();
+  // The function .bindClient() returns takes none.
+  await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
+});
+
+test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and runs outside one as a transaction of its own", async () => {
+  const Database = driver("better-sqlite3");
+  const { createClient } = driver("@libsql/client");
+  const dir = mkdtempSync(join(tmpdir(), "reylo-savepoint-"));
+  const setup = "create table m (a integer primary key)";
+  const write = (sql: string) => defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql, params: [], cardinality: "none" });
+  const count = defineQuery<{}, number, "one", "sqlite">({ dialect: "sqlite", sql: "select count(*) as n from m", params: [], cardinality: "one", value: true, columns: [["n", "int"]] });
+  // `or fail` keeps the rows a statement wrote before its error, which the savepoint takes back.
+  const partial = write("insert or fail into m values (10), (1)");
+  const one = write("insert into m values (1)");
+  const ending = write("insert or rollback into m values (1)");
+  for (const [label, db, exec, sync] of [
+    ["node:sqlite", new DatabaseSync(":memory:"), (db: any, s: string) => db.exec(s), true],
+    ["better-sqlite3", new Database(":memory:"), (db: any, s: string) => db.exec(s), true],
+  ] as const) {
+    exec(db, setup);
+    exec(db, "begin");
+    assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
+    const failed = sync ? partial.trySync(db, {}, { savepoint: true }) : await partial.try(db, {}, { savepoint: true });
+    assert.equal(failed.error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
+    assert.equal(await count.run(db), 1, `${label}: the row before the error is gone`);
+    assert.equal((await partial.try(db)).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
+    assert.equal(await count.run(db), 2, `${label}: without a savepoint, it stays`);
+    // The database rolled the whole transaction back, the savepoint with it: the error stands.
+    assert.equal((await ending.try(db, {}, { savepoint: true })).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
+    assert.equal(ending.trySync(db, {}, { savepoint: true }).error, undefined, `${label}: a fresh transaction, outside any`);
+    assert.equal(await count.run(db), 1, label);
+    db.close();
+  }
+  // libSQL's client runs each statement on its own outside a transaction, so its savepoint is gone by the next.
+  const client = createClient({ url: pathToFileURL(join(dir, "l.db")).href });
+  try {
+    await client.execute(setup);
+    for (const method of ["try", "run"] as const) {
+      await assert.rejects((one[method] as Function)(client, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, method);
+    }
+    assert.equal(await count.run(client), 0);
+    const tx = await client.transaction("write");
+    assert.deepEqual(await one.try(tx, {}, { savepoint: true }), { value: undefined });
+    assert.equal((await partial.try(tx, {}, { savepoint: true })).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY");
+    await tx.commit();
+    assert.equal(await count.run(client), 1);
+  } finally {
+    client.close();
+  }
+});
+
+test("MySQL: { savepoint: true } runs in a transaction's savepoint on mysql2 and mariadb, and refuses a pool and a connection outside a transaction, where MySQL keeps no savepoint", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_savepoint", "create table m (a int primary key)");
+  const mysql = driver("mysql2/promise");
+  const mariadb = driver("mariadb");
+  const u = new URL(own.url);
+  const options = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) };
+  const conn = await mysql.createConnection(options);
+  const pool = mysql.createPool({ ...options, connectionLimit: 2 });
+  const maria = await mariadb.createConnection({ ...options, allowPublicKeyRetrieval: true });
+  const write = (sql: string) => defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", ...handWritten(sql, "mysql"), cardinality: "none" });
+  try {
+    for (const [label, db] of [["mysql2", conn], ["mariadb", maria]] as const) {
+      await db.query("delete from m");
+      await db.query("begin");
+      assert.deepEqual(await write("insert into m values (1)").try(db, {}, { savepoint: true }), { value: undefined }, label);
+      assert.equal((await write("insert into m values (2), (1)").try(db, {}, { savepoint: true })).error?.errno, 1062, label);
+      await write("insert into m values (3)").run(db, {}, { savepoint: true });
+      await db.query("commit");
+      const [rows] = label === "mysql2" ? await db.query("select a from m order by a") : [await db.query("select a from m order by a")];
+      assert.deepEqual([...rows].map((r: any) => r.a), [1, 3], label);
+    }
+    for (const [label, db] of [["a pool", pool], ["a connection outside a transaction", conn]] as const) {
+      await assert.rejects(write("insert into m values (9)").try(db, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, label);
+    }
+    const [rows] = await conn.query("select count(*) as n from m where a = 9");
+    assert.equal(rows[0].n, 0, "the refused statement never ran");
+  } finally {
+    await conn.end();
+    await pool.end();
+    await maria.end();
+    await own.drop();
+  }
+});
+
+test("SQL Server: { savepoint: true } runs in a transaction's savepoint, leaves the statement's error where XACT_ABORT ended the transaction, and refuses a pool", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_savepoint", "create table m (a int primary key)");
+  const write = (sql: string) => defineQuery<{}, never, "none", "sqlserver">({ dialect: "sqlserver", sql, params: [], cardinality: "none" });
+  const count = async () => (await db.pool.request().query("select count(*) as n from m")).recordset[0].n;
+  try {
+    await assert.rejects(write("insert into m values (9)").try(db.pool, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ });
+    const tx = new db.mssql.Transaction(db.pool);
+    await tx.begin();
+    assert.deepEqual(await write("insert into m values (1)").try(tx, {}, { savepoint: true }), { value: undefined });
+    assert.equal((await write("insert into m values (2); insert into m values (1)").try(tx, {}, { savepoint: true })).error?.number, 2627);
+    await write("insert into m values (3)").run(tx, {}, { savepoint: true });
+    await tx.commit();
+    assert.deepEqual((await db.pool.request().query("select a from m order by a")).recordset.map((r: any) => r.a), [1, 3]);
+    // With XACT_ABORT on, the error rolls the whole transaction back, and the savepoint with it.
+    const aborting = new db.mssql.Transaction(db.pool);
+    await aborting.begin();
+    await new db.mssql.Request(aborting).batch("set xact_abort on");
+    assert.equal((await write("insert into m values (1)").try(aborting, {}, { savepoint: true })).error?.number, 2627);
+    await aborting.rollback().catch(() => {});
+    assert.equal(await count(), 2);
+  } finally {
+    await db.drop();
+  }
 });
 
 test("MySQL: try reads each constraint and a signal's own number, on mysql2 and mariadb", { skip: mysqlLive }, async () => {

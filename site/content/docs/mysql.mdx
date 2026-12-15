@@ -611,6 +611,8 @@ An error's name is `mysqlErrors[errno]`, imported from `reylo`, from MySQL's own
 
 When the query fires no trigger and calls only MySQL's own functions, its error type is narrowed. A duplicate entry names only the unique keys of the tables it writes. Other errors name only their constraints and columns. A value too long or out of range may still name any column.
 
+A failed statement leaves its transaction open. [`{ savepoint: true }`](/docs/typescript#transactions) runs a query in a savepoint all the same, as on every database. It's refused on a pool, or a connection outside a transaction, where MySQL keeps no savepoint. A deadlock rolls back the whole transaction, savepoint included, and its error comes back as it is.
+
 ## Drivers
 
 Reylo decodes its query results itself, so your client's options don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.

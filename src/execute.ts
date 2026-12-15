@@ -285,6 +285,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly valueChecks?: ValueChecks | undefined;
   /** The dialect's half of the run time, which its define function passes (src/index.ts). */
   readonly runtime: Runtime<D>;
+  /** Whether the statement is one of Reylo's own that MySQL takes only as text, never prepared: a savepoint's (`inSavepoint`). */
+  readonly unprepared?: true | undefined;
   /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
   readonly drivers?: readonly DriverClient<D, any>[] | undefined;
   /** Values the statement binds beside the caller's, by name in `order`: its clauses' (src/clauses.ts). */
@@ -399,15 +401,19 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters: `savepoint` on Postgres alone. */
-export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : {});
+/** What `.run()` and `.try()` take after the parameters: `savepoint` on every database with transactions, which ClickHouse has not. */
+export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["clickhouse"] ? {} : SavepointOption);
 
-/** Postgres's option: an error there aborts its transaction, where every other database's leaves it open. */
+/** What `.runSync()` and `.trySync()` take after the parameters. */
+export type SyncOptions = SavepointOption;
+
+/** The option of every database with transactions. */
 export type SavepointOption = {
   /**
    * Runs the statement in a savepoint of the transaction it is given, and rolls back to it where the
-   * statement fails, so the transaction carries on after an error `.try()` returns or `.run()`
-   * throws. A client outside a transaction, as a pool, is refused.
+   * statement fails, so that nothing it did stays and the transaction carries on: on Postgres an
+   * error aborts its transaction, and a savepoint is how it goes on. A client outside a transaction,
+   * as a pool, is refused, but on SQLite, where the savepoint is a transaction of its own.
    */
   readonly savepoint?: boolean | undefined;
 };
@@ -497,14 +503,19 @@ export function signalOf(options: unknown): AbortSignal | undefined {
   return optionsOf(options, undefined).signal;
 }
 
-/** A call's options (`RunOptions`) for a statement of `dialect`, refused where they are anything else; `savepoint` is Postgres's alone. */
-export function optionsOf(options: unknown, dialect: Dialect | undefined): { signal: AbortSignal | undefined; savepoint: boolean } {
+/**
+ * A call's options for a statement of `dialect`, refused where they are anything else: `RunOptions`,
+ * or `SyncOptions` where the call is `sync` (`.runSync()`, `.trySync()`), which takes no signal.
+ */
+export function optionsOf(options: unknown, dialect: Dialect | undefined, sync?: string): { signal: AbortSignal | undefined; savepoint: boolean } {
   if (options === undefined) return { signal: undefined, savepoint: false };
-  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
+  const takes = sync ? "{ savepoint }" : dialect === undefined || dialect === "clickhouse" ? "{ signal }" : "{ signal, savepoint }";
+  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, ${takes}; got ${isSignal(options) ? (sync ? `an AbortSignal: ${sync} takes no signal, only .run() and .try() do` : "an AbortSignal itself: pass { signal }") : String(options)}.`);
   for (const key of Object.keys(options)) {
-    if (key === "signal" || (key === "savepoint" && dialect === "postgres")) continue;
-    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone: on ${dialect}, an error leaves its transaction open.`);
-    throw new TypeError(`The options after the parameters take ${dialect === "postgres" ? "signal and savepoint" : "signal alone"}; got ${JSON.stringify(key)}.`);
+    if (key === "savepoint" && dialect === "clickhouse") throw new TypeError(`The option savepoint needs a transaction, and ClickHouse has none.`);
+    if (key === "signal" && sync) throw new TypeError(`${sync} takes no signal: only .run() and .try() do.`);
+    if ((key === "signal" && !sync) || (key === "savepoint" && dialect !== undefined)) continue;
+    throw new TypeError(`The options after the parameters take ${takes.slice(2, -2).replace(", ", " and ")}${takes.includes(",") ? "" : " alone"}; got ${JSON.stringify(key)}.`);
   }
   const { signal, savepoint } = options as SignalOption & SavepointOption;
   if (signal !== undefined && !isSignal(signal)) throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
@@ -517,6 +528,23 @@ export class SavepointError extends Error {
   override name = "SavepointError";
 }
 
+/**
+ * Each database's savepoint, by its name: taking it, rolling back to it, and releasing it where the
+ * database releases one (SQL Server keeps each until its transaction ends). `outside` reads the error
+ * of a savepoint taken outside a transaction, which Postgres and SQL Server refuse. MySQL takes one
+ * and keeps nothing of it, and a SQLite client that runs each statement in a session of its own (a
+ * remote libSQL client) loses it, so there the savepoint is rolled back to at once (`kept`), which
+ * fails where it is gone.
+ */
+const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true } } = {
+  postgres: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outside: (e) => e?.code === "25P01" },
+  mysql: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true },
+  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true },
+  sqlserver: { take: (n) => `save transaction ${n}`, undo: (n) => `rollback transaction ${n}`, outside: (e) => e?.number === 628 },
+};
+
+const NEEDS_TRANSACTION = "{ savepoint: true } needs a transaction: pass the client of one, never a pool.";
+
 let savepoints = 0;
 
 /** The savepoint calls of each connection, in turn: the last one's end, which the next waits for. */
@@ -524,15 +552,16 @@ const inTurn = new WeakMap<object, Promise<void>>();
 
 /**
  * `run`, the statement, inside a savepoint on `client` (`{ savepoint: true }`): released where it
- * succeeds, rolled back to and released where it fails, so the transaction carries on either way and
- * the call ends as the statement did. A postgres.js transaction rejects its `begin()` with any
- * statement that failed in it, caught or not, so there the statement runs in the transaction's own
- * `savepoint()`. Every other client gets the statements themselves, by the path the statement takes.
- * Postgres refuses a savepoint outside a transaction, so a pool, whose every statement runs on its
- * own, is refused. A connection's savepoints are a stack, so where an app starts several calls at once
- * on one transaction (`Promise.all`), each waits for the one before it to end: a rollback would undo
- * every statement sent since its savepoint, another call's included. A statement sent without the
- * option meanwhile is undone with it, which no queue of Reylo's can prevent.
+ * succeeds, rolled back to and released where it fails, so that nothing it did stays and the
+ * transaction carries on, and the call ends as the statement did. A postgres.js transaction rejects
+ * its `begin()` with any statement that failed in it, caught or not, so there the statement runs in
+ * the transaction's own `savepoint()`. Every other client gets the statements themselves, by the path
+ * the statement takes. Where the database ended the transaction itself (a MySQL deadlock, SQLite's
+ * `OR ROLLBACK`, SQL Server's `XACT_ABORT`), the savepoint went with it, and the statement's error
+ * stands. A connection's savepoints are a stack, so where an app starts several calls at once on one
+ * transaction (`Promise.all`), each waits for the one before it to end: a rollback would undo every
+ * statement sent since its savepoint, another call's included. A statement sent without the option
+ * meanwhile is undone with it, which no queue of Reylo's can prevent.
  */
 export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
   const c = unwrapped(query, client);
@@ -550,9 +579,9 @@ export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: A
 }
 
 async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
-  if (typeof c.savepoint === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function") {
+  if (query.dialect === "postgres" && typeof c.savepoint === "function" && typeof c.typed === "function" && typeof c.commitDistributed !== "function") {
     // postgres.js's savepoint() rejects with the statement's error once it has rolled back to it, and
-    // with its own where the savepoint, the rollback or the release failed: those are never the statement's.
+    // with its own where the savepoint, the rollback or the release failed.
     let entered = false;
     let failed: { error: unknown } | undefined;
     try {
@@ -566,38 +595,97 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
         }
       });
     } catch (error) {
-      if (failed && error === failed.error) throw error;
+      if (failed) throw failed.error;
       if (!entered) throw new SavepointError(`The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
-      if (failed) throw new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(failed.error)}) failed too: ${messageOf(error)}`, { cause: error });
       throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
     }
   }
+  const steps = savepointSteps(query);
   const name = `reylo_${++savepoints}`;
-  const send = (text: string) => execute(client as never, { dialect: query.dialect, runtime: query.runtime, drivers: query.drivers, sql: text, text, params: [], order: [], marks: [], columns: [], cardinality: "none", readOnly: false, source: query.source });
+  const send = (text: string) => execute(client as never, statementOnly(query, text));
   try {
-    await send(`savepoint ${name}`);
+    await send(steps.take(name));
   } catch (error) {
-    const outside = ((await query.runtime.readError(error)) as { code?: unknown } | undefined)?.code === "25P01";
-    throw new SavepointError(outside ? `{ savepoint: true } needs a transaction: pass the client of one, never a pool.` : `The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
+    // A client Reylo can't run on is refused as the statement would be.
+    if (error instanceof TypeError) throw error;
+    throw await refused(query, steps, error);
+  }
+  if (steps.kept) {
+    try {
+      await send(steps.undo(name));
+    } catch (error) {
+      throw new SavepointError(NEEDS_TRANSACTION, { cause: error });
+    }
   }
   let result: T;
   try {
     result = await run(client);
   } catch (error) {
     try {
-      await send(`rollback to savepoint ${name}`);
-      await send(`release savepoint ${name}`);
-    } catch (failed) {
-      throw new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(error)}) failed too: ${messageOf(failed)}`, { cause: failed });
+      await send(steps.undo(name));
+      if (steps.release) await send(steps.release(name));
+    } catch {
+      // The database ended the transaction, and the savepoint with it: the statement's error is why.
+    }
+    throw error;
+  }
+  if (steps.release) {
+    try {
+      await send(steps.release(name));
+    } catch (error) {
+      throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
+    }
+  }
+  return result;
+}
+
+/** `inSavepoint` on a client that answers at once (`.runSync()`, `.trySync()`), whose calls can't overlap. */
+export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: () => T): T {
+  const steps = savepointSteps(query);
+  const name = `reylo_${++savepoints}`;
+  const send = (text: string) => executeSync(client as never, statementOnly(query, text));
+  try {
+    send(steps.take(name));
+    if (steps.kept) send(steps.undo(name));
+  } catch (error) {
+    if (error instanceof TypeError) throw error;
+    throw new SavepointError(`The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
+  }
+  let result: T;
+  try {
+    result = run();
+  } catch (error) {
+    try {
+      send(steps.undo(name));
+      if (steps.release) send(steps.release(name));
+    } catch {
+      // The database ended the transaction, and the savepoint with it: the statement's error is why.
     }
     throw error;
   }
   try {
-    await send(`release savepoint ${name}`);
+    if (steps.release) send(steps.release(name));
   } catch (error) {
     throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
   }
   return result;
+}
+
+function savepointSteps(query: QueryModule) {
+  const steps = SAVEPOINTS[query.dialect];
+  if (!steps) throw new TypeError(`The option savepoint needs a transaction, and ClickHouse has none.`);
+  return steps;
+}
+
+/** A statement of Reylo's own, with no parameters and no rows, run on the drivers the query runs on. */
+function statementOnly(query: QueryModule, text: string): QueryModule {
+  return { dialect: query.dialect, runtime: query.runtime, drivers: query.drivers, sql: text, text, params: [], order: [], marks: [], columns: [], cardinality: "none", readOnly: false, source: query.source, unprepared: true };
+}
+
+/** The error of a savepoint the database would not take: outside a transaction, or for another reason it names. */
+async function refused(query: QueryModule, steps: NonNullable<(typeof SAVEPOINTS)[Dialect]>, error: unknown): Promise<SavepointError> {
+  const read = (await query.runtime.readError(error)) as Record<string, unknown> | undefined;
+  return new SavepointError(steps.outside?.(read) ? NEEDS_TRANSACTION : `The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));

@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, inSavepoint, isSignal, optionsOf, refuseSync, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, inSavepoint, inSavepointSync, isSignal, optionsOf, refuseSync, type BatchClient, type BatchClientFor, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -15,7 +15,7 @@ import { allReaders, numbersInJson, READ_KINDS, withKinds, writeJson, installPos
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
-import type { AbortSignal, RunOptions } from "./execute.ts";
+import type { AbortSignal, RunOptions, SyncOptions } from "./execute.ts";
 import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
@@ -142,16 +142,18 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
    * After them, `{ signal }` cancels the statement: it rejects with `signal.reason`, unless the
-   * database finished the statement first. On Postgres, `{ savepoint: true }` runs it in a savepoint
-   * of the transaction it is given, so the transaction carries on where it fails.
+   * database finished the statement first, and `{ savepoint: true }` runs it in a savepoint of the
+   * transaction it is given, so that where it fails nothing it did stays and the transaction carries
+   * on (on Postgres, where an error aborts it).
    */
   run(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
-   * `db.transaction(fn)`, whose function cannot await.
+   * `db.transaction(fn)`, whose function cannot await. After the parameters, `{ savepoint: true }`
+   * runs it in a savepoint, as `run` does.
    */
-  runSync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): Materialize<Row, C>;
+  runSync(client: SyncClientFor<D>, ...args: SyncArgs<Params>): Materialize<Row, C>;
   /**
    * Runs the statement as `run` does, and resolves to `{ value }`, or to `{ error }` where the
    * database raised an error: its code from the database's own list, and the constraint, table or
@@ -161,7 +163,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    */
   try(client: ClientFor<D>, ...args: RunArgs<Params, D>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
-  trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
+  trySync(client: SyncClientFor<D>, ...args: SyncArgs<Params>): TryResult<Materialize<Row, C>, E>;
   /**
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
@@ -281,6 +283,7 @@ export type WatchArgs<Params, Options> = {} extends Params
   : [params: Params, ...StandardWatchV1.OptionsArg<Options>];
 
 /** The parameters argument, then the options (`{ signal }`): the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
+export type SyncArgs<Params> = {} extends Params ? [params?: Params, options?: SyncOptions] : [params: Params, options?: SyncOptions];
 export type RunArgs<Params, D extends Dialect = Dialect> = {} extends Params ? [params?: Params, options?: RunOptions<D>] : [params: Params, options?: RunOptions<D>];
 
 export type QueryDefinition = {
@@ -494,12 +497,14 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions<D>) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
     runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
-      argumentsOf(".runSync()", params, rest, false);
+      const { savepoint } = argumentsOf(".runSync()", params, rest, "sync");
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
-          if (!runtime.executeSync) throw refuseSync(`a ${dialect} statement has none`);
-          return materialize(runtime.executeSync(client, module, values) as Row[]);
+          const executeSync = runtime.executeSync;
+          if (!executeSync) throw refuseSync(`a ${dialect} statement has none`);
+          const rows = () => executeSync(client, module, values) as Row[];
+          return materialize(savepoint ? inSavepointSync(module, client as never, rows) : rows());
         } catch (error) {
           throw named(error);
         }
@@ -521,9 +526,9 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       )) as Query<Params, Row, C, D>["try"],
     trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
       // A call made wrong is thrown, as `.runSync()` throws it, never returned as the database's error.
-      argumentsOf(".trySync()", params, rest, false);
+      argumentsOf(".trySync()", params, rest, "sync");
       try {
-        return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
+        return { value: query.runSync(client, ...([params, rest[0]] as SyncArgs<Params>)) };
       } catch (error) {
         const read = runtime.readErrorSync?.(error);
         if (read) return { error: read };
@@ -549,7 +554,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
       Object.assign(
         (params?: Params, ...rest: unknown[]) => {
           try {
-            argumentsOf("the function .bindClient() returns", params, rest, false, true);
+            argumentsOf("the function .bindClient() returns", params, rest, "none", true);
           } catch (error) {
             return Promise.reject(error);
           }
@@ -592,23 +597,26 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions<D> | undefined): Promise<Materialize<Row, C>> {
     let given: ReturnType<typeof optionsOf>;
     try {
-      given = argumentsOf(".run()", params, [options], true);
+      given = argumentsOf(".run()", params, [options], "run");
     } catch (error) {
       return Promise.reject(error);
     }
     return run(client, params ?? ({} as Params), given.signal, given.savepoint);
   }
-  // What follows the client in every way to run the statement: the parameters, then the options,
-  // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
+  // What follows the client in every way to run the statement: the parameters, then the options:
+  // `.run()` and `.try()` take a signal and a savepoint, and `.runSync()` and `.trySync()` a savepoint
+  // alone. The function `.bindClient()` returns refuses them, and a signal among the
   // parameters, rather than run a statement nothing can cancel as though it could be. The function
   // `.bindClient()` returns is also a callback (`inputs.map(q.bindClient(db))`), so it refuses only an argument
   // that carries a signal, and lets a caller's index and array through.
-  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): ReturnType<typeof optionsOf> {
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takes: "run" | "sync" | "none", callback = false): ReturnType<typeof optionsOf> {
     const options = rest[0];
-    if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
-      throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
+    const takesOptions = takes === "run";
+    if (takes === "none" && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
+      throw new TypeError(`${where}Only .run(), .try(), .runSync() and .trySync() take options after the parameters: ${method} takes the parameters alone.`);
     }
-    const given = takesOptions ? optionsOf(options, dialect) : { signal: undefined, savepoint: false };
+    if (takes === "sync" && rest.slice(1).some((a) => a !== undefined)) throw new TypeError(`${where}${method} takes the parameters and its options, { savepoint }, alone.`);
+    const given = takes === "none" ? { signal: undefined, savepoint: false } : optionsOf(options, dialect, takes === "sync" ? method : undefined);
     // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
     if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
       throw new TypeError(
