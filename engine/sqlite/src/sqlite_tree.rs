@@ -882,7 +882,9 @@ mod tests {
     fn schemas_taken_in_turn_keep_their_replays_and_one_past_the_bound_closes_the_oldest() {
         let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let run = |ddl: &[String], sql: &str| analyze_held(&held, ddl, sql, sql, &[], None).unwrap();
-        let (a, b) = (ddl(&["create table turn_a (x integer not null)"]), ddl(&["create table turn_b (y text)"]));
+        // A's virtual tables are disconnected as its replay closes.
+        let a = ddl(&["create table turn_a (x integer not null)", "create virtual table turn_ft using fts5(body)", "create virtual table turn_box using rtree(id, x0, x1)"]);
+        let b = ddl(&["create table turn_b (y text)"]);
         let before = replays(&held);
         for _ in 0..3 {
             assert!(run(&a, "select x from turn_a").error.is_none());
@@ -960,6 +962,25 @@ mod tests {
         assert!(run("pragma full_column_names").pragma.is_some_and(|p| !p.value));
         assert_eq!(names(&run("select a from set_t")), ["a"]);
         assert_eq!(replays(&held).built, built);
+    }
+
+    #[test]
+    fn a_statement_first_to_read_a_virtual_table_after_a_step_resets_the_schema_reads_as_written() {
+        // A step that fails after it changed the schema, a virtual table of a module the replay
+        // lacks, resets every table; FTS5's, R*Tree's and FTS4's connections run SQL of their own.
+        let missing = "CREATE VIRTUAL TABLE first_vec USING vec0(e float[4])";
+        let schemas: [(&[&str], &str, &str); 3] = [
+            (&["CREATE VIRTUAL TABLE first_ft using fts5(body)", "CREATE TABLE 'first_ft_data'(id INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE 'first_ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID", "CREATE TABLE 'first_ft_content'(id INTEGER PRIMARY KEY, c0)", "CREATE TABLE 'first_ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)", "CREATE TABLE 'first_ft_config'(k PRIMARY KEY, v) WITHOUT ROWID"], "insert into first_ft(body) values (?1)", "first_ft"),
+            (&["CREATE VIRTUAL TABLE first_box using rtree(id, x0, x1)", "CREATE TABLE \"first_box_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)", "CREATE TABLE \"first_box_node\"(nodeno INTEGER PRIMARY KEY,data)", "CREATE TABLE \"first_box_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)"], "insert into first_box values (?1, ?2, ?3)", "first_box"),
+            (&["CREATE VIRTUAL TABLE first_ft4 using fts4(body)", "CREATE TABLE 'first_ft4_content'(docid INTEGER PRIMARY KEY, 'c0body')", "CREATE TABLE 'first_ft4_segments'(blockid INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE 'first_ft4_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))", "CREATE TABLE 'first_ft4_docsize'(docid INTEGER PRIMARY KEY, size BLOB)", "CREATE TABLE 'first_ft4_stat'(id INTEGER PRIMARY KEY, value BLOB)"], "insert into first_ft4(body) values (?1)", "first_ft4"),
+        ];
+        for (steps, sql, table) in schemas {
+            let schema: Vec<String> = steps.iter().chain([&missing]).map(|s| s.to_string()).collect();
+            let t = analyze(&schema, sql, sql, &[], None).unwrap();
+            assert_eq!(t.schema_errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["no such module: vec0"]);
+            assert_eq!(t.dml.as_ref().map(|d| d.table.as_str()), Some(table), "{sql}");
+            assert!(t.pragma.is_none(), "{sql}: {:?}", t.pragma);
+        }
     }
 
     #[test]

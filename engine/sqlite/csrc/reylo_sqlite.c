@@ -1483,6 +1483,37 @@ static void settleTriggers(void){
   gReplay->zTriggers = sqlite3_str_finish(gHeaders); gHeaders = 0;
 }
 
+/* Connects every virtual table of the replay. SQLite connects one when a statement first reads
+** it, and FTS5's and R*Tree's connections run SQL of their own on the connection, which a
+** statement's prepare would capture as the statement's own (FTS5's read of its config table where
+** an INSERT was written). Creating one connects it, but a step that fails after it changed the
+** schema (a virtual table of a module the replay lacks) resets every table, so they are all
+** connected here, once the DDL has replayed and before any statement is prepared. */
+static void connectVirtualTables(void){
+  sqlite3_str *s = sqlite3_str_new(0);
+  char *zRead;
+  const char *z;
+  int iDb;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( IsVirtual(pTab) ) sqlite3_str_appendf(s, "SELECT 1 FROM \"%w\".\"%w\";", gDb->aDb[iDb].zDbSName, pTab->zName);
+    }
+  }
+  zRead = sqlite3_str_finish(s);
+  for(z=zRead; z && *z; ){
+    sqlite3_stmt *pRead = 0;
+    const char *zTail = 0;
+    sqlite3_prepare_v2(gDb, z, -1, &pRead, &zTail);
+    sqlite3_finalize(pRead);
+    if( zTail==0 || zTail==z ) break;
+    z = zTail;
+  }
+  sqlite3_free(zRead);
+}
+
 /* Everything openSchema builds a replay from, written so that no two inputs write the same key:
 ** the counts, then each function and statement with its text's length before it. A host that lists
 ** no functions (nHost negative) builds the replay one that lists none does. */
@@ -1507,9 +1538,11 @@ static char *replayKey(
   return sqlite3_str_finish(k);
 }
 
-/* Closes a replay that is no longer kept, and frees what it holds. */
+/* Closes a replay that is no longer kept, and frees what it holds. Its virtual tables are
+** disconnected as it closes, and no statement of the analysis outlives it, so it closes at once:
+** one that could not would stay counted open. */
 static void replayFree(Replay *p){
-  if( p->db ){ sqlite3_close_v2(p->db); gnOpen--; }
+  if( p->db && sqlite3_close(p->db)==SQLITE_OK ) gnOpen--;
   sqlite3_free(p->zKey);
   sqlite3_free(p->zErrors);
   sqlite3_free(p->zTriggers);
@@ -1602,6 +1635,7 @@ static void replayBuild(
   }
   reylo_trigger_hook = 0;
   settleTriggers();
+  connectVirtualTables();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual
   ** table's shadow table directly unless the application turns defensive mode on itself. */
   sqlite3_set_authorizer(gDb, 0, 0);
