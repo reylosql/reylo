@@ -289,6 +289,26 @@ pub(crate) enum Ran {
     Broke(Error, Breach),
 }
 
+/// How far a MySQL script has gone, which every failure in it is told by: one with the session as the
+/// script found it is [`Ran::Failed`]; one once a statement of it has run, a check after it included,
+/// or while a change's mode is still the session's, is [`Ran::Partly`].
+#[derive(Default)]
+struct Progress {
+    /// Whether a statement of the script has run.
+    ran: bool,
+    /// The session's own mode, while a change's is set in its place.
+    mode: Option<String>,
+}
+
+impl Progress {
+    fn failed(&self, e: Error) -> Ran {
+        match self.ran || self.mode.is_some() {
+            true => Ran::Partly(e),
+            false => Ran::Failed(e),
+        }
+    }
+}
+
 /// What a statement found a row breaking: a constraint or a unique index, by the name the server
 /// gave, and the table it is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1036,51 +1056,60 @@ impl Db {
     }
 
     async fn mysql_script(&mut self, sql: &str) -> Result<(), Ran> {
-        let (mut locked, mut changed) = (false, false);
-        let failed = |changed: bool, e: Error| if changed { Ran::Partly(e) } else { Ran::Failed(e) };
+        let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
-            let restore = match crate::sql::alters_table(&statement) {
-                true => self.make_strict().await.map_err(|e| failed(changed, e))?,
-                false => None,
-            };
-            let ran = self.exec_each(&statement.text).await;
+            let ran = async {
+                if crate::sql::alters_table(&statement) {
+                    at.mode = self.make_strict().await?;
+                }
+                self.exec_each(&statement.text, &mut at).await
+            }
+            .await;
             // The session's own mode is set back whether the change ran or failed.
-            let back = match restore {
-                Some(mode) => self.restore_mode(&mode).await,
+            let back = match at.mode.take() {
+                Some(mode) => {
+                    let back = self.restore_mode(&mode).await;
+                    if back.is_err() {
+                        at.mode = Some(mode);
+                    }
+                    back
+                }
                 None => Ok(()),
             };
             let failure = match (ran, back) {
                 (Ok(()), Ok(())) => None,
-                (Err(e), Ok(())) => Some(failed(changed, e)),
-                // A mode left as the change set it leaves the session another, the change in place or not.
-                (Ok(()), Err(e)) | (Err(e), Err(_)) => Some(Ran::Partly(e)),
+                (Err(e), _) | (Ok(()), Err(e)) => Some(at.failed(e)),
             };
             if let Some(failure) = failure {
                 self.unlock(locked).await;
                 return Err(failure);
             }
-            changed = true;
             locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
         }
         Ok(())
     }
 
     /// Runs a text of a MySQL script, whole, or where it is the project's and this is a shadow, one
-    /// statement at a time as the server reads it ([`crate::held`]).
-    async fn exec_each(&mut self, text: &str) -> Result<(), Error> {
+    /// statement at a time as the server reads it ([`crate::held`]); `at` records each that runs.
+    async fn exec_each(&mut self, text: &str, at: &mut Progress) -> Result<(), Error> {
         #[cfg(feature = "cli")]
         {
             let mut text = text;
             while !text.is_empty() {
                 let (one, rest) = crate::held::next(self, text).await?;
                 self.exec(one).await?;
+                at.ran = true;
                 crate::held::sent(self, one).await?;
                 text = rest;
             }
             Ok(())
         }
         #[cfg(not(feature = "cli"))]
-        self.exec(text).await
+        {
+            self.exec(text).await?;
+            at.ran = true;
+            Ok(())
+        }
     }
 
     /// Releases the tables a MySQL script locked (`lock tables`) and failed before it unlocked them,

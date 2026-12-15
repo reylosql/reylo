@@ -4063,6 +4063,30 @@ mod tests {
         assert_eq!(sent.iter().filter(|s| s.starts_with("alter table users")).collect::<Vec<_>>(), ["alter table users lock=none, add column n int"], "{sent:?}");
     }
 
+    /// A failure in a MySQL script once one of its statements has run leaves the session another, whatever
+    /// failed after it (a later statement here; on a shadow's own connection, the read of the session
+    /// that follows a statement as well); one before, with the session set back, leaves it as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_s_failure_after_a_statement_ran_leaves_it_changed() {
+        use crate::db::Ran;
+        fn answer(sql: &str) -> Result<Vec<crate::db::Row>, Error> {
+            if sql.starts_with("alter table b") {
+                return Err(Error { code: Some("1060".into()), ..Error::new("Duplicate column name 'y'".into()) });
+            }
+            Ok(vec![])
+        }
+        let mut db = Db::Host(Box::new(Scripted { sent: Default::default(), answer }));
+        let kind = |ran: Result<(), Ran>| match ran {
+            Ok(()) => "ran",
+            Err(Ran::Partly(_)) => "changed",
+            Err(Ran::Failed(_)) => "as it was",
+            Err(Ran::Waited(_) | Ran::Broke(..)) => "other",
+        };
+        assert_eq!(kind(db.script_ran("alter table a add column x int; alter table b add column y int").await), "changed");
+        assert_eq!(kind(db.script_ran("alter table b add column y int").await), "as it was");
+        assert_eq!(kind(db.script_ran("alter table a add column x int").await), "ran");
+    }
+
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered
     /// here, are never read for it, and so never end the tries.
     #[tokio::test(flavor = "current_thread")]
