@@ -85,7 +85,11 @@ impl<C, D> Session<C, D> {
 #[cfg(feature = "postgres")]
 static POSTGRES: Mutex<Option<Session<Driven, reylo_engine::clients::tokio_postgres::Describe>>> = Mutex::new(None);
 #[cfg(feature = "mysql")]
-static MYSQL: Mutex<Option<Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
+static MYSQL: Mutex<Option<Session<Mysql, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
+/// The connection, which runs nothing but analyses and the schema's fingerprint, and the
+/// `character_set_results` those analyses hold from one to the next.
+#[cfg(feature = "mysql")]
+type Mysql = (mysql_async::Conn, reylo_engine::clients::mysql_async::Results);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -410,7 +414,7 @@ async fn postgres_client<'c>(conn: &'c mut Option<Driven>, url: &str) -> Result<
 }
 
 #[cfg(feature = "mysql")]
-async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, String> {
+async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, String> {
     let statement = statement_key(Dialect::Mysql, sql).expect("the feature builds the engine");
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
@@ -427,12 +431,12 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
         return Ok(hit);
     }
     for tries in 1.. {
-        let conn = match mysql_conn(&mut session.conn, &session.url).await {
+        let (conn, results) = match mysql_conn(&mut session.conn, &session.url).await {
             Ok(conn) => conn,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
             Err(other) => return Err(other.to_string()),
         };
-        let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut session.answers).await;
+        let analysis = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
         if analysis.is_err() {
             // The connection may be what failed: the next statement opens a new one.
             session.conn = None;
@@ -457,7 +461,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
 /// The schema's fingerprint read now, which the session learns, or why the database could not be
 /// reached; the outer error is the build's.
 #[cfg(feature = "mysql")]
-async fn mysql_schema(session: &mut Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<String, String>, String> {
+async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<String, String>, String> {
     let at = SystemTime::now();
     // A kept connection the server has since dropped fails the fingerprint: once more on a new one.
     let kept = session.conn.is_some();
@@ -479,19 +483,19 @@ async fn mysql_schema(session: &mut Session<mysql_async::Conn, reylo_engine::cli
 /// The schema's fingerprint as the loader's engine reads it; the outer error is a database that
 /// cannot be reached.
 #[cfg(feature = "mysql")]
-async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> Result<Result<reylo_engine::Schema, mysql_async::Error>, Failure> {
-    let conn = mysql_conn(conn, url).await?;
+async fn mysql_fingerprint(conn: &mut Option<Mysql>, url: &str) -> Result<Result<reylo_engine::Schema, mysql_async::Error>, Failure> {
+    let (conn, _) = mysql_conn(conn, url).await?;
     Ok(reylo_engine::mysql::schema(conn).await)
 }
 
 /// The session's connection, opened where there is none.
 #[cfg(feature = "mysql")]
-async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> Result<&'c mut mysql_async::Conn, Failure> {
+async fn mysql_conn<'c>(conn: &'c mut Option<Mysql>, url: &str) -> Result<&'c mut Mysql, Failure> {
     if conn.is_none() {
         let mut opened = reylo_engine::mysql::open(url).await?.0;
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::mysql::bound_lock_wait(&mut opened).await;
-        *conn = Some(opened);
+        *conn = Some((opened, Default::default()));
     }
     Ok(conn.as_mut().expect("connected above"))
 }
@@ -928,6 +932,12 @@ mod tests {
         let (_, analysis) = super::analyze(&dir, "select a from t").unwrap();
         assert_eq!((analysis["columns"][0]["name"].as_str(), analysis["columns"][0]["nullable"].as_bool()), (Some("a"), None));
         assert_eq!(labels(&dir).len(), 2, "both entries are labelled with the fingerprint from before the migration");
+        let sets: Option<(String, u64)> = super::runtime().unwrap().block_on(async {
+            let mut session = super::MYSQL.lock().unwrap();
+            let (conn, _) = session.as_mut().unwrap().conn.as_mut().unwrap();
+            conn.query_first("show session status like 'Com_set_option'").await.unwrap()
+        });
+        assert_eq!(sets.unwrap().1, 2, "lock_wait_timeout and character_set_results, each once for the connection");
         run(&server, &format!("drop database {name}"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

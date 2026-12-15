@@ -36,27 +36,73 @@ const STALLED: &str = "MySQL's prepare of this statement did not answer within 2
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
 
-/// The analysis of `sql`, its needs answered over `conn`, which describes each value in its own
-/// character set while it runs: with no `character_set_results`, a prepare's column names the set
-/// of the value itself, an expression's and a view's column's too, where it otherwise names the one
-/// results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set whose
-/// every character takes two bytes or more as its bytes. The session's own setting is put back
-/// after; a server that refuses the setting is analyzed as before.
-pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    let kept: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.ok();
-    let own = kept.is_some() && conn.query_drop("set session character_set_results = NULL").await.is_ok();
-    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await;
-    // A connection a prepare left unanswered serves nothing more, the setting's restore included.
-    let unanswered = matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered);
-    if own && !unanswered {
-        // A character set's name is letters, digits and underscores.
-        let back = match kept.flatten() {
-            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => name,
-            _ => "NULL".to_string(),
-        };
-        let _ = conn.query_drop(format!("set session character_set_results = {back}")).await;
+/// A session's `character_set_results`, which an analysis runs without: a prepare's column then names
+/// the set of the value itself, an expression's and a view's column's too, where it otherwise names
+/// the one results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set
+/// whose every character takes two bytes or more as its bytes.
+#[derive(Default)]
+pub enum Results {
+    /// As the session has it.
+    #[default]
+    Own,
+    /// NULL, with the name to put back where the session had one. Text comes in its own set
+    /// meanwhile, which need not be UTF-8: a read of it takes bytes.
+    Held(Option<String>),
+}
+
+impl Results {
+    /// Sets it to NULL, unless it is held already. A session that won't say what it has, or that
+    /// refuses NULL, is left as it is, and asked again by the next analysis.
+    pub async fn hold(&mut self, conn: &mut Conn) {
+        if matches!(self, Results::Held(_)) {
+            return;
+        }
+        match conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
+            Ok(Some(None)) => *self = Results::Held(None),
+            // A character set's name is letters, digits and underscores.
+            Ok(Some(Some(name))) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                // Kept before it is sent, so that a caller that stops waiting still has the name.
+                *self = Results::Held(Some(name));
+                if conn.query_drop("set session character_set_results = NULL").await.is_err() {
+                    *self = Results::Own;
+                }
+            }
+            _ => {}
+        }
     }
-    analysis
+
+    /// Puts back what the session had. Until that succeeds, text still comes in its own set.
+    pub async fn restore(&mut self, conn: &mut Conn) -> ::mysql_async::Result<()> {
+        if let Results::Held(Some(name)) = self {
+            conn.query_drop(format!("set session character_set_results = {name}")).await?;
+        }
+        *self = Results::Own;
+        Ok(())
+    }
+}
+
+/// The analysis of `sql`, its needs answered over `conn`, a connection lent for it: the session's
+/// `character_set_results` ([`Results`]) is put back before this returns, or the analysis fails
+/// with why it wasn't.
+pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
+    let mut results = Results::default();
+    let analysis = analyze_holding(conn, &mut results, sql, cache).await;
+    // A connection a prepare left unanswered serves nothing more, the setting's restore included.
+    if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return analysis;
+    }
+    match results.restore(conn).await {
+        Ok(()) => analysis,
+        Err(e) => analysis.and(Err(ReplayError::Host(failed(e, |m| format!("cannot put back the session's character_set_results: {m}"))))),
+    }
+}
+
+/// [`analyze`] over a connection of Reylo's own, which keeps `results` held from one analysis to the
+/// next. Whoever runs anything else on it restores them first, and starts again from the default on a
+/// connection that replaces it.
+pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
+    results.hold(conn).await;
+    crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await
 }
 
 /// The engine's needs, answered over a connection.
