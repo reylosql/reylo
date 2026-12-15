@@ -6799,12 +6799,10 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     let mut db = Db::open(&opts).await?;
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
-        let check_usage = opts.shadow_url.is_some() && db.dialect() == Dialect::Postgres
-            && !db.rows("select 1 where pg_catalog.current_setting('is_superuser') = 'off'").await?.is_empty();
         let mut server = shadow_server(&mut db, &opts).await?;
         let texts: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
         let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
-        let lane = shadows.lane();
+        let lane = shadows.comparison_lane(&mut db).await?;
         let mut endpoint = async |steps: &[Migration]| {
             shadows.push(lane, steps.iter().map(Step::of));
             shadows.mark(lane);
@@ -6815,9 +6813,6 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
                 let shadow = server_version(shadows.db(lane)).await?;
                 if &shadow != target {
                     return Err(Error::new(format!("The shadow server is {shadow}, and this database's is {target}.")));
-                }
-                if check_usage {
-                    check_shadow_usage(shadows.db(lane)).await?;
                 }
             }
             read(shadows.url(lane).await?).await
@@ -6830,25 +6825,6 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     }.await;
     db.close().await;
     result
-}
-
-/// A superuser's effective path still includes schemas whose owner lost
-/// USAGE. Check the replayed grants, not has_schema_privilege, which also
-/// returns true for the superuser. A null ACL includes the owner's grant.
-#[cfg(feature = "cli")]
-async fn check_shadow_usage(db: &mut Db) -> Result<(), Error> {
-    let rows = db.rows(
-        "select pg_catalog.quote_ident(n.nspname) as schema_name from pg_catalog.pg_namespace n
-         where pg_catalog.current_setting('is_superuser') = 'on'
-           and n.nspname = any(pg_catalog.current_schemas(false)) and n.nspacl is not null
-           and not exists (select 1 from pg_catalog.aclexplode(n.nspacl) a
-                           where a.privilege_type = 'USAGE' and a.grantee in (0, n.nspowner))
-         limit 1",
-    ).await?;
-    if let Some(row) = rows.first() {
-        return Err(Error::new(format!("The shadow's superuser can still use schema {} after its owner lost USAGE. Set shadow_url to a non-superuser role to compare these migrations.", row.text("schema_name"))));
-    }
-    Ok(())
 }
 
 /// `command` run with a shadow of what the deploy leaves as the database its analysis reads, and the

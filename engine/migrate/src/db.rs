@@ -2730,6 +2730,45 @@ impl Server {
         }
     }
 
+    /// A superuser bypasses schema grants, including ones a later migration
+    /// restores before either endpoint is read. Let it make the database,
+    /// then use the project's own login throughout replay and analysis.
+    pub(crate) async fn comparison_shadow(&mut self, target: &mut Db, target_url: &str) -> Result<Option<Shadow>, Error> {
+        let Server::Postgres { admin, url, .. } = self else { return Ok(None) };
+        if url == target_url || pg_rows(admin, "select 1 where pg_catalog.current_setting('is_superuser') = 'on'").await?.is_empty() {
+            return Ok(None);
+        }
+        let identity = "select current_user as actor, session_user as login where pg_catalog.current_setting('is_superuser') = 'off'";
+        let roles = target.rows(identity).await?;
+        let Some(role) = roles.first() else { return Ok(None) };
+        let mut shadow = self.pg_shadow(None).await?;
+        let prepared = async {
+            // The random database just created must be on the target's
+            // server. A role of the same name elsewhere isn't this role.
+            let name = &shadow.name;
+            if target.rows(&format!("select 1 from pg_catalog.pg_database where datname = {}", literal(name))).await?.is_empty() {
+                return Err(Error::new("A superuser on another server can't reproduce this login's schema access. Set shadow_url to a non-superuser on that server.".into()));
+            }
+            let login = ident(role.text("login"));
+            let actor = ident(role.text("actor"));
+            shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
+            shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
+            if !shadow.db.rows(identity).await?.first().is_some_and(|r| r.text("actor") == role.text("actor") && r.text("login") == role.text("login")) {
+                return Err(Error::new("The shadow connection didn't select the project's role. Set the role in the database URL.".into()));
+            }
+            if let Server::Postgres { url, settings, .. } = self {
+                mark_platform_names(&mut shadow.db, settings).await;
+                *url = target_url.to_string();
+            }
+            Ok(())
+        }.await;
+        if let Err(e) = prepared {
+            self.drop_shadow(shadow).await;
+            return Err(e);
+        }
+        Ok(Some(shadow))
+    }
+
     /// A Postgres shadow: a new database made as the target's, or a copy of `template`, a replay
     /// cache, which already holds what a new shadow is given (its encoding, locale and default
     /// privileges) but not its database settings, which a copy does not take. The lock named after

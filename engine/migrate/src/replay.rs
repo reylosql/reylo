@@ -88,6 +88,17 @@ impl<'s> Shadows<'s> {
         self.lanes.len() - 1
     }
 
+    /// When the project login takes over a superuser's shadow, neither
+    /// read nor write the superuser's cached migration prefixes.
+    pub(crate) async fn comparison_lane(&mut self, target: &mut Db) -> Result<usize, Error> {
+        let l = self.lane();
+        if let Some(shadow) = self.server.comparison_shadow(target, &self.url).await? {
+            self.taint(l);
+            self.lanes[l].shadow = Some(shadow);
+        }
+        Ok(l)
+    }
+
     pub(crate) fn push(&mut self, lane: usize, steps: impl IntoIterator<Item = Step>) {
         let lane = &mut self.lanes[lane];
         for step in steps {

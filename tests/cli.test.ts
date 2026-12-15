@@ -300,9 +300,10 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
   const { url, sql, drop } = await postgresDatabase("reylo_compare_grants");
   const role = `reylo_compare_owner_${process.pid}`;
   const builder = `reylo_compare_builder_${process.pid}`;
+  const group = `reylo_compare_team_${process.pid}`;
   t.after(async () => {
     try {
-      await sql.unsafe(`drop schema if exists tenant cascade; drop role if exists ${role}, ${builder}`);
+      await sql.unsafe(`drop schema if exists tenant cascade; drop role if exists ${role}, ${builder}, ${group}`);
     } finally {
       await drop();
     }
@@ -312,6 +313,8 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
   await sql.unsafe(`
     create role ${role} login createdb;
     create role ${builder} login createdb;
+    create role ${group};
+    grant ${group} to ${role};
     alter role ${role} in database ${target.pathname.slice(1)} set search_path = tenant, public;
     create schema tenant authorization ${role};
     revoke usage on schema tenant from ${role};
@@ -320,15 +323,19 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "reylo", "migrations");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "init.sql"), "create schema tenant; create table tenant.items (tenant_id int); create table public.items (public_id int)");
+  const init = "create schema tenant; create table tenant.items (tenant_id int); create table public.items (public_id int)";
+  writeFileSync(join(dir, "init.sql"), init);
   writeFileSync(join(dir, "20261212000000_price.sql"), "alter table items add price int");
   writeFileSync(join(dir, "20261213000000_hide.sql"), "revoke usage on schema tenant from current_user");
-  writeFileSync(join(dir, "20261214000000_visible.sql"), "alter table public.items add price int");
+  writeFileSync(join(dir, "20261214000000_visible.sql"), "alter table items add amount int");
+  writeFileSync(join(dir, "20261215000000_restore.sql"), "grant usage on schema tenant to current_user");
   const shadow = new URL(url);
   shadow.username = builder;
-  const analyze = (migration: string, ...files: string[]) => reylo(root, ["analyze", ...files, "--url", target.href, "--migration", migration], { env: { SHADOW_URL: shadow.href, REYLO_NO_CACHE: "1" } });
   const compare = (migration: string, ...files: string[]) => {
-    const run = analyze(migration, ...files);
+    // Only the first two setups could leave a cache owned by a temporary role.
+    const env: Record<string, string> = { SHADOW_URL: shadow.href };
+    if (shadow.username === builder) env.REYLO_NO_CACHE = "1";
+    const run = reylo(root, ["analyze", ...files, "--url", target.href, "--migration", migration], { env });
     assert.equal(run.status, 0, run.err || run.out);
     return JSON.parse(run.out).changes;
   };
@@ -345,22 +352,32 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
     assert.equal(hide.columns[1].before.name, "price");
     assert.equal(hide.columns[1].after, null);
     const [visible] = compare("20261214000000_visible", "lookup.sql");
-    assert.equal(visible.columns[0].after.name, "price");
+    assert.equal(visible.columns[0].after.name, "amount");
+    const [range] = compare("20261213000000_hide..20261215000000_restore", "public.sql");
+    assert.equal(range.columns[0].after.name, "amount");
   };
   check();
   writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
   check();
-  // A superuser still sees tenant.items even after revoking its own USAGE.
+  // A superuser can create the database for a login without CREATEDB,
+  // but mustn't run the migrations or analyze the queries in its place.
+  await sql.unsafe(`alter role ${role} nocreatedb`);
   shadow.href = url;
-  assert.equal(compare("20261212000000_price", "lookup.sql")[0].columns[0].after.name, "price");
-  for (const migration of ["20261214000000_visible", "20261213000000_hide"]) {
-    const run = analyze(migration, "lookup.sql");
-    assert.equal(run.status, 2, run.err || run.out);
-    assert.match(run.err, /superuser.*tenant.*shadow_url/);
-    assert.equal(run.out, "");
+  writeFileSync(join(dir, "init.sql"), `
+    do $$ begin
+      if current_user <> '${role}' or session_user <> '${role}' then raise exception 'unexpected replay login'; end if;
+    end $$;
+    ${init}
+  `);
+  check();
+  const range = "20261213000000_hide..20261215000000_restore";
+  for (const grantee of ["public", group]) {
+    writeFileSync(join(dir, "20261213000000_hide.sql"), `grant usage on schema tenant to ${grantee}; revoke usage on schema tenant from current_user`);
+    assert.deepEqual(compare("20261213000000_hide", "lookup.sql"), []);
+    assert.deepEqual(compare(range, "public.sql"), []);
+    assert.equal(compare(range, "tenant.sql")[0].columns[0].after.name, "amount");
   }
-  writeFileSync(join(dir, "20261213000000_hide.sql"), "grant usage on schema tenant to public; revoke usage on schema tenant from current_user");
-  assert.deepEqual(compare("20261213000000_hide", "lookup.sql"), []);
+  assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
 });
 
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
