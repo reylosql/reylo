@@ -965,10 +965,11 @@ fn one_row_function(f: &protobuf::RangeFunction, catalog: &Catalog) -> Result<()
     Ok(())
 }
 
-/// Whether a statement's LIMIT and OFFSET keep every row of a result of one row: a constant
-/// `LIMIT` of one row or more, or `LIMIT ALL` (which `LIMIT NULL` is too), and no `OFFSET` but a
-/// constant 0. A parameter may be 0 or NULL, and `LIMIT 0` and `OFFSET 1` drop the row.
-fn limit_keeps_a_row(s: &SelectStmt) -> bool {
+/// Whether a statement's LIMIT and OFFSET keep every row of a result of one row, and so a row of
+/// any result that has one: a constant `LIMIT` of one row or more, or `LIMIT ALL` (which `LIMIT
+/// NULL` is too), and no `OFFSET` but a constant 0. A parameter may be 0 or NULL, and `LIMIT 0` and
+/// `OFFSET 1` drop the row.
+pub(crate) fn limit_keeps_a_row(s: &SelectStmt) -> bool {
     let constant = |n: Option<&protobuf::Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(NodeEnum::AConst(c)) => Some(match &c.val {
             _ if c.isnull => None,
