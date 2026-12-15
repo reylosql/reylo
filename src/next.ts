@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { rule } from "./webpack.ts";
 import { pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
@@ -36,15 +36,17 @@ type NextConfig = object & {
 
 // reylo's placeholder module, by its file's name as the package has it (`.js`) and as a checkout's
 // sources have it (`.ts`): the loader fills reylo's own and passes any other file of that name.
-// Turbopack's root can be the workspace's rather than the app's, so a relative `migrations` is
-// made absolute here, from the directory Next runs in, as webpack's context is.
 const placeholderRules = (options: PluginOptions) => {
-  const loader = options.migrations === undefined ? "reylo/turbopack" : { loader: "reylo/turbopack", options: { migrations: resolve(options.migrations) } };
+  const loader = options.migrations === undefined ? "reylo/turbopack" : { loader: "reylo/turbopack", options };
   return Object.fromEntries(["embedded-migrations.js", "embedded-migrations.ts"].map((name) => [name, { condition: { not: "browser" }, loaders: [loader] }]));
 };
 
 export function withReylo<Config extends NextConfig>(config: Config = {} as Config, options?: PluginOptions): Config {
   const given = pluginOptions(options);
+  // Next runs from any directory (`next build apps/web`), and Turbopack's root can be the
+  // workspace's rather than the app's, so no directory a relative path would be read from is the
+  // app's for certain: the option names its directory outright.
+  if (given.migrations !== undefined && !isAbsolute(given.migrations)) throw new TypeError(`reylo: withReylo's migrations option is an absolute path, as Next.js builds from any directory: fileURLToPath(new URL(${JSON.stringify(given.migrations.endsWith("/") ? given.migrations : `${given.migrations}/`)}, import.meta.url)) names ${JSON.stringify(given.migrations)} from next.config`);
   const { typescript, turbopack, webpack, compiler, transpilePackages, serverExternalPackages } = config;
   // A project that turned Next's type check off has turned Reylo's off with it.
   const check = !typescript?.ignoreBuildErrors;
@@ -64,7 +66,7 @@ export function withReylo<Config extends NextConfig>(config: Config = {} as Conf
     },
     webpack(webpackConfig: any, context: any) {
       const out = webpack ? webpack(webpackConfig, context) : webpackConfig;
-      if (context.isServer) out.module.rules.push(rule(given.migrations === undefined ? undefined : { migrations: resolve(given.migrations) }));
+      if (context.isServer) out.module.rules.push(rule(given));
       return out;
     },
     ...(check && {

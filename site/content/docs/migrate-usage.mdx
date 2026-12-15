@@ -164,7 +164,7 @@ export default defineConfig({
 });
 ```
 
-The build fails if that directory is missing or has no migrations directory. Every plugin takes `migrations`, including `rule({ migrations })` for webpack and Rspack and `withReylo(config, { migrations })` for Next.js. In Vitest, it runs those migrations in tests and global setup.
+The build fails if that directory is missing or has no migrations directory. Every plugin takes `migrations`, including `rule({ migrations })` for webpack and Rspack and `withReylo(config, { migrations })` for Next.js, which takes an absolute path. In Vitest, it runs those migrations in tests and global setup.
 
 Calling `migrate()` or `migrate({ url })` spawns the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to point elsewhere:
 
