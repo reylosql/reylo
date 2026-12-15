@@ -4908,35 +4908,29 @@ fn extensions_begun_without(texts: &[&str]) -> Vec<String> {
 }
 
 /// What a statement does to an extension: creates it whether or not the database has it already,
-/// creates it only where it hasn't, drops it, moves it out of `extensions` (where Supabase makes
-/// its own), or updates its version.
+/// creates it only where it hasn't, drops it, or moves it out of `extensions`, where Supabase makes
+/// its own. Another change to it says nothing of where it began, and is none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Touch {
     Created,
     CreatedIfMissing,
     Dropped,
     MovedOut,
-    Updated,
 }
 
-/// Each extension's first statement that bears on whether it began installed.
+/// Each extension's first statement in `texts`, in their order: by name, a word's lowercase.
 fn extension_first_touches(texts: &[&str]) -> Vec<(String, Touch)> {
-    let mut seen = BTreeSet::new();
-    extension_touches(texts).into_iter().filter(|(name, touch)| *touch != Touch::Updated && seen.insert(name.clone())).collect()
-}
-
-/// Extension statements in file order, including updates after a create.
-fn extension_touches(texts: &[&str]) -> Vec<(String, Touch)> {
     use crate::sql::TokenKind;
     let name = |t: &crate::sql::Token| match t.kind {
         TokenKind::Word => Some(t.text.to_lowercase()),
         TokenKind::Quoted => Some(quoted_name(&t.text)),
         _ => None,
     };
-    let mut touched = Vec::new();
+    let mut first: Vec<(String, Touch)> = Vec::new();
     for text in texts {
         let tokens = crate::sql::tokenize(text, Dialect::Postgres);
         for k in 0..tokens.len() {
+            let mut touched: Vec<(String, Touch)> = Vec::new();
             match (tokens[k].upper().as_str(), tokens.get(k + 1).map(|t| t.upper())) {
                 ("CREATE", Some(e)) if e == "EXTENSION" => {
                     let conditional = tokens.get(k + 2).is_some_and(|t| t.upper() == "IF");
@@ -4945,11 +4939,6 @@ fn extension_touches(texts: &[&str]) -> Vec<(String, Touch)> {
                     }
                 }
                 ("ALTER", Some(e)) if e == "EXTENSION" => {
-                    if tokens.get(k + 3).is_some_and(|t| t.upper() == "UPDATE") {
-                        if let Some(n) = tokens.get(k + 2).and_then(name) {
-                            touched.push((n, Touch::Updated));
-                        }
-                    }
                     let set_schema = tokens.get(k + 3).is_some_and(|t| t.upper() == "SET") && tokens.get(k + 4).is_some_and(|t| t.upper() == "SCHEMA");
                     if let (Some(n), true, Some(to)) = (tokens.get(k + 2).and_then(name), set_schema, tokens.get(k + 5).and_then(name)) {
                         if to != "extensions" {
@@ -4971,9 +4960,14 @@ fn extension_touches(texts: &[&str]) -> Vec<(String, Touch)> {
                 }
                 _ => {}
             }
+            for (n, touch) in touched {
+                if !first.iter().any(|(f, _)| *f == n) {
+                    first.push((n, touch));
+                }
+            }
         }
     }
-    touched
+    first
 }
 
 /// Which of Supabase's own extensions a Supabase database has now, in `extensions`, by name.
@@ -5424,68 +5418,128 @@ impl ExtensionBaselines {
     }
 }
 
-/// A later CREATE rules out a preinstall, but IF NOT EXISTS can be a
-/// no-op on one deployment and install the extension on another. Where
-/// that migration ran, hold the earlier replay to this database's own
-/// fingerprint. Return any extensions that fingerprint couldn't settle.
-/// Never run SQL from the database or past the selected end.
+/// Where Postgres takes an extension's version from. A CREATE without
+/// VERSION takes the package default at execution time. Keep its insertion
+/// point so replay can pin that version without moving the installation.
 #[cfg(feature = "cli")]
-async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], replay: &[&str]) -> Result<ExtensionBaselines, Error> {
-    let mut leave = left_extensions(server, opts);
-    if db.dialect() != Dialect::Postgres {
-        return Ok(ExtensionBaselines::known(leave));
+#[derive(Clone, Copy)]
+enum ExtensionOp {
+    Create { conditional: bool, default_at: Option<usize> },
+    Change,
+    UpdateToDefault,
+}
+
+#[cfg(feature = "cli")]
+fn extension_ops(sql: &str) -> Result<Vec<(String, ExtensionOp)>, Error> {
+    use syntax::postgres::protobuf::{node::Node as N, ObjectType};
+    static EXTENSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bextension\b").expect("a valid pattern"));
+    let mut ops = Vec::new();
+    if !EXTENSION.is_match(sql) {
+        return Ok(ops);
     }
-    // init describes the starting schema. Replay always starts there,
-    // even when both endpoints follow a conditional install.
-    let mut seen = BTreeSet::new();
-    let mut conditional = BTreeSet::new();
-    let mut updates = BTreeSet::new();
-    let mut limit = replay.len();
-    for (i, file) in files.iter().enumerate() {
-        for (name, touch) in extension_touches(&[&file.sql]) {
-            let name = name.to_lowercase();
-            if touch == Touch::Updated {
-                updates.insert(name);
-                continue;
-            }
-            if !seen.insert(name.clone()) || file.name == INIT || crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
-                continue;
-            }
-            match touch {
-                Touch::Created if !leave.contains(&name) => leave.push(name),
-                Touch::CreatedIfMissing if !server.platform_extension(&name) && server.extension_schema(&name).is_some() => {
-                    limit = limit.min(i);
-                    conditional.insert(name);
-                }
-                _ => {}
-            }
-        }
-    }
-    leave.retain(|name| !conditional.contains(name));
-    updates.retain(|name| !leave.contains(name) && server.extension_schema(name).is_some());
-    if conditional.is_empty() && updates.is_empty() {
-        return Ok(ExtensionBaselines::known(leave));
-    }
-    let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
-    let applied: Vec<_> = rows.iter().filter(|r| r.applied).map(|r| r.sql.as_str()).collect();
-    let mut unknown = Vec::new();
-    let mut first = BTreeSet::new();
-    for (name, touch) in extension_touches(&applied) {
-        let name = name.to_lowercase();
-        if touch == Touch::Updated {
-            // A fingerprint records the extension's schema but not its version.
-            // After an upgrade the target can no longer supply the old version.
-            if updates.contains(&name) {
-                return Err(Error::new(format!("Can't tell which version of {name} was installed before the upgrade. Compare against a database that hasn't applied it yet.")));
-            }
+    for stmt in split_statements(sql, Dialect::Postgres) {
+        let [verb, kind, ..] = stmt.tokens.as_slice() else { continue };
+        if kind.upper() != "EXTENSION" || !matches!(verb.upper().as_str(), "CREATE" | "ALTER" | "DROP") {
             continue;
         }
-        if conditional.contains(&name) && first.insert(name.clone()) {
-            match touch {
-                Touch::Created => leave.push(name),
-                Touch::CreatedIfMissing => unknown.push(name),
-                _ => {}
+        let unknown = || Error::new("Can't determine the extension's starting state from the migration SQL.".into());
+        let parsed = syntax::postgres::parse(&stmt.text, 0).map_err(|_| unknown())?;
+        let [raw] = parsed.protobuf.stmts.as_slice() else { return Err(unknown()) };
+        match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+            Some(N::CreateExtensionStmt(c)) => {
+                let pinned = c.options.iter().any(|o| matches!(&o.node, Some(N::DefElem(d)) if d.defname == "new_version"));
+                let default_at = if pinned { None } else { stmt.tokens.last().map(|t| t.end) };
+                ops.push((c.extname.clone(), ExtensionOp::Create { conditional: c.if_not_exists, default_at }));
             }
+            Some(N::AlterExtensionStmt(a)) => {
+                ops.push((a.extname.clone(), if a.options.is_empty() { ExtensionOp::UpdateToDefault } else { ExtensionOp::Change }));
+            }
+            Some(N::AlterExtensionContentsStmt(_)) => {} // membership, not a version or schema change
+            Some(N::AlterObjectSchemaStmt(a)) if a.object_type == ObjectType::ObjectExtension as i32 => {
+                let Some(N::String(s)) = a.object.as_ref().and_then(|n| n.node.as_ref()) else { return Err(unknown()) };
+                ops.push((s.sval.clone(), ExtensionOp::Change));
+            }
+            Some(N::DropStmt(d)) if d.remove_type == ObjectType::ObjectExtension as i32 => {
+                for object in &d.objects {
+                    let Some(N::String(s)) = &object.node else { return Err(unknown()) };
+                    ops.push((s.sval.clone(), ExtensionOp::Change));
+                }
+            }
+            _ => return Err(unknown()),
+        }
+    }
+    Ok(ops)
+}
+
+/// The files say where to install an extension. Only an unchanged
+/// installation can supply a missing version: a fingerprint records the
+/// schema, not the version, and a replacement is a different installation.
+/// Never execute SQL from history or past the selected end.
+#[cfg(feature = "cli")]
+async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], steps: &mut [Step]) -> Result<ExtensionBaselines, Error> {
+    use ExtensionOp::{Change, Create, UpdateToDefault};
+    let Server::Postgres { extensions, .. } = server else { return Ok(ExtensionBaselines::known(vec![])) };
+    let mut plan = BTreeMap::new();
+    for (i, file) in files.iter().enumerate() {
+        for (name, op) in extension_ops(&file.sql)? {
+            plan.entry(name).or_insert_with(Vec::new).push((i, op));
+        }
+    }
+    if plan.is_empty() && extensions.is_empty() {
+        return Ok(ExtensionBaselines::known(vec![]));
+    }
+    let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
+    let mut applied = BTreeMap::new();
+    for row in rows.iter().filter(|r| r.applied) {
+        for (name, op) in extension_ops(&row.sql)? {
+            match op {
+                Create { .. } => { applied.entry(name).or_insert(op); }
+                Change | UpdateToDefault => { applied.insert(name, Change); }
+            }
+        }
+    }
+    for (name, op) in &applied {
+        // Once the installed version has changed, every version in the
+        // replay must come from the files, including a reinstall's.
+        if matches!(op, Change) && !plan.get(name).is_some_and(|ops| {
+            matches!(ops[0].1, Create { conditional: false, default_at: None })
+                && ops.iter().take_while(|(i, _)| *i < steps.len()).all(|(_, op)| matches!(op, Create { default_at: None, .. } | Change))
+        }) {
+            return Err(Error::new(format!("Can't tell which version of {name} was installed before it changed. Compare against a database that hasn't applied the change yet.")));
+        }
+    }
+    let mut leave = Vec::new();
+    let mut unknown = Vec::new();
+    let mut limit = steps.len();
+    let mut pins = Vec::new();
+    for (name, ops) in plan {
+        let (i, Create { conditional, default_at }) = ops[0] else { continue };
+        let key = name.to_lowercase();
+        if crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&key.as_str()) || (conditional && server.platform_extension(&key)) {
+            continue;
+        }
+        let init = files[i].name == INIT;
+        if let Some(at) = default_at {
+            if i < steps.len() && (init || applied.contains_key(&name)) && server.extension_schema(&name).is_some() {
+                pins.push((i, at, name.clone()));
+            }
+        }
+        // init describes the starting schema. A subsequent conditional
+        // install, however, might have been a no-op on this deployment.
+        if init || !conditional || matches!(applied.get(&name), Some(Create { conditional: false, .. })) {
+            leave.push(key);
+        } else if applied.contains_key(&name) && server.extension_schema(&name).is_some() {
+            limit = limit.min(i);
+            unknown.push(key);
+        }
+    }
+    if !pins.is_empty() {
+        let versions = db.rows("select extname as name, pg_catalog.format(' version %L', extversion) as pin from pg_catalog.pg_extension").await?;
+        // Insert from right to left: several extensions can share one file.
+        pins.sort_unstable();
+        for (i, at, name) in pins.into_iter().rev() {
+            let version = versions.iter().find(|r| r.text("name") == name).ok_or_else(|| Error::new(format!("Can't find the installed version of {name}.")))?;
+            steps[i].sql.insert_str(at, version.text("pin"));
         }
     }
     if unknown.is_empty() {
@@ -5511,7 +5565,7 @@ async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, fil
         .last();
     if let Some((count, fingerprint)) = checkpoint {
         for omit in &baselines.omit {
-            let Some(lines) = comparison_catalog(db, opts, &files[..count], &replay[..count], omit.clone()).await? else { continue };
+            let Some(lines) = comparison_catalog(db, opts, &steps[..count], omit.clone()).await? else { continue };
             // An extension outside the catalog (an excluded schema, for
             // example) can't be distinguished by a fingerprint.
             if baselines.unknown.iter().any(|name| {
@@ -5534,13 +5588,14 @@ async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, fil
 /// Check only the schema, not the user's queries. A superuser can hand
 /// its shadow to the project login, so each trial needs its own server.
 #[cfg(feature = "cli")]
-async fn comparison_catalog(db: &mut Db, opts: &Options, files: &[Migration], replay: &[&str], omit: Vec<String>) -> Result<Option<Vec<String>>, Error> {
+async fn comparison_catalog(db: &mut Db, opts: &Options, steps: &[Step], omit: Vec<String>) -> Result<Option<Vec<String>>, Error> {
     let server = shadow_server_for(db, opts, Runner::CurrentUser).await?;
     let mut server = with_extensions(server, opts, omit);
-    let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, replay).await;
+    let replay: Vec<_> = steps.iter().map(|step| step.sql.as_str()).collect();
+    let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &replay).await;
     let result = async {
         let lane = shadows.comparison_lane(db).await?;
-        shadows.push(lane, files.iter().map(Step::of));
+        shadows.push(lane, steps.iter().cloned());
         shadows.lines(lane).await
     }.await;
     shadows.finish().await;
@@ -6993,9 +7048,10 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
     let mut db = Db::open(&opts).await?;
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
-        let replay: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
+        let mut steps: Vec<_> = prefix.iter().map(Step::of).collect();
         let server = shadow_server_for(&mut db, &opts, Runner::CurrentUser).await?;
-        let baselines = comparison_extensions(&mut db, &server, &opts, &files, &replay).await?;
+        let baselines = comparison_extensions(&mut db, &server, &opts, &files, &mut steps).await?;
+        let replay: Vec<_> = steps.iter().map(|step| step.sql.as_str()).collect();
         let mut first = Some(server);
         let mut agreed = None;
         for omit in &baselines.omit {
@@ -7008,8 +7064,8 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
             let result: Result<R, Error> = async {
                 let lane = shadows.comparison_lane(&mut db).await?;
                 baselines.verify(&mut shadows, lane, omit).await?;
-                let mut endpoint = async |steps: &[Migration]| {
-                    shadows.push(lane, steps.iter().map(Step::of));
+                let mut endpoint = async |steps: &[Step]| {
+                    shadows.push(lane, steps.iter().cloned());
                     shadows.mark(lane);
                     if let Err((name, why)) = shadows.open(lane).await? {
                         // Even unchanged SQL may have run under a different
@@ -7025,7 +7081,7 @@ pub async fn compare_migrations<T, R: PartialEq>(mut opts: Options, range: &str,
                     }
                     read(shadows.url(lane).await?).await
                 };
-                let (before, after) = prefix.split_at(start);
+                let (before, after) = steps.split_at(start);
                 Ok(report(endpoint(before).await?, endpoint(after).await?))
             }.await;
             shadows.finish().await;

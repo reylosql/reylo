@@ -477,36 +477,62 @@ test("analyze leaves a later Postgres extension out of both earlier endpoints", 
   assert.deepEqual(compare("20261213000000_hash"), []);
 });
 
-test("analyze starts a pending extension upgrade at the installed version", { skip: pgLive }, async (t) => {
-  const { url, sql, drop } = await postgresDatabase("reylo_compare_upgrade", "create extension pg_trgm version '1.3'");
-  t.after(drop);
-  const root = project();
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dir = join(root, "reylo", "migrations");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "init.sql"), "create table items (id int)");
-  const upgrade = "20261212000000_upgrade";
-  writeFileSync(join(dir, upgrade + ".sql"), "alter extension pg_trgm update to '1.6'");
-  const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
-  const compare = () => run("analyze", "--sql", "select strict_word_similarity('a', 'b')", "--migration", upgrade);
-  const version = async () => (await sql`select extversion from pg_extension where extname = 'pg_trgm'`)[0].extversion;
-  const pending = compare();
-  assert.equal(pending.status, 1, pending.err || pending.out);
-  const [query] = JSON.parse(pending.out).unchecked;
-  assert.match(query.before[0].message, /strict_word_similarity/);
-  assert.deepEqual(query.after, []);
-  assert.equal(await version(), "1.3");
-  const deployed = run("migrate", "deploy");
-  assert.equal(deployed.status, 0, deployed.err || deployed.out);
-  assert.equal(await version(), "1.6");
-  const applied = compare();
-  assert.equal(applied.status, 2, applied.err || applied.out);
-  assert.match(applied.err, /version.*pg_trgm/i);
-  assert.equal(applied.out, "");
-  // An explicit starting version in the files needs no guess from the live one.
-  writeFileSync(join(dir, "init.sql"), "create extension pg_trgm version '1.3'; create table items (id int)");
-  assert.deepEqual(compare(), pending);
-});
+for (const baseline of ["preinstalled", "captured by init", "later replaced"]) {
+  test(`analyze starts at the installed Postgres extension version (${baseline})`, { skip: pgLive }, async (t) => {
+    const capture = baseline === "captured by init";
+    const replace = baseline === "later replaced";
+    const table = "create table items (id int)";
+    const { url, sql, drop } = await postgresDatabase("reylo_compare_upgrade", "create extension pg_trgm version '1.3';" + (capture ? "create extension hstore; " + table : ""));
+    t.after(drop);
+    const root = project();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, "reylo", "migrations");
+    const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+    if (capture) {
+      const init = run("migrate", "init");
+      assert.equal(init.status, 0, init.err || init.out);
+      const original = readFileSync(join(dir, "init.sql"), "utf8");
+      assert.match(original, /create extension if not exists "?pg_trgm"?/i);
+      // Pin both versions where init installs them, not before it runs.
+      const installed = run("analyze", "--sql", "select similarity('a', 'b'), hstore('key'::text, 'val'::text)", "--migration", "init");
+      assert.equal(installed.status, 1, installed.err || installed.out);
+      const [lookup] = JSON.parse(installed.out).unchecked;
+      assert.match(lookup.before[0].message, /similarity/);
+      assert.deepEqual(lookup.after, []);
+      assert.equal(readFileSync(join(dir, "init.sql"), "utf8"), original);
+    } else {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "init.sql"), table);
+    }
+    const migration = "20261212000000_change";
+    writeFileSync(join(dir, migration + ".sql"), replace ? "alter table items add price int" : "alter extension pg_trgm update to '1.6'");
+    if (replace) writeFileSync(join(dir, "20261213000000_replace.sql"), "drop extension pg_trgm; create extension pg_trgm version '1.6'");
+    const compare = () => run("analyze", "--sql", "select strict_word_similarity('a', 'b')", "--migration", migration);
+    const version = async () => (await sql`select extversion from pg_extension where extname = 'pg_trgm'`)[0].extversion;
+    const pending = compare();
+    assert.equal(pending.status, 1, pending.err || pending.out);
+    const [query] = JSON.parse(pending.out).unchecked;
+    assert.match(query.before[0].message, /strict_word_similarity/);
+    if (replace) assert.match(query.after[0].message, /strict_word_similarity/);
+    else assert.deepEqual(query.after, []);
+    assert.equal(await version(), "1.3");
+    const deployed = run("migrate", capture ? "dev" : "deploy");
+    assert.equal(deployed.status, 0, deployed.err || deployed.out);
+    assert.equal(await version(), "1.6");
+    const applied = compare();
+    assert.equal(applied.status, 2, applied.err || applied.out);
+    assert.match(applied.err, /version.*pg_trgm/i);
+    assert.equal(applied.out, "");
+    // An explicit starting version in the files needs no guess from the live one.
+    const pinned = "create extension pg_trgm version '1.3'; ";
+    writeFileSync(join(dir, "init.sql"), pinned + table);
+    assert.deepEqual(compare(), pending);
+    // A pin cannot account for a later step that picks a package default.
+    if (replace) writeFileSync(join(dir, "init.sql"), pinned + "drop extension pg_trgm; create extension pg_trgm; " + table);
+    else writeFileSync(join(dir, migration + ".sql"), "alter extension pg_trgm update");
+    assert.deepEqual(compare(), applied);
+  });
+}
 
 test("analyze keeps the same extension baseline after applying a generated Postgres migration", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_generated", "create extension hstore; create table items (id int)");
