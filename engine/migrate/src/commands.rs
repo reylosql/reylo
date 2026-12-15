@@ -5425,8 +5425,32 @@ impl ExtensionBaselines {
 #[derive(Clone, Copy)]
 enum ExtensionOp {
     Create { conditional: bool, default_at: Option<usize> },
+    Move,
     Change,
     UpdateToDefault,
+}
+
+#[cfg(feature = "cli")]
+#[derive(Default)]
+struct ExtensionHistory {
+    files: Vec<(usize, ExtensionOp)>,
+    applied: Vec<ExtensionOp>,
+}
+
+#[cfg(feature = "cli")]
+impl ExtensionHistory {
+    // Count installations, not DROP statements: an extension can disappear
+    // with a dependency. Moving the same installation leaves its version alone.
+    fn original_installation(&self, installed: bool) -> bool {
+        use ExtensionOp::{Create, Move};
+        installed && matches!(self.applied.as_slice(), [Create { .. }, rest @ ..] if rest.iter().all(|op| matches!(op, Move)))
+    }
+
+    fn versions_in_files(&self, end: usize) -> bool {
+        use ExtensionOp::{Change, Create, Move};
+        matches!(self.files.first(), Some((_, Create { conditional: false, default_at: None })))
+            && self.files.iter().take_while(|(i, _)| *i < end).all(|(_, op)| matches!(op, Create { default_at: None, .. } | Change | Move))
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -5457,7 +5481,7 @@ fn extension_ops(sql: &str) -> Result<Vec<(String, ExtensionOp)>, Error> {
             Some(N::AlterExtensionContentsStmt(_)) => {} // membership, not a version or schema change
             Some(N::AlterObjectSchemaStmt(a)) if a.object_type == ObjectType::ObjectExtension as i32 => {
                 let Some(N::String(s)) = a.object.as_ref().and_then(|n| n.node.as_ref()) else { return Err(unknown()) };
-                ops.push((s.sval.clone(), ExtensionOp::Change));
+                ops.push((s.sval.clone(), ExtensionOp::Move));
             }
             Some(N::DropStmt(d)) if d.remove_type == ObjectType::ObjectExtension as i32 => {
                 for object in &d.objects {
@@ -5477,58 +5501,49 @@ fn extension_ops(sql: &str) -> Result<Vec<(String, ExtensionOp)>, Error> {
 /// Never execute SQL from history or past the selected end.
 #[cfg(feature = "cli")]
 async fn comparison_extensions(db: &mut Db, server: &Server, opts: &Options, files: &[Migration], steps: &mut [Step]) -> Result<ExtensionBaselines, Error> {
-    use ExtensionOp::{Change, Create, UpdateToDefault};
+    use ExtensionOp::Create;
     let Server::Postgres { extensions, .. } = server else { return Ok(ExtensionBaselines::known(vec![])) };
-    let mut plan = BTreeMap::new();
+    let mut plan = BTreeMap::<String, ExtensionHistory>::new();
     for (i, file) in files.iter().enumerate() {
         for (name, op) in extension_ops(&file.sql)? {
-            plan.entry(name).or_insert_with(Vec::new).push((i, op));
+            plan.entry(name).or_default().files.push((i, op));
         }
     }
     if plan.is_empty() && extensions.is_empty() {
         return Ok(ExtensionBaselines::known(vec![]));
     }
     let rows = read_history(db).await.map_err(|e| Error::new(format!("Can't tell which extensions were installed before the migrations: {e}")))?;
-    let mut applied = BTreeMap::new();
     for row in rows.iter().filter(|r| r.applied) {
         for (name, op) in extension_ops(&row.sql)? {
-            match op {
-                Create { .. } => { applied.entry(name).or_insert(op); }
-                Change | UpdateToDefault => { applied.insert(name, Change); }
-            }
-        }
-    }
-    for (name, op) in &applied {
-        // Once the installed version has changed, every version in the
-        // replay must come from the files, including a reinstall's.
-        if matches!(op, Change) && !plan.get(name).is_some_and(|ops| {
-            matches!(ops[0].1, Create { conditional: false, default_at: None })
-                && ops.iter().take_while(|(i, _)| *i < steps.len()).all(|(_, op)| matches!(op, Create { default_at: None, .. } | Change))
-        }) {
-            return Err(Error::new(format!("Can't tell which version of {name} was installed before it changed. Compare against a database that hasn't applied the change yet.")));
+            plan.entry(name).or_default().applied.push(op);
         }
     }
     let mut leave = Vec::new();
     let mut unknown = Vec::new();
     let mut limit = steps.len();
     let mut pins = Vec::new();
-    for (name, ops) in plan {
-        let (i, Create { conditional, default_at }) = ops[0] else { continue };
+    for (name, history) in plan {
+        let installed = server.extension_schema(&name).is_some();
+        let applied = !history.applied.is_empty();
+        if applied && !history.original_installation(installed) && !history.versions_in_files(steps.len()) {
+            return Err(Error::new(format!("Can't tell which version of {name} was installed before it changed. Compare against a database that hasn't applied the change yet.")));
+        }
+        let Some(&(i, Create { conditional, default_at })) = history.files.first() else { continue };
         let key = name.to_lowercase();
         if crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&key.as_str()) || (conditional && server.platform_extension(&key)) {
             continue;
         }
         let init = files[i].name == INIT;
         if let Some(at) = default_at {
-            if i < steps.len() && (init || applied.contains_key(&name)) && server.extension_schema(&name).is_some() {
+            if i < steps.len() && (init || applied) && installed {
                 pins.push((i, at, name.clone()));
             }
         }
         // init describes the starting schema. A subsequent conditional
         // install, however, might have been a no-op on this deployment.
-        if init || !conditional || matches!(applied.get(&name), Some(Create { conditional: false, .. })) {
+        if init || !conditional || matches!(history.applied.first(), Some(Create { conditional: false, .. })) {
             leave.push(key);
-        } else if applied.contains_key(&name) && server.extension_schema(&name).is_some() {
+        } else if applied && installed {
             limit = limit.min(i);
             unknown.push(key);
         }

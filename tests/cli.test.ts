@@ -534,6 +534,45 @@ for (const baseline of ["preinstalled", "captured by init", "later replaced"]) {
   });
 }
 
+for (const change of ["move", "remove", "replace"]) {
+  test(`analyze distinguishes an extension move from a new installation (${change})`, { skip: pgLive }, async (t) => {
+    const setup = "create schema app; create extension pg_trgm with schema app version '1.3'; create table items (id int)";
+    const { url, drop } = await postgresDatabase("reylo_compare_schema", setup);
+    t.after(drop);
+    const root = project();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const run = (...args: string[]) => reylo(root, [...args, "--url", url], { env: { REYLO_NO_CACHE: "1" } });
+    const init = run("migrate", "init");
+    assert.equal(init.status, 0, init.err || init.out);
+    const dir = join(root, "reylo", "migrations");
+    const migration = "20261212000000_schema";
+    const sql = change === "move" ? "alter extension pg_trgm set schema public;"
+      : "drop schema app cascade;" + (change === "replace" ? " create schema app; create extension pg_trgm with schema app version '1.6';" : "");
+    writeFileSync(join(dir, migration + ".sql"), sql);
+    const schema = join(root, "reylo", "schema.sql");
+    writeFileSync(schema, readFileSync(schema, "utf8") + "\n" + sql);
+    const fn = change === "move" ? "similarity" : "strict_word_similarity";
+    const compare = () => run("analyze", "--sql", `select app.${fn}('a', 'b')`, "--migration", migration);
+    const pending = compare();
+    assert.equal(pending.status, 1, pending.err || pending.out);
+    const [lookup] = JSON.parse(pending.out).unchecked;
+    assert.equal(lookup.before.length, change === "move" ? 0 : 1);
+    assert.equal(lookup.after.length, change === "replace" ? 0 : 1);
+    const dev = run("migrate", "dev");
+    assert.equal(dev.status, 0, dev.err || dev.out);
+    const applied = compare();
+    if (change === "move") {
+      assert.deepEqual(applied, pending);
+    } else {
+      assert.equal(applied.status, 2, applied.err || applied.out);
+      assert.match(applied.err, /version.*pg_trgm/i);
+      assert.equal(applied.out, "");
+      writeFileSync(join(dir, "init.sql"), setup);
+      assert.deepEqual(compare(), pending);
+    }
+  });
+}
+
 test("analyze keeps the same extension baseline after applying a generated Postgres migration", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_generated", "create extension hstore; create table items (id int)");
   t.after(drop);
