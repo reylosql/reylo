@@ -318,6 +318,11 @@ async function types(pool: { idleCount: number; connect(): Promise<{ release(): 
   stream(pool, all, { pageSize: 1 });
   // @ts-expect-error an inferred empty list also omits the parameters argument
   stream(pool, all, undefined, { pageSize: 1 });
+  const saved = { ...def, sql: "select id from items", params: [] };
+  const fromSaved = defineQuery(saved);
+  stream(pool, fromSaved, { pageSize: 1 });
+  // @ts-expect-error the empty array in a saved definition infers never[], not a tuple
+  stream(pool, fromSaved, undefined, { pageSize: 1 });
   const filtered = defineQuery({ ...def, sql: "select id from items where id > $1", params: ["after"] });
   stream(pool, filtered, { after: 1 }, { pageSize: 1 });
   const optional = null! as Query<{ pageSize?: number }, number, "many", "postgres">;

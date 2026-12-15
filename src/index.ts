@@ -380,7 +380,7 @@ type HandDefinition<C, D> = QueryDefinition & { dialect: D; cardinality?: C };
  * `defineSqliteQuery`, `defineSqlserverQuery`), which alone names that dialect's half of the run time,
  * so that a bundle holds no other dialect's drivers and error codes.
  */
-export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D> & { params: readonly [] }): Query<Params, Row, C, D> & QueryColumns<Row> & { readonly params: readonly [] };
+export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D> & { params: readonly never[] }): Query<Params, Row, C, D> & QueryColumns<Row> & { readonly params: readonly [] };
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row>;
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: HandDefinition<C, D>): Query<Params, Row, C, D> & QueryColumns<Row> {
   // A query defined by hand may name no columns, whose created types the catalog says.
