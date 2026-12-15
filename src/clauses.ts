@@ -129,7 +129,9 @@ export function offset(n: number): Clause {
  * The count `count(query)` puts around a query, after its filters: one number, which on Postgres is
  * a float, whose text is read as a number. It is no clause `.extend()` takes, which refuses it.
  */
-export const COUNT: Clause = { [CLAUSE]: { stage: "count", assemble, readers: { float: readNumber } } };
+export function countClause(): Clause {
+  return { [CLAUSE]: { stage: "count", assemble, readers: { float: readNumber } } };
+}
 
 /** Whether a value is a clause: what `.extend` takes. */
 export const isClause = (v: unknown): v is Clause => v !== null && typeof v === "object" && CLAUSE in v;

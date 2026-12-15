@@ -195,6 +195,14 @@ test("count() reads its number on Postgres in a process none of whose modules re
   }
 });
 
+test("an app's bundle holds the SQL writer of clauses and counts only where it imports one", async () => {
+  const text = async (contents: string) => (await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" })).outputFiles[0]!.text;
+  // The writer names the query it writes around a statement reylo_query.
+  assert.ok(!(await text(`${MODULE.postgres}\nexport { q };`)).includes("reylo_query"));
+  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { count } from "reylo";`)).includes("reylo_query"));
+  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { limit } from "reylo";`)).includes("reylo_query"));
+});
+
 test("count() reads its number on Postgres over a query another copy of reylo built, with that copy's own readers", async () => {
   // Two bundles are two copies of reylo, each with its own readers: the query's reads no float column of its own.
   const dir = mkdtempSync(join(tmpdir(), "reylo-copies-"));

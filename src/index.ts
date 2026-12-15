@@ -23,7 +23,7 @@ import { clickhouse } from "./decode-clickhouse.ts";
 import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { CLAUSE, COUNT, columnsOf, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
+import { CLAUSE, columnsOf, countClause, extendModule, isClause, type Clause, type Column } from "./clauses.ts";
 
 export { limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
@@ -258,10 +258,15 @@ export function batch<const T extends readonly Batchable<any, any, Cardinality, 
  * @preview A new release may change it.
  */
 export function count<Params, Row, D extends "postgres" | "mysql" | "sqlite", E>(query: Query<Params, Row, "many", D, E>): Query<Params, number, "one", D, E> {
-  // A clause given beside the query, as a count was once given beside its clauses, would count no filter at all.
-  if (arguments.length > 1) throw new TypeError("count() takes the query alone, with its clauses given to .extend() first: count(posts.extend(where`…`)).");
-  const counted = (query as { readonly [COUNTED]?: () => Query<Params, number, "one", D, E> } | null | undefined)?.[COUNTED];
-  if (typeof counted === "function") return counted();
+  // A clause given beside the query, as a count was once given beside its clauses, would count no
+  // filter at all. Any other argument is a callback's, as `queries.map(count)` passes an index.
+  for (let i = 1; i < arguments.length; i++) {
+    if (isClause(arguments[i])) throw new TypeError("count() takes the query alone, with its clauses given to .extend() first: count(posts.extend(where`…`)).");
+  }
+  // The query's own copy of reylo builds the count, from the clause handed to it, so that a bundle
+  // holds the SQL writer only where it imports count().
+  const counted = (query as { readonly [COUNTED]?: (clause: Clause) => Query<Params, number, "one", D, E> } | null | undefined)?.[COUNTED];
+  if (typeof counted === "function") return counted(countClause());
   if (query !== null && typeof query === "object" && MODULE in query) throw new TypeError("count() takes a query built by this version of reylo or a later one, and this query's copy of reylo is older: install one version of reylo.");
   throw new TypeError("count() takes a query and counts the rows it returns: count(posts), or count(posts.extend(where`…`)).");
 }
@@ -700,6 +705,11 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   }
   // A stream may come from another bundle, with different ParameterError and DecodeError classes.
   Object.defineProperty(query, MODULE, { value: Object.assign(module, { named }) });
-  Object.defineProperty(query, COUNTED, { value: () => queryOf(withClauses(module, [COUNT])) });
+  Object.defineProperty(query, COUNTED, {
+    value: (clause: unknown) => {
+      if (!isClause(clause) || clause[CLAUSE].stage !== "count") throw new TypeError(`${where}A query's count takes the clause of count() from "reylo".`);
+      return queryOf(withClauses(module, [clause]));
+    },
+  });
   return query as Query<Params, Row, C, D> & QueryColumns<Row>;
 }

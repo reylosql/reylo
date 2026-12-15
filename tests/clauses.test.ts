@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
-import { CLAUSE, COUNT, readMode, type Clause } from "../src/clauses.ts";
+import { CLAUSE, countClause, readMode, type Clause } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
 import { ParameterError } from "../src/values.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
@@ -99,10 +99,12 @@ function refusals(q: Posts) {
   assert.throws(() => count(q.extend(limit(1))), (e: unknown) => e instanceof TypeError && !(e instanceof ParameterError) && /count\(\) counts the rows a query's filters keep, and takes a query with no limit\(\) or offset\(\): count the query before it pages them\./.test(e.message));
   assert.throws(() => count(q.extend(offset(1))), /takes a query with no limit\(\) or offset\(\)/);
   // A count is no clause: one an earlier copy of reylo made, which `.extend()` would have counted, is refused.
-  assert.throws(() => q.extend(filter, COUNT), /^TypeError: posts\.sql: \.extend\(\) takes no count: count\(\) takes the query it counts, as count\(posts\.extend\(where`…`\)\)\.$/);
+  assert.throws(() => q.extend(filter, countClause()), /^TypeError: posts\.sql: \.extend\(\) takes no count: count\(\) takes the query it counts, as count\(posts\.extend\(where`…`\)\)\.$/);
   assert.throws(() => (count as (query?: unknown) => unknown)(), /^TypeError: count\(\) takes a query and counts the rows it returns: count\(posts\), or count\(posts\.extend\(where`…`\)\)\.$/);
   // A query of an older copy of reylo, which counted through `.extend()`, has no count of its own.
   assert.throws(() => (count as (query: unknown) => unknown)({ [Symbol.for("reylo.module")]: {} }), /^TypeError: count\(\) takes a query built by this version of reylo or a later one, and this query's copy of reylo is older: install one version of reylo\.$/);
+  // A callback's arguments beside the query are no clause, so a list of queries maps to their counts.
+  assert.deepEqual([q, q.extend(filter)].map(count).map((c) => c.cardinality), ["one", "one"]);
   // A clause given beside the query would count as no filter at all.
   assert.throws(() => (count as (...args: unknown[]) => unknown)(q, filter), /^TypeError: count\(\) takes the query alone, with its clauses given to \.extend\(\) first: count\(posts\.extend\(where`…`\)\)\.$/);
   const one = limit(1);
