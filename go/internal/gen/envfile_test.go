@@ -112,6 +112,14 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 	if _, err := read(); err == nil || !strings.Contains(err.Error(), `"dir" names ${REYLO_GO_TEST_NO_DIR}`) {
 		t.Errorf("with a statement in a nested project naming a variable nothing sets: %v", err)
 	}
+	// A statement named outright is read as named, whatever a scan beside it found.
+	if err := os.Remove(filepath.Join(root, "app", "web", "src", "q.sql")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "app", "web", "manual", "m.sql"), "select 1;\n")
+	if dirs, err := inputs([]string{"app/web/...", "app/web/manual/m.sql"}); err != nil || len(dirs) != 1 || dirs[0].path != filepath.FromSlash("app/web/manual") {
+		t.Errorf("with a statement named beside a scan of its project: read %v, %v", dirs, err)
+	}
 }
 
 func writeFile(t *testing.T, path, text string) {

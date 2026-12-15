@@ -187,6 +187,8 @@ func inputs(args []string) ([]*dir, error) {
 	}
 	byPath := map[string]*dir{}
 	proj := newProjects()
+	// The directories a recursive scan found, and those named outright, which are read as named.
+	walked, named := map[string]bool{}, map[string]bool{}
 	add := func(path string) error {
 		path = filepath.Clean(path)
 		if byPath[path] != nil {
@@ -225,12 +227,14 @@ func inputs(args []string) ([]*dir, error) {
 			if !strings.HasSuffix(a, ".sql") {
 				return nil, fmt.Errorf("%s is not a .sql file", a)
 			}
+			named[filepath.Clean(filepath.Dir(a))] = true
 			if err := add(filepath.Dir(a)); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		if !recursive {
+			named[filepath.Clean(a)] = true
 			if err := add(a); err != nil {
 				return nil, err
 			}
@@ -240,6 +244,7 @@ func inputs(args []string) ([]*dir, error) {
 			if err != nil || !e.IsDir() {
 				return err
 			}
+			walked[p] = true
 			if p == a {
 				return add(p)
 			}
@@ -276,6 +281,9 @@ func inputs(args []string) ([]*dir, error) {
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].path < dirs[j].path })
 	for _, d := range dirs {
+		if !walked[d.path] || named[d.path] {
+			continue
+		}
 		if err := proj.untoldFor(d.path); err != nil {
 			return nil, err
 		}
