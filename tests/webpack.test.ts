@@ -190,10 +190,14 @@ test("Turbopack alone confines SQL and migration watches to its root, without ch
     for (const path of linked.paths) assert.ok(path.startsWith(alias + sep), path);
     symlinkSync(join(root, "reylo"), join(app, "reylo"), "junction");
     writeFileSync(join(app, "package.json"), "{}");
-    writeFileSync(join(app, ".reylo.yaml"), 'direct_url: "file:../../app.db"\n');
+    const config = join(app, ".reylo.yaml");
+    const target = process.platform === "win32" ? config : join(app, "settings.yaml");
+    writeFileSync(target, 'direct_url: "file:../../app.db"\n');
+    if (target !== config) symlinkSync(target, config);
     const embedded = await load(turbo, placeholder, app);
     assert.match(embedded.code, /20261105120000_users\.sql/);
-    assert.ok(embedded.paths.includes(join(app, ".reylo.yaml")));
+    assert.ok(embedded.paths.includes(config));
+    assert.ok(embedded.paths.includes(target));
     assert.ok(!embedded.paths.some((file) => file.startsWith(join(app, "reylo") + sep)));
   } finally {
     await closeSessions();
@@ -204,10 +208,13 @@ test("Turbopack alone confines SQL and migration watches to its root, without ch
 test("Turbopack watches a migrations directory only as a context, and the lock and migrations as files", async () => {
   const { root } = project("id integer primary key, email text");
   const dir = join(root, "reylo", "migrations");
+  const real = join(root, "history");
   const migration = join(dir, "init.sql");
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   try {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(root, "reylo"));
+    mkdirSync(real);
+    symlinkSync(real, dir, "junction");
     writeFileSync(migration, "create table users (id integer primary key, email text);");
     for (const resourcePath of [join(root, "q.sql"), placeholder]) for (const context of [true, false]) {
       const files: string[] = [];
@@ -219,9 +226,12 @@ test("Turbopack watches a migrations directory only as a context, and the lock a
         async: () => (error) => error ? reject(error) : resolve(),
       }, readFileSync(resourcePath, "utf8")));
       assert.ok(!files.includes(dir));
+      assert.ok(!files.includes(real));
       assert.equal(dirs.includes(dir), context);
+      assert.equal(dirs.includes(real), context);
       if (resourcePath === placeholder) {
         assert.ok(files.includes(migration));
+        assert.ok(files.includes(join(real, "init.sql")));
         assert.ok(files.includes(join(root, "reylo", "reylo.lock")));
       }
     }

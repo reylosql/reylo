@@ -10,11 +10,15 @@ type Context = ThisParameterType<typeof loader>;
 export default function turbopack(this: Context, source: string, map?: unknown): void {
   const root = this.rootContext ?? process.cwd();
   const base = canonical(root);
-  const watch = (add = this.addDependency) => (path: string) => {
-    const name = relative(base, canonical(path));
+  // Turbopack compares paths against its own spelling of the root.
+  function inRoot(from: string, path: string) {
+    const name = relative(from, path);
     if (isAbsolute(name) || name === ".." || name.startsWith(".." + sep)) return;
-    // Turbopack compares paths against its own spelling of the root.
-    const target = join(root, name);
+    return join(root, name);
+  }
+  const watch = (add = this.addDependency) => (path: string) => {
+    const target = inRoot(base, canonical(path));
+    if (!target) return;
     // A project marker can itself be a directory (reylo/migrations). A file watch
     // would make Turbopack read it as a file, even if it also has a context watch.
     let directory;
@@ -23,8 +27,11 @@ export default function turbopack(this: Context, source: string, map?: unknown):
     } catch {
       return;
     }
-    if (directory) this.addContextDependency?.(target);
-    else add.call(this, target);
+    const register = directory ? this.addContextDependency : add;
+    register?.call(this, target);
+    // Editing the target and replacing the link are different events.
+    const link = inRoot(root, path) ?? inRoot(base, path);
+    if (link && link !== target) register?.call(this, link);
   };
   loader.call({
     resourcePath: this.resourcePath,
