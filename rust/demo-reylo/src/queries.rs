@@ -448,3 +448,20 @@ pub mod user_post_records {}
 /// timetz, int2vector, oidvector, ltree and cube.
 #[reylo::query("select r.span, array(select unnest(r.spans)) as spans, r.clock, r.i2v, r.oidv, r.path, r.cb from :rows::rows(span int4range not null, spans int4multirange not null, clock timetz not null, i2v int2vector not null, oidv oidvector not null, path ltree not null, cb cube not null) as r")]
 pub mod read_extra_rows {}
+
+/// Case-insensitive `citext` equality: binds via `PgCiText` so Postgres selects `citext_eq` rather
+/// than case-sensitive `texteq`.
+#[reylo::query("select id from extras where ci = :ci")]
+pub mod find_extra_by_ci {}
+
+/// Empty `int2vector` / `oidvector` decode cleanly over binary, while binding an empty vector over
+/// binary returns an explicit error because PostgreSQL's binary receivers reject `nitems == 0`.
+#[reylo::query("select ''::int2vector as i2v, ''::oidvector as oidv")]
+pub mod empty_vectors {}
+
+#[reylo::query("select :i2v::int2vector as i2v")]
+pub mod echo_int2vector {}
+
+/// `tsvector` with repeated positions normalizes to the highest weight per position.
+#[reylo::query("select :tsv::tsvector as tsv")]
+pub mod echo_tsvector {}

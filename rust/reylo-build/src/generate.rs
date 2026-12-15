@@ -354,6 +354,7 @@ fn crate_options(package: &Path) -> Options {
         },
         mac_address: has("mac_address"),
         bit_vec: has("bit-vec"),
+        sqlx_0_8: has("sqlx_0_8"),
         decimals: if has("rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if has("bigdecimal") {

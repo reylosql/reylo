@@ -53,7 +53,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 default = ["sqlx_0_9", "postgres", "migrate"]
 # The sqlx the queries run on, one of the two: its 0.9 releases, or its 0.8 releases.
 sqlx_0_9 = ["dep:sqlx"]
-sqlx_0_8 = ["dep:sqlx08"]
+sqlx_0_8 = ["dep:sqlx08", "reylo-macros/sqlx_0_8"]
 # `reylo::migrate!()`, which runs the project's migrations from the app.
 migrate = ["dep:reylo-migrate"]
 # The databases the queries run on: each turns on sqlx's driver for it, and the macro's engine and

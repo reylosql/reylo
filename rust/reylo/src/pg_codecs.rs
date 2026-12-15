@@ -293,6 +293,9 @@ fn format_macaddr8(bytes: &[u8]) -> Result<String, BoxDynError> {
 }
 
 fn parse_macaddr8(text: &str) -> Result<[u8; 8], BoxDynError> {
+    if !text.is_ascii() {
+        return Err(format!("{text:?} is no macaddr8").into());
+    }
     let hex: String = text.trim().chars().filter(|c| !matches!(c, ':' | '-' | '.')).collect();
     let bytes = match hex.len() {
         16 => {
@@ -697,12 +700,12 @@ fn decode_pg_1d_vector<T>(bytes: &[u8], width: usize, read: impl Fn(&[u8]) -> T)
     Ok(out)
 }
 
-fn encode_pg_1d_vector<T>(values: &[T], elem_oid: u32, width: usize, buf: &mut PgArgumentBuffer, write: impl Fn(&T, &mut PgArgumentBuffer)) -> Result<IsNull, BoxDynError> {
+fn encode_pg_1d_vector<T>(values: &[T], type_name: &str, elem_oid: u32, width: usize, buf: &mut PgArgumentBuffer, write: impl Fn(&T, &mut PgArgumentBuffer)) -> Result<IsNull, BoxDynError> {
     if values.is_empty() {
-        buf.extend_from_slice(&0i32.to_be_bytes());
-        buf.extend_from_slice(&0i32.to_be_bytes());
-        buf.extend_from_slice(&elem_oid.to_be_bytes());
-        return Ok(IsNull::No);
+        // PostgreSQL's `int2vectorrecv` / `oidvectorrecv` call `array_recv`, which returns a
+        // 0-D empty array whenever `nitems == 0`, and then reject `ARR_NDIM != 1`. No binary
+        // payload can represent an empty `int2vector` or `oidvector`.
+        return Err(format!("PostgreSQL's binary {type_name} receiver rejects empty vectors: pass an empty value as a text cast (as `:param::text::{type_name}`)").into());
     }
     let len = i32::try_from(values.len()).map_err(|_| "vector too large")?;
     buf.extend_from_slice(&1i32.to_be_bytes());
@@ -742,7 +745,7 @@ impl<'r> Decode<'r, Postgres> for PgInt2Vector {
 
 impl Encode<'_, Postgres> for PgInt2Vector {
     fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        encode_pg_1d_vector(&self.0, 21, 2, buf, |v, b| b.extend_from_slice(&v.to_be_bytes()))
+        encode_pg_1d_vector(&self.0, "int2vector", 21, 2, buf, |v, b| b.extend_from_slice(&v.to_be_bytes()))
     }
 }
 
@@ -770,7 +773,7 @@ impl<'r> Decode<'r, Postgres> for PgOidVector {
 
 impl Encode<'_, Postgres> for PgOidVector {
     fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        encode_pg_1d_vector(&self.0, 26, 4, buf, |v, b| b.extend_from_slice(&v.0.to_be_bytes()))
+        encode_pg_1d_vector(&self.0, "oidvector", 26, 4, buf, |v, b| b.extend_from_slice(&v.0.to_be_bytes()))
     }
 }
 
@@ -958,8 +961,10 @@ fn encode_tsvector_binary(text: &str, buf: &mut PgArgumentBuffer) -> Result<(), 
         }
         buf.extend_from_slice(lex.as_bytes());
         buf.push(0);
-        poss.sort_by_key(|e| (e & 0x3fff, *e));
-        poss.dedup();
+        // Postgres keeps the highest weight (A=3 > B=2 > C=1 > D=0) when a lexeme lists the same
+        // position more than once (e.g. `'word:1B,1A'::tsvector` -> `'word':1A`).
+        poss.sort_by_key(|e| (e & 0x3fff, std::cmp::Reverse(e >> 14)));
+        poss.dedup_by_key(|e| *e & 0x3fff);
         buf.extend_from_slice(&(u16::try_from(poss.len())?).to_be_bytes());
         for p in poss {
             buf.extend_from_slice(&p.to_be_bytes());
@@ -1543,6 +1548,11 @@ mod tests {
         encode_tsvector_binary(&text, &mut buf).unwrap();
         assert_eq!(&buf[..], &bytes[..]);
         assert_eq!(decode_tsvector_binary(&from_hex("00000000")).unwrap(), "");
+        // Duplicate positions keep the highest weight (A > B > C > D), matching Postgres.
+        let mut dedup_buf = PgArgumentBuffer::default();
+        encode_tsvector_binary("word:1B,1A,2D,2C", &mut dedup_buf).unwrap();
+        assert_eq!(&dedup_buf[..], &from_hex("00000001776f7264000002c0014002")[..]);
+        assert_eq!(decode_tsvector_binary(&dedup_buf).unwrap(), "'word':1A,2C");
     }
 
     #[test]
@@ -1567,6 +1577,8 @@ mod tests {
     fn scalar_and_vector_codecs_match_postgres_18_binary() {
         assert_eq!(PgMacAddr8::decode_pg_binary(&from_hex("08002b0102030405"), 774).unwrap().0, "08:00:2b:01:02:03:04:05");
         assert_eq!(parse_macaddr8("08:00:2b:01:02:03").unwrap(), [0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]);
+        assert!(parse_macaddr8("éééééééé").is_err());
+        assert!(parse_macaddr8("éééééé").is_err());
         assert_eq!(PgLsn::decode_pg_binary(&from_hex("00000016b374d848"), 3220).unwrap().0, "16/B374D848");
         assert_eq!(parse_lsn("16/B374D848").unwrap(), 0x0000_0016_b374_d848);
         assert_eq!(PgTid::decode_pg_binary(&from_hex("0000000c0022"), 27).unwrap().0, "(12,34)");
@@ -1574,6 +1586,11 @@ mod tests {
         assert_eq!(PgSnapshot::<5038, 5039>::decode_pg_binary(&from_hex("00000003000000000000000a0000000000000014000000000000000a000000000000000e000000000000000f"), 5038).unwrap().0, "10:20:10,14,15");
         assert_eq!(PgInt2Vector::decode_pg_binary(&from_hex("0000000100000000000000150000000300000000000000020001000000020002000000020003"), 22).unwrap().0, vec![1, 2, 3]);
         assert_eq!(PgOidVector::decode_pg_binary(&from_hex("00000001000000000000001a000000020000000000000004000000170000000400000019"), 30).unwrap().0, vec![Oid(23), Oid(25)]);
+        assert_eq!(PgInt2Vector::decode_pg_binary(&from_hex("0000000100000000000000150000000000000000"), 22).unwrap().0, Vec::<i16>::new());
+        assert_eq!(PgOidVector::decode_pg_binary(&from_hex("00000001000000000000001a0000000000000000"), 30).unwrap().0, Vec::<Oid>::new());
+        let mut empty_vec_buf = PgArgumentBuffer::default();
+        assert!(PgInt2Vector(vec![]).encode_by_ref(&mut empty_vec_buf).is_err());
+        assert!(PgOidVector(vec![]).encode_by_ref(&mut empty_vec_buf).is_err());
         assert_eq!(PgJsonPath::decode_pg_binary(&from_hex("01242e2261222e226222"), 4072).unwrap().0, r#"$."a"."b""#);
         assert_eq!(PgXml::decode_pg_binary(&from_hex("3c612f3e"), 142).unwrap().0, "<a/>");
         assert_eq!(PgChar::decode_pg_binary(&from_hex("72"), 18).unwrap().0, "r");

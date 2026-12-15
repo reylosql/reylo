@@ -116,7 +116,7 @@ In Rust, `#[reylo::query]` writes these types:
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
-| `VECTOR` | `Vec<f32>` |
+| `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
 The decimal and date types come from the [features you turn on](/docs/rust#install).
 

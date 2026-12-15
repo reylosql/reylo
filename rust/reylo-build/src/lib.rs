@@ -125,6 +125,9 @@ pub struct Options {
     pub networks: Option<Networks>,
     pub mac_address: bool,
     pub bit_vec: bool,
+    /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
+    /// `VECTOR` column type is rejected before any decoder runs.
+    pub sqlx_0_8: bool,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.

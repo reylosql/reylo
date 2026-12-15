@@ -685,17 +685,19 @@ fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, Bo
     if ndim == 0 {
         return Ok(Vec::new());
     }
-    if ndim < 0 {
-        return Err(format!("invalid Postgres array ndim {ndim}").into());
+    if ndim != 1 {
+        return Err(format!("expected 1D Postgres array inside composite, got {ndim}D").into());
     }
-    let mut pos = 12;
-    let mut total = 1usize;
-    for _ in 0..ndim {
-        let dim = usize::try_from(i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated array dimension")?.try_into()?))?;
-        pos += 8; // dim + lower bound
-        total = total.checked_mul(dim).ok_or("array element count overflow")?;
+    if bytes.len() < 20 {
+        return Err("truncated Postgres binary array header".into());
     }
-    let mut out = Vec::with_capacity(total);
+    let total = usize::try_from(i32::from_be_bytes(bytes[12..16].try_into()?))?;
+    let lbound = i32::from_be_bytes(bytes[16..20].try_into()?);
+    if lbound != 1 {
+        return Err(format!("expected 1-based Postgres array inside composite, got lower bound {lbound}").into());
+    }
+    let mut pos = 20;
+    let mut out = Vec::with_capacity(total.min((bytes.len() - pos) / 4));
     for _ in 0..total {
         let len = i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated array element length")?.try_into()?);
         pos += 4;
@@ -983,5 +985,45 @@ mod tests {
         assert_eq!(rec.next::<i32>().unwrap(), 42);
         assert_eq!(rec.next_opt::<String>().unwrap(), None);
         assert_eq!(rec.next::<serde_json::Value>().unwrap(), serde_json::json!({"k": 1}));
+    }
+
+    #[test]
+    fn binary_array_rejects_multidimensional_and_non_1_lower_bounds() {
+        // Empty array (ndim = 0)
+        let mut empty = Vec::new();
+        empty.extend_from_slice(&0i32.to_be_bytes());
+        empty.extend_from_slice(&0i32.to_be_bytes());
+        empty.extend_from_slice(&23u32.to_be_bytes());
+        assert_eq!(PgBinaryOptArray::<i32>::decode_pg_binary(&empty, 1007).unwrap().0, vec![]);
+
+        // Valid 1D 1-based array: [10, NULL]
+        let mut ok = Vec::new();
+        ok.extend_from_slice(&1i32.to_be_bytes());
+        ok.extend_from_slice(&1i32.to_be_bytes());
+        ok.extend_from_slice(&23u32.to_be_bytes());
+        ok.extend_from_slice(&2i32.to_be_bytes());
+        ok.extend_from_slice(&1i32.to_be_bytes());
+        ok.extend_from_slice(&4i32.to_be_bytes());
+        ok.extend_from_slice(&10i32.to_be_bytes());
+        ok.extend_from_slice(&(-1i32).to_be_bytes());
+        assert_eq!(PgBinaryOptArray::<i32>::decode_pg_binary(&ok, 1007).unwrap().0, vec![Some(10), None]);
+
+        // 2D array (ndim = 2) rejected
+        let mut two_d = Vec::new();
+        two_d.extend_from_slice(&2i32.to_be_bytes());
+        two_d.extend_from_slice(&0i32.to_be_bytes());
+        two_d.extend_from_slice(&23u32.to_be_bytes());
+        two_d.extend_from_slice(&1i32.to_be_bytes());
+        two_d.extend_from_slice(&1i32.to_be_bytes());
+        two_d.extend_from_slice(&1i32.to_be_bytes());
+        two_d.extend_from_slice(&1i32.to_be_bytes());
+        two_d.extend_from_slice(&4i32.to_be_bytes());
+        two_d.extend_from_slice(&1i32.to_be_bytes());
+        assert!(PgBinaryOptArray::<i32>::decode_pg_binary(&two_d, 1007).is_err());
+
+        // Non-1 lower bound (lbound = 2) rejected
+        let mut shifted = ok.clone();
+        shifted[16..20].copy_from_slice(&2i32.to_be_bytes());
+        assert!(PgBinaryOptArray::<i32>::decode_pg_binary(&shifted, 1007).is_err());
     }
 }

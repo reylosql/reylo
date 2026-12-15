@@ -485,11 +485,13 @@ impl Types {
     fn is_string(&self, t: &Type) -> bool {
         let t = &*self.based(t);
         match (&t.kind, self.dialect) {
-            // Postgres's single-byte internal `"char"` (OID 18) binds through `PgChar`, not `TEXT`.
-            (Kind::String(_), Dialect::Postgres) if t.label.as_deref() == Some("char") => false,
+            // Postgres's single-byte internal `"char"` (OID 18) and `citext` bind through their
+            // own codecs (`PgChar`, `PgCiText`), not `TEXT`, so `"char"` keeps OID 18 and `citext`
+            // keeps case-insensitive operator resolution (`citext_eq` rather than `texteq`).
+            (Kind::String(_), Dialect::Postgres) if t.label.as_deref() == Some("char") || t.label.as_deref().map(bare) == Some("citext") => false,
             (Kind::String(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
-            (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_text_list(&e.ty),
+            (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_string(&e.ty),
             (Kind::Union(_), Dialect::Sqlite) => t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Text),
             _ => false,
         }
@@ -855,8 +857,17 @@ impl Types {
             Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), Leaf::Exact),
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
-            // MySQL 9's VECTOR: packed little-endian f32 values.
-            Kind::Array(_) if name == "vector" => (quote!(::std::vec::Vec<f32>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlVector), ctor: quote!(::reylo::__private::MySqlVector) }),
+            // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2
+            // column type before any decoder runs; sqlx 0.9.1+ supports it.
+            Kind::Array(_) if name == "vector" => {
+                if self.options.sqlx_0_8 {
+                    return Err(syn::Error::new(
+                        self.span,
+                        format!("{label}: MySQL VECTOR requires sqlx 0.9 (sqlx 0.8 rejects MySQL's 0xf2 column type): upgrade to sqlx 0.9, or cast it in the statement (`cast({label} as binary)`)"),
+                    ));
+                }
+                (quote!(::std::vec::Vec<f32>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlVector), ctor: quote!(::reylo::__private::MySqlVector) })
+            }
             // A BIT(1) is a truth value, and a wider BIT its bits, as sqlx reads them.
             Kind::Array(a) if name == "bit" => match a.size.as_ref().and_then(|s| s.exact) {
                 Some(1) => (quote!(bool), Leaf::Plain),
@@ -2507,6 +2518,7 @@ mod tests {
             networks: Some(Networks::IpNet),
             mac_address: true,
             bit_vec: true,
+            sqlx_0_8: false,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 
@@ -2682,6 +2694,7 @@ mod tests {
             networks: Some(Networks::IpNet),
             mac_address: true,
             bit_vec: true,
+            sqlx_0_8: false,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 
@@ -2767,8 +2780,23 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Geometry(GeometryType::default())).named("public.geography")), Ok(("::std::vec::Vec<u8>".into(), true)));
         assert_eq!(column_with(Dialect::Postgres, on, &Type::array(Slot::non_null(Type::single())).named("public.sparsevec")), Ok(("::std::string::String".into(), true)));
 
-        // MySQL GEOMETRY and VECTOR
+        // Scalar `citext` and domains over `citext` bind through `PgCiText` (not `&str` / TEXT)
+        // so Postgres picks `citext_eq` rather than case-sensitive `texteq`.
+        let citext_domains = BTreeMap::from([("public.ci_email".into(), "public.citext".into())]);
+        let mut types = Types::new(Dialect::Postgres, on, citext_domains, Span::call_site(), false);
+        let (ci_shape, ci_borrowed) = types.param(&Type::string().named("public.citext"), false, "ci").unwrap();
+        let (dom_shape, dom_borrowed) = types.param(&Type::string().named("public.ci_email"), false, "email").unwrap();
+        assert!(!ci_borrowed && !dom_borrowed);
+        assert_eq!(normal(ci_shape.ty()), "::std::string::String");
+        assert!(normal(ci_shape.encode(quote!(&self.ci))).contains("::reylo::__private::PgCiText("));
+        assert!(normal(dom_shape.encode(quote!(&self.email))).contains("::reylo::__private::PgCiText("));
+
+        // MySQL GEOMETRY and VECTOR (VECTOR works on sqlx 0.9, refused cleanly on sqlx 0.8)
+        let mysql_vec = Type::array(Slot::non_null(Type::single())).named("vector");
         assert_eq!(column_with(Dialect::Mysql, on, &Type::new(Kind::Geometry(GeometryType::default())).named("point")), Ok(("::std::vec::Vec<u8>".into(), true)));
-        assert_eq!(column_with(Dialect::Mysql, on, &Type::array(Slot::non_null(Type::single())).named("vector")), Ok(("::std::vec::Vec<f32>".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, on, &mysql_vec), Ok(("::std::vec::Vec<f32>".into(), true)));
+        let on_08 = Options { sqlx_0_8: true, ..on };
+        let err = column_with(Dialect::Mysql, on_08, &mysql_vec).unwrap_err();
+        assert!(err.contains("sqlx 0.9") && err.contains("0xf2"), "{err}");
     }
 }

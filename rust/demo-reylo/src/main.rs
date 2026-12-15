@@ -448,7 +448,7 @@ async fn main() -> Result<(), sqlx::Error> {
         oidv: ex.oidv.clone(),
         tsv: ex.tsv.clone(),
         tsq: ex.tsq.clone(),
-        ci: &ex.ci,
+        ci: ex.ci.clone(),
         cis: ex.cis.iter().flatten().cloned().collect(),
         path: ex.path.clone(),
         lq: ex.lq.clone(),
@@ -510,6 +510,22 @@ async fn main() -> Result<(), sqlx::Error> {
     .run(&pool)
     .await?;
     assert_eq!((&ex_rows[0].span, &ex_rows[0].spans, &ex_rows[0].clock, &ex_rows[0].i2v, &ex_rows[0].oidv, &ex_rows[0].path, &ex_rows[0].cb), (&ex.span, &ex.spans, &ex.clock, &ex.i2v, &ex.oidv, &ex.path, &ex.cb));
+
+    // Case-insensitive `citext` equality (`"ada"` matches `"Ada"`).
+    let by_ci = find_extra_by_ci::Query { ci: "ada".into() }.run(&pool).await?;
+    assert_eq!(by_ci.len(), 1);
+    assert_eq!(by_ci[0].id, 1);
+
+    // Empty int2vector / oidvector decode cleanly; binary bind returns a clear error.
+    let ev = empty_vectors::Query.run(&pool).await?;
+    assert!(ev.i2v.is_empty() && ev.oidv.is_empty());
+    let empty_err = echo_int2vector::Query { i2v: vec![] }.run(&pool).await.unwrap_err().to_string();
+    assert!(empty_err.contains("empty vectors"), "{empty_err}");
+
+    // `tsvector` with repeated positions keeps the highest weight per position.
+    let etsv = echo_tsvector::Query { tsv: "word:1B,1A,2D,2C".into() }.run(&pool).await?;
+    assert_eq!(etsv.tsv, "'word':1A,2C");
+
     println!("34. all types   timetz, ranges, multiranges, composites, extensions, catalog codecs OK");
     Ok(())
 }
