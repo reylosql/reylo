@@ -113,13 +113,14 @@ fn group_of(select: &ast::Select) -> Option<Vec<Expr>> {
 }
 
 /// Whether a GROUP BY item may name a column of the select list rather than an expression over
-/// the FROM: a position (`GROUP BY 1`), or a bare name that is an alias of the select list. MySQL
-/// takes a bare name for a column of the FROM first, which the planning cannot see, so a name that
-/// is both counts too: it only leaves the probe without the GROUP BY.
+/// the FROM: a position (`GROUP BY 1`, and `(1)` or `+1`, as MySQL reads them:
+/// [`crate::mysql::as_parsed`]), or a bare name that is an alias of the select list. Any other
+/// constant counts too, and MySQL takes a bare name for a column of the FROM first, which the
+/// planning cannot see, so a name that is both counts too: either only leaves the probe without
+/// the GROUP BY.
 fn names_output(item: &Expr, projection: &[SelectItem]) -> bool {
-    match item {
+    match crate::mysql::as_parsed(item) {
         Expr::Value(_) => true,
-        Expr::Nested(inner) => names_output(inner, projection),
         Expr::Identifier(name) => projection.iter().any(|i| matches!(i, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value))),
         _ => false,
     }
@@ -176,8 +177,10 @@ enum Source {
 }
 
 /// The statement without its subquery items, and the projection indexes it keeps: prepared, it
-/// reports the outer columns' flags free of the subquery's pessimism. `None` when nothing would
-/// change or a wildcard makes the positions unreadable.
+/// reports the outer columns' flags free of the subquery's pessimism. A GROUP BY position names
+/// the item it named, at its place among those kept, since under a ROLLUP the column it names is
+/// the one its summary rows null. `None` when nothing would change, a wildcard makes the positions
+/// unreadable, or a GROUP BY position names a subquery item.
 pub fn outer_probe(q: &Query) -> Option<(String, Vec<usize>)> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
@@ -198,6 +201,14 @@ pub fn outer_probe(q: &Query) -> Option<(String, Vec<usize>)> {
     }
     let mut probe = (**select).clone();
     probe.projection = kept.iter().map(|&i| select.projection[i].clone()).collect();
+    if let ast::GroupByExpr::Expressions(exprs, _) = &mut probe.group_by {
+        for g in exprs {
+            if let Some(n) = crate::mysql::output_position(g) {
+                let at = kept.iter().position(|&i| i + 1 == n)?;
+                *g = Expr::value(Value::Number((at + 1).to_string(), false));
+            }
+        }
+    }
     let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
     Some((format!("{with}{probe}"), kept))
 }
@@ -1249,6 +1260,7 @@ mod tests {
         // A GROUP BY by position or by an alias names the probe's own columns, so it is not carried.
         assert_eq!(probes("select json_object('n', count(*)) as o, user_id as uid from posts group by uid"), vec!["SELECT count(*) FROM posts"]);
         assert_eq!(probes("select json_object('n', count(*)) as o, user_id from posts group by 2"), vec!["SELECT count(*) FROM posts"]);
+        assert_eq!(probes("select json_object('n', count(*)) as o, user_id from posts group by +2"), vec!["SELECT count(*) FROM posts"]);
         // A scalar subquery's own, under its GROUP BY, whatever its ORDER BY aggregates.
         assert_eq!(
             probes("select (select json_object('name', u.name, 'posts', count(*)) from users u join posts p on p.user_id = u.id group by u.id order by count(*) desc limit 1) as j"),
@@ -1366,6 +1378,12 @@ mod tests {
         let (sql, kept) = outer_probe(&q).unwrap();
         assert_eq!(sql, "SELECT u.id, u.name FROM users u WHERE u.id = ?");
         assert_eq!(kept, vec![0, 1]);
+        // A GROUP BY position names the item it named, at its place among those kept: under a
+        // ROLLUP that column is the one the summary row nulls.
+        let (sql, kept) = outer_probe(&query("select (select count(*) from posts) as n, u.id, u.name from users u group by +2, (3) with rollup")).unwrap();
+        assert_eq!(sql, "SELECT u.id, u.name FROM users u GROUP BY 1, 2 WITH ROLLUP");
+        assert_eq!(kept, vec![1, 2]);
+        assert!(outer_probe(&query("select (select count(*) from posts) as n, u.id from users u group by 1 with rollup")).is_none());
         assert!(outer_probe(&query("select u.id, u.name from users u")).is_none());
         assert!(outer_probe(&query("select u.*, (select count(*) from posts) as n from users u")).is_none());
     }

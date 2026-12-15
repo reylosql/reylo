@@ -3842,6 +3842,29 @@ pub(crate) fn const_limit(q: &Query) -> Option<Option<i64>> {
     })
 }
 
+/// A GROUP BY or ORDER BY item as MySQL's parser leaves it: without the parentheses around it and
+/// a unary `+` before it, which the parser drops.
+pub(crate) fn as_parsed(e: &Expr) -> &Expr {
+    match e {
+        Expr::Nested(inner) | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => as_parsed(inner),
+        e => e,
+    }
+}
+
+/// The select list's position, counting from one, that MySQL reads a GROUP BY or ORDER BY item as:
+/// a whole number written in digits ([`as_parsed`]), never the constant. `GROUP BY (2)` and
+/// `GROUP BY +2` group by the second column, as `GROUP BY 2` does, while `-2`, `2.0`, `0x02` and
+/// `'2'` are constants. A number too large to read is past every select list.
+pub(crate) fn output_position(e: &Expr) -> Option<usize> {
+    match as_parsed(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.parse().unwrap_or(usize::MAX)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn exactly_one(q: &Query) -> Result<(), String> {
     // A constant LIMIT of a row or more with no OFFSET keeps the one row.
     let keeps = match &q.limit_clause {
@@ -4530,6 +4553,28 @@ mod tests {
         // WITH ROLLUP adds a row to the one group, and to the one row of an aggregate.
         assert_eq!(card("select id, count(*) as n from users where id = ? group by id with rollup"), "many");
         assert_eq!(card("select count(*) as n from users group by id with rollup limit 1"), "at_most_one");
+        // A GROUP BY position counts each column a `*` before it spreads, which the statement does
+        // not say: it names no item of the list as written, so it pins nothing. MySQL reads
+        // `(2)` and `+2` as the position too.
+        for sql in [
+            "select u.*, 1 as fixed from users u group by 2",
+            "select *, 1 as fixed from users group by 2",
+            "select users.*, 1 as fixed from users group by 2",
+            "select u.*, 1 as fixed, p.* from users u join posts p on p.id = u.id group by 2",
+            "select * from (select u.*, 1 as fixed from users u group by 2) d",
+            "select email, id from users group by (2)",
+            "select email, id from users group by +2",
+        ] {
+            assert_eq!(card(sql), "many", "{sql}");
+        }
+        // Before a `*` a position names its item, and `-2` and `2.0` are constants.
+        for sql in ["select 1 as fixed, u.* from users u group by 1", "select * from (select u.id as k, u.* from users u group by 1) d where d.k = ?", "select count(*) as n from users group by -2", "select count(*) as n from users group by 2.0"] {
+            assert_eq!(card(sql), "at_most_one", "{sql}");
+        }
+        assert_eq!(output_position(&parse_expr("((+02))").unwrap()), Some(2));
+        for text in ["-2", "2.0", "2e0", "0x02", "'2'", "+'2'", "2 + 0"] {
+            assert_eq!(output_position(&parse_expr(text).unwrap()), None, "{text}");
+        }
         // A WITH query hides the table of its name, and has no key.
         assert_eq!(card("with users as (select 1 as id union all select 1) select id from users where id = 1"), "many");
         // A name in backticks is a stored function's where the grammar names the built-in.
