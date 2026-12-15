@@ -28,6 +28,32 @@ test("a build rechecks file versions after workspace validation", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a load checks file versions after workspace validation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-load-check-"));
+  const file = join(root, ".env");
+  try {
+    writeFileSync(file, "first\n");
+    const inputs: BuildInputs = new Map();
+    observe(inputs, file);
+    observeMembership(inputs, () => { writeFileSync(file, "second value\n"); return true; });
+    assert.equal(await currentBatch(inputs), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("batched loads sample shared files after all workspace checks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-batch-check-"));
+  const file = join(root, ".env");
+  try {
+    writeFileSync(file, "first\n");
+    const first: BuildInputs = new Map(), second: BuildInputs = new Map();
+    observe(first, file);
+    observe(second, file);
+    observeMembership(first, () => true);
+    observeMembership(second, () => { writeFileSync(file, "second value\n"); return true; });
+    assert.deepEqual(await Promise.all([currentBatch(first), currentBatch(second)]), [false, false]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a bounded build keeps its first process environment", () => {
   const name = "REYLO_BUILD_ENV_TEST";
   const previous = process.env[name];

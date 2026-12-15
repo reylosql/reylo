@@ -94,11 +94,11 @@ export function currentBatch(inputs: BuildInputs): Promise<boolean> {
       pending = [];
       const versions = new Map<string, string | undefined>();
       const checks = new Map<() => boolean, boolean>();
-      for (const item of batch) for (const path of item.inputs.keys()) {
-        if (!versions.has(path)) versions.set(path, version(path));
-      }
       for (const item of batch) for (const check of memberships.get(item.inputs)?.keys() ?? []) {
         if (!checks.has(check)) checks.set(check, check());
+      }
+      for (const item of batch) for (const path of item.inputs.keys()) {
+        if (!versions.has(path)) versions.set(path, version(path));
       }
       for (const item of batch) {
         item.resolve(!conflicts.has(item.inputs) && [...item.inputs].every(([path, version]) => versions.get(path) === version)

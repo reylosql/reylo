@@ -176,6 +176,49 @@ test("esbuild rejects an environment change during the final workspace scan", as
   }
 });
 
+test("an unbounded SQL load retries an environment change during workspace validation", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-load-recheck-"));
+  const app = join(root, "packages", "app");
+  mkdirSync(app, { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
+  writeFileSync(join(app, "package.json"), "{}\n");
+  writeFileSync(join(app, ".reylo.yaml"), "{}\n");
+  writeFileSync(join(app, ".env"), "DATABASE_URL=file:./email.db\n");
+  for (const column of ["email", "phone"]) {
+    const db = new DatabaseSync(join(app, column + ".db"));
+    db.exec(`create table users (${column} text not null)`);
+    db.close();
+  }
+  const read = fs.readdirSync, emit = Session.prototype.emit;
+  let emitted = false, changed = false;
+  const emitMock = t.mock.method(Session.prototype, "emit", async function (this: Session, input: object, computeMarks = false) {
+    const result = await emit.call(this, input, computeMarks);
+    emitted = true;
+    return result;
+  }).mock;
+  const readMock = t.mock.method(fs, "readdirSync", ((...args: Parameters<typeof fs.readdirSync>) => {
+    if (emitted && !changed && String(args[0]) === app) {
+      changed = true;
+      writeFileSync(join(app, ".env"), "DATABASE_URL=file:./phone.db\n\n");
+    }
+    return read(...args);
+  }) as typeof fs.readdirSync).mock;
+  syncBuiltinESMExports();
+  try {
+    const result = await bundledModule(join(app, "q.sql"), "select * from users", app);
+    if ("error" in result) throw result.error;
+    assert.ok(changed);
+    assert.match(result.code, /phone/);
+    assert.doesNotMatch(result.code, /email/);
+  } finally {
+    emitMock.restore();
+    readMock.restore();
+    syncBuiltinESMExports();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("esbuild watch rejects a mixed build and rebuilds without another edit", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-mixed-"));
   writeFileSync(join(root, "package.json"), "{}");
