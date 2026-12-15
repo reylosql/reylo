@@ -485,6 +485,17 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
   assert.equal(nodeDb.isTransaction, false);
   nodeDb.close();
   await new Promise((resolve) => async3.close(resolve));
+  // A commit a reader on another connection holds up is the statement's error, and leaves no transaction for a later write to be lost in.
+  const file = join(dir, "busy.db");
+  const writer = new DatabaseSync(file, { timeout: 0 });
+  writer.exec(setup);
+  const reader = new DatabaseSync(file);
+  reader.exec("begin; select * from m");
+  assert.equal(one.trySync(writer, {}, { savepoint: true }).error?.code, "SQLITE_BUSY");
+  assert.equal((await one.try(writer, {}, { savepoint: true })).error?.code, "SQLITE_BUSY");
+  assert.equal(writer.isTransaction, false);
+  reader.close();
+  writer.close();
   // A Knex pool lends one connection for the whole of it, whatever else checks one out meanwhile.
   const knex = driver("knex")({ client: "better-sqlite3", connection: { filename: join(dir, "k.db") }, useNullAsDefault: true, pool: { min: 0, max: 2 } });
   try {
@@ -534,6 +545,9 @@ test("MySQL: { savepoint: true } runs in a transaction's savepoint on mysql2 and
       assert.equal((await write("insert into m values (2), (1)").try(db, {}, { savepoint: true })).error?.errno, 1062, label);
       await write("insert into m values (3)").run(db, {}, { savepoint: true });
       await db.query("commit");
+      // DDL commits the transaction, and its savepoint with it: the statement ran, so the error is never returned as its own.
+      await db.query("begin");
+      await assert.rejects(write(`create table ddl_${label} (a int)`).try(db, {}, { savepoint: true }), { name: "SavepointError", message: /^The statement ran, and releasing its savepoint failed/ }, label);
       const [rows] = label === "mysql2" ? await db.query("select a from m order by a") : [await db.query("select a from m order by a")];
       assert.deepEqual([...rows].map((r: any) => r.a), [1, 3], label);
     }

@@ -998,7 +998,7 @@ await db.begin(async (tx) => {
 });
 ```
 
-It takes a transaction's client: a pool is refused. `.runSync()` and `.trySync()` take it too, and ClickHouse, which has no transactions, doesn't.
+It takes a transaction's client. A pool is refused, except on SQLite, where the query gets [a transaction of its own](/docs/sqlite#database-errors). `.runSync()` and `.trySync()` take it too, and ClickHouse, which has no transactions, doesn't.
 
 #### Cancellation [preview]
 

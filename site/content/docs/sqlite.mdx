@@ -643,7 +643,7 @@ db.exec("begin");
 const { error } = importRows.trySync(db, { rows }, { savepoint: true }); // none of its rows stay
 ```
 
-Outside a transaction, the savepoint is a transaction of its own, so anything else sent on that connection meanwhile falls inside it. libSQL's client, which runs each statement on its own outside `client.transaction()`, is refused, and so are D1 and Durable Objects, which refuse savepoints. An `or rollback` conflict ends the whole transaction, savepoint included, and its error comes back as it is.
+Outside a transaction, the query gets a transaction of its own, so anything else sent on that connection meanwhile falls inside it. libSQL's client, which runs each statement on its own outside `client.transaction()`, is refused, and so are D1 and Durable Objects, which refuse savepoints. An `or rollback` conflict ends the whole transaction, savepoint included, and its error comes back as it is.
 
 ## Drivers
 
