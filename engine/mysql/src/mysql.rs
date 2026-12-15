@@ -3855,12 +3855,12 @@ pub(crate) fn as_parsed(e: &Expr) -> &Expr {
 /// The select list's position, counting from one, that MySQL reads a GROUP BY or ORDER BY item as:
 /// a whole number written in digits ([`as_parsed`]), never the constant. `GROUP BY (2)` and
 /// `GROUP BY +2` group by the second column, as `GROUP BY 2` does, while `-2`, `2.0`, `0x02` and
-/// `'2'` are constants. A number past the select list names nothing here: MySQL reads one past 32
-/// bits as its low 32 bits, and one past 64 as a constant.
+/// `'2'` are constants. MySQL reads the number's low 32 bits (`4294967298` is the second column),
+/// and a number past 64 bits as a constant.
 pub(crate) fn output_position(e: &Expr) -> Option<usize> {
     match as_parsed(e) {
         Expr::Value(v) => match &v.value {
-            ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.parse().unwrap_or(usize::MAX)),
+            ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<u64>().ok().map(|n| n as u32 as usize),
             _ => None,
         },
         _ => None,
@@ -4574,7 +4574,8 @@ mod tests {
             assert_eq!(card(sql), "at_most_one", "{sql}");
         }
         assert_eq!(output_position(&parse_expr("((+02))").unwrap()), Some(2));
-        for text in ["-2", "2.0", "2e0", "0x02", "'2'", "+'2'", "2 + 0"] {
+        assert_eq!(output_position(&parse_expr("4294967298").unwrap()), Some(2));
+        for text in ["-2", "2.0", "2e0", "0x02", "'2'", "+'2'", "2 + 0", "18446744073709551618"] {
             assert_eq!(output_position(&parse_expr(text).unwrap()), None, "{text}");
         }
         // A WITH query hides the table of its name, and has no key.

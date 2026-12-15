@@ -316,7 +316,7 @@ mod tests {
             ("select * from a join b right join c on x", "SELECT * FROM a JOIN b RIGHT JOIN c ON x"),
             // An ODBC escape is a temporal literal only around a quoted string, its letters in
             // lower case; any other is the expression inside it.
-            ("select {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, {D '2020-01-01'}, {d 2}, {t ?}, {x 3} from t group by {d 1}", "SELECT {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, '2020-01-01', 2, ?, 3 FROM t GROUP BY 1"),
+            ("select {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, {`d` (('2020-1-1'))}, {D '2020-01-01'}, {d 2}, {t ?}, {x 3} from t group by {d 1}", "SELECT {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, {d '2020-1-1'}, '2020-01-01', 2, ?, 3 FROM t GROUP BY 1"),
             // MySQL's parser drops a unary plus.
             ("select +'1', -+2, + + ? from t group by +(2)", "SELECT '1', -2, ? FROM t GROUP BY (2)"),
         ] {
