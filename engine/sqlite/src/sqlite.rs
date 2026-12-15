@@ -6301,6 +6301,15 @@ mod tests {
             "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            // A content view made again after its FTS4 table, so that its row comes after the
+            // table's, in either order.
+            "CREATE TABLE pages_source(body text)",
+            "CREATE VIRTUAL TABLE pages using fts4(content=page_view)",
+            "CREATE TABLE 'pages_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'pages_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'pages_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'pages_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE VIEW page_view as select rowid, body from pages_source",
         ];
         // VACUUM writes the ordinary tables first, then the indexes, then the views, triggers and
         // virtual tables, each group in the order it was in.
@@ -6329,6 +6338,7 @@ mod tests {
             "insert into docs_content (slug, body) values (:s, :b) on conflict (slug) do update set body = excluded.body returning id",
             "select seq from sqlite_sequence where name = :n",
             "select rowid, body from wiki where wiki match :q",
+            "select rowid, body from pages where pages match :q",
         ] {
             let (before, after) = (a(&created, sql), a(&vacuumed, sql));
             assert!(before.diagnostics.is_empty(), "{sql}: {:?}", before.diagnostics);

@@ -1478,6 +1478,17 @@ static int methodIndex(const char *zDdl){
   return 0;
 }
 
+/* Runs a replay step, and whatever makes one that failed no failure: SQLITE_OK where it is made,
+** else its error in *pzErr. A trigger is wanted for its header alone, which it has given where
+** it fails. */
+static int replayMade(const char *zDdl, char **pzErr){
+  const int nHeaders = gnHeaders;
+  sqlite3_free(gModuleTable); gModuleTable = 0;
+  if( replayStep(zDdl, pzErr)==SQLITE_OK || gnHeaders!=nHeaders ) return SQLITE_OK;
+  if( shadowsReplaced(zDdl, pzErr) || internalTable(zDdl, *pzErr) || methodIndex(zDdl) ) return SQLITE_OK;
+  return SQLITE_ERROR;
+}
+
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
 ** unwritten one is, `after` or `instead`) and its event, which say which rows a trigger may skip.
 ** SQLite calls this before it checks what the header names and before it reads the body, so the
@@ -1583,7 +1594,9 @@ static int openSchema(
   sqlite3_str *k = sqlite3_str_new(0);
   char *zKey;
   char *aMissing = 0;
-  int i, rc;
+  int *aFailed;           /* the steps that failed, and their errors */
+  char **azFailed;
+  int i, j, rc, made, nFailed = 0;
   const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
   const int nBefore = sqlite3_str_length(errors);
   for(i=0; i<nFn; i++){ sqlite3_str_appendf(k, "%s/%d", azFn[i], aFnArg[i]); sqlite3_str_appendchar(k, 1, '\2'); }
@@ -1637,21 +1650,45 @@ static int openSchema(
   gHeaders = sqlite3_str_new(0); gStandIns = sqlite3_str_new(0); gnHeaders = 0;
   sqlite3_str_appendchar(gHeaders, 1, '[');
   reylo_trigger_hook = triggerHook;
+  /* A step may read what a later one makes, where sqlite_schema lists it first: an FTS4 table takes
+  ** its columns from its content view as it is made, and a view made again after it comes after it.
+  ** So the steps that fail run again once the rest have, until a round makes no more of them, and
+  ** only those that still fail are reported, with the error they first failed with: a row of more
+  ** than one statement fails again on what its first run made. */
+  aFailed = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)(nDdl>0 ? nDdl : 1));
+  azFailed = sqlite3_malloc64(sizeof(char*)*(sqlite3_uint64)(nDdl>0 ? nDdl : 1));
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
-    int rcExec;
-    const int nHeaders = gnHeaders;
-    sqlite3_free(gModuleTable); gModuleTable = 0;
-    rcExec = replayStep(azDdl[i], &zErr);
-    /* A trigger is wanted for its header alone, which it has given. */
-    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !shadowsReplaced(azDdl[i], &zErr) && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
-      sqlite3_str_appendchar(errors, 1, '{');
-      kv_int(errors, "index", i);
-      kv_str(errors, "message", zErr);
-      closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+    if( replayMade(azDdl[i], &zErr)!=SQLITE_OK ){
+      if( aFailed && azFailed ){ aFailed[nFailed] = i; azFailed[nFailed++] = zErr; zErr = 0; }
+      else{
+        sqlite3_str_appendchar(errors, 1, '{');
+        kv_int(errors, "index", i);
+        kv_str(errors, "message", zErr);
+        closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+      }
     }
     sqlite3_free(zErr);
   }
+  for(made=nFailed>0; made; ){
+    made = 0;
+    for(j=0; j<nFailed; j++){
+      char *zErr = 0;
+      if( aFailed[j]<0 ) continue;
+      if( replayMade(azDdl[aFailed[j]], &zErr)==SQLITE_OK ){ aFailed[j] = -1; made = 1; }
+      sqlite3_free(zErr);
+    }
+  }
+  for(j=0; j<nFailed; j++){
+    if( aFailed[j]>=0 ){
+      sqlite3_str_appendchar(errors, 1, '{');
+      kv_int(errors, "index", aFailed[j]);
+      kv_str(errors, "message", azFailed[j]);
+      closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+    }
+    sqlite3_free(azFailed[j]);
+  }
+  sqlite3_free(aFailed); sqlite3_free(azFailed);
   sqlite3_free(gModuleTable); gModuleTable = 0;
   reylo_trigger_hook = 0;
   settleTriggers();
