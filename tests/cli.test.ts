@@ -380,6 +380,51 @@ test("analyze resolves Postgres names with the grants at each migration, not tod
   assert.equal((await sql`select datname from pg_database where pg_get_userbyid(datdba) = ${role}`).length, 0);
 });
 
+test("analyze resolves Postgres names after a migration switches roles", { skip: pgLive }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_compare_switched");
+  const login = `reylo_compare_login_${process.pid}`;
+  const owner = `reylo_compare_owner_${process.pid}`;
+  t.after(async () => {
+    try {
+      await sql.unsafe(`drop role if exists ${login}, ${owner}`);
+    } finally {
+      await drop();
+    }
+  });
+  const target = new URL(url);
+  target.username = login;
+  await sql.unsafe(`
+    create role ${login} login createdb;
+    create role ${owner};
+    grant ${owner} to ${login};
+    alter role ${login} in database ${target.pathname.slice(1)} set search_path = "$user", public;
+  `);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), `
+    grant create on schema public to ${owner};
+    create schema ${owner} authorization ${owner};
+    set local role ${owner};
+    create table ${owner}.items (id int);
+    create table public.items (id int);
+  `);
+  writeFileSync(join(dir, "20261212000000_price.sql"), `set local role ${owner}; alter table items add price int`);
+  writeFileSync(join(root, "owner.sql"), `select * from ${owner}.items`);
+  writeFileSync(join(root, "public.sql"), "select * from public.items");
+  const check = () => {
+    const run = reylo(root, ["analyze", "owner.sql", "public.sql", "--url", target.href, "--migration", "20261212000000_price"], { env: { SHADOW_URL: url, REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 0, run.err || run.out);
+    const { changes } = JSON.parse(run.out);
+    assert.deepEqual(changes.map((c: { file: string }) => c.file), ["owner.sql"]);
+    assert.equal(changes[0].columns[0].after.name, "price");
+  };
+  check();
+  writeFileSync(join(root, ".reylo.yaml"), "shadow_url: ${SHADOW_URL}\n");
+  check();
+});
+
 test("analyze resolves Postgres names through a separate shadow login", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_shadow_path");
   const login = `reylo_reader_${process.pid}`;

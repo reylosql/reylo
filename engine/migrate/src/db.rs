@@ -2372,14 +2372,15 @@ async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -
 #[cfg(feature = "cli")]
 const PG_LISTS: &[&str] = &["temp_tablespaces", "local_preload_libraries", "session_preload_libraries"];
 
-/// A different shadow role stands in for the target owner. Translate
-/// `"$user"` and omit inaccessible schemas owned by others. On the owner's
-/// own schemas replay itself determines when USAGE is granted or revoked.
+/// Omit inaccessible schemas owned by others. Only a substitute role
+/// needs a fixed name for `"$user"`: when the project login runs the
+/// migrations, Postgres resolves it again after each SET ROLE.
 #[cfg(feature = "cli")]
-async fn pg_shadow_path(target: &mut Db, path: &str, role: &str) -> Result<String, Error> {
+async fn pg_shadow_path(target: &mut Db, startup: &Row, replay_as: &str) -> Result<String, Error> {
     let Db::Postgres(client, _) = target else { return Err(Error::new("a Postgres shadow needs a direct connection".into())) };
+    let role = startup.text("actor");
     let mut quoted = false;
-    let entries = path.split(|c| {
+    let entries = startup.text("path").split(|c| {
         if c == '"' {
             quoted = !quoted;
         }
@@ -2395,7 +2396,7 @@ async fn pg_shadow_path(target: &mut Db, path: &str, role: &str) -> Result<Strin
         };
         let user = name == "$user";
         names.push(if user { role.to_string() } else { name });
-        values.push(if user { ident(role) } else { entry.to_string() });
+        values.push(if user && replay_as != role { ident(role) } else { entry.to_string() });
     }
     let hidden = client
         .query(
@@ -2519,7 +2520,7 @@ impl Server {
                     // With the same role, Postgres resolves the original path
                     // against the grants at each step, not the live ones.
                     let value = if shadow_url.is_some() && maintenance.text("actor") != path.text("actor") {
-                        pg_shadow_path(target, path.text("path"), path.text("actor")).await?
+                        pg_shadow_path(target, path, maintenance.text("actor")).await?
                     } else {
                         path.text("path").to_string()
                     };
@@ -2738,7 +2739,8 @@ impl Server {
         if url == target_url || pg_rows(admin, "select 1 where pg_catalog.current_setting('is_superuser') = 'on'").await?.is_empty() {
             return Ok(None);
         }
-        let identity = "select current_user as actor, session_user as login where pg_catalog.current_setting('is_superuser') = 'off'";
+        let identity = "select current_user as actor, session_user as login, reset_val as path
+                        from pg_catalog.pg_settings where name = 'search_path' and pg_catalog.current_setting('is_superuser') = 'off'";
         let roles = target.rows(identity).await?;
         let Some(role) = roles.first() else { return Ok(None) };
         let mut shadow = self.pg_shadow(None).await?;
@@ -2751,6 +2753,8 @@ impl Server {
             }
             let login = ident(role.text("login"));
             let actor = ident(role.text("actor"));
+            let path = pg_shadow_path(target, role, role.text("actor")).await?;
+            shadow.db.exec_with("select pg_catalog.set_config('search_path', $1, false)", &[&path]).await?;
             shadow.db.exec(&format!("alter role {login} in database \"{name}\" set search_path from current; alter database \"{name}\" owner to {actor}")).await?;
             shadow.db = Db::Postgres(open_pg_shadow(target_url, name).await?, false);
             if !shadow.db.rows(identity).await?.first().is_some_and(|r| r.text("actor") == role.text("actor") && r.text("login") == role.text("login")) {
