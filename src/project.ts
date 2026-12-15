@@ -521,7 +521,7 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
   return inside;
 }
 
-/** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
+/** What each command printed, by directory, command and the environment it ran in: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
 /** The engine binary, whose `reylo shell -c` runs a command on Windows, or why there is none. */
@@ -535,7 +535,7 @@ function windowsShell(): { binary: string } | { error: string } {
 
 /** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
-  const key = `${cwd}\0${command}`;
+  const key = `${cwd}\0${command}\0${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
   // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
