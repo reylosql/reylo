@@ -798,23 +798,36 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
   // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a
   // query not yet sent is never sent, and one running gets Postgres's cancel request once it is the
-  // connection's head. That request stops whatever the connection runs when it lands, so a statement
-  // another caller already pipelined behind this one can be stopped instead, and on 4.2 so can the
-  // next one sent after it (4.3 holds the connection until the request lands). An earlier version
-  // has the signal checked before the statement is sent alone.
+  // connection's head. That request stops whatever the connection runs when it lands, so on a pool
+  // the statement runs on a connection reserved for it alone: one shared with other callers could
+  // have another caller's statement pipelined behind it, which a request landing late would stop
+  // instead (and on 4.2 the next one sent after it; 4.3 holds the connection until the request
+  // lands). A transaction or a reserved connection has no reserve(), and its statements are its
+  // caller's own. Waiting for the connection ends when the signal aborts. An earlier version has the
+  // signal checked before the statement is sent alone.
   // A Postgres statement is atomic, so one that may write takes it too.
   const signal = typeof pending.signal === "function" && takesOwnParsers(pending) ? take?.(false) : undefined;
-  if (signal !== undefined) pending.signal(signal);
+  if (signal === undefined || typeof c.reserve !== "function") return await postgresJsRows(c, c, signal === undefined ? pending : pending.signal(signal), columns, row, exact);
+  const reserved = await c.reserve().signal(signal);
+  try {
+    return await postgresJsRows(c, reserved, reserved.unsafe(text, params, { prepare: true }).signal(signal), columns, row, exact);
+  } finally {
+    await reserved.release();
+  }
+}
+
+/** The rows of `pending`, a query sent on `on`: the pool itself, or a connection reserved from it, whose loads run there too. `c` is the client the call was given, whose options and cache serve either. */
+async function postgresJsRows(c: AnyClient, on: AnyClient, pending: AnyClient, columns: Columns | undefined, row: RowBuilder | undefined, exact: boolean): Promise<unknown[]> {
   // A query with no columns of its own names its rows from the result, which `transform(false)` would
   // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
   if (columns !== undefined && takesOwnParsers(pending)) {
-    const load: Load = async (sql) => await textRows(c.unsafe(sql));
+    const load: Load = async (sql) => await textRows(on.unsafe(sql));
     return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true, true, exact);
   }
   const raw = await pending.raw();
   // A row transform (`transform: { row }`) runs on `.raw()` rows too, and leaves them not an array of each value's bytes.
   const transformed = `Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row, Reylo's too, so they would not have the types the query declares. Run Reylo's queries on a postgres() instance without transform.row.`;
-  const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
+  const load: Load = async (sql) => ((await on.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
   // A `transform.column` renames the result's columns, and the module's names are matched under it.
   const rename = (c.options as { transform?: { column?: { from?: unknown } } } | undefined)?.transform?.column?.from;
   // A transaction or reserved connection keeps no options, so its renaming, if any, is out of reach.
