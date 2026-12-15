@@ -8,7 +8,7 @@
 //
 // Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.ts";
-import { columnKind, ParameterError, readNumber, type Kind, type Readers } from "./values.ts";
+import { ParameterError, readNumber, type Kind, type Readers } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
 import type { Plan } from "./codecs.ts";
@@ -295,7 +295,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       // parameter of that type takes it, through the codecs' run time its module passes.
       else {
         const binding = query.codecRuntime?.bindingOf(v, dialect);
-        if (typeof binding === "object") out += bind(v, columnKind(binding.type, dialect), `${stage}.${i + 1}`, binding.type, binding.plan);
+        if (typeof binding === "object") out += bind(v, binding.kind, `${stage}.${i + 1}`, binding.type, binding.plan);
         else {
           const what = binding ?? unbindable(v, dialect);
           if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value, and a value of a type js.codecs gives (a Temporal value, a decimal library's) where the query returns or takes one and its database has a column of that type. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);

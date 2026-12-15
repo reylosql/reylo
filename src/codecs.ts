@@ -688,18 +688,18 @@ function classCodec(v: unknown): Codec | undefined {
 
 /**
  * How a value whose class is a codec's type binds where no statement gives it a type, as a
- * clause's does: its plan and the type of a parameter of its codec on `dialect`, so that it is
- * written as that parameter's value is. An array, on Postgres, of such values all of one codec
+ * clause's does: its plan, and the type and kind of a parameter of its codec on `dialect`, so that
+ * it is written as that parameter's value is. An array, on Postgres, of such values all of one codec
  * binds as an array of that type. Undefined where `v` holds no such value; where it holds one
  * `dialect` has no column of, or an array mixes one with other values, what it is, for an error.
  */
-function bindingOf(v: unknown, dialect: Dialect): { readonly plan: Plan; readonly type: EngineType } | string | undefined {
+function bindingOf(v: unknown, dialect: Dialect): { readonly plan: Plan; readonly type: EngineType; readonly kind: string } | string | undefined {
   if (!Array.isArray(v)) {
     const codec = classCodec(v);
     if (codec === undefined) return undefined;
     const what = `a ${VECTOR_CLASS[codec] ?? (TEMPORAL[codec] ? `Temporal.${TEMPORAL[codec]}` : codec.startsWith("decimal:") ? `${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}` : "network address from ip-address")}`;
     const type = CLASS_TYPES[codec]?.[dialect];
-    return type === undefined ? what : { plan: codec, type };
+    return type === undefined ? what : { plan: codec, type, kind: columnKind(type, dialect) };
   }
   // The codecs of an array's values at every level, null ones left out.
   const codecs = new Set<Codec | undefined>();
@@ -710,7 +710,8 @@ function bindingOf(v: unknown, dialect: Dialect): { readonly plan: Plan; readonl
   if (codecs.size > 1 || dialect !== "postgres") return codecs.size > 1 ? "an array holding values of more than one type" : "an array";
   const element = bindingOf(v.flat(Infinity).find((e) => e != null), dialect);
   if (typeof element !== "object") return element;
-  return { plan: { array: codec! }, type: { kind: "array", element: { nullable: true, type: element.type } } };
+  const type: EngineType = { kind: "array", element: { nullable: true, type: element.type } };
+  return { plan: { array: codec! }, type, kind: columnKind(type, dialect) };
 }
 
 export type CodecRuntime = typeof codecRuntime;
