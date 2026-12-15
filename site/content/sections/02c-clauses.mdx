@@ -80,7 +80,8 @@ Multiple `where` filters join with `and`, each wrapped in parentheses so an `or`
 | Allowed | Refused |
 | --- | --- |
 | Strings, numbers, bigints, booleans, `null`, and bytes (`Uint8Array`, `Buffer`) | `undefined`, arrays outside Postgres, nested clauses, and queries |
-| Arrays of those values on Postgres (for `= any(${ids}::int[])`) | All objects, including plain objects, `Date`, and class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
+| Arrays of those values on Postgres (for `= any(${ids}::int[])`) | Other objects, including plain objects, `Date`, and class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
+| Values of a [`js.codecs`](/docs/configuration#jscodecs) type, such as a `Temporal.Instant` or a `Decimal`, which bind as the query's own parameters of that type do | |
 
 Match how the column stores dates: SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, not ISO `T`.
 
