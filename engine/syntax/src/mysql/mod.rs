@@ -314,6 +314,9 @@ mod tests {
             // A column's responses, in either order.
             ("select * from json_table(?, '$[*]' columns (x int path '$.v' default '1' on error default '2' on empty)) as j", "SELECT * FROM JSON_TABLE(?, '$[*]' COLUMNS(x INT PATH '$.v' DEFAULT '2' ON EMPTY DEFAULT '1' ON ERROR)) AS j"),
             ("select * from a join b right join c on x", "SELECT * FROM a JOIN b RIGHT JOIN c ON x"),
+            // An ODBC escape is a temporal literal only around a quoted string, its letters in
+            // lower case; any other is the expression inside it.
+            ("select {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, {D '2020-01-01'}, {d 2}, {t ?}, {x 3} from t group by {d 1}", "SELECT {d '2020-01-01'}, {ts N'2020-01-01 00:00:00'}, '2020-01-01', 2, ?, 3 FROM t GROUP BY 1"),
         ] {
             assert_eq!(printed(text), read);
         }

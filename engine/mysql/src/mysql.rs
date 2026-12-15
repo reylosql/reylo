@@ -3854,7 +3854,8 @@ pub(crate) fn as_parsed(e: &Expr) -> &Expr {
 /// The select list's position, counting from one, that MySQL reads a GROUP BY or ORDER BY item as:
 /// a whole number written in digits ([`as_parsed`]), never the constant. `GROUP BY (2)` and
 /// `GROUP BY +2` group by the second column, as `GROUP BY 2` does, while `-2`, `2.0`, `0x02` and
-/// `'2'` are constants. A number too large to read is past every select list.
+/// `'2'` are constants. A number past the select list names nothing here: MySQL reads one past 32
+/// bits as its low 32 bits, and one past 64 as a constant.
 pub(crate) fn output_position(e: &Expr) -> Option<usize> {
     match as_parsed(e) {
         Expr::Value(v) => match &v.value {

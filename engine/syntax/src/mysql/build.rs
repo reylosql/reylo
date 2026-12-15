@@ -1741,12 +1741,15 @@ impl<'a> B<'a> {
                 v.push(self.expr(c[3])?);
                 Ok(Expr::Tuple(v))
             }
+            // MySQL reads `{d …}`, `{t …}` and `{ts …}`, in lower case, as a date, a time or a
+            // timestamp only around a quoted string: any other escape is the expression inside it,
+            // so `{d 2}` is the number 2, and in a GROUP BY a position.
             ["'{'", "Identifier", "Expression", "'}'"] => {
-                let kind = self.tx(c[1]).to_ascii_lowercase();
+                let kind = self.tx(c[1]);
                 let e = self.expr(c[2])?;
-                match (kind.as_str(), e) {
-                    ("fn", Expr::Function(f)) => Ok(Expr::Function(Function { uses_odbc_syntax: true, ..f })),
-                    (k @ ("d" | "t" | "ts"), Expr::Value(value)) => {
+                match (kind, e) {
+                    (k, Expr::Function(f)) if k.eq_ignore_ascii_case("fn") => Ok(Expr::Function(Function { uses_odbc_syntax: true, ..f })),
+                    (k @ ("d" | "t" | "ts"), Expr::Value(value)) if matches!(value.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) | Value::NationalStringLiteral(_)) => {
                         let data_type = match k {
                             "d" => DataType::Date,
                             "t" => DataType::Time(None, TimezoneInfo::None),
