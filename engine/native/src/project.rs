@@ -66,6 +66,9 @@ pub struct Project {
     cwd: PathBuf,
     pub config: config::Project,
     env_files: Vec<PathBuf>,
+    /// What each of `env_files` set, read once as the project was resolved, so that every value
+    /// taken from them, a command's environment included, agrees with the file's.
+    env_file_values: Vec<HashMap<String, String>>,
     /// The files that decide which package is the project ([`Project::markers`]).
     markers: Vec<PathBuf>,
     env: HashMap<String, String>,
@@ -318,6 +321,7 @@ impl Project {
         let mut config = config::Project::default();
         let in_root = |files: Option<Vec<String>>| -> Vec<PathBuf> { files.unwrap_or_else(|| DEFAULT_ENV_FILES.iter().map(|s| s.to_string()).collect()).iter().map(|f| root.join(f)).collect() };
         let mut env_files = in_root(None);
+        let mut env_file_values = None;
         if let Some(path) = &file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {}.", shown(cwd, path), unreadable(path, &e)))?;
             if let Some(at) = types_key(&text) {
@@ -334,9 +338,12 @@ impl Project {
             };
             // The files its variables are read from first, which the `env` key names from the environment alone.
             env_files = in_root(config::env_files(&text, &env).map_err(|e| refused(e, &[]))?);
-            let files = file_variables(&env_files);
+            let values: Vec<HashMap<String, String>> = env_files.iter().map(|p| read_env_file(p)).collect();
+            let files = file_variables(&values);
             config = config::read(&text, config::Variables { environment: Some(&env), files: Some(&files) }).map_err(|e| refused(e, &env_files))?;
+            env_file_values = Some(values);
         }
+        let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
         // The files that decide which package is the project: configuration of its own in each
         // package from this one up to the project's, which one created moves, and one removed may.
         let mut markers = Vec::new();
@@ -353,7 +360,7 @@ impl Project {
             }
         }
         let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
-        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, markers, env })
+        Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, env_files, env_file_values, markers, env })
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
@@ -418,7 +425,7 @@ impl Project {
         if let Some(v) = self.env.get(name) {
             return Some((v.clone(), format!("{name} in the environment")));
         }
-        self.env_files.iter().find_map(|p| read_env_file(p).remove(name).map(|v| (v, format!("{name} in {}", shown(&self.cwd, p)))))
+        self.env_files.iter().zip(&self.env_file_values).find_map(|(p, values)| values.get(name).map(|v| (v.clone(), format!("{name} in {}", shown(&self.cwd, p)))))
     }
 
     /// The project file, or where one would go: beside the project's root.
@@ -563,9 +570,9 @@ impl Project {
             }
             env.insert(k, v);
         };
-        for path in self.env_files.iter().rev() {
-            for (k, v) in read_env_file(path) {
-                insert(&mut env, k, v);
+        for values in self.env_file_values.iter().rev() {
+            for (k, v) in values {
+                insert(&mut env, k.clone(), v.clone());
             }
         }
         for (k, v) in &self.env {
@@ -590,12 +597,12 @@ impl Project {
     }
 }
 
-/// The variables the env files set, the first file to set one winning.
-fn file_variables(files: &[PathBuf]) -> HashMap<String, String> {
+/// The variables the env files set, each file's `values`, the first file to set one winning.
+fn file_variables(values: &[HashMap<String, String>]) -> HashMap<String, String> {
     let mut variables = HashMap::new();
-    for path in files {
-        for (name, value) in read_env_file(path) {
-            variables.entry(name).or_insert(value);
+    for file in values {
+        for (name, value) in file {
+            variables.entry(name.clone()).or_insert_with(|| value.clone());
         }
     }
     variables
