@@ -60,7 +60,7 @@ mod tests {
     /// named here with why it need not.
     #[test]
     fn the_schema_fingerprint_reads_everything_the_engine_reads() {
-        const COVERED: &[(&str, &str)] = &[("one", "a constant table of one row")];
+        const COVERED: &[(&str, &str)] = &[("one", "a constant table of one row"), ("table_functions", "the server's own, which its version names")];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missed = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&root).unwrap().flatten() {

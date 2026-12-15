@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -299,6 +299,46 @@ test("analyze reads MySQL, its server's version and the server's own error codes
     assert.equal(user!.result.cardinality, "at_most_one");
     assert.deepEqual(user!.result.columns.map((c) => [c.name, c.nullable ?? false, c.comment]), [["id", false, undefined], ["email", false, undefined], ["bio", true, "Shown on the profile page"]]);
     assert.deepEqual(missing!.diagnostics.map((d) => d.code), ["1054"]);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze says what a ClickHouse statement may do: the tables it reads through views, what it writes, and where it reaches past the database", { skip: clickhouseLive }, async () => {
+  const db = await clickhouseDatabase("reylo_analyze_api_capabilities", `create table t (id UInt64, name String) engine = MergeTree order by id;
+    create table fed (id UInt64) engine = MergeTree order by id;
+    create table copies (id UInt64) engine = MergeTree order by id;
+    create materialized view feeds to copies as select id from fed;
+    create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
+    create view plain_view as select id, name from t`);
+  try {
+    const [read, view, remote, fetched, generated, merged, inserted, fedInsert, deleted, updated] = await same(db.url, [
+      "select id, name from t where id = {id:UInt64}",
+      "select id from plain_view",
+      "select a from remote_rows",
+      "select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')",
+      "select number from numbers(3)",
+      "select id from merge(currentDatabase(), '^t$')",
+      "insert into t (id, name) values ({id:UInt64}, {name:String})",
+      "insert into fed (id) values ({id:UInt64})",
+      "delete from t where id in (select id from plain_view where name = {name:String})",
+      "alter table t update name = {name:String} where id = {id:UInt64}",
+    ]);
+    const t = (table: string) => `${new URL(db.address).pathname.slice(1)}.${table}`;
+    assert.deepEqual(read!.capabilities, { tables: { [t("t")]: "read" } });
+    // A view reads the tables its query does.
+    assert.deepEqual(view!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "read" } });
+    // A table whose engine reads a URL, and a table function that does, reach past the database.
+    assert.deepEqual(remote!.capabilities, { tables: { [t("remote_rows")]: "read" }, external: true });
+    assert.deepEqual(fetched!.capabilities, { tables: "unknown", external: true });
+    assert.deepEqual(generated!.capabilities, { tables: {} });
+    // merge() reads tables its arguments name, which the server's tree does not.
+    assert.deepEqual(merged!.capabilities, { tables: "unknown" });
+    assert.deepEqual(inserted!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view's query runs on each insert into its table, and the engine does not read it.
+    assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
+    assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
   } finally {
     await db.drop();
   }

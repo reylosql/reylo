@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { pgLive, mysqlLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, closeSessions } from "./helpers.ts";
+import { pgLive, mysqlLive, clickhouseLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, clickhouseDatabase, closeSessions } from "./helpers.ts";
 
 // A query's `.readOnly`: true only where the engine is certain the statement writes nothing. Each
 // statement is built into a module, as a build step builds it.
@@ -141,6 +141,33 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function
       ["select id from locking_again", false],
       // A table named by its schema, its own included, is one the catalog's walk does not reach.
       [`select id from ${new URL(db.url).pathname.slice(1)}.locking_view`, false],
+    ];
+    for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
+  } finally {
+    await db.drop();
+    await closeSessions();
+  }
+});
+
+test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through views that do too, and calls nothing that reaches past them is read-only", { skip: clickhouseLive }, async () => {
+  const db = await clickhouseDatabase("read_only", `create table t (id UInt64, name String) engine = MergeTree order by id;
+    create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
+    create view plain_view as select id, name from t;
+    create view remote_view as select a from remote_rows;
+    create view nested_view as select id from plain_view`);
+  try {
+    const cases: [string, boolean][] = [
+      ["select id, upper(name) as n from t", true],
+      ["select id from plain_view", true],
+      ["select id from nested_view", true],
+      ["select number from numbers(3)", true],
+      ["select (select max(id) from t) as m", true],
+      // A table whose engine reads a URL, read itself or through a view, and a table function that does.
+      ["select a from remote_rows", false],
+      ["select a from remote_view", false],
+      ["select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')", false],
+      ["insert into t (id, name) values (1, 'x')", false],
+      ["delete from t where id = 1", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {

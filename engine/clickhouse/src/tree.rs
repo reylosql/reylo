@@ -722,6 +722,80 @@ pub fn tables(lines: &[&str]) -> Vec<String> {
     out
 }
 
+/// What a statement's tree, as the server resolves it (`EXPLAIN QUERY TREE`), has the server run
+/// beside reading rows ([`reached`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reached {
+    /// Each function it calls but an aggregate or a window function, all of which are the
+    /// server's own, with the text of the call's first argument where that is a string constant:
+    /// the dictionary a `dictGet` reads, the table a `joinGet` does.
+    pub calls: Vec<(String, Option<String>)>,
+    /// Each table it reads, as the tree writes it: `database.table`, neither part quoted.
+    pub tables: Vec<String>,
+    /// The name of each table function it reads rows from.
+    pub table_functions: Vec<String>,
+    /// Whether it holds a scalar subquery the server left out, writing a call of `__getScalar` in
+    /// its place, as it does for a large value unless asked with
+    /// `enable_scalar_subquery_optimization = 0`: what that query runs is not here.
+    pub hidden: bool,
+}
+
+/// What the tree the server resolves a statement to runs ([`Reached`]), its subqueries' and the
+/// folded constants' included: a constant the server folded keeps what it computed it from under
+/// it, a scalar subquery's query among them. `None` where the lines are no tree, or hold a name
+/// the server did not resolve. A line's name or alias is the statement's, so a call is each
+/// function a line names, and an alias that writes one more only adds a call: the server writes
+/// its own fields after the alias.
+pub fn reached(lines: &[&str]) -> Option<Reached> {
+    let tree = Tree::read(lines, &[])?;
+    let mut out = Reached::default();
+    for i in (0..tree.nodes.len()).filter(|&i| !tree.names[i]) {
+        let text = tree.nodes[i].1;
+        match tree.kind(i) {
+            "FUNCTION" => {
+                // The first argument: the first node of the call's list, where it is a string constant.
+                let first = tree.listed(i, "ARGUMENTS").and_then(|args| args.first().copied()).and_then(|arg| string_constant(tree.nodes[arg].1));
+                for (at, field) in text.match_indices("function_name: ") {
+                    let rest = &text[at + field.len()..];
+                    let (name, after) = rest.split_once(", ").unwrap_or((rest, ""));
+                    let kind = after.strip_prefix("function_type: ").map(|kind| kind.split(", ").next().unwrap_or_default());
+                    out.hidden |= name == "__getScalar";
+                    if !matches!(kind, Some("aggregate" | "window")) {
+                        out.calls.push((name.to_string(), first.clone()));
+                    }
+                }
+            }
+            // The server writes what modifies the table after its name, opening with whether it
+            // reads it with FINAL.
+            "TABLE" => {
+                let name = text.rsplit_once(", table_name: ")?.1;
+                let name = name.rsplit_once(", final: ").map_or(name, |(name, _)| name);
+                if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
+                    out.tables.push(name.to_string());
+                }
+            }
+            "TABLE_FUNCTION" => {
+                let name = text.rsplit_once(", table_function_name: ")?.1;
+                if !out.table_functions.iter().any(|seen| seen == name) {
+                    out.table_functions.push(name.to_string());
+                }
+            }
+            "IDENTIFIER" => return None,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// The text a `CONSTANT` node of a `String` holds, where it holds no escape but a quote's: the
+/// server writes a text between quotes, a quote in it after a backslash.
+fn string_constant(text: &str) -> Option<String> {
+    let (rest, ty) = text.strip_prefix("CONSTANT id: ")?.rsplit_once(", constant_value_type: ")?;
+    let value = rest.split_once("constant_value: ")?.1.strip_prefix('\'')?.strip_suffix('\'')?;
+    let unescaped = value.replace("\\'", "'");
+    (ty == "String" && !unescaped.contains('\\')).then_some(unescaped)
+}
+
 /// Which of a SELECT's columns are each a conversion to a type the statement names, a `CAST` at
 /// the top of what the column computes: the type such a column has is the statement's to say,
 /// whatever value a parameter the server read as a constant has. `None` where the lines are no
