@@ -1315,17 +1315,43 @@ static void functionError(sqlite3_str *errors, const char *zName){
   closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
 }
 
+/* Runs a replay step, its error in *pzErr. A CHECK, an index's expression or a generated column
+** that calls a function the host's connection does not have (an extension the application loads,
+** such as sqlite-jsonschema's jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though
+** reading the table never calls it: SQLite resolves those expressions when it creates them. The
+** function is the application's, so the replay stubs it, as it stubs the host's own, and runs the
+** step again. A statement that calls it itself is still refused by functionAuth. */
+/* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK that
+** calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
+static int replayStep(const char *zDdl, char **pzErr){
+  static const char zNoFunction[] = "no such function: ";
+  const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
+  int nTry, rc = SQLITE_OK;
+  for(nTry=0; nTry<16; nTry++){
+    rc = sqlite3_exec(gDb, zDdl, 0, 0, pzErr);
+    if( rc==SQLITE_OK || *pzErr==0 || strncmp(*pzErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
+    if( sqlite3FindFunction(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
+     || sqlite3_create_function_v2(gDb, &(*pzErr)[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
+    sqlite3_free(*pzErr); *pzErr = 0;
+  }
+  return rc;
+}
+
 /* Whether a replay step that failed is no failure: the statement creates one of SQLite's own
 ** tables, which sqlite_schema lists like any other. The replay has made sqlite_sequence itself
 ** with the first AUTOINCREMENT table, and a virtual table's shadow tables with the virtual table;
 ** any other sqlite_ table (sqlite_stat1, or sqlite_sequence where no AUTOINCREMENT table is
-** left) is made here as the plain table it is, which only a writable schema allows. */
+** left), and a table named as a shadow table of a virtual table that did not make it (the content
+** table of an FTS table that reads its text from it, `docs_content` for `docs`), is made here as
+** the plain table it is, which only a writable schema allows. Where that fails, the step's error
+** is the one it failed with, in *pzErr. */
 /* The messages read here are the pinned SQLite's own, which gives these failures no result code of
 ** their own (SQLITE_ERROR for each): src/sqlite.rs's tests of sqlite_stat1, sqlite_sequence and an
 ** FTS5 table's shadow tables in a schema fail if a release rewords them. */
-static int internalTable(const char *zDdl, const char *zErr){
+static int internalTable(const char *zDdl, char **pzErr){
   static const char zReserved[] = "object name reserved for internal use: ";
   static const char zExists[] = " already exists";
+  const char *zErr = *pzErr;
   char *zErr2 = 0;
   int n, ok = 0;
   if( zErr==0 ) return 0;
@@ -1333,12 +1359,13 @@ static int internalTable(const char *zDdl, const char *zErr){
     /* Defensive mode makes the schema read-only whatever this says; replayAuth stays on. */
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 1, (int*)0);
-    ok = sqlite3_exec(gDb, zDdl, 0, 0, &zErr2)==SQLITE_OK;
+    ok = replayStep(zDdl, &zErr2)==SQLITE_OK;
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 0, (int*)0);
     sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0);
     if( !ok && zErr2 ){
       n = (int)strlen(zErr2);
       ok = n>(int)sizeof(zExists) && strcmp(&zErr2[n-(sizeof(zExists)-1)], zExists)==0;
+      if( !ok ){ sqlite3_free(*pzErr); *pzErr = zErr2; zErr2 = 0; }
     }
     sqlite3_free(zErr2);
     return ok;
@@ -1454,8 +1481,8 @@ static int shadowOf(const char *zVtab, const char *zModule, const char *zName){
   return pMod->pModule->xShadowName(zName+nVtab+1);
 }
 
-/* For each replay step that makes a shadow table of a virtual table a later step makes, that later
-** step; -1 for every other step. 0 where there is none. The caller frees it. */
+/* For each replay step that makes a table named as a shadow table of a virtual table a later step
+** makes, that later step; -1 for every other step. 0 where there is none. The caller frees it. */
 static int *shadowMakers(const char *const *azDdl, int nDdl){
   char **azName = sqlite3_malloc64(sizeof(char*)*2*(sqlite3_uint64)nDdl);
   char **azModule = azName ? &azName[nDdl] : 0;
@@ -1476,6 +1503,29 @@ static int *shadowMakers(const char *const *azDdl, int nDdl){
   sqlite3_free(azName);
   if( nShadow==0 ){ sqlite3_free(aMaker); return 0; }
   return aMaker;
+}
+
+/* Makes the virtual table of the step zVtab ahead of the step zStep, where its module makes
+** zStep's table as it makes the virtual table: in a savepoint, rolled back where the virtual
+** table's step fails or makes no such table, as for a content table the module reads its text
+** from. A step that holds more than its one statement is left to its own place. */
+static int makeEarly(const char *zVtab, const char *zStep){
+  sqlite3_stmt *pStmt = 0;
+  const char *zTail = 0;
+  char *zModule = 0;
+  char *zName = tableStep(zStep, &zModule);
+  int tk = 0, n = 0, made = 0;
+  if( zName && sqlite3_exec(gDb, "SAVEPOINT reylo_early", 0, 0, 0)==SQLITE_OK ){
+    if( sqlite3_prepare_v2(gDb, zVtab, -1, &pStmt, &zTail)==SQLITE_OK && pStmt
+     && nextToken((const unsigned char*)zTail, &tk, &n)==0 && sqlite3_step(pStmt)==SQLITE_DONE ){
+      made = sqlite3FindTable(gDb, zName, "main")!=0;
+    }
+    sqlite3_finalize(pStmt);
+    if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_early", 0, 0, 0);
+    sqlite3_exec(gDb, "RELEASE reylo_early", 0, 0, 0);
+  }
+  sqlite3_free(zName); sqlite3_free(zModule);
+  return made;
 }
 
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
@@ -1608,41 +1658,28 @@ static int openSchema(
   sqlite3_str_appendchar(gHeaders, 1, '[');
   reylo_trigger_hook = triggerHook;
   /* A virtual table's module makes its shadow tables as it makes the virtual table, and SQLite
-  ** writes their steps after the virtual table's. VACUUM writes every ordinary table's step first
-  ** and a virtual table's last, with the views and triggers, so in its order the shadow tables
-  ** would be made plain tables first, and the module would then fail to make them. So a virtual
-  ** table that a later step makes is made before the first step of its shadow tables where it can
-  ** be, and its own step is left out: at once, or where an FTS4 table takes its columns from a
-  ** content table named as its shadow table would be, once that table is made. */
+  ** writes their steps right after the virtual table's. VACUUM writes the ordinary tables' steps
+  ** first, then the indexes', and the virtual tables' last, with the views and triggers, so in its
+  ** order the shadow tables would be made plain tables, and the module would then fail to make them.
+  ** So a virtual table that a later step makes is made at the first step of a table its module makes
+  ** (makeEarly), and its own step, marked -2, is left out. A schema in the order SQLite writes makes
+  ** the same tables as before: the only tables named as a virtual table's shadow tables ahead of its
+  ** step are ones its module does not make (an FTS table's content table), and makeEarly rolls the
+  ** virtual table back at each of them. */
   aMaker = shadowMakers(azDdl, nDdl);
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
-    int nTry, rcExec = SQLITE_OK;
+    int rcExec;
     const int nHeaders = gnHeaders;
     const int iMaker = aMaker ? aMaker[i] : -1;
     if( iMaker==-2 ) continue;
-    if( iMaker>=0 && sqlite3_exec(gDb, azDdl[iMaker], 0, 0, 0)==SQLITE_OK ){
+    if( iMaker>=0 && makeEarly(azDdl[iMaker], azDdl[i]) ){
       for(j=i; j<nDdl; j++) if( aMaker[j]==iMaker ) aMaker[j] = -1;
       aMaker[iMaker] = -2;
     }
-    /* A CHECK, an index's expression or a generated column that calls a function the host's
-    ** connection does not have (an extension the application loads, such as sqlite-jsonschema's
-    ** jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading the table never
-    ** calls it: SQLite resolves those expressions when it creates them. The function is the
-    ** application's, so the replay stubs it, as it stubs the host's own, and runs the statement
-    ** again. A statement that calls it itself is still refused by functionAuth. */
-    /* SQLite's own message, with SQLITE_ERROR, which other failures share: the test of a CHECK
-    ** that calls jsonschema_matches in src/sqlite.rs fails if a release rewords it. */
-    static const char zNoFunction[] = "no such function: ";
-    for(nTry=0; nTry<16; nTry++){
-      rcExec = sqlite3_exec(gDb, azDdl[i], 0, 0, &zErr);
-      if( rcExec==SQLITE_OK || zErr==0 || strncmp(zErr, zNoFunction, sizeof(zNoFunction)-1)!=0 ) break;
-      if( sqlite3FindFunction(gDb, &zErr[sizeof(zNoFunction)-1], -2, SQLITE_UTF8, 0)!=0
-       || sqlite3_create_function_v2(gDb, &zErr[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
-      sqlite3_free(zErr); zErr = 0;
-    }
+    rcExec = replayStep(azDdl[i], &zErr);
     /* A trigger is wanted for its header alone, which it has given. */
-    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
+    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(azDdl[i], &zErr) && !methodIndex(azDdl[i]) ){
       sqlite3_str_appendchar(errors, 1, '{');
       kv_int(errors, "index", i);
       kv_str(errors, "message", zErr);

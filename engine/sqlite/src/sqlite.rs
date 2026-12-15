@@ -6256,12 +6256,13 @@ mod tests {
         //   create virtual table rt using rtree(id, minx, maxx); create virtual table g using geopoly(name);
         //   create virtual table f3 using fts3(body);
         //   create table notes_content(title, body); create virtual table notes using fts4(content=notes_content);
-        //   create table docs_content(id integer primary key, body text);
+        //   create table docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{"type":"string"}', body)));
         //   create virtual table docs using fts5(body, content=docs_content, content_rowid=id);
         //   create view recent as select id, v from t;
         // The content tables are named as the full-text tables' own content tables would be, which
-        // makes each a shadow table to SQLite; an FTS4 table with no columns of its own takes its
-        // content table's as it is made.
+        // makes each a shadow table to SQLite though the module does not make it: an FTS4 table
+        // with no columns of its own takes its content table's as it is made, and the CHECK of
+        // `docs_content` calls a function only the application's connection has.
         let created = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
             "CREATE TABLE sqlite_sequence(name,seq)",
@@ -6290,7 +6291,7 @@ mod tests {
             "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE docs_content(id integer primary key, body text)",
+            "CREATE TABLE docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
             "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
             "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
@@ -6320,7 +6321,7 @@ mod tests {
             "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
             "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
-            "CREATE TABLE docs_content(id integer primary key, body text)",
+            "CREATE TABLE docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))",
             "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
             "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
@@ -6334,10 +6335,7 @@ mod tests {
             "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
             "CREATE VIEW recent as select id, v from t",
         ];
-        for (order, rows) in [("created", &created), ("vacuumed", &vacuumed)] {
-            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
-            let a = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis;
-            for sql in [
+        let statements = [
                 "select rowid, body from ft where ft match :q",
                 "insert into ft (body) values (:b) returning rowid",
                 "select c0 from ft_content where c0 = :c",
@@ -6349,15 +6347,47 @@ mod tests {
                 "select rowid, body from docs where docs match :q",
                 "insert into docs_content (body) values (:b) returning id",
                 "select seq from sqlite_sequence where name = :n",
-                "select id, v from recent",
-            ] {
-                let got = a(sql);
-                assert!(got.diagnostics.is_empty(), "{order}: {sql}: {:?}", got.diagnostics);
-            }
-            assert_eq!(a("insert into docs_content (body) values (:b) returning id").cardinality, "one", "{order}");
-            // Every step replayed: a statement's error is reported alone.
-            assert_eq!(a("select nope from t").diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["no such column: nope"], "{order}");
+            "select id, v from recent",
+        ];
+        let analyses = |rows: &[&str]| -> Vec<serde_json::Value> {
+            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+            statements.iter().chain(&["select nope from t"]).map(|sql| serde_json::to_value(analyze_ddl(sql, &schema, &Extras::default()).analysis).unwrap()).collect()
+        };
+        let (in_created, in_vacuumed) = (analyses(&created), analyses(&vacuumed));
+        for (k, sql) in statements.iter().enumerate() {
+            assert_eq!(in_created[k]["diagnostics"], serde_json::json!([]), "{sql}");
+            assert_eq!(in_vacuumed[k], in_created[k], "{sql}");
         }
+        // Every step replayed, in either order: a statement's error is reported alone.
+        for failed in [&in_created[statements.len()]["diagnostics"], &in_vacuumed[statements.len()]["diagnostics"]] {
+            assert_eq!(failed.as_array().map(|d| d.iter().map(|d| d["message"].as_str().unwrap_or_default()).collect::<Vec<_>>()), Some(vec!["no such column: nope"]));
+        }
+        // A content table made after its FTS table is named as one of its shadow tables, which SQLite
+        // makes only with the schema writable: its CHECK's function is stubbed there too, and a step
+        // that fails there is reported with its own error.
+        let late = |content: &str| -> Vec<String> {
+            vec![
+                "CREATE VIRTUAL TABLE late USING fts5(body, content=late_content, content_rowid=id)".into(),
+                "CREATE TABLE 'late_data'(id INTEGER PRIMARY KEY, block BLOB)".into(),
+                "CREATE TABLE 'late_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID".into(),
+                "CREATE TABLE 'late_docsize'(id INTEGER PRIMARY KEY, sz BLOB)".into(),
+                "CREATE TABLE 'late_config'(k PRIMARY KEY, v) WITHOUT ROWID".into(),
+                content.into(),
+            ]
+        };
+        let checked = late("CREATE TABLE late_content(id integer primary key, body text check (body is null or jsonschema_matches('{\"type\":\"string\"}', body)))");
+        let written = analyze_ddl("insert into late_content (body) values (:b) returning id", &checked, &Extras::default()).analysis;
+        assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+        let twice = late("CREATE TABLE late_content(id integer primary key, body text, body text)");
+        let notes: Vec<String> = analyze_ddl("select nope from late", &twice, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
+        assert_eq!(notes, ["no such column: nope", "The schema replay skipped statement 6: duplicate column name: body"]);
+        // A virtual table that cannot be made ahead of its shadow tables is still reported at its
+        // own step, with its own error.
+        let mut broken: Vec<String> = vacuumed.iter().map(|s| s.to_string()).collect();
+        let at = broken.iter().position(|s| s.starts_with("CREATE VIRTUAL TABLE ft ")).unwrap();
+        broken[at] = "CREATE VIRTUAL TABLE ft using fts5(body, tokenize='nosuch')".into();
+        let notes: Vec<String> = analyze_ddl("select nope from t", &broken, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
+        assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {}: no such tokenizer: nosuch", at + 1)]);
     }
 
     #[test]
