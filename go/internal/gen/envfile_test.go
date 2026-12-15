@@ -123,7 +123,17 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 			t.Errorf("with a statement named beside a scan of its project, as %q: read %v, %v", args, dirs, err)
 		}
 	}
-	// A statement at the scan's own root is the project's too.
+	// A statement at the scan's own root is the project's too, with no directory below it.
+	writeFile(t, filepath.Join(root, "solo", "go.mod"), "module solo\n")
+	writeFile(t, filepath.Join(root, "solo", ".reylo.yaml"), "dir: ${REYLO_GO_TEST_NO_DIR}\n")
+	writeFile(t, filepath.Join(root, "solo", "q.sql"), "select 1;\n")
+	if _, err := inputs([]string{"solo/..."}); err == nil || !strings.Contains(err.Error(), `"dir" names ${REYLO_GO_TEST_NO_DIR}`) {
+		t.Errorf("with a scan of a project's root alone, naming a variable nothing sets: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "solo")); err != nil {
+		t.Fatal(err)
+	}
+	// So is one at the root of a scan with a directory below it.
 	if err := os.Remove(filepath.Join(root, "app", "web", "manual", "m.sql")); err != nil {
 		t.Fatal(err)
 	}

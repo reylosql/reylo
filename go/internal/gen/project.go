@@ -34,13 +34,13 @@ var ownConfig = append(append([]string{}, projectFiles...), "reylo/schema.sql", 
 // schema, the migrations, the lock and the cache, none of them a query, so a search leaves it out
 // (Homes in rust/reylo-build/src/files.rs; both are held to its file-cases.json).
 type projects struct {
-	config string            // REYLO_CONFIG, from the working directory
-	stops  []string          // the home directory, as written and with its links resolved
-	of     map[string]string // a project file or package directory, and its Reylo directory ("" for none)
-	// untold are the projects whose Reylo directory can't be told, by the same key, and why: a
-	// variable nothing sets in their dir, or one their file can't be read without. A search that read
-	// their files would read their migrations as queries, so it is refused if it reads any (untoldFor).
-	untold map[string]error
+	config string   // REYLO_CONFIG, from the working directory
+	stops  []string // the home directory, as written and with its links resolved
+	// of is each project's Reylo directory ("" for none), by its project file or package directory,
+	// or why it can't be told: a variable nothing sets in its dir, or one its file can't be read
+	// without. A search that read its files would read its migrations as queries, so it is refused
+	// if it reads any (untoldFor).
+	of map[string]resolved
 	// dir reads a project file's text as the engine does, its variables read from the environment
 	// and the .env files it names beside root: its dir, nil where it names none, and whether the file
 	// is one the engine reads.
@@ -48,7 +48,7 @@ type projects struct {
 }
 
 func newProjects() *projects {
-	p := &projects{of: map[string]string{}, untold: map[string]error{}, dir: engineDir}
+	p := &projects{of: map[string]resolved{}, dir: engineDir}
 	if c := os.Getenv("REYLO_CONFIG"); c != "" {
 		p.config, _ = filepath.Abs(c)
 	}
@@ -158,23 +158,37 @@ func (p *projects) find(from string) string {
 // directory is a project's only where a project file or a manifest names one, so a folder named
 // reylo in a tree with neither is read.
 func (p *projects) isReyloDir(dir string) (bool, error) {
-	parent := filepath.Dir(dir)
-	file, key := p.key(parent)
-	if key == "" {
+	home, err := p.home(filepath.Dir(dir))
+	if u := (*unsetError)(nil); errors.As(err, &u) {
 		return false, nil
 	}
-	home, ok := p.of[key]
-	if !ok {
-		var err error
-		var u *unsetError
-		if home, err = p.reyloDir(file, parent); errors.As(err, &u) {
-			p.untold[key] = err
-		} else if err != nil {
-			return false, err
-		}
-		p.of[key] = home
+	return err == nil && home == dir, err
+}
+
+// resolved is a project's Reylo directory, or why it can't be told (projects.of).
+type resolved struct {
+	dir string
+	err error
+}
+
+// home is the Reylo directory of the project the directory from belongs to, "" for none; an
+// unsetError where it can't be told.
+func (p *projects) home(from string) (string, error) {
+	file, key := p.key(from)
+	if key == "" {
+		return "", nil
 	}
-	return home == dir, nil
+	h, ok := p.of[key]
+	if !ok {
+		dir, err := p.reyloDir(file, from)
+		var u *unsetError
+		if err != nil && !errors.As(err, &u) {
+			return "", err
+		}
+		h = resolved{dir, err}
+		p.of[key] = h
+	}
+	return h.dir, h.err
 }
 
 // key is the project file of the project the directory from belongs to ("" for none), and the key
@@ -191,17 +205,12 @@ func (p *projects) key(from string) (file, key string) {
 // untoldFor is why a search that read the files in dir can't go on: they are a project's whose
 // Reylo directory can't be told. A project the search reads no file of is no reason to refuse it.
 func (p *projects) untoldFor(dir string) error {
-	if len(p.untold) == 0 {
-		return nil
-	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	if _, key := p.key(abs); key != "" {
-		return p.untold[key]
-	}
-	return nil
+	_, err = p.home(abs)
+	return err
 }
 
 // reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
