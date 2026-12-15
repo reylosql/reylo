@@ -600,11 +600,11 @@ fn tables(statement: &Statement) -> Tables {
     // A write through a WITH query writes the table under it, one of those the query reads, and
     // through a WITH query it reads, one of that one's.
     for _ in 0..through.len() {
-        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| c.eq_ignore_ascii_case(n)).flat_map(|(_, read)| read.iter().cloned())).collect();
+        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
         t.write.extend(under);
     }
-    t.read.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
-    t.write.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
+    t.read.retain(|n| !names_cte(&ctes, n));
+    t.write.retain(|n| !names_cte(&ctes, n));
     t.read.sort();
     t.read.dedup();
     t.write.sort();
@@ -646,6 +646,20 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 }
 
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
+/// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
+/// name of one part, bare, in brackets or in double quotes, compared without case.
+fn names_cte(ctes: &[String], name: &str) -> bool {
+    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
+        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None if !name.contains('.') => name.to_string(),
+            None => return false,
+        },
+    };
+    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
+}
+
 fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
     match f {
         TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
@@ -727,6 +741,7 @@ mod tests {
             ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
             ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
             ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
             ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
             ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
         ] {
@@ -737,6 +752,10 @@ mod tests {
             let tables = a.tables.unwrap();
             assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
         }
+        // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
+        let ctes = ["x".to_string()];
+        assert!(["x", "X", "[x]", "\"X\""].iter().all(|n| names_cte(&ctes, n)));
+        assert!(["dbo.x", "[dbo].[x]", "y"].iter().all(|n| !names_cte(&ctes, n)));
     }
 
     #[test]
