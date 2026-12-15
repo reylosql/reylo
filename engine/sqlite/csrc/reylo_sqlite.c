@@ -1395,6 +1395,14 @@ static int replayAuth(void *pArg, int code, const char *z1, const char *z2, cons
   return SQLITE_OK;
 }
 
+/* Whether a token is a name where SQLite's grammar takes one (its `nm`): a word, quoted or not, a
+** keyword that falls back to one, or one SQLite's tokenizer reads as a keyword only where a window
+** clause could be (WINDOW, OVER and FILTER, which name a table elsewhere). */
+static int nameToken(int tk){
+  return tk==TK_ID || tk==TK_STRING || tk==TK_INDEXED || tk==TK_JOIN_KW || tk==TK_WINDOW || tk==TK_OVER || tk==TK_FILTER
+    || (tk<TK_SPACE && sqlite3ParserFallback(tk)==TK_ID);
+}
+
 /* Whether a replay step is an index of an access method SQLite does not have, as Turso's own
 ** engine writes them into sqlite_schema: `CREATE INDEX docs_fts ON docs USING fts (body)`, and the
 ** `USING backing_btree` index of the table that holds its data. An index decides no statement's
@@ -1418,7 +1426,7 @@ static int methodIndex(const char *zDdl){
     /* After ON: the table's name, as a name or a schema-qualified one, then USING. */
     if( tk==TK_USING ) return named;
     if( tk==TK_DOT ){ named = 0; continue; }
-    if( tk==TK_ID || tk==TK_STRING || (tk<TK_SPACE && sqlite3ParserFallback(tk)==TK_ID) ){ if( named ) return 0; named = 1; continue; }
+    if( nameToken(tk) ){ if( named ) return 0; named = 1; continue; }
     return 0;
   }
   return 0;
@@ -1433,12 +1441,6 @@ static const unsigned char *nextToken(const unsigned char *z, int *pTk, int *pn)
     z += n;
   }
   return 0;
-}
-
-/* Whether a token is a name where SQLite's grammar takes one (its `nm`): a word, quoted or not, or
-** a keyword that falls back to one. */
-static int nameToken(int tk){
-  return tk==TK_ID || tk==TK_STRING || tk==TK_INDEXED || tk==TK_JOIN_KW || (tk<TK_SPACE && sqlite3ParserFallback(tk)==TK_ID);
 }
 
 /* The table a replay step makes, as SQLite's grammar reads CREATE [TEMP] [VIRTUAL] TABLE [IF NOT
@@ -1505,27 +1507,101 @@ static int *shadowMakers(const char *const *azDdl, int nDdl){
   return aMaker;
 }
 
-/* Makes the virtual table of the step zVtab ahead of the step zStep, where its module makes
-** zStep's table as it makes the virtual table: in a savepoint, rolled back where the virtual
-** table's step fails or makes no such table, as for a content table the module reads its text
-** from. A step that holds more than its one statement is left to its own place. */
-static int makeEarly(const char *zVtab, const char *zStep){
-  sqlite3_stmt *pStmt = 0;
-  const char *zTail = 0;
+/* Whether a replay step holds one statement: nothing but space and comments after its first `;`. */
+static int oneStatement(const char *zDdl){
+  const unsigned char *z = (const unsigned char*)zDdl;
+  int tk = 0, n = 0, semi = 0;
+  while( (z = nextToken(z, &tk, &n))!=0 ){
+    if( semi ) return 0;
+    semi = tk==TK_SEMI;
+    z += n;
+  }
+  return 1;
+}
+
+/* Makes the virtual table of the step zVtab, in a savepoint that is rolled back where it fails: 1
+** where it is made, 0 where it is not. Ahead of the step zStep, it is kept only where its module
+** makes zStep's table as it makes the virtual table, and -1 where it could be made but makes no
+** such table (a content table its module reads its text from). A step that holds more than its one
+** statement is left to its own place. */
+static int makeVirtual(const char *zVtab, const char *zStep){
   char *zModule = 0;
-  char *zName = tableStep(zStep, &zModule);
-  int tk = 0, n = 0, made = 0;
-  if( zName && sqlite3_exec(gDb, "SAVEPOINT reylo_early", 0, 0, 0)==SQLITE_OK ){
-    if( sqlite3_prepare_v2(gDb, zVtab, -1, &pStmt, &zTail)==SQLITE_OK && pStmt
-     && nextToken((const unsigned char*)zTail, &tk, &n)==0 && sqlite3_step(pStmt)==SQLITE_DONE ){
-      made = sqlite3FindTable(gDb, zName, "main")!=0;
-    }
-    sqlite3_finalize(pStmt);
-    if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_early", 0, 0, 0);
-    sqlite3_exec(gDb, "RELEASE reylo_early", 0, 0, 0);
+  char *zName = zStep ? tableStep(zStep, &zModule) : 0;
+  int made = 0;
+  if( oneStatement(zVtab) && (zStep==0 || zName) && sqlite3_exec(gDb, "SAVEPOINT reylo_virtual", 0, 0, 0)==SQLITE_OK ){
+    if( sqlite3_exec(gDb, zVtab, 0, 0, 0)==SQLITE_OK ) made = zName==0 || sqlite3FindTable(gDb, zName, "main")!=0 ? 1 : -1;
+    if( made!=1 ) sqlite3_exec(gDb, "ROLLBACK TO reylo_virtual", 0, 0, 0);
+    sqlite3_exec(gDb, "RELEASE reylo_virtual", 0, 0, 0);
   }
   sqlite3_free(zName); sqlite3_free(zModule);
   return made;
+}
+
+/* The schema's steps as the replay runs them. For each, aMaker holds the later step whose virtual
+** table its table is named as a shadow table of (shadowMakers), or -1, and aState where it stands:
+** 'w' waiting for that virtual table, 'r' failed while steps were waiting and to run again once they
+** have, 'v' a virtual table steps are named after, and 'm' that virtual table made, or its own step
+** run. Both are 0 where no step is named as a later virtual table's shadow table. */
+typedef struct Steps Steps;
+struct Steps {
+  const char *const *azDdl;
+  int nDdl;
+  int *aMaker;
+  char *aState;
+  sqlite3_str *errors;    /* what the replay reports */
+};
+
+/* Runs replay step i, reporting it where it fails. A trigger is wanted for its header alone, which
+** it has given where it fails. A step that fails while steps are waiting may need one of their
+** tables (an index on it), so it runs again once they have run, and is reported only then. */
+static void replayReported(Steps *p, int i){
+  char *zErr = 0;
+  const int nHeaders = gnHeaders;
+  int j = p->nDdl;
+  if( replayStep(p->azDdl[i], &zErr)!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(p->azDdl[i], &zErr) && !methodIndex(p->azDdl[i]) ){
+    if( p->aState && p->aState[i]!='v' ) for(j=0; j<p->nDdl && p->aState[j]!='w'; j++){}
+    if( j<p->nDdl ){
+      p->aState[i] = 'r';
+    }else{
+      sqlite3_str_appendchar(p->errors, 1, '{');
+      kv_int(p->errors, "index", i);
+      kv_str(p->errors, "message", zErr);
+      closeObj(p->errors); sqlite3_str_appendchar(p->errors, 1, ',');
+    }
+  }
+  sqlite3_free(zErr);
+}
+
+/* Runs step i, which makes a table named as a shadow table of the virtual table of a later step, not
+** made yet, with that virtual table: the virtual table first where its module makes the step's
+** table, the step first where the virtual table reads its table as it is made (an FTS4 table takes
+** its columns from its content table), and the step alone where its module makes no such table. 1
+** where the virtual table is made, 0 where it is not, and -1 where the step has not run, as the
+** virtual table can't be made now (an FTS4 table's content view comes later), and waits for it. */
+static int shadowStep(Steps *p, int i){
+  const char *zVtab = p->azDdl[p->aMaker[i]];
+  int made = oneStatement(zVtab) ? makeVirtual(zVtab, p->azDdl[i]) : -1;
+  if( made!=0 || !oneStatement(p->azDdl[i]) ){
+    replayReported(p, i);
+    return made==1;
+  }
+  if( sqlite3_exec(gDb, "SAVEPOINT reylo_read", 0, 0, 0)==SQLITE_OK ){
+    char *zErr = 0;
+    made = replayStep(p->azDdl[i], &zErr)==SQLITE_OK && makeVirtual(zVtab, 0)==1;
+    sqlite3_free(zErr);
+    if( !made ) sqlite3_exec(gDb, "ROLLBACK TO reylo_read", 0, 0, 0);
+    sqlite3_exec(gDb, "RELEASE reylo_read", 0, 0, 0);
+  }
+  return made ? 1 : -1;
+}
+
+/* The virtual table of step iVtab is made, or its own step has run: the steps waiting for it run,
+** then those that failed while steps were waiting, each in the order sqlite_schema lists them. */
+static void madeVirtual(Steps *p, int iVtab){
+  int j;
+  p->aState[iVtab] = 'm';
+  for(j=0; j<p->nDdl; j++) if( p->aMaker[j]==iVtab && p->aState[j]=='w' ){ p->aState[j] = 0; replayReported(p, j); }
+  for(j=0; j<p->nDdl; j++) if( p->aState[j]=='r' ){ p->aState[j] = 0; replayReported(p, j); }
 }
 
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
@@ -1590,6 +1666,37 @@ static void settleTriggers(void){
   gTriggers = sqlite3_str_finish(gHeaders); gHeaders = 0;
 }
 
+/* Connects every virtual table of the replay. SQLite connects one when a statement first reads
+** it, and FTS5's and R*Tree's connections run SQL of their own on the connection, which a
+** statement's prepare would capture as the statement's own (FTS5's read of its config table where
+** an INSERT was written). Creating one connects it, but a step that fails after it changed the
+** schema (a virtual table of a module the replay lacks) resets every table, so they are all
+** connected here, once the DDL has replayed and before any statement is prepared. */
+static void connectVirtualTables(void){
+  sqlite3_str *s = sqlite3_str_new(0);
+  char *zRead;
+  const char *z;
+  int iDb;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->tblHash) : 0; e; e=sqliteHashNext(e)){
+      Table *pTab = (Table*)sqliteHashData(e);
+      if( IsVirtual(pTab) ) sqlite3_str_appendf(s, "SELECT 1 FROM \"%w\".\"%w\";", gDb->aDb[iDb].zDbSName, pTab->zName);
+    }
+  }
+  zRead = sqlite3_str_finish(s);
+  for(z=zRead; z && *z; ){
+    sqlite3_stmt *pRead = 0;
+    const char *zTail = 0;
+    sqlite3_prepare_v2(gDb, z, -1, &pRead, &zTail);
+    sqlite3_finalize(pRead);
+    if( zTail==0 || zTail==z ) break;
+    z = zTail;
+  }
+  sqlite3_free(zRead);
+}
+
 /* Replays the DDL into a fresh in-memory database; errors are reported, not fatal. The host's
 ** functions are registered first, so a view, an index or a CHECK that calls one replays too: the
 ** ones it registers on its connection (azFn), and of the ones its SQLite lists (azHost, with the
@@ -1602,8 +1709,8 @@ static int openSchema(
   sqlite3_str *k = sqlite3_str_new(0);
   char *zKey;
   char *aMissing = 0;
-  int *aMaker;
-  int i, j, rc;
+  Steps st;
+  int i, rc;
   const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
   const int nBefore = sqlite3_str_length(errors);
   for(i=0; i<nFn; i++){ sqlite3_str_appendf(k, "%s/%d", azFn[i], aFnArg[i]); sqlite3_str_appendchar(k, 1, '\2'); }
@@ -1661,35 +1768,37 @@ static int openSchema(
   ** writes their steps right after the virtual table's. VACUUM writes the ordinary tables' steps
   ** first, then the indexes', and the virtual tables' last, with the views and triggers, so in its
   ** order the shadow tables would be made plain tables, and the module would then fail to make them.
-  ** So a virtual table that a later step makes is made at the first step of a table its module makes
-  ** (makeEarly), and its own step, marked -2, is left out. A schema in the order SQLite writes makes
-  ** the same tables as before: the only tables named as a virtual table's shadow tables ahead of its
-  ** step are ones its module does not make (an FTS table's content table), and makeEarly rolls the
-  ** virtual table back at each of them. */
-  aMaker = shadowMakers(azDdl, nDdl);
+  ** So a step that makes a table named as a shadow table of a virtual table a later step makes runs
+  ** with that virtual table (shadowStep), or waits for it ('w') where it can't be made yet; the
+  ** virtual table is made as soon as it can be, at the latest at its own step, and the steps waiting
+  ** for it run then, and after them every step that failed while they waited. A schema in the order
+  ** SQLite writes makes the same tables as before: the only tables named as shadow tables ahead of a
+  ** virtual table's step are ones its module does not make (an FTS table's content table). */
+  st.azDdl = azDdl; st.nDdl = nDdl; st.errors = errors;
+  st.aMaker = shadowMakers(azDdl, nDdl);
+  st.aState = st.aMaker ? sqlite3_malloc64((sqlite3_uint64)nDdl) : 0;
+  if( st.aState==0 ){ sqlite3_free(st.aMaker); st.aMaker = 0; }
+  if( st.aState ) memset(st.aState, 0, (size_t)nDdl);
+  for(i=0; st.aState && i<nDdl; i++) if( st.aMaker[i]>=0 ) st.aState[st.aMaker[i]] = 'v';
   for(i=0; i<nDdl; i++){
-    char *zErr = 0;
-    int rcExec;
-    const int nHeaders = gnHeaders;
-    const int iMaker = aMaker ? aMaker[i] : -1;
-    if( iMaker==-2 ) continue;
-    if( iMaker>=0 && makeEarly(azDdl[iMaker], azDdl[i]) ){
-      for(j=i; j<nDdl; j++) if( aMaker[j]==iMaker ) aMaker[j] = -1;
-      aMaker[iMaker] = -2;
+    if( st.aState && st.aState[i]=='m' ) continue;
+    if( st.aMaker && st.aMaker[i]>=0 && st.aState[st.aMaker[i]]!='m' ){
+      const int made = shadowStep(&st, i);
+      if( made<0 ) st.aState[i] = 'w';
+      if( made>0 ) madeVirtual(&st, st.aMaker[i]);
+      continue;
     }
-    rcExec = replayStep(azDdl[i], &zErr);
-    /* A trigger is wanted for its header alone, which it has given. */
-    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(azDdl[i], &zErr) && !methodIndex(azDdl[i]) ){
-      sqlite3_str_appendchar(errors, 1, '{');
-      kv_int(errors, "index", i);
-      kv_str(errors, "message", zErr);
-      closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
-    }
-    sqlite3_free(zErr);
+    /* A virtual table its shadow tables' steps did not make: made here, or else reported here, and
+    ** the steps waiting for it run with it or without it. */
+    if( st.aState && st.aState[i]=='v' && makeVirtual(azDdl[i], 0)==1 ){ madeVirtual(&st, i); continue; }
+    replayReported(&st, i);
+    if( st.aState && st.aState[i]=='v' ) madeVirtual(&st, i);
   }
-  sqlite3_free(aMaker);
+  sqlite3_free(st.aMaker);
+  sqlite3_free(st.aState);
   reylo_trigger_hook = 0;
   settleTriggers();
+  connectVirtualTables();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual
   ** table's shadow table directly unless the application turns defensive mode on itself. */
   sqlite3_set_authorizer(gDb, 0, 0);
@@ -1777,7 +1886,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
     int n = (int)sqlite3GetToken(z, &tk);
     if( n<=0 ) break;
     if( tk!=TK_SPACE && tk!=TK_COMMENT ){
-      int name = tk==TK_ID || tk==TK_STRING || (tk<TK_SPACE && sqlite3ParserFallback(tk)==TK_ID);
+      int name = nameToken(tk);
       aTok[0] = aTok[1]; aLen[0] = aLen[1]; aType[0] = aType[1];
       aTok[1] = aTok[2]; aLen[1] = aLen[2]; aType[1] = aType[2];
       aTok[2] = z; aLen[2] = n; aType[2] = name ? 1 : tk==TK_DOT ? 2 : 0;

@@ -273,7 +273,11 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
         diagnostics.push(diag(message, start, length, 6));
         // A statement that fails against the replayed schema often fails because a replay step did.
-        for e in &t.schema_errors {
+        // The replay runs some steps after later ones (a step that failed while a virtual table's
+        // shadow tables waited for it runs again once they have), so the steps are named in order.
+        let mut schema_errors: Vec<&tree::SchemaError> = t.schema_errors.iter().collect();
+        schema_errors.sort_by_key(|e| (e.function.is_none(), e.index));
+        for e in schema_errors {
             let message = match &e.function {
                 Some(name) => format!("The schema replay could not register the host function {name}: {}", e.message),
                 None => format!("The schema replay skipped statement {}: {}", e.index + 1, e.message),
@@ -6255,14 +6259,19 @@ mod tests {
         //   create virtual table ft using fts5(body); create index ft_body on ft_content(c0);
         //   create virtual table rt using rtree(id, minx, maxx); create virtual table g using geopoly(name);
         //   create virtual table f3 using fts3(body);
-        //   create table notes_content(title, body); create virtual table notes using fts4(content=notes_content);
+        //   create table notes_content(title, body); create index notes_title on notes_content(title);
+        //   create virtual table notes using fts4(content=notes_content);
         //   create table docs_content(id integer primary key, body text check (body is null or jsonschema_matches('{"type":"string"}', body)));
         //   create virtual table docs using fts5(body, content=docs_content, content_rowid=id);
         //   create view recent as select id, v from t;
+        //   create view published as select id, v as body from t; create virtual table search using fts4(content=published);
+        //   create virtual table window using fts5(body); create virtual table over using rtree(id, lo, hi);
         // The content tables are named as the full-text tables' own content tables would be, which
-        // makes each a shadow table to SQLite though the module does not make it: an FTS4 table
-        // with no columns of its own takes its content table's as it is made, and the CHECK of
-        // `docs_content` calls a function only the application's connection has.
+        // makes each a shadow table to SQLite though the module does not make it. An FTS4 table with
+        // no columns of its own takes its content table's or view's as it is made, which after
+        // VACUUM comes after its shadow tables. The CHECK of `docs_content` calls a function only the
+        // application's connection has, and `window` and `over` are names SQLite's tokenizer reads as
+        // keywords only in a window clause.
         let created = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
             "CREATE TABLE sqlite_sequence(name,seq)",
@@ -6286,6 +6295,7 @@ mod tests {
             "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
             "CREATE TABLE notes_content(title, body)",
+            "CREATE INDEX notes_title on notes_content(title)",
             "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
             "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
             "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
@@ -6298,6 +6308,22 @@ mod tests {
             "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
             "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
             "CREATE VIEW recent as select id, v from t",
+            "CREATE VIEW published as select id, v as body from t",
+            "CREATE VIRTUAL TABLE search using fts4(content=published)",
+            "CREATE TABLE 'search_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'search_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'search_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'search_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE VIRTUAL TABLE window using fts5(body)",
+            "CREATE TABLE 'window_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'window_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'window_content'(id INTEGER PRIMARY KEY, c0)",
+            "CREATE TABLE 'window_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'window_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE VIRTUAL TABLE over using rtree(id, lo, hi)",
+            "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
+            "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
         ];
         let vacuumed = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
@@ -6326,7 +6352,20 @@ mod tests {
             "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
             "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
             "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE TABLE 'search_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'search_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'search_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'search_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE TABLE 'window_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'window_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'window_content'(id INTEGER PRIMARY KEY, c0)",
+            "CREATE TABLE 'window_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'window_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
+            "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
             "CREATE INDEX ft_body on ft_content(c0)",
+            "CREATE INDEX notes_title on notes_content(title)",
             "CREATE VIRTUAL TABLE ft using fts5(body)",
             "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
             "CREATE VIRTUAL TABLE g using geopoly(name)",
@@ -6334,20 +6373,27 @@ mod tests {
             "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
             "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
             "CREATE VIEW recent as select id, v from t",
+            "CREATE VIEW published as select id, v as body from t",
+            "CREATE VIRTUAL TABLE search using fts4(content=published)",
+            "CREATE VIRTUAL TABLE window using fts5(body)",
+            "CREATE VIRTUAL TABLE over using rtree(id, lo, hi)",
         ];
         let statements = [
-                "select rowid, body from ft where ft match :q",
-                "insert into ft (body) values (:b) returning rowid",
-                "select c0 from ft_content where c0 = :c",
-                "select id, minx from rt where maxx > :x",
-                "select _shape, name from g",
-                "select docid, body from f3 where f3 match :q",
-                "select title, body from notes where notes match :q",
-                "insert into notes_content (title, body) values (:t, :b)",
-                "select rowid, body from docs where docs match :q",
-                "insert into docs_content (body) values (:b) returning id",
-                "select seq from sqlite_sequence where name = :n",
+            "select rowid, body from ft where ft match :q",
+            "insert into ft (body) values (:b) returning rowid",
+            "select c0 from ft_content where c0 = :c",
+            "select id, minx from rt where maxx > :x",
+            "select _shape, name from g",
+            "select docid, body from f3 where f3 match :q",
+            "select title, body from notes where notes match :q",
+            "insert into notes_content (title, body) values (:t, :b)",
+            "select rowid, body from docs where docs match :q",
+            "insert into docs_content (body) values (:b) returning id",
+            "select seq from sqlite_sequence where name = :n",
             "select id, v from recent",
+            "select rowid, body from search where search match :q",
+            "select rowid, body from window where window match :q",
+            "select id, lo, hi from over where hi > :x",
         ];
         let analyses = |rows: &[&str]| -> Vec<serde_json::Value> {
             let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
@@ -6384,10 +6430,31 @@ mod tests {
         // A virtual table that cannot be made ahead of its shadow tables is still reported at its
         // own step, with its own error.
         let mut broken: Vec<String> = vacuumed.iter().map(|s| s.to_string()).collect();
-        let at = broken.iter().position(|s| s.starts_with("CREATE VIRTUAL TABLE ft ")).unwrap();
-        broken[at] = "CREATE VIRTUAL TABLE ft using fts5(body, tokenize='nosuch')".into();
+        let at = broken.iter().position(|s| s.starts_with("CREATE VIRTUAL TABLE rt ")).unwrap();
+        broken[at] = "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx, extra)".into();
         let notes: Vec<String> = analyze_ddl("select nope from t", &broken, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
-        assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {}: no such tokenizer: nosuch", at + 1)]);
+        assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {}: Wrong number of columns for an rtree table", at + 1)]);
+        assert!(analyze_ddl("select nodeno from rt_node", &broken, &Extras::default()).analysis.diagnostics.is_empty());
+        // An FTS table with a tokenizer only the application registers is never made here: its
+        // content table, named as its own would be, still keeps the unique index made on it, in
+        // either order, and the FTS table alone is reported.
+        let kb = |table: &str| -> Vec<String> {
+            let shadows = [
+                "CREATE TABLE 'kb_data'(id INTEGER PRIMARY KEY, block BLOB)",
+                "CREATE TABLE 'kb_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+                "CREATE TABLE 'kb_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+                "CREATE TABLE 'kb_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            ];
+            let (content, index, fts) = ("CREATE TABLE kb_content(id integer primary key, slug text, body text)", "CREATE UNIQUE INDEX kb_slug on kb_content(slug)", "CREATE VIRTUAL TABLE kb using fts5(body, content=kb_content, content_rowid=id, tokenize='jieba')");
+            let rows: Vec<&str> = if table == "created" { [&[content, index, fts][..], &shadows].concat() } else { [&[content][..], &shadows, &[index, fts]].concat() };
+            rows.into_iter().map(String::from).collect()
+        };
+        for (order, fts_step) in [("created", 3), ("vacuumed", 7)] {
+            let upsert = analyze_ddl("insert into kb_content (slug, body) values (:s, :b) on conflict (slug) do update set body = excluded.body", &kb(order), &Extras::default()).analysis;
+            assert!(upsert.diagnostics.is_empty(), "{order}: {:?}", upsert.diagnostics);
+            let notes: Vec<String> = analyze_ddl("select nope from kb_content", &kb(order), &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.clone()).collect();
+            assert_eq!(notes, ["no such column: nope".to_string(), format!("The schema replay skipped statement {fts_step}: no such tokenizer: jieba")], "{order}");
+        }
     }
 
     #[test]
