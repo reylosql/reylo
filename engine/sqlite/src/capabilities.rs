@@ -1,10 +1,12 @@
-//! What running a SQLite statement may do ([`Capabilities`]), an upper bound: the tables it reads
-//! and writes as SQLite resolved them, through views too, the `sqlite_sequence` an AUTOINCREMENT
-//! table's insert writes and the code of a virtual table's module, as SQLite holds each table, and,
-//! from the database's schema, the tables a foreign key's action writes, and a trigger's body,
-//! which the engine does not read and so may touch any table.
+//! What running a SQLite statement may do ([`Capabilities`]), an upper bound, read from what SQLite
+//! itself resolved the statement to rather than from a walk of its tree: the tables and views it
+//! reads, through views too, and the one it writes; the `sqlite_sequence` an AUTOINCREMENT table's
+//! insert writes; what each virtual table's module reaches; and a function whose code is the
+//! host's, which the engine does not read. From the database's schema it adds the tables a foreign
+//! key's action writes, and a trigger's body, which the engine does not read and so may touch any
+//! table.
 
-use crate::sqlite_tree::{Node, PragmaInfo, Sel, Tree};
+use crate::sqlite_tree::{PragmaInfo, Tree};
 use reylo_engine_core::api::{Analysis, Scope};
 use crate::host::Host;
 use reylo_engine_core::host::Lazy;
@@ -16,51 +18,26 @@ use serde_json::Value;
 pub const SCHEMA_QUERY: &str = "select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
     union all select 'key', m.name, f.\"table\", f.on_update, f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'";
 
-/// SQLite's own functions, as its core, its date and time, math, JSON, window and aggregate
-/// functions, and the extensions the engine's build holds, name them: a call to any other is to a
-/// function the application registers, whose code the engine does not read.
-const BUILT_IN: &[&str] = &[
-    "abs", "changes", "char", "coalesce", "concat", "concat_ws", "format", "glob", "hex", "if", "ifnull", "iif", "instr", "last_insert_rowid", "length", "like", "likelihood", "likely", "lower", "ltrim", "max", "min", "nullif", "octet_length", "printf", "quote", "random", "randomblob", "replace", "round", "rtrim", "sign", "soundex", "sqlite_compileoption_get", "sqlite_compileoption_used", "sqlite_offset", "sqlite_source_id", "sqlite_version", "substr", "substring", "total_changes", "trim", "typeof", "unhex", "unicode", "unistr", "unistr_quote", "unlikely", "upper", "zeroblob",
-    "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff", "current_date", "current_time", "current_timestamp",
-    "avg", "count", "group_concat", "string_agg", "sum", "total", "median", "percentile", "percentile_cont", "percentile_disc",
-    "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value",
-    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "cos", "cosh", "degrees", "exp", "floor", "ln", "log", "log10", "log2", "mod", "pi", "pow", "power", "radians", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
-    "json", "jsonb", "json_array", "jsonb_array", "json_array_length", "json_error_position", "json_extract", "jsonb_extract", "json_insert", "jsonb_insert", "json_object", "jsonb_object", "json_patch", "jsonb_patch", "json_pretty", "json_remove", "jsonb_remove", "json_replace", "jsonb_replace", "json_set", "jsonb_set", "json_type", "json_valid", "json_quote", "json_group_array", "jsonb_group_array", "json_group_object", "jsonb_group_object", "json_each", "json_tree", "jsonb_each", "jsonb_tree",
-    "highlight", "snippet", "bm25", "matchinfo", "offsets", "fts3_tokenizer", "rtreecheck", "rtreenode", "rtreedepth", "generate_series",
-    "geopoly_area", "geopoly_bbox", "geopoly_blob", "geopoly_ccw", "geopoly_contains_point", "geopoly_group_bbox", "geopoly_json", "geopoly_overlap", "geopoly_regular", "geopoly_svg", "geopoly_within", "geopoly_xform",
-];
-
-/// What a statement may do as far as the statement alone says: the tables it reads, through views
-/// too, and writes, and the functions it calls. [`refine`] adds what the schema says.
+/// What a statement may do as far as the statement alone says. [`refine`] adds what the schema says.
 pub fn of_statement(t: &Tree) -> Capabilities {
     let mut capabilities = Capabilities::default();
-    let mut walk = Walk::default();
-    if let Some(s) = &t.statement {
-        walk.sel(s);
+    // Every table and view SQLite resolved a name of the statement to, in a view it reads, a
+    // subquery, a FILTER or an UPDATE's FROM alike; a WITH query is no table.
+    for table in t.tables.keys().chain(&t.views) {
+        capabilities.touch(table.clone(), Access::Read);
     }
-    for c in t.returning.iter().flatten() {
-        walk.node(&c.expr);
-    }
-    if let Some(dml) = &t.dml {
-        let upsert = dml.upserts.iter().flat_map(|u| u.set.iter().map(|s| &s.expr).chain(&u.where_));
-        for n in dml.values.iter().flatten().chain(dml.set.iter().map(|s| &s.expr)).chain(&dml.where_).chain(upsert) {
-            walk.node(n);
+    // A virtual table is read through its module, which may reach further; a module's own table
+    // (`json_each(…)`, `pragma_table_info`) is a call of the module, no table of the schema.
+    for (name, table) in &t.virtual_tables {
+        if !table.eponymous {
+            capabilities.touch(name.clone(), Access::Read);
         }
-    }
-    let Walk { read, functions } = walk;
-    for table in read {
-        capabilities.touch(table, Access::Read);
+        module(&table.module, &mut capabilities);
     }
     if let Some(dml) = &t.dml {
         capabilities.touch(dml.table.clone(), Access::Write);
-    }
-    // A virtual table of a module the application registers runs code the engine does not read;
-    // a write to one SQLite builds in writes the tables that hold its index, which the statement
-    // does not name.
-    if t.virtual_tables.values().any(|m| !BUILT_IN_MODULES.iter().any(|b| b.eq_ignore_ascii_case(m))) {
-        unread(&mut capabilities);
-    }
-    if let Some(dml) = &t.dml {
+        // A write to a virtual table runs its module's code, which writes the tables that hold its
+        // index (or, for `sqlite_dbpage`, any page), which the statement does not name.
         if t.virtual_tables.contains_key(&dml.table) {
             capabilities.unknown_tables();
         }
@@ -69,22 +46,29 @@ pub fn of_statement(t: &Tree) -> Capabilities {
             capabilities.touch("sqlite_sequence", Access::Write);
         }
     }
-    for f in &functions {
-        let name = f.to_ascii_lowercase();
-        if name == "load_extension" {
-            // Loads code the engine cannot read, from a file.
-            unread(&mut capabilities);
-        } else if let Some(pragma) = name.strip_prefix("pragma_") {
-            // A PRAGMA's table-valued form reads what the PRAGMA does: every table's rows, for one
-            // that checks them.
-            if !SCHEMA_PRAGMAS.contains(&pragma) {
-                capabilities.unknown_tables();
-            }
-        } else if !BUILT_IN.contains(&name.as_str()) {
-            unread(&mut capabilities);
-        }
+    // A function of the host's runs code the engine does not read (`load_extension`, which this
+    // SQLite leaves out, is one where the host's SQLite has it).
+    if t.host_calls {
+        unread(&mut capabilities);
     }
     capabilities
+}
+
+/// What reading a virtual table reaches beyond the virtual table itself. A virtual table of a
+/// module the replay lacks never prepares, so every module here is SQLite's own or one the replay
+/// stands in for (libSQL's `vector_top_k`, sqlean's `generate_series`). Each reads its arguments
+/// and the tables that hold its index, which the virtual table stands for, but for the ones that
+/// read the database itself: a PRAGMA's, which reads what the PRAGMA does, and `dbstat` and
+/// `sqlite_dbpage`, which read every table's pages.
+fn module(module: &str, capabilities: &mut Capabilities) {
+    let module = module.to_ascii_lowercase();
+    if let Some(name) = module.strip_prefix("pragma_") {
+        // A PRAGMA's table form takes an argument only where it says what to read
+        // ([`ARGUMENT_PRAGMAS`]), which sets nothing.
+        pragma(name, false, capabilities);
+    } else if matches!(module.as_str(), "dbstat" | "sqlite_dbpage") {
+        capabilities.unknown_tables();
+    }
 }
 
 /// The PRAGMAs that, read without a value, answer with a setting or the schema alone.
@@ -95,8 +79,29 @@ const SCHEMA_PRAGMAS: &[&str] = &[
     "ignore_check_constraints", "legacy_alter_table", "locking_mode", "mmap_size", "query_only", "read_uncommitted", "recursive_triggers", "reverse_unordered_selects", "secure_delete", "soft_heap_limit", "threads", "trusted_schema", "writable_schema",
 ];
 
-/// The PRAGMAs among them that take a table or an index to describe, in parentheses.
-const TABLE_ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list"];
+/// The PRAGMAs whose argument says what to read, or how much (a table, an index, how many errors
+/// to report, `optimize`'s mask), and sets nothing. They are the ones SQLite gives an `arg` column
+/// in their table-valued form, which no other PRAGMA's takes.
+const ARGUMENT_PRAGMAS: &[&str] = &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check", "optimize"];
+
+/// What a PRAGMA does, by its name and whether it is given a value, written as a command (`PRAGMA
+/// x`, `PRAGMA x = v`, `PRAGMA x(v)`) or read as a table (`pragma_x`, `pragma_x(v)`), which runs
+/// the command.
+fn pragma(name: &str, value: bool, capabilities: &mut Capabilities) {
+    // A value sets something: on the connection (`foreign_keys`), or in the file (`user_version`,
+    // `journal_mode`); one that says what to read is no setting.
+    if value && !ARGUMENT_PRAGMAS.contains(&name) {
+        capabilities.session = true;
+        capabilities.ddl = true;
+    }
+    // Any PRAGMA but one of a setting or the schema may read every table's rows
+    // (`integrity_check`, `foreign_key_check`) or change the file (`optimize`, which may run
+    // ANALYZE, `wal_checkpoint`, `incremental_vacuum`), with or without an argument.
+    if !SCHEMA_PRAGMAS.contains(&name) {
+        capabilities.ddl = true;
+        capabilities.unknown_tables();
+    }
+}
 
 /// What a command (DDL, a PRAGMA, a transaction's control) does, by its first keyword, and for a
 /// PRAGMA, by its name and whether it is given a value, as SQLite read them (`pragma`).
@@ -104,21 +109,7 @@ pub fn of_command(sql: &str, kind: &str, pragma: Option<&PragmaInfo>) -> Capabil
     let mut capabilities = Capabilities::default();
     match kind {
         "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => capabilities.transaction = true,
-        "pragma" => {
-            let name = pragma.map_or("", |p| p.name.as_str());
-            // A value sets something: on the connection (`foreign_keys`), or in the file
-            // (`user_version`, `journal_mode`); a table to describe is no value.
-            let sets = pragma.is_some_and(|p| p.value) && !TABLE_ARGUMENT_PRAGMAS.contains(&name);
-            capabilities.session = sets;
-            capabilities.ddl = sets;
-            // Any PRAGMA but one of a setting or the schema may read every table's rows
-            // (`integrity_check`, `foreign_key_check`) or change the file (`optimize`, which may run
-            // ANALYZE, `wal_checkpoint`, `incremental_vacuum`), with or without an argument.
-            if !SCHEMA_PRAGMAS.contains(&name) {
-                capabilities.ddl = true;
-                capabilities.unknown_tables();
-            }
-        }
+        "pragma" => self::pragma(pragma.map_or("", |p| p.name.as_str()), pragma.is_some_and(|p| p.value), &mut capabilities),
         // A plan: no rows of a table.
         "explain" => {}
         // A database file, attached to the connection or let go.
@@ -150,9 +141,6 @@ fn vacuums_into(sql: &str) -> bool {
     let tree = syntax::sqlite::parse_tree(sql);
     !tree.errors.is_empty() || tree.nodes.iter().any(|n| !n.leaf && n.end > n.start && syntax::sqlite::kind_name(n.kind) == "vinto")
 }
-
-/// The modules SQLite builds in, whose virtual tables run no code of the application's.
-const BUILT_IN_MODULES: &[&str] = &["fts3", "fts4", "fts5", "rtree", "rtree_i32", "geopoly"];
 
 /// The statement's capabilities, with what the database's schema adds to a write: a trigger on a
 /// table it writes runs code the engine does not read; a foreign key's action writes the table
@@ -217,62 +205,4 @@ fn unread(capabilities: &mut Capabilities) {
     capabilities.ddl = true;
     capabilities.session = true;
     capabilities.external = true;
-}
-
-/// The tables a statement reads, a view's included with what it reads, and the functions it calls.
-#[derive(Default)]
-struct Walk {
-    read: Vec<String>,
-    functions: Vec<String>,
-}
-
-impl Walk {
-    fn node(&mut self, n: &Node) {
-        if n.op == "function" {
-            if let Some(name) = &n.name {
-                self.functions.push(name.clone());
-            }
-        }
-        if let Some(q) = &n.select {
-            self.sel(q);
-        }
-        for child in n.left.iter().chain(&n.right) {
-            self.node(child);
-        }
-        for child in n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by) {
-            self.node(child);
-        }
-    }
-
-    fn sel(&mut self, s: &Sel) {
-        for s in s.arms() {
-            self.arm(s);
-        }
-    }
-
-    fn arm(&mut self, s: &Sel) {
-        for c in &s.columns {
-            self.node(&c.expr);
-        }
-        for f in &s.from {
-            // A view keeps the name the statement writes, and reads what its subquery does. A WITH
-            // query, and a recursive one's read of itself, is no table: SQLite resolved each name
-            // where it stands, so a table of a WITH query's name read elsewhere is still read.
-            if !f.cte && !f.recursive && !f.tab_func {
-                self.read.extend(f.table.clone());
-            }
-            if f.tab_func {
-                self.functions.extend(f.table.clone());
-            }
-            if let Some(q) = &f.subquery {
-                self.sel(q);
-            }
-            for n in f.args.iter().chain(&f.on) {
-                self.node(n);
-            }
-        }
-        for n in s.rows.iter().flatten().chain(&s.where_).chain(&s.group_by).chain(&s.having).chain(&s.order_by).chain(&s.limit).chain(&s.offset) {
-            self.node(n);
-        }
-    }
 }

@@ -41,7 +41,8 @@ impl Database for Sqlite {
         crate::errors::errors(analysis, host)
     }
 
-    /// A SELECT writes nothing on SQLite, which has no writing function and no locking clause.
+    /// A SELECT writes no row of its own on SQLite, which has no locking clause; what it reaches
+    /// past its rows (a function of the host's, a PRAGMA read as a table) its capabilities say.
     fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
         Some(analysis.kind == Some(reylo_engine_core::types::StatementKind::Select))
     }

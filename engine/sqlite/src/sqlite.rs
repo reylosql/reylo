@@ -5287,13 +5287,117 @@ mod tests {
         assert_eq!(odd("select id from ordered"), 0);
     }
 
-    #[test]
-    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
-        let schema = vec!["create table t (id integer primary key)".to_string()];
-        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
-            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
-            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+    /// What a statement may do, as the analysis says it, on a schema with an index, an FTS5 table
+    /// and its vocabulary, a dbstat table and a view.
+    fn capabilities_of(sql: &str, extras: &Extras) -> crate::types::Capabilities {
+        let schema = [
+            "create table t (id integer primary key, name text, data text)",
+            "create index t_name on t (name)",
+            "create table other (id integer primary key, name text)",
+            "create view names as select name from other",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table words using fts5vocab (docs, row)",
+            "create virtual table pages using dbstat",
+        ]
+        .map(String::from);
+        let analysis = analyze_ddl(sql, &schema, extras).analysis;
+        assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+        analysis.capabilities.unwrap()
+    }
+
+    fn named(tables: &[(&str, crate::types::Access)]) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities::default();
+        for (table, access) in tables {
+            capabilities.touch(*table, *access);
         }
+        capabilities
+    }
+
+    /// Any table, with the effects named.
+    fn any_table(ddl: bool, session: bool, external: bool) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities { ddl, session, external, ..Default::default() };
+        capabilities.unknown_tables();
+        capabilities
+    }
+
+    #[test]
+    fn a_pragma_does_the_same_as_a_command_and_as_a_table() {
+        use crate::types::Access::Read;
+        let every_table = any_table(true, false, false);
+        // PRAGMA optimize may run ANALYZE, which writes sqlite_stat1; a check reads every table.
+        for pragma in ["optimize", "integrity_check", "quick_check", "foreign_key_check"] {
+            for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1")] {
+                assert_eq!(capabilities_of(&sql, &Extras::default()), every_table, "{sql}");
+            }
+        }
+        for sql in ["select * from pragma_optimize(0x10002)", "select * from pragma_integrity_check('t')", "select * from pragma_foreign_key_check('t')", "select count(*) as n from t, pragma_quick_check"] {
+            assert_eq!(capabilities_of(sql, &Extras::default()).tables, every_table.tables, "{sql}");
+        }
+        // One that reads a setting or the schema reads no table's rows, with or without parentheses.
+        for sql in ["select * from pragma_table_info('t')", "select * from pragma_table_info where arg = 't'", "select name from pragma_index_list('t')", "select * from pragma_journal_mode", "select * from pragma_user_version", "select name from pragma_function_list"] {
+            assert_eq!(capabilities_of(sql, &Extras::default()), named(&[]), "{sql}");
+        }
+        assert_eq!(capabilities_of("select t.id, c.name from t join pragma_table_info('t') c", &Extras::default()), named(&[("t", Read)]));
+        // A check limited to a number of errors sets nothing.
+        assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), every_table);
+    }
+
+    #[test]
+    fn sqlite_s_own_functions_and_modules_reach_nothing_the_statement_does_not_name() {
+        use crate::types::Access::Read;
+        let none = Extras::default();
+        for (sql, tables) in [
+            ("select data ->> '$.a' as a, data -> 'b' as b from t", vec![("t", Read)]),
+            ("select value from json_each('[1,2]')", vec![]),
+            ("select t.id from t, json_each(t.data) j where j.value = 1", vec![("t", Read)]),
+            ("select body from docs where docs match 'x'", vec![("docs", Read)]),
+            ("select body from docs('x')", vec![("docs", Read)]),
+            ("select highlight(docs, 0, '[', ']') as h from docs where docs match 'x' order by rank", vec![("docs", Read)]),
+            ("select term from words where term like 'a%'", vec![("words", Read)]),
+            ("select fts5_source_id() as v, sqlite_version() as w, unistr('a') as u", vec![]),
+            ("select name from names", vec![("names", Read), ("other", Read)]),
+            ("select value from generate_series(1, 3)", vec![]),
+            ("select uuid4() as id, vector_extract(vector('[1]')) as v", vec![]),
+            ("select id from t where name regexp 'x'", vec![("t", Read)]),
+            // A FILTER's subquery, and an UPDATE's FROM, read their tables too.
+            ("select count(*) filter (where id in (select id from other)) as n from t", vec![("other", Read), ("t", Read)]),
+        ] {
+            assert_eq!(capabilities_of(sql, &none), named(&tables), "{sql}");
+        }
+        let mut written = named(&[("other", Read), ("t", crate::types::Access::Write)]);
+        assert_eq!(capabilities_of("update t set name = o.name from other o where o.id = t.id", &none), written, "update from");
+        written.touch("names", Read);
+        assert_eq!(capabilities_of("update t set name = n.name from names n", &none), written, "update from a view");
+        // dbstat and sqlite_dbpage read every table's pages, by their module's own table or one of the schema.
+        for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage"] {
+            assert!(capabilities_of(sql, &none).tables_unknown(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_function_of_the_hosts_runs_code_the_engine_does_not_read() {
+        let unread = || any_table(true, true, true);
+        let registered = Extras { total: vec![TotalFunction { name: "slugify".into(), arity: 1, returns: Affinity::Text }], host: None };
+        for sql in [
+            "select slugify(name) as s from t",
+            "select count(*) filter (where slugify(name) = 'x') as n from t",
+            "select id from t where id in (select id from other where slugify(name) = 'x')",
+            "update t set name = o.n from (select id, slugify(name) as n from other) o where o.id = t.id",
+            "insert into t (name) values (slugify('A')) returning slugify(name) as s",
+        ] {
+            assert_eq!(capabilities_of(sql, &registered), unread(), "{sql}");
+        }
+        // In a view the statement reads, too.
+        let schema = ["create table t (id integer primary key, name text)", "create view slugs as select slugify(name) as s from t"].map(String::from);
+        assert_eq!(analyze_ddl("select s from slugs", &schema, &registered).analysis.capabilities.unwrap(), unread());
+        // A function the host's SQLite lists that this one lacks is the host's, load_extension
+        // among them, which this SQLite leaves out: without the host's list, a call to it is refused.
+        let listing = |names: &[&str]| Extras { total: vec![], host: Some(names.iter().map(|&name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) };
+        assert_eq!(capabilities_of("select load_extension('x') as e", &listing(&["load_extension"])), unread());
+        let refused = analyze_ddl("select load_extension('x') as e", &[], &Extras::default()).analysis;
+        assert!(refused.diagnostics.iter().any(|d| d.message.contains("no such function: load_extension")), "{:?}", refused.diagnostics);
+        // One both have is this SQLite's.
+        assert_eq!(capabilities_of("select lower(name) as n from t", &listing(&["lower"])), named(&[("t", crate::types::Access::Read)]));
     }
 
     #[test]

@@ -22,7 +22,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 8;
+pub const TREE_VERSION: u32 = 9;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -55,10 +55,17 @@ pub struct Tree {
     pub readonly: bool,
     #[serde(default)]
     pub tables: HashMap<String, TableInfo>,
-    /// Each virtual table the statement reads or writes, which `tables` leaves out, with its
-    /// module's name (`fts5`, `rtree`, one the application registers).
+    /// Each virtual table the statement reads or writes, which `tables` leaves out, by its name.
     #[serde(default)]
-    pub virtual_tables: HashMap<String, String>,
+    pub virtual_tables: HashMap<String, VirtualTable>,
+    /// Each view the statement reads, which `tables` leaves out too, by the name its DDL spells.
+    #[serde(default)]
+    pub views: Vec<String>,
+    /// Whether the statement, or a view it reads, calls a function whose code is the host's: one
+    /// the host's connection registers, one its SQLite lists that the embedded one lacks, or one
+    /// its schema calls that the embedded one lacks, each of which the replay stubs.
+    #[serde(default)]
+    pub host_calls: bool,
     /// The schema's triggers, as SQLite parsed them.
     #[serde(default)]
     pub triggers: Vec<TriggerInfo>,
@@ -113,6 +120,16 @@ pub struct TriggerInfo {
     pub table: String,
     pub timing: String,
     pub event: String,
+}
+
+/// A virtual table: its module's name (`fts5`, `pragma_table_info`), as the DDL spells it, and
+/// whether it is the module's own table, which SQLite makes for a module a statement calls by its
+/// name (`json_each(…)`, `pragma_table_info`, `dbstat`), and no table of the schema.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VirtualTable {
+    pub module: String,
+    pub eponymous: bool,
 }
 
 /// A PRAGMA: its name, lowercased and its schema left off, and whether it is given a value
@@ -593,7 +610,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "triggers", "pragma"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "ddlSelect", "tables", "virtualTables", "views", "hostCalls", "triggers", "pragma"] }
     }
 }
 
@@ -814,7 +831,7 @@ mod tests {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "ddlSelect": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "views": [], "hostCalls": false, "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {

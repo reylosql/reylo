@@ -143,6 +143,36 @@ using fts5(body);
   assert.deepEqual(commented!.capabilities, { tables: {} });
 });
 
+test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
+  const url = `file:${sqliteFile(`
+    create table t (id integer primary key, name text, data text);
+    create index t_name on t (name);
+    create virtual table docs using fts5(body);
+  `)}`;
+  const [optimize, optimized, checked, info, stat, arrow, search, extension] = await same(url, [
+    "select * from pragma_optimize",
+    "select * from pragma_optimize(0x10002)",
+    "select * from pragma_foreign_key_check",
+    "select name from pragma_table_info('t')",
+    "select name, pageno from dbstat",
+    "select data ->> '$.a' as a from t",
+    "select body from docs where docs match :q",
+    "select load_extension('x') as e",
+  ]);
+  // A PRAGMA read as a table runs the PRAGMA: optimize may run ANALYZE, which writes sqlite_stat1, and a check reads every table.
+  assert.deepEqual(optimize!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(optimized!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(checked!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(info!.capabilities, { tables: {} });
+  // dbstat reads every table's pages.
+  assert.deepEqual(stat!.capabilities, { tables: "unknown" });
+  // SQLite's own operators and modules reach no further than the tables the statement names.
+  assert.deepEqual(arrow!.capabilities, { tables: { t: "read" } });
+  assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
+  // A function only the connection's SQLite has runs code the engine does not read.
+  assert.deepEqual(extension!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+});
+
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_capabilities", `
     create table users (id int8 primary key generated always as identity, email text not null);
