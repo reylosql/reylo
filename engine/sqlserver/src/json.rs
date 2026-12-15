@@ -481,7 +481,8 @@ mod tests {
         // The server refusing the subquery's aggregates in its WHERE as `refuses` says.
         let unwrapped = |sql: &str, refuses: bool| {
             let statement = Parser::parse_sql(&MsSqlDialect {}, &format!("select ({sql} for json path, without_array_wrapper) as doc from users u")).unwrap().pop().unwrap();
-            plan(&statement, &Levels::new(Some(&statement), |_| Some(refuses))).columns.pop().unwrap()
+            let levels = Levels::new(Some(&statement), |_| Some(refuses));
+            plan(&statement, &levels).columns.pop().unwrap()
         };
         // Its own aggregates: one row, one object, whatever the server says.
         assert!(matches!(unwrapped("select count(*) as n, max(p.at) as last from posts p where p.user_id = u.id", false), Some(Json::Object { .. })));
