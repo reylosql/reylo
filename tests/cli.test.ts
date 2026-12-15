@@ -386,7 +386,10 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
   const owner = `reylo_compare_owner_${process.pid}`;
   t.after(async () => {
     try {
-      await sql.unsafe(`drop role if exists ${login}, ${owner}`);
+      await sql.unsafe(`
+        alter default privileges for role ${login} in schema public revoke select on tables from ${owner};
+        drop role ${login}, ${owner};
+      `);
     } finally {
       await drop();
     }
@@ -397,19 +400,27 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
     create role ${login} login createdb;
     create role ${owner};
     grant ${owner} to ${login};
+    alter default privileges for role ${login} in schema public grant select on tables to ${owner};
   `);
   const root = project();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "reylo", "migrations");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "init.sql"), `
+    create table public.prices (amount int);
     grant create on schema public to ${owner};
     create schema ${owner} authorization ${owner};
     set local role ${owner};
     create table ${owner}.items (id int);
     create table public.items (id int);
   `);
-  writeFileSync(join(dir, "20261212000000_price.sql"), `set local role ${owner}; alter table items add price int`);
+  // Reading prices requires the login's default SELECT grant, even when
+  // an administrator created the shadow.
+  writeFileSync(join(dir, "20261212000000_price.sql"), `
+    set local role ${owner};
+    select amount from public.prices;
+    alter table items add price int;
+  `);
   writeFileSync(join(root, "owner.sql"), `select * from ${owner}.items`);
   writeFileSync(join(root, "public.sql"), "select * from public.items");
   const check = () => {

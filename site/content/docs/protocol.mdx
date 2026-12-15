@@ -316,7 +316,9 @@ When analyzing more than one statement, Reylo inserts `file` as the first key of
 
 ### `--migration` [#migration]
 
-Reylo replays one project's migrations on a shadow database to compare queries before and after. Only run trusted migrations:
+Reylo replays one project's migrations on a shadow database to compare queries before and after.
+
+Only run trusted migrations:
 
 ```terminal
 $ reylo analyze queries --migration 20261212000000_unique_code

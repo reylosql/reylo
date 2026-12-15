@@ -2734,7 +2734,7 @@ impl Server {
     /// restores before either endpoint is read. Let it make the database,
     /// then use the project's own login throughout replay and analysis.
     pub(crate) async fn comparison_shadow(&mut self, target: &mut Db, target_url: &str) -> Result<Option<Shadow>, Error> {
-        let Server::Postgres { admin, url, .. } = self else { return Ok(None) };
+        let Server::Postgres { admin, url, privileges, copy_privileges, .. } = self else { return Ok(None) };
         if url == target_url || pg_rows(admin, "select 1 where pg_catalog.current_setting('is_superuser') = 'on'").await?.is_empty() {
             return Ok(None);
         }
@@ -2742,6 +2742,11 @@ impl Server {
                         from pg_catalog.pg_settings where name = 'search_path' and pg_catalog.current_setting('is_superuser') = 'off'";
         let roles = target.rows(identity).await?;
         let Some(role) = roles.first() else { return Ok(None) };
+        // The administrator installs the environment, but only the replay
+        // role's defaults apply to objects created by the migrations.
+        if *copy_privileges && !privileges.is_empty() {
+            *privileges = default_privileges_for(target.rows(&default_privileges_read()).await?, Some(role.text("actor")));
+        }
         let mut shadow = self.pg_shadow(None).await?;
         let prepared = async {
             // The random database just created must be on the target's
@@ -3420,6 +3425,11 @@ pub(crate) fn default_privileges_read() -> String {
 
 /// [`default_privileges`] from the rows of its read.
 pub(crate) fn default_privileges_of(rows: Vec<Row>) -> Vec<String> {
+    default_privileges_for(rows, None)
+}
+
+/// Name the migration runner only when another role installs its defaults.
+fn default_privileges_for(rows: Vec<Row>, runner: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for r in rows {
         let objects = match r.text("kind") {
@@ -3431,7 +3441,11 @@ pub(crate) fn default_privileges_of(rows: Vec<Row>) -> Vec<String> {
             "L" => "large objects",
             _ => continue,
         };
-        let role = if r.flag("mine") { String::new() } else { format!(" for role {}", r.text("role")) };
+        let role = if r.flag("mine") {
+            runner.map(|name| format!(" for role {}", ident(name))).unwrap_or_default()
+        } else {
+            format!(" for role {}", r.text("role"))
+        };
         let head = format!("alter default privileges{role}{}", r.get("schema").map(|s| format!(" in schema {s}")).unwrap_or_default());
         let grants: Vec<serde_json::Value> = serde_json::from_str(r.text("acl")).unwrap_or_default();
         let public = |privilege: &str| grants.iter().any(|g| g["grantee"] == "public" && g["privilege"] == privilege);
