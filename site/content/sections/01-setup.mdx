@@ -180,7 +180,7 @@ export default defineConfig({
 });
 ```
 
-Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one. If a Rollup watch filter excludes Reylo's retry signal, a rejected build waits for another matching file change before rebuilding.
+Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one. If Reylo cannot create watch signals, changes to missing project files or a rejected build may need another watched edit. A Rollup watch filter that excludes the retry signal can also delay a rejected build.
 
 See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/main/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/main/examples/rolldown).
 
@@ -241,7 +241,7 @@ await esbuild.build({
 });
 ```
 
-Discard output from a failed build: esbuild can write files before reporting an error.
+Discard output from a failed build: esbuild can write files before reporting an error. If Reylo cannot create its retry signal, a rejected watch build may need another watched edit to restart.
 
 If you bundle a CommonJS driver like `pg` or `mysql2` as ESM, provide `require` in a banner:
 

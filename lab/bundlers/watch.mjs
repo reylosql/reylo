@@ -13,7 +13,7 @@ const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CON
 before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
 after(() => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
 
-async function watch(host, root, built, { include, exclude, disabled, cache, startup }) {
+async function watch(host, root, built, { include, exclude, disabled, cache, startup, noTemp, warnings }) {
   const input = join(root, "q.sql");
   const file = join(root, "out.js");
   const external = /^reylo(\/|$)/;
@@ -50,8 +50,10 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
     return () => server.close();
   }
   const { watch } = await import(host);
-  const plugins = [cache?.plugin, reylo(), startup].filter(Boolean);
-  const watcher = await watch({ input: cache?.entry ?? input, external: [external], plugins, output: { file, format: "es" }, watch: { include, exclude } });
+  const plugin = reylo();
+  if (noTemp) plugin.configResolved({ root });
+  const plugins = [cache?.plugin, plugin, startup].filter(Boolean);
+  const watcher = await watch({ input: cache?.entry ?? input, external: [external], plugins, output: { file, format: "es" }, watch: { include, exclude }, ...(warnings && { onwarn: warning => warnings.push(warning.message) }) });
   watcher.on("event", event => {
     if (event.code === "ERROR") built(String(event.error));
     if (event.code === "BUNDLE_END") {
@@ -62,7 +64,7 @@ async function watch(host, root, built, { include, exclude, disabled, cache, sta
   return () => watcher.close();
 }
 
-for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
+for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup startup", "rollup recovery startup", "rollup no temp", "rolldown", "rolldown startup", "rolldown filtered startup", "rolldown excluded existing startup", "rolldown no temp", "webpack", "webpack startup", "webpack late startup", "rspack", "rspack startup", "rspack late startup", "vite", "vite disabled"]) {
   test(name, async t => {
     const host = name.split(" ")[0];
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "reylo-watch-")));
@@ -105,13 +107,24 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     };
     if (name === "rollup") writeFileSync(entry, source);
     const startup = name.endsWith(" startup");
-    const close = await watch(host, app, code => {
+    const temp = Object.fromEntries(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));
+    const warnings = [];
+    const restoreTemp = () => { for (const [key, value] of Object.entries(temp)) if (value === undefined) delete process.env[key]; else process.env[key] = value; };
+    if (name.endsWith(" no temp")) for (const key of Object.keys(temp)) process.env[key] = join(repo, "missing-temp");
+    let close;
+    t.after(async () => {
+      try { await close?.(); await releaseConnections(); }
+      finally { restoreTemp(); rmSync(repo, { recursive: true, force: true }); }
+    });
+    close = await watch(host, app, code => {
       builds++;
       next.resolve(code);
     }, {
       include: name === "rollup filtered" ? [query, join(repo, ".env"), ...selectors.map(([path]) => path)] : undefined,
       exclude: name === "rolldown filtered startup" || name === "rolldown excluded existing startup" ? "**/unrelated.txt" : undefined,
       disabled: name === "vite disabled",
+      noTemp: name.endsWith(" no temp"),
+      warnings,
       cache: name === "rollup" ? { entry, plugin } : undefined,
       startup: startup && {
         name: "create-during-build",
@@ -123,11 +136,6 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
           await delay(800);
         },
       },
-    });
-    t.after(async () => {
-      await close();
-      await releaseConnections();
-      rmSync(repo, { recursive: true, force: true });
     });
     const expect = async (column, settle = true) => {
       const code = await Promise.race([next.promise, delay(5000, "", { ref: false })]);
@@ -150,6 +158,25 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
       return;
     }
     await expect("email");
+    if (name.endsWith(" no temp")) {
+      assert.ok(warnings.some(message => message.includes("cannot create watch signals")));
+      const before = builds;
+      mkdirSync(join(app, "dist"));
+      writeFileSync(join(app, "dist", "output.js"), "unrelated");
+      await delay(800);
+      assert.equal(builds, before, "output directory changes do not rebuild");
+      writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./phone.db\n");
+      await expect("phone");
+      writeFileSync(query, sql + "\n");
+      await expect("phone");
+      restoreTemp();
+      writeFileSync(join(repo, ".env"), "DATABASE_URL=file:./email.db\n");
+      writeFileSync(query, sql + "\n\n");
+      await expect("email");
+      writeFileSync(...selectors[0]);
+      await expect("phone");
+      return;
+    }
     if (name === "rollup") {
       assert.equal(transforms, 1);
       writeFileSync(entry, source + "\n");
