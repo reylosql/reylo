@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { defineQuery, stream, where, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { pg as postgresType } from "./descriptors.ts";
-import { closeSessions, driver, MODULE, pgLive, postgresDatabase } from "./helpers.ts";
+import { closeSessions, driver, MODULE, PG, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const setup = "create table items(id int primary key); insert into items select generate_series(1, 9); create sequence seq";
 const list = defineQuery<{}, { id: number }, "many", "postgres">({
@@ -96,6 +97,28 @@ test("a Postgres import streams the same rows as .run(), with its own codecs and
     await pool.end();
     await closeSessions();
     await own.drop();
+  }
+});
+
+test("a separately bundled query names its SQL file on parameter and decoding errors", { skip: pgLive }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "reylo-copy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outfile = join(dir, "index.mjs");
+  await build({ entryPoints: [join(ROOT, "src", "index.ts")], bundle: true, platform: "node", format: "esm", outfile });
+  const { defineQuery: define } = await import(pathToFileURL(outfile).href) as typeof import("../src/index.ts");
+  assert.notEqual(define, defineQuery);
+  const read = define<{ id: number }, unknown, "many", "postgres">({
+    source: "separate.sql", dialect: "postgres", cardinality: "many", readOnly: true,
+    sql: "select array[array[$1::int]] as a", params: ["id"], inputs: { id: { type: postgresType("int4"), nullable: false } }, columns: [["a", "int[]"]],
+  });
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: PG, max: 1 });
+  try {
+    await assert.rejects(Array.fromAsync(stream(pool, read, { id: null! })), /separate\.sql: Parameter "id" is null/);
+    assert.equal(pool.totalCount, 0);
+    await assert.rejects(Array.fromAsync(stream(pool, read, { id: 1 })), /separate\.sql: Column "a" holds an array of 2 dimensions/);
+  } finally {
+    await pool.end();
   }
 });
 

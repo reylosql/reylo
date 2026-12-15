@@ -664,6 +664,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
         return (rows.length ? element(rows[0]) : null) as Materialize<Row, C>;
     }
   }
-  Object.defineProperty(query, MODULE, { value: module });
+  // A stream may come from another bundle, with different ParameterError and DecodeError classes.
+  Object.defineProperty(query, MODULE, { value: Object.assign(module, { named }) });
   return query as Query<Params, Row, C, D> & QueryColumns<Row>;
 }

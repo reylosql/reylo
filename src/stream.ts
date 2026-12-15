@@ -142,11 +142,11 @@ export async function* stream<P, Row>(
   statement: Pick<Query<P, Row, "many", "postgres">, "dialect" | "cardinality" | "~reylo" | "~standard">,
   ...[params, options]: StreamArgs<NoInfer<P>>
 ): AsyncIterable<Row> {
-  const module = (statement as { [MODULE]?: QueryModule })?.[MODULE];
+  const module = (statement as { [MODULE]?: QueryModule & { named?: ReturnType<typeof errorsAt> } })?.[MODULE];
   if (!module) throw new TypeError("stream() takes a Reylo query.");
   const query = statement["~standard"].query;
   const where = module.source ? `${module.source}: ` : "";
-  const named = errorsAt(where);
+  const named = module.named ?? errorsAt(where);
   const columns = module.columns;
   if (module.readOnly !== true || query.dialect !== "postgres" || query.cardinality !== "many" || !columns) throw new TypeError(`${where}stream() takes a read-only, many-row Postgres query with known columns.`);
   const pg = cursorPool(pool);
