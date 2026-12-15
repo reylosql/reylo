@@ -451,6 +451,32 @@ test("analyze resolves Postgres names after a migration switches roles", { skip:
   await checkPath(owner);
 });
 
+test("analyze leaves a later Postgres extension out of both earlier endpoints", { skip: pgLive }, async (t) => {
+  const { url, drop } = await postgresDatabase("reylo_compare_extension", "create extension pgcrypto; create extension hstore");
+  t.after(drop);
+  const root = project();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "reylo", "migrations");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "init.sql"), "create table items (id int)");
+  writeFileSync(join(dir, "20261212000000_price.sql"), "alter table items add price int");
+  writeFileSync(join(dir, "20261213000000_hash.sql"), "create extension pgcrypto");
+  writeFileSync(join(dir, "20261214000000_later.sql"), "select 'create extension hstore'; create extension if not exists hstore; drop table absent");
+  writeFileSync(join(root, "digest.sql"), "select public.digest('data'::text, 'sha256'::text)");
+  writeFileSync(join(root, "store.sql"), "select public.hstore('a'::text, 'b'::text)");
+  const compare = (name: string) => {
+    const run = reylo(root, ["analyze", "digest.sql", "store.sql", "--url", url, "--migration", name], { env: { REYLO_NO_CACHE: "1" } });
+    assert.equal(run.status, 1, run.err || run.out);
+    const report = JSON.parse(run.out);
+    assert.equal(report.checked, 1);
+    assert.deepEqual(report.unchecked.map((u: { file: string }) => u.file), ["digest.sql"]);
+    assert.match(report.unchecked[0].before[0].message, /digest/);
+    return report.unchecked[0].after;
+  };
+  assert.match(compare("20261212000000_price")[0].message, /digest/);
+  assert.deepEqual(compare("20261213000000_hash"), []);
+});
+
 test("analyze keeps the previous deployer's default grants on that role", { skip: pgLive }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_compare_previous");
   const login = `reylo_current_${process.pid}`;
@@ -473,6 +499,7 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
     create role ${previous} login createdb;
     create role ${reader};
     grant ${reader} to ${login}, ${previous};
+    grant ${previous} to ${login};
     create table public.__reylo_migrations (name text);
     alter table public.__reylo_migrations owner to ${previous};
     alter default privileges for role ${previous} grant select on tables to ${reader};
@@ -483,8 +510,10 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "reylo", "migrations");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "init.sql"), "create table items (id int)");
+  const init = join(dir, "init.sql");
+  writeFileSync(init, `select 'set role ${previous}'; create table items (id int)`);
   writeFileSync(join(dir, "20261212000000_read.sql"), `set local role ${reader}; select id from items`);
+  writeFileSync(join(dir, "20261213000000_later.sql"), `set role ${previous}`);
   // The previous deployer can also be the login building the shadow.
   const builder = new URL(url);
   builder.username = previous;
@@ -500,6 +529,18 @@ test("analyze keeps the previous deployer's default grants on that role", { skip
     assert.equal(run.status, 2, run.err || run.out);
     assert.match(run.err, /permission denied for table items/);
   }
+  // Here the builder would have to be both the project role and the
+  // explicitly selected creator, whose defaults differ.
+  writeFileSync(init, `grant create on schema public to ${previous}; set local role "${previous}"; create table items (id int)`);
+  for (const shadow of [url, ""]) {
+    const run = compare(shadow);
+    assert.equal(run.status, 0, run.err || run.out);
+  }
+  const conflict = compare(builder.href);
+  assert.equal(conflict.status, 2);
+  assert.match(conflict.err, /shadow_url.*role/i);
+  assert.equal(conflict.out, "");
+  writeFileSync(init, "create table items (id int)");
   await sql.unsafe(`alter default privileges for role ${login} grant select on tables to ${reader}`);
   for (const shadow of shadows) {
     const run = compare(shadow);

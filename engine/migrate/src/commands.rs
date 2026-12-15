@@ -5362,20 +5362,43 @@ async fn with_shadows(mut db: Db, opts: &Options) -> Result<(Db, Server, usize),
 /// The server the shadows of `db` are made on, set up as the project's files say.
 #[cfg(feature = "cli")]
 async fn shadow_server(db: &mut Db, opts: &Options) -> Result<Server, Error> {
-    shadow_server_for(db, opts, crate::db::Runner::HistoryOwner).await
+    shadow_server_for(db, opts, None).await
 }
 
 #[cfg(feature = "cli")]
-async fn shadow_server_for(db: &mut Db, opts: &Options, runner: crate::db::Runner) -> Result<Server, Error> {
+struct Comparison<'a> {
+    history: &'a [&'a str],
+    replay: &'a [&'a str],
+}
+
+#[cfg(feature = "cli")]
+async fn shadow_server_for(db: &mut Db, opts: &Options, comparison: Option<Comparison<'_>>) -> Result<Server, Error> {
+    use crate::db::Runner;
+    let copy = !sets_default_privileges(opts);
+    let runner = match &comparison {
+        Some(c) => Runner::CurrentUser(if copy { c.replay } else { &[] }),
+        None => Runner::HistoryOwner,
+    };
     let mut server = Server::open_for(db, &opts.url, opts.shadow_url.as_deref(), runner).await?;
-    server.copy_default_privileges(!sets_default_privileges(opts));
+    server.copy_default_privileges(copy);
     if let Some(on) = api_began(db).await? {
         server.began_with(on);
     }
     if let Some(extensions) = extensions_began(db).await? {
         server.began_with_extensions(extensions);
     }
-    server.leave_extensions(left_extensions(&server, opts));
+    let mut leave = left_extensions(&server, opts);
+    if let Some(c) = comparison.filter(|c| db.dialect() == Dialect::Postgres && c.replay.len() < c.history.len()) {
+        // A later unconditional CREATE means the extension couldn't
+        // have been preinstalled. An IF NOT EXISTS in a draft doesn't.
+        for name in extensions_begun_without(c.history) {
+            let name = name.to_lowercase();
+            if !leave.contains(&name) && !crate::catalog::PLATFORM_OWN_EXTENSIONS.contains(&name.as_str()) {
+                leave.push(name);
+            }
+        }
+    }
+    server.leave_extensions(leave);
     server.leave_schemas(created_schemas(opts));
     if creates_platform_publication(opts) {
         server.leave_platform();
@@ -6813,9 +6836,10 @@ pub async fn compare_migrations<T>(mut opts: Options, range: &str, read: impl As
     let mut db = Db::open(&opts).await?;
     let result = async {
         let version = if opts.shadow_url.is_some() { Some(server_version(&mut db).await?) } else { None };
-        let mut server = shadow_server_for(&mut db, &opts, crate::db::Runner::CurrentUser).await?;
-        let texts: Vec<_> = prefix.iter().map(|m| m.sql.as_str()).collect();
-        let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
+        let history: Vec<_> = files.iter().map(|m| m.sql.as_str()).collect();
+        let replay = &history[..=end];
+        let mut server = shadow_server_for(&mut db, &opts, Some(Comparison { history: &history, replay })).await?;
+        let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, replay).await;
         let lane = shadows.comparison_lane(&mut db).await?;
         let mut endpoint = async |steps: &[Migration]| {
             shadows.push(lane, steps.iter().map(Step::of));

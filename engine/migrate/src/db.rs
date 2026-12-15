@@ -2416,9 +2416,23 @@ async fn pg_substitute_path(target: &mut Db, startup: &Row) -> Result<String, Er
 /// A comparison replays as the current project role, regardless of who
 /// last deployed to the database supplying its settings.
 #[cfg(feature = "cli")]
-pub(crate) enum Runner {
+pub(crate) enum Runner<'a> {
     HistoryOwner,
-    CurrentUser,
+    CurrentUser(&'a [&'a str]),
+}
+
+/// A SET ROLE statement, not a mention in a comment or a string.
+#[cfg(feature = "cli")]
+fn selects_role(texts: &[&str], role: &str) -> bool {
+    use syntax::postgres::protobuf::{self, node::Node as N};
+    texts.iter().any(|sql| {
+        let Ok(parsed) = syntax::postgres::parse(sql, 0) else { return false };
+        parsed.protobuf.stmts.iter().any(|raw| {
+            let Some(N::VariableSetStmt(set)) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) else { return false };
+            matches!(set.name.as_str(), "role" | "session_authorization")
+                && matches!(set.args.first().and_then(|a| a.node.as_ref()), Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) if s.sval == role)
+        })
+    })
 }
 
 #[cfg(feature = "cli")]
@@ -2429,7 +2443,7 @@ impl Server {
         Self::open_for(target, url, shadow_url, Runner::HistoryOwner).await
     }
 
-    pub(crate) async fn open_for(target: &mut Db, url: &str, shadow_url: Option<&str>, runner: Runner) -> Result<Server, Error> {
+    pub(crate) async fn open_for(target: &mut Db, url: &str, shadow_url: Option<&str>, runner: Runner<'_>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
         if shadow_url.is_some() && target.is_dsql() {
             return Err(Error::new("Aurora DSQL takes no shadow_url, since Reylo makes a temporary cluster for its checks: unset shadow_url".into()));
@@ -2470,7 +2484,7 @@ impl Server {
                 };
                 let mine = target.rows(&props("datname = current_database()")).await?.into_iter().next();
                 // The maintenance database's, which the refusal of an unknown locale names.
-                let maintenance = pg_rows(&admin, "select current_user as actor, datcollate as collate from pg_database where datname = current_database()").await?.into_iter().next().unwrap_or_default();
+                let maintenance = pg_rows(&admin, "select current_user as actor, current_setting('is_superuser') as superuser, datcollate as collate from pg_database where datname = current_database()").await?.into_iter().next().unwrap_or_default();
                 let own = maintenance.text("collate");
                 // A libc locale is named as the shadow server's system names it, which another
                 // system may spell otherwise (Linux's `en_US.utf8` is macOS's `en_US.UTF-8`).
@@ -2545,11 +2559,19 @@ impl Server {
                 settings.push(format!("{setting}={}", if names { "on" } else { "off" }));
                 let privileges = match runner {
                     Runner::HistoryOwner => default_privileges(target).await?,
-                    Runner::CurrentUser => {
+                    Runner::CurrentUser(replay) => {
                         let mut rows = target.rows(&default_privileges_query("pg_get_userbyid(d.defaclrole) = current_user")).await?;
                         // A separate login standing in for the project takes
-                        // the project's defaults, not its own as well.
-                        rows.retain(|r| r.flag("mine") || r.text("owner") != maintenance.text("actor"));
+                        // the project's defaults, not its own as well. It
+                        // can't do both jobs if a migration selects it too.
+                        let builder = maintenance.text("actor");
+                        let defaults = |role: &str| rows.iter().filter(|r| r.text("owner") == role)
+                            .map(|r| (r.get("schema"), r.text("kind"), r.text("acl"))).collect::<std::collections::BTreeSet<_>>();
+                        if builder != path.text("actor") && maintenance.text("superuser") != "on"
+                            && defaults(builder) != defaults(path.text("actor")) && selects_role(replay, builder) {
+                            return Err(Error::new(format!("The shadow_url role {} can't stand in for the project and keep its own default privileges when a migration selects it. Use a different shadow login.", ident(builder))));
+                        }
+                        rows.retain(|r| r.flag("mine") || r.text("owner") != builder);
                         default_privileges_of(rows)
                     }
                 };
