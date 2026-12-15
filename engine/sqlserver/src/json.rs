@@ -197,10 +197,6 @@ impl Builder<'_> {
                     FunctionArguments::List(list) => list.clauses.as_slice(),
                     _ => &[],
                 };
-                let arg = |a: &FunctionArg| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
-                    _ => None,
-                };
                 match name.as_str() {
                     "json_object" => {
                         let absent = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
@@ -215,15 +211,15 @@ impl Builder<'_> {
                     }
                     "json_array" => {
                         let skips_nulls = !clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull)));
-                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(&v, level, probe))).collect();
+                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level, probe))).collect();
                         Some(Json::Tuple { items: items?, skips_nulls })
                     }
                     // `json_query(x)` is the document `x` holds; a path picks part of it, which may be
                     // missing or no object or array, so NULL.
                     "json_query" => {
                         let inner = args.first().and_then(|a| arg(a))?;
-                        let whole = args.len() == 1 || args.get(1).and_then(|a| arg(a)).and_then(|p| text(&p)).is_some_and(|p| p.trim() == "$");
-                        match self.shape(&inner, level, probe, true) {
+                        let whole = args.len() == 1 || args.get(1).and_then(|a| arg(a)).and_then(text).is_some_and(|p| p.trim() == "$");
+                        match self.shape(inner, level, probe, true) {
                             Some(s) if whole => Some(s),
                             _ => Some(Json::Any { nullable: true }),
                         }
@@ -235,15 +231,15 @@ impl Builder<'_> {
                         let (first, empty) = (arg(args[0])?, arg(args[1])?);
                         // Inside a document a `without_array_wrapper` subquery stays text, and so
                         // does `isnull` of it.
-                        let mut inner = &first;
+                        let mut inner = first;
                         while let Expr::Nested(e) = inner {
                             inner = e;
                         }
                         if !top && matches!(inner, Expr::Subquery(q) if is_for_json(q) && unwrapped(q)) {
-                            return Some(Json::Text { nullable: text(&empty).is_none() });
+                            return Some(Json::Text { nullable: text(empty).is_none() });
                         }
-                        let mut s = self.shape(&first, level, probe, true)?;
-                        match (&mut s, text(&empty).as_deref()) {
+                        let mut s = self.shape(first, level, probe, true)?;
+                        match (&mut s, text(empty).as_deref()) {
                             (Json::Array { .. }, Some("[]")) => {}
                             (Json::Object { keys, .. }, Some("{}")) => keys.iter_mut().for_each(|k| k.absent = true),
                             _ => return None,
@@ -335,6 +331,15 @@ fn unwrapped(q: &Query) -> bool {
 fn one_row(q: &Query, levels: &Levels) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     crate::cardinality::on_face(q, s, levels) != reylo_engine_core::types::Cardinality::Many
+}
+
+/// An argument written as an expression, as the statement holds it: a subquery among them is the
+/// statement's own, whose place [`crate::levels`] finds it by.
+fn arg(a: &FunctionArg) -> Option<&Expr> {
+    match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// A string literal's text, as a key or an empty document is written.
@@ -492,6 +497,17 @@ mod tests {
         let sum = "select sum(score) as total from posts where user_id = u.id";
         assert!(matches!(unwrapped(sum, true), Some(Json::Object { .. })));
         assert_eq!(unwrapped(sum, false), None);
+        // The subquery inside `isnull` and `json_query` is the one the server is asked of.
+        for sql in ["select isnull((select sum(score) as total from posts where user_id = u.id for json path, without_array_wrapper), '{}') as doc from users u", "select json_query((select sum(score) as total from posts where user_id = u.id for json path, without_array_wrapper)) as doc from users u"] {
+            let statement = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
+            let asked = std::cell::Cell::new(0);
+            let levels = Levels::new(Some(&statement), |_| {
+                asked.set(asked.get() + 1);
+                Some(true)
+            });
+            assert!(matches!(plan(&statement, &levels).columns.as_slice(), [Some(Json::Object { .. })]), "{sql}");
+            assert_eq!(asked.get(), 1, "{sql}");
+        }
     }
 
     #[test]

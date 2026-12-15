@@ -58,7 +58,9 @@ impl<'a> Levels<'a> {
 }
 
 impl Level<'_> {
-    /// Whether the SELECT owns one of `calls`, the aggregates its list calls.
+    /// Whether the SELECT owns one of `calls`, the aggregates its list calls. A subquery's is read
+    /// where it stands in a select list, as every subquery a rule bounds does, at each level up:
+    /// error 147 refuses an outer query's aggregate in a WHERE anywhere else too.
     pub fn owns(&self, s: &Select, calls: &[Function]) -> bool {
         let Level::Subquery(levels) = self else { return !calls.is_empty() };
         let names = names(&s.from);
@@ -79,17 +81,19 @@ impl Level<'_> {
 /// Whether every column an aggregate reads is qualified by one of the FROM's names, which makes it
 /// the subquery's own whatever is around it: true of one that reads none. Only the forms that
 /// certainly read no other column count, so a form any other column may hide in is the server's
-/// to place: a variable or a parameter (`@n`) and a literal read none, and a built-in function, its
-/// name of one part, reads what its arguments read; a name of several parts is a user's function or
-/// a column's method, which the parser folds into the name (`c.doc.value(…)`).
+/// to place: a variable or a parameter (`@n`, unquoted: `[@n]` is a column) and a literal read
+/// none, but a placeholder (`$identity`) is a column; and a built-in function, its name of one
+/// part, reads what its arguments read, where a name of several parts is a user's function or a
+/// column's method, which the parser folds into the name (`c.doc.value(…)`).
 fn qualified_by(f: &Function, names: &[String]) -> bool {
     let mut own = true;
     let _ = sqlparser::ast::visit_expressions(f, |e| {
         own &= match e {
-            Expr::Identifier(i) => i.value.starts_with('@'),
+            Expr::Identifier(i) => i.quote_style.is_none() && i.value.starts_with('@'),
             Expr::CompoundIdentifier(parts) => parts.len() == 2 && names.contains(&parts[0].value),
             Expr::Function(f) => f.name.0.len() == 1,
-            Expr::Value(_) | Expr::Nested(_) | Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::Cast { .. } | Expr::Convert { .. } | Expr::Case { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Between { .. } | Expr::InList { .. } | Expr::Like { .. } => true,
+            Expr::Value(v) => !matches!(v.value, sqlparser::ast::Value::Placeholder(_)),
+            Expr::Nested(_) | Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::Cast { .. } | Expr::Convert { .. } | Expr::Case { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Between { .. } | Expr::InList { .. } | Expr::Like { .. } => true,
             _ => false,
         };
         ControlFlow::<()>::Continue(())
@@ -220,9 +224,9 @@ mod tests {
         // A FROM that reads the row around it, and no WHERE.
         let (g, asked, _) = grouped("select (select max(v) as m from (values (c.a), (c.b)) t (v)) as m from customers c", Some(true));
         assert!(g == Grouping::Whole && asked[0].contains(" WHERE max(v) IS NULL) AS m FROM customers"), "{asked:?}");
-        // An alias in another case, a column's method and a user's function may each be another
-        // query's.
-        for sub in ["select max(O.id) as m from orders o", "select max(c.doc.value('(/p/@n)[1]', 'int')) as n from orders o", "select max(o.doc.value('(/p/@n)[1]', 'int')) as n from orders o", "select max(dbo.twice(o.n)) as n from orders o"] {
+        // An alias in another case, a column's method, a user's function, a placeholder and a
+        // column named like a variable may each be another query's.
+        for sub in ["select max($identity) as m from orders o", "select max([@n]) as m from orders o", "select max(O.id) as m from orders o", "select max(c.doc.value('(/p/@n)[1]', 'int')) as n from orders o", "select max(o.doc.value('(/p/@n)[1]', 'int')) as n from orders o", "select max(dbo.twice(o.n)) as n from orders o"] {
             let (g, asked, _) = grouped(&format!("select ({sub}) as v from customers c"), Some(false));
             assert_eq!((g, asked.len()), (Grouping::None, 1), "{sub}");
         }
