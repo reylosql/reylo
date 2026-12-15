@@ -1507,13 +1507,16 @@ static int *shadowMakers(const char *const *azDdl, int nDdl){
   return aMaker;
 }
 
-/* Whether a replay step holds one statement: nothing but space and comments after its first `;`. */
+/* Whether a replay step holds one statement: nothing but space and comments after its first `;`
+** outside parentheses. A virtual table's module arguments, in its parentheses, are any tokens. */
 static int oneStatement(const char *zDdl){
   const unsigned char *z = (const unsigned char*)zDdl;
-  int tk = 0, n = 0, semi = 0;
+  int tk = 0, n = 0, semi = 0, depth = 0;
   while( (z = nextToken(z, &tk, &n))!=0 ){
     if( semi ) return 0;
-    semi = tk==TK_SEMI;
+    if( tk==TK_LP ) depth++;
+    if( tk==TK_RP && depth>0 ) depth--;
+    semi = tk==TK_SEMI && depth==0;
     z += n;
   }
   return 1;
@@ -1602,6 +1605,21 @@ static void madeVirtual(Steps *p, int iVtab){
   p->aState[iVtab] = 'm';
   for(j=0; j<p->nDdl; j++) if( p->aMaker[j]==iVtab && p->aState[j]=='w' ){ p->aState[j] = 0; replayReported(p, j); }
   for(j=0; j<p->nDdl; j++) if( p->aState[j]=='r' ){ p->aState[j] = 0; replayReported(p, j); }
+}
+
+/* Runs the own step of a virtual table steps are named after: made after as many of the steps
+** waiting for it as it needs, run one at a time in the order sqlite_schema lists them, as it may read
+** one as it is made (a content table an FTS4 table's content view reads), and a table it reads comes
+** before those its module makes. Where it can't be made at all, its own step reports why. */
+static void ownStep(Steps *p, int iVtab){
+  int j = 0;
+  while( makeVirtual(p->azDdl[iVtab], 0)!=1 ){
+    while( j<iVtab && !(p->aMaker[j]==iVtab && p->aState[j]=='w') ) j++;
+    if( j>=iVtab ){ replayReported(p, iVtab); break; }
+    p->aState[j] = 0;
+    replayReported(p, j);
+  }
+  madeVirtual(p, iVtab);
 }
 
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
@@ -1788,11 +1806,8 @@ static int openSchema(
       if( made>0 ) madeVirtual(&st, st.aMaker[i]);
       continue;
     }
-    /* A virtual table its shadow tables' steps did not make: made here, or else reported here, and
-    ** the steps waiting for it run with it or without it. */
-    if( st.aState && st.aState[i]=='v' && makeVirtual(azDdl[i], 0)==1 ){ madeVirtual(&st, i); continue; }
-    replayReported(&st, i);
-    if( st.aState && st.aState[i]=='v' ) madeVirtual(&st, i);
+    if( st.aState && st.aState[i]=='v' ) ownStep(&st, i);
+    else replayReported(&st, i);
   }
   sqlite3_free(st.aMaker);
   sqlite3_free(st.aState);

@@ -6266,12 +6266,15 @@ mod tests {
         //   create view recent as select id, v from t;
         //   create view published as select id, v as body from t; create virtual table search using fts4(content=published);
         //   create virtual table window using fts5(body); create virtual table over using rtree(id, lo, hi);
+        //   create table wiki_content(body text); create view wiki_pages as select rowid, body from wiki_content;
+        //   create virtual table wiki using fts4(content=wiki_pages); create virtual table strange using fts4(body ; note);
         // The content tables are named as the full-text tables' own content tables would be, which
         // makes each a shadow table to SQLite though the module does not make it. An FTS4 table with
         // no columns of its own takes its content table's or view's as it is made, which after
         // VACUUM comes after its shadow tables. The CHECK of `docs_content` calls a function only the
-        // application's connection has, and `window` and `over` are names SQLite's tokenizer reads as
-        // keywords only in a window clause.
+        // application's connection has, `wiki` takes its columns from a view that reads
+        // `wiki_content`, `window` and `over` are names SQLite's tokenizer reads as keywords only in
+        // a window clause, and a module's arguments may hold a `;`.
         let created = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
             "CREATE TABLE sqlite_sequence(name,seq)",
@@ -6324,6 +6327,19 @@ mod tests {
             "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
             "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
             "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE TABLE wiki_content(body text)",
+            "CREATE VIEW wiki_pages as select rowid, body from wiki_content",
+            "CREATE VIRTUAL TABLE wiki using fts4(content=wiki_pages)",
+            "CREATE TABLE 'wiki_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE VIRTUAL TABLE strange using fts4(body ; note)",
+            "CREATE TABLE 'strange_content'(docid INTEGER PRIMARY KEY, 'c0body')",
+            "CREATE TABLE 'strange_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'strange_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'strange_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'strange_stat'(id INTEGER PRIMARY KEY, value BLOB)",
         ];
         let vacuumed = [
             "CREATE TABLE t (id integer primary key autoincrement, v text)",
@@ -6364,6 +6380,16 @@ mod tests {
             "CREATE TABLE \"over_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
             "CREATE TABLE \"over_node\"(nodeno INTEGER PRIMARY KEY,data)",
             "CREATE TABLE \"over_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE TABLE wiki_content(body text)",
+            "CREATE TABLE 'wiki_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'wiki_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'wiki_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'wiki_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE TABLE 'strange_content'(docid INTEGER PRIMARY KEY, 'c0body')",
+            "CREATE TABLE 'strange_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'strange_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'strange_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'strange_stat'(id INTEGER PRIMARY KEY, value BLOB)",
             "CREATE INDEX ft_body on ft_content(c0)",
             "CREATE INDEX notes_title on notes_content(title)",
             "CREATE VIRTUAL TABLE ft using fts5(body)",
@@ -6377,6 +6403,9 @@ mod tests {
             "CREATE VIRTUAL TABLE search using fts4(content=published)",
             "CREATE VIRTUAL TABLE window using fts5(body)",
             "CREATE VIRTUAL TABLE over using rtree(id, lo, hi)",
+            "CREATE VIEW wiki_pages as select rowid, body from wiki_content",
+            "CREATE VIRTUAL TABLE wiki using fts4(content=wiki_pages)",
+            "CREATE VIRTUAL TABLE strange using fts4(body ; note)",
         ];
         let statements = [
             "select rowid, body from ft where ft match :q",
@@ -6394,6 +6423,8 @@ mod tests {
             "select rowid, body from search where search match :q",
             "select rowid, body from window where window match :q",
             "select id, lo, hi from over where hi > :x",
+            "select rowid, body from wiki where wiki match :q",
+            "select rowid, body from strange where strange match :q",
         ];
         let analyses = |rows: &[&str]| -> Vec<serde_json::Value> {
             let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
