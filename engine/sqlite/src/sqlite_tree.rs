@@ -973,9 +973,12 @@ mod tests {
         let now = replays(&held);
         assert_eq!((now.kept, now.open), (kept.kept - 1, kept.open - 1));
         assert_eq!(names(&run("select a from set_t")), ["a"]);
-        // One that only reads changes nothing, and the replay is kept.
+        // One that only reads changes nothing, and the replay is kept: with no value, or with the
+        // table it describes, which SQLite reads as no setting.
         let built = replays(&held).built;
         assert!(run("pragma full_column_names").pragma.is_some_and(|p| !p.value));
+        assert!(run("pragma table_info(set_t)").pragma.is_some_and(|p| p.value));
+        assert!(run("pragma main.index_list('set_t')").pragma.is_some_and(|p| p.value));
         assert_eq!(names(&run("select a from set_t")), ["a"]);
         assert_eq!(replays(&held).built, built);
     }

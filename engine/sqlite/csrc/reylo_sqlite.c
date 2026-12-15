@@ -1729,9 +1729,13 @@ static int functionAuth(void *pArg, int code, const char *z1, const char *zFn, c
 ** are recorded as SQLite read them; every function call is functionAuth's to answer, where the host
 ** listed its SQLite's functions. A PRAGMA given a value acts as SQLite prepares it, on the replay
 ** (`full_column_names` would name the columns of every later statement on it), so the replay is
-** closed once the statement is analyzed, and the next statement gets one built afresh. */
+** closed once the statement is analyzed, and the next statement gets one built afresh; but for one
+** whose value SQLite reads as what to describe or check (PragFlg_Result1: `table_info(t)`). */
 static int statementAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *zInside){
-  if( code==SQLITE_PRAGMA && z2 ) gReplay->bChanged = 1;
+  if( code==SQLITE_PRAGMA && z1 && z2 ){
+    const PragmaName *pPragma = pragmaLocate(z1);
+    if( pPragma && (pPragma->mPragFlg & PragFlg_Result1)==0 ) gReplay->bChanged = 1;
+  }
   if( code==SQLITE_PRAGMA && gPragma==0 && z1 ){
     sqlite3_str *s = sqlite3_str_new(0);
     char *z, *c;
