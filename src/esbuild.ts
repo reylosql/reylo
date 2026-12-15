@@ -26,6 +26,7 @@ export default function reylo() {
       let compilation: object | undefined;
       let signalDir: string | undefined;
       let signal: string | undefined;
+      let signalAttempted = false;
       let retry: NodeJS.Timeout | undefined;
       let sequence = 0;
       let used = false;
@@ -34,15 +35,26 @@ export default function reylo() {
         retry = undefined;
         compilation = {};
         used = false;
+        signalAttempted = !!signal;
       });
       build.onLoad({ filter: /\.sql$/ }, async (args) => {
         used = true;
+        let retryWarning: { text: string }[] | undefined;
         // An event after onEnd makes esbuild's watch rebuild even when the edit preceded
         // installation of its first set of watches.
-        if (build.onDispose && !signal) {
-          signalDir = mkdtempSync(join(tmpdir(), "reylo-esbuild-"));
-          signal = join(signalDir, "build.signal");
-          writeFileSync(signal, "0\n");
+        if (build.onDispose && !signalAttempted) {
+          signalAttempted = true;
+          let dir: string | undefined;
+          try {
+            dir = mkdtempSync(join(tmpdir(), "reylo-esbuild-"));
+            const path = join(dir, "build.signal");
+            writeFileSync(path, "0\n");
+            signalDir = dir;
+            signal = path;
+          } catch {
+            if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+            retryWarning = [{ text: "reylo: cannot create a watch retry signal; a rejected watch build may need another edit to restart." }];
+          }
         }
         const result = await (await tooling(dirname(args.path))).bundledModule(args.path, readSqlFile(args.path), build.initialOptions?.absWorkingDir ?? process.cwd(), compilation);
         // In watch mode a new analysis of the statement (the type check's, after a migration)
@@ -50,9 +62,9 @@ export default function reylo() {
         const watchFiles = [...result.watched, ...result.missing, ...(signal ? [signal] : [])];
         if ("error" in result) {
           if (!build.initialOptions) throw result.error;
-          return { errors: [{ text: result.error.message }], watchFiles };
+          return { errors: [{ text: result.error.message }], watchFiles, ...(retryWarning && { warnings: retryWarning }) };
         }
-        return { contents: result.code, loader: "js", watchFiles: [result.entry, ...watchFiles], watchDirs: result.directories };
+        return { contents: result.code, loader: "js", watchFiles: [result.entry, ...watchFiles], watchDirs: result.directories, ...(retryWarning && { warnings: retryWarning }) };
       });
       // reylo's placeholder takes the project's migrations, for `migrate`.
       build.onLoad({ filter: /embedded-migrations\.[jt]s$/ }, async (args) => {
@@ -81,7 +93,7 @@ export default function reylo() {
       });
       build.onDispose?.(() => {
         if (retry) clearTimeout(retry);
-        if (signalDir) rmSync(signalDir, { recursive: true, force: true });
+        if (signalDir) try { rmSync(signalDir, { recursive: true, force: true }); } catch {}
       });
     },
   };

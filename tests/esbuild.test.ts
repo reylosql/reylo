@@ -98,6 +98,88 @@ test("esbuild reports inputs changed after its last SQL load", async () => {
   }
 });
 
+test("esbuild validates builds when its retry signal cannot be created", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-no-signal-"));
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from users");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table users (id integer primary key)");
+  db.close();
+  const make = fs.mkdtempSync;
+  const mock = t.mock.method(fs, "mkdtempSync", ((...args: Parameters<typeof fs.mkdtempSync>) => {
+    if (String(args[0]) === join(tmpdir(), "reylo-esbuild-")) throw new Error("no temporary directory");
+    return make(...args);
+  }) as typeof fs.mkdtempSync).mock;
+  syncBuiltinESMExports();
+  const options = { absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false as const, logLevel: "silent" as const };
+  try {
+    const output = await build({ ...options, plugins: [reylo()] });
+    assert.match(output.outputFiles[0]!.text, /users/);
+    assert.ok(output.warnings.some((warning) => warning.text.includes("cannot create a watch retry signal")));
+    const wrapped: Plugin = { name: "change-project", setup(host) {
+      reylo().setup({ ...host, onLoad(options, callback) {
+        host.onLoad(options, async (args) => {
+          const result = await callback(args);
+          if (args.path.endsWith(".sql")) writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+          return result;
+        });
+      } });
+    } };
+    await assert.rejects(build({ ...options, plugins: [wrapped] }), /inputs changed during the build/);
+  } finally {
+    mock.restore();
+    syncBuiltinESMExports();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("esbuild retries signal creation on a later build", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-retry-signal-"));
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "q.sql"), "select * from users");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table users (id integer primary key)");
+  db.close();
+  const make = fs.mkdtempSync;
+  let attempts = 0, signalDir: string | undefined;
+  const mock = t.mock.method(fs, "mkdtempSync", ((...args: Parameters<typeof fs.mkdtempSync>) => {
+    if (String(args[0]) === join(tmpdir(), "reylo-esbuild-")) {
+      if (++attempts === 1) throw new Error("temporary failure");
+      return signalDir = make(...args);
+    }
+    return make(...args);
+  }) as typeof fs.mkdtempSync).mock;
+  syncBuiltinESMExports();
+  let ctx: Awaited<ReturnType<typeof context>> | undefined;
+  const disposed = Promise.withResolvers<void>();
+  const wrapped: Plugin = { name: "observe-dispose", setup(host) {
+    reylo().setup({ ...host, onDispose(callback) {
+      host.onDispose(() => { try { callback(); } finally { disposed.resolve(); } });
+    } });
+  } };
+  try {
+    ctx = await context({ absWorkingDir: root, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], write: false, logLevel: "silent", plugins: [wrapped] });
+    const first = await ctx.rebuild();
+    assert.ok(first.warnings.some((warning) => warning.text.includes("cannot create a watch retry signal")));
+    const second = await ctx.rebuild();
+    assert.equal(second.warnings.length, 0);
+    assert.equal(attempts, 2);
+    assert.ok(signalDir && existsSync(signalDir));
+  } finally {
+    await ctx?.dispose();
+    if (ctx) await disposed.promise;
+    const removed = !signalDir || !existsSync(signalDir);
+    mock.restore();
+    syncBuiltinESMExports();
+    await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+    assert.ok(removed);
+  }
+});
+
 test("esbuild can create its output directory in a recursive workspace", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-workspace-"));
   const app = join(root, "packages", "app");
