@@ -452,10 +452,10 @@ function unsetMessage(file: string, key: string, names: string[], envFiles: stri
   return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.`;
 }
 
-/** The variables the env files set, the first file to set one winning. */
-function fileVariables(files: string[]): Record<string, string> {
+/** The variables the env files set, each read by `read`, the first file to set one winning. */
+function fileVariables(files: string[], read: (path: string) => Record<string, string>): Record<string, string> {
   const variables: Record<string, string> = {};
-  for (const path of [...files].reverse()) Object.assign(variables, readEnvFile(path));
+  for (const path of [...files].reverse()) Object.assign(variables, read(path));
   return variables;
 }
 
@@ -580,6 +580,13 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   let error: string | undefined;
   let text: string | undefined;
   let envFiles = DEFAULT_ENV_FILES.map((f) => resolve(root, f));
+  // Each env file is read once, so that every value taken from it, and where it came from, agree.
+  const envFileValues = new Map<string, Record<string, string>>();
+  const envFile = (path: string): Record<string, string> => {
+    let values = envFileValues.get(path);
+    if (!values) envFileValues.set(path, (values = readEnvFile(path)));
+    return values;
+  };
   const environment: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) if (value !== undefined) environment[name] = value;
   if (file) {
@@ -603,7 +610,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
         if (listed.status !== "envFiles") error = refused(listed, []);
         else {
           envFiles = (listed.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
-          const r = engine.call({ op: "config", text, environment, files: fileVariables(envFiles) }) as Response;
+          const r = engine.call({ op: "config", text, environment, files: fileVariables(envFiles, envFile) }) as Response;
           if (r.status === "config") config = r.config as ProjectFile;
           else error = refused(r, envFiles);
         }
@@ -633,7 +640,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const lookup = (name: string): { value: string; source: string } | undefined => {
     if (env[name] !== undefined) return { value: env[name]!, source: `${name} in the environment` };
     for (const path of envFiles) {
-      const value = readEnvFile(path)[name];
+      const value = envFile(path)[name];
       if (value !== undefined) return { value, source: `${name} in ${shown(path)}` };
     }
     return undefined;
@@ -678,7 +685,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
         error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown));
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
-        for (const path of [...envFiles].reverse()) Object.assign(shellEnv, readEnvFile(path));
+        for (const path of [...envFiles].reverse()) Object.assign(shellEnv, envFile(path));
         for (const [name, value] of Object.entries({ ...process.env, ...env })) if (value !== undefined) shellEnv[name] = value;
         const encoded = inUserinfo(parts);
         const build = (fresh: boolean): { url: string } | { error: string } => {
