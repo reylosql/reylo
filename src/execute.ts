@@ -537,14 +537,20 @@ export class SavepointError extends Error {
  * call's statement sent meanwhile on a shared client would fall into, and a client that runs each
  * statement in a session of its own (libSQL's) loses it: there a `begin` comes first (`outsideFirst`),
  * which fails inside a transaction, and where it succeeds is committed at once, holding only what
- * would have committed by itself, and the call refused.
+ * would have committed by itself, and the call refused. `ends` is a database that ends a whole
+ * transaction on some errors (a MySQL deadlock, SQLite's `OR ROLLBACK`, SQL Server's `XACT_ABORT`),
+ * taking the savepoint with it, so that a rollback to it that then fails leaves the statement's error
+ * to stand; Postgres never does, so there that failure is the call's.
  */
-const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true; outsideFirst?: true } } = {
+const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true; outsideFirst?: true; ends?: true } } = {
   postgres: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outside: (e) => e?.code === "25P01" },
-  mysql: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true },
-  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outsideFirst: true },
-  sqlserver: { take: (n) => `save transaction ${n}`, undo: (n) => `rollback transaction ${n}`, outside: (e) => e?.number === 628 },
+  mysql: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true, ends: true },
+  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outsideFirst: true, ends: true },
+  sqlserver: { take: (n) => `save transaction ${n}`, undo: (n) => `rollback transaction ${n}`, outside: (e) => e?.number === 628, ends: true },
 };
+
+/** The error of a rollback to the savepoint that failed after the statement did. */
+const undoFailed = (error: unknown, failed: unknown) => new SavepointError(`Rolling back to the savepoint after the statement failed (${messageOf(error)}) failed too: ${messageOf(failed)}`, { cause: failed });
 
 const NEEDS_TRANSACTION = "{ savepoint: true } needs a transaction, and this client is outside one: pass the client of a transaction, never a pool.";
 
@@ -626,7 +632,8 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
         }
       });
     } catch (error) {
-      if (failed) throw failed.error;
+      // Postgres never ends a transaction on an error, so a rollback that failed is the call's error.
+      if (failed) throw error === failed.error ? error : undoFailed(failed.error, error);
       if (!entered) throw new SavepointError(`The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
       throw new SavepointError(`The statement ran, and releasing its savepoint failed: ${messageOf(error)}`, { cause: error });
     }
@@ -643,7 +650,8 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
       if (error instanceof TypeError) throw error;
     }
     if (began) {
-      await Promise.resolve(send("commit")).catch(() => {});
+      // A commit another call's statement made fail (a deferred foreign key) leaves the transaction open, which a rollback ends.
+      await Promise.resolve(send("commit")).catch(() => Promise.resolve(send("rollback")).catch(() => {}));
       throw new SavepointError(NEEDS_TRANSACTION);
     }
   }
@@ -668,8 +676,9 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
     try {
       await send(steps.undo(name));
       if (steps.release) await send(steps.release(name));
-    } catch {
-      // The database ended the transaction, and the savepoint with it: the statement's error is why.
+    } catch (failed) {
+      // Where the database ended the transaction, the savepoint went with it, and the statement's error is why.
+      if (!steps.ends) throw undoFailed(error, failed);
     }
     throw error;
   }
@@ -700,7 +709,11 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
       try {
         send("commit");
       } catch {
-        // Nothing of the call's ran in it.
+        try {
+          send("rollback");
+        } catch {
+          // Nothing of the call's ran in it.
+        }
       }
       throw new SavepointError(NEEDS_TRANSACTION);
     }
@@ -719,8 +732,9 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
     try {
       send(steps.undo(name));
       if (steps.release) send(steps.release(name));
-    } catch {
-      // The database ended the transaction, and the savepoint with it: the statement's error is why.
+    } catch (failed) {
+      // Where the database ended the transaction, the savepoint went with it, and the statement's error is why.
+      if (!steps.ends) throw undoFailed(error, failed);
     }
     throw error;
   }

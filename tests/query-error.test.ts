@@ -412,6 +412,20 @@ test("the option savepoint takes a boolean, on every database but ClickHouse, wh
   db.exec("begin");
   assert.deepEqual(lite.trySync(db, {}, { savepoint: true }), { value: undefined });
   db.close();
+  // An option among the parameters of a statement that takes none of its name is refused, never run without its savepoint.
+  await assert.rejects(pg.try(never, { savepoint: true } as never), /The statement takes no parameter named savepoint: pass it in the options after the parameters, as \.run\(db, \{\}, \{ savepoint: true \}\)\./);
+  assert.throws(() => lite.trySync(new DatabaseSync(":memory:"), { savepoint: true } as never), /The statement takes no parameter named savepoint/);
+  // On Postgres, which never ends a transaction on an error, a rollback to the savepoint that fails is the call's error, never the statement's.
+  const sent: string[] = [];
+  const check = Object.assign(new Error('new row for relation "m" violates check constraint "m_a_check"'), { severity: "ERROR", code: "23514", constraint: "m_a_check" });
+  const failing = pgPool(async (text: string) => {
+    sent.push(text.split(" ").slice(0, 3).join(" "));
+    if (text.startsWith("savepoint")) return { rows: [] };
+    if (text.startsWith("rollback")) throw new Error("Connection terminated");
+    throw check;
+  });
+  await assert.rejects(pg.try(failing, {}, { savepoint: true }), (e: any) => e.name === "SavepointError" && /failed \(new row for relation "m" violates check constraint "m_a_check"\) failed too: Connection terminated/.test(e.message));
+  assert.deepEqual(sent.map((t) => t.split(" ")[0]), ["savepoint", "select", "rollback"]);
   // The function .bindClient() returns takes none.
   await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
 });
