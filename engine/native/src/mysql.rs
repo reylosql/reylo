@@ -414,6 +414,15 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
     }
+    // Everything read over the connection is read as UTF-8, which the login asks for. A server's
+    // `init_connect` can set another character set after it, or none, NULL, which leaves a literal in
+    // a plan in its column's own: a name or a literal that isn't ASCII then reads as another, or ends
+    // the process where mysql_async reads it as a `String`. A server that doesn't say is read as before.
+    if let Ok(Some(set)) = conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
+        if set.is_none_or(|set| !set.starts_with("utf8")) {
+            let _ = conn.query_drop("set session character_set_results = utf8mb4").await;
+        }
+    }
     Ok((conn, version.unwrap_or_default()))
 }
 
@@ -607,5 +616,51 @@ mod tests {
         assert!(parse("mysql://root@localhost/app?ssl=true").unwrap().ssl_opts().is_some());
         // A + in the path is a space, as mysql2 reads a URL's parameters.
         assert_eq!(parse("mysql://root@localhost/app?socketPath=/tmp/a+b.sock").unwrap().socket(), Some("/tmp/a b.sock"));
+    }
+
+    /// On the server `REYLO_TEST_MYSQL` names, whose `init_connect` sets a user's results to another
+    /// character set than the login asked for, or to none.
+    #[test]
+    fn a_name_and_a_literal_read_as_written_whatever_set_the_server_sends_results_in() {
+        let Ok(base) = std::env::var("REYLO_TEST_MYSQL") else {
+            eprintln!("skipped: REYLO_TEST_MYSQL is not set");
+            return;
+        };
+        let name = format!("reylo_results_{}", std::process::id());
+        let (_, server) = base.trim_end_matches('/').rsplit_once('@').expect("a user in the URL");
+        let url = format!("mysql://{name}@{server}/{name}");
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            for sql in [
+                format!("drop database if exists {name}"),
+                format!("drop user if exists {name}@'%'"),
+                format!("create database {name}"),
+                format!("create table {name}.`café` (id int primary key, `prénom` varchar(20) character set latin1 not null)"),
+                format!("create user {name}@'%'"),
+                format!("grant select on {name}.* to {name}@'%'"),
+            ] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            for set in [Some("latin1"), None] {
+                // For this user alone: the server runs other tests' sessions meanwhile.
+                let value = set.map_or("NULL".to_string(), |set| format!("'{set}'"));
+                admin.query_drop(format!("set global init_connect = \"set character_set_results = if(user() like '{name}@%', {value}, @@character_set_results)\"")).await.unwrap();
+                let mut lent = Conn::from_url(&url).await.unwrap();
+                let sent: Option<String> = lent.query_first("select @@character_set_results").await.unwrap().expect("a row");
+                assert_eq!(sent.as_deref(), set);
+                lent.disconnect().await.unwrap();
+
+                let mut session = Session::open(&url).await.expect("the test server");
+                let analysis = session.analyze("select `prénom` from `café` where `prénom` = 'é'").await.expect("analyzed");
+                let planned = session.scans(&analysis).await.expect("planned");
+                assert_eq!(planned.unchecked, None);
+                assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of café: no index serves its filter on prénom"]);
+                assert_eq!(session.query("select table_name from information_schema.tables where table_schema = database()").await.expect("rows"), [[json!("café")]]);
+            }
+
+            for sql in ["set global init_connect = default".to_string(), format!("drop user {name}@'%'"), format!("drop database {name}")] {
+                admin.query_drop(sql).await.unwrap();
+            }
+        });
     }
 }

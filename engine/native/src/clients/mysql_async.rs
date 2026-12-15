@@ -43,18 +43,19 @@ pub type Describe = <Mysql as Database>::Describe;
 /// every character takes two bytes or more as its bytes. The session's own setting is put back
 /// after; a server that refuses the setting is analyzed as before.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    let kept: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.ok();
-    let own = kept.is_some() && conn.query_drop("set session character_set_results = NULL").await.is_ok();
+    // None where the setting is NULL already, as a driver that asks for no conversion leaves it, and
+    // where it can't be read: either way it is left as it is.
+    let own = conn.query_first::<Option<String>, _>("select @@session.character_set_results").await.ok().flatten().flatten();
+    let back = match own {
+        // A character set's name is letters, digits and underscores.
+        Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => conn.query_drop("set session character_set_results = NULL").await.is_ok().then_some(name),
+        _ => None,
+    };
     let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await;
     // A connection a prepare left unanswered serves nothing more, the setting's restore included.
     let unanswered = matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered);
-    if own && !unanswered {
-        // A character set's name is letters, digits and underscores.
-        let back = match kept.flatten() {
-            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => name,
-            _ => "NULL".to_string(),
-        };
-        let _ = conn.query_drop(format!("set session character_set_results = {back}")).await;
+    if let (Some(name), false) = (back, unanswered) {
+        let _ = conn.query_drop(format!("set session character_set_results = {name}")).await;
     }
     analysis
 }
@@ -253,5 +254,43 @@ mod tests {
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 8), json!(12));
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 253), json!("12"));
         assert_eq!(decoded(My::NULL, 253), Value::Null);
+    }
+
+    /// A connection a caller lends, on the server `REYLO_TEST_MYSQL` names: its session keeps its
+    /// `character_set_results`, a set's name, NULL, or one the analysis can't read, and is sent a SET
+    /// only where there is a name to put back.
+    #[test]
+    fn a_lent_session_keeps_its_character_set_results() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else {
+            eprintln!("skipped: REYLO_TEST_MYSQL is not set");
+            return;
+        };
+        async fn setting(conn: &mut Conn) -> Option<String> {
+            conn.query_first("select @@session.character_set_results limit 1").await.unwrap().expect("a row")
+        }
+        async fn sets(conn: &mut Conn) -> u64 {
+            let (_, ran): (String, u64) = conn.query_first("show session status like 'Com_set_option'").await.unwrap().expect("a row");
+            ran
+        }
+        // Text in a set that only a prepare with no `character_set_results` names.
+        const SQL: &str = "select json_object('v', convert('a' using ucs2)) as v";
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut conn = Conn::from_url(&url).await.expect("the test server");
+            for (own, expected) in [(None, 0), (Some("latin1"), 2), (Some("utf8mb4"), 2)] {
+                conn.query_drop(format!("set session character_set_results = {}", own.unwrap_or("NULL"))).await.unwrap();
+                for _ in 0..2 {
+                    let before = sets(&mut conn).await;
+                    let analysis = analyze(&mut conn, SQL, &mut AnswerCache::default()).await.unwrap_or_else(|e| panic!("{own:?}: {e}"));
+                    assert!(analysis.diagnostics.iter().any(|d| d.message.contains("UTF-16")), "{own:?}: {:?}", analysis.diagnostics);
+                    assert_eq!(sets(&mut conn).await - before, expected, "{own:?}");
+                    assert_eq!(setting(&mut conn).await.as_deref(), own);
+                }
+            }
+            // The setting's read answers no row.
+            conn.query_drop("set session sql_select_limit = 0").await.unwrap();
+            let _ = analyze(&mut conn, SQL, &mut AnswerCache::default()).await;
+            assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
+            conn.disconnect().await.unwrap();
+        });
     }
 }
