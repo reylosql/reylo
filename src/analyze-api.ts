@@ -63,10 +63,7 @@ async function analyzeOn(dialect: Database, target: string, sql: string, strict:
       throw e;
     }
     try {
-      // The answers the engine keeps for the connection are about the catalog as it was: they are
-      // dropped before each call, so that calls made together share them and a later call reads a
-      // schema that changed since.
-      await c.forget();
+      await current(entry, c);
       const analysis = await c.analyze(sql);
       return descriptor(sql, dialect, c.version, analysis, await untyped(await engine(dialect), sql, dialect, analysis, strict));
     } catch (e) {
@@ -83,10 +80,35 @@ async function analyzeOn(dialect: Database, target: string, sql: string, strict:
   }
 }
 
-/** How long a connection stays open after its last call, so that calls made one after another share it. */
-const IDLE = 1_000;
+/**
+ * Drops the answers the engine keeps for the connection where the schema changed since they were
+ * read, as the type check drops them (src/analyze.ts, `#took`): the schema's fingerprint, which
+ * changes when anything an analysis reads changes, is read at each call, so that every call reads
+ * the schema as it stands, and one call's answers serve the next while it stands. Where the server
+ * refuses the fingerprint's query, nothing tells a change, and they are dropped at every call.
+ */
+async function current(entry: Shared, c: Connection): Promise<void> {
+  let schema: string | undefined;
+  try {
+    const { fingerprint, stamp } = await c.schema();
+    schema = JSON.stringify([fingerprint, stamp]);
+  } catch (e) {
+    if (e instanceof Unreachable || e instanceof NotMysql) throw e;
+  }
+  if (schema !== undefined && schema === entry.schema) return;
+  entry.schema = schema;
+  await c.forget();
+}
 
-type Shared = { connection: Promise<Connection>; calls: number; timer?: ReturnType<typeof setTimeout> };
+/**
+ * How long a connection stays open after its last call, so that calls made one after another,
+ * such as an editor's as its user types, share it and the answers it holds. One the server closes
+ * meanwhile is opened again by the engine at the next request.
+ */
+const IDLE = 60_000;
+
+/** A connection, how many calls are using it, and the schema its answers were read from (`current`). */
+type Shared = { connection: Promise<Connection>; calls: number; timer?: ReturnType<typeof setTimeout>; schema?: string | undefined };
 
 /** The open connections, by database and URL. */
 const connections = new Map<string, Shared>();
@@ -103,7 +125,7 @@ function acquire(key: string, dialect: Database, target: string): Shared {
   return entry;
 }
 
-/** A call is done with the connection: the last one closes it after a moment, a timer that does not hold the process open. */
+/** A call is done with the connection: the last one closes it after a while, a timer that does not hold the process open. */
 function release(key: string, entry: Shared): void {
   if (--entry.calls > 0 || connections.get(key) !== entry) return;
   entry.timer = setTimeout(() => drop(key, entry), IDLE);

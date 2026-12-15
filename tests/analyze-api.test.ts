@@ -231,16 +231,61 @@ test("analyze names an extension's own tables only where the statement runs that
   }
 });
 
-test("analyze reads the catalog as it stands at each call, though calls share a connection", { skip: pgLive }, async () => {
+/** Whether `body` is typed nullable in `select body from notes`, at `url`. */
+const bodyNullable = async (url: string) => (await analyze({ url, sql: "select body from notes" })).result.columns[0]!.nullable === true;
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on SQLite", async () => {
+  const file = sqliteFile("create table notes (id integer primary key, body text) strict");
+  const url = `file:${file}`;
+  assert.equal(await bodyNullable(url), true);
+  assert.equal(await bodyNullable(url), true);
+  const db = new DatabaseSync(file);
+  db.exec("drop table notes; create table notes (id integer primary key, body text not null) strict");
+  db.close();
+  assert.equal(await bodyNullable(url), false);
+});
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on Postgres", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_fresh", "create table notes (id int primary key, body text)");
   try {
-    const before = await analyze({ url: db.url, sql: "select body from notes" });
-    assert.equal(before.result.columns[0]!.nullable, true);
+    assert.equal(await bodyNullable(db.url), true);
+    assert.equal(await bodyNullable(db.url), true);
     await db.sql`alter table notes alter column body set not null`;
-    const after = await analyze({ url: db.url, sql: "select body from notes" });
-    assert.equal(after.result.columns[0]!.nullable, undefined);
+    assert.equal(await bodyNullable(db.url), false);
   } finally {
     await db.drop();
+  }
+});
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on MySQL", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_fresh", "create table notes (id int primary key, body text)");
+  try {
+    assert.equal(await bodyNullable(db.url), true);
+    assert.equal(await bodyNullable(db.url), true);
+    await db.db.query("alter table notes modify body text not null");
+    assert.equal(await bodyNullable(db.url), false);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async () => {
+  const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  try {
+    assert.equal(await bodyNullable(pg.url), true);
+    assert.equal(await bodyNullable(my.url), true);
+    const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
+    assert.ok(ended.length > 0);
+    const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
+    const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
+    assert.ok(ids.length > 0);
+    for (const id of ids) await my.db.query(`kill ${Number(id)}`);
+    assert.equal(await bodyNullable(pg.url), true);
+    assert.equal(await bodyNullable(my.url), true);
+  } finally {
+    await pg.drop();
+    await my.drop();
   }
 });
 
