@@ -6,7 +6,8 @@
 //! columns nullable, `count(*)` among them. The engine takes it as it is and narrows it where a
 //! rule of its own holds ([`crate::nulls`]); it reads a `sqlparser` tree of the statement for how
 //! many rows it returns ([`crate::cardinality`]) and which parameters may be null
-//! ([`crate::params`]).
+//! ([`crate::params`]), and asks the server whose an aggregate in a subquery is where the tree
+//! cannot tell ([`crate::levels`]).
 //!
 //! A file is a batch: one `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `MERGE`, its rows the
 //! `SELECT`'s or the `OUTPUT` clause's, or several statements with variables, `IF`, `WHILE` and
@@ -136,8 +137,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
-    // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
-    // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
+    // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
+    // ([`crate::levels`]), the unique keys of the tables its row count turns on
+    // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
@@ -154,14 +156,21 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Some(result)
     };
     let described = describe(&rewritten.sql);
-    let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
+    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    // Whose a subquery's aggregates are, where its text cannot tell: whether the server compiles
+    // them over the subquery's FROM alone.
+    let with = parsed.map(crate::levels::with).unwrap_or_default();
+    let levels = crate::levels::Levels::new(|probe| {
+        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{with}{probe}")), declared.clone()], Scope::Statement)?;
+        Some(rows.is_ok_and(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))))
+    });
+    let mut plan = parsed.map(|s| crate::nulls::plan(s, &levels)).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
     let probe = plan.probe.as_deref().map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
-    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
@@ -202,7 +211,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len());
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    // Every aggregate a rule asked the server to place, placed: until then each read as the outer
+    // query's, and a rule bounded nothing by it.
+    levels.settled()?;
     // Each item's shape, in the column the item is: a `*` is the columns the others leave.
     let shapes = crate::analysis::by_column(json_plan.columns.clone(), &crate::analysis::places(&json_plan.widths, described.len()), described.len(), None);
     let columns: Vec<Column> = described

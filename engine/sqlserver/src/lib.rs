@@ -16,6 +16,7 @@ pub mod cardinality;
 pub mod grouping;
 pub mod host;
 pub mod json;
+pub mod levels;
 pub mod nulls;
 pub mod params;
 pub mod schema_fingerprint;

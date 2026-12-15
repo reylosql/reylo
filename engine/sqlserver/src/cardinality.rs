@@ -3,7 +3,8 @@
 //!
 //! - A SELECT with no FROM returns one row, and an aggregate with no GROUP BY one, however many rows
 //!   it reads; at most one with a WHERE, a HAVING, an OFFSET or FETCH, or a TOP other than a
-//!   number of at least 1, any of which can leave none.
+//!   number of at least 1, any of which can leave none. In a subquery, an aggregate that reads a
+//!   column of a query around it is that query's ([`crate::levels`]), and returns no row of its own.
 //! - `TOP 1` or `FETCH NEXT 1 ROWS ONLY`, without `WITH TIES` or `PERCENT`, returns at most one.
 //! - A SELECT whose GROUP BY is a ROLLUP, a CUBE, GROUPING SETS or ALL returns many, whatever its
 //!   WHERE: a row it reads counts in its own group and again in each total over it
@@ -27,6 +28,7 @@
 use crate::host::{as_str, Host, Lazy};
 use crate::api::Scope;
 use crate::grouping::Grouping;
+use crate::levels::{Level, Levels};
 use reylo_engine_core::types::Cardinality;
 use serde_json::{json, Value};
 use sqlparser::ast::{BinaryOperator, Expr, FromTable, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, TopQuantity};
@@ -85,7 +87,7 @@ fn lookup_table(statement: &Statement) -> Option<(&TableFactor, Option<&Expr>)> 
         Statement::Query(q) => {
             let s = lone_select(q)?;
             // A SELECT its form bounds reads no key.
-            if by_form(s).is_some() {
+            if by_form(s, Level::Statement).is_some() {
                 return None;
             }
             let [TableWithJoins { relation, joins }] = s.from.as_slice() else { return None };
@@ -172,23 +174,24 @@ fn query(q: &Query, statement: &Statement, keys: Option<&Keys>, variables: &[(St
     if s.into.is_some() {
         return (Cardinality::None, None);
     }
-    let (c, reason) = match by_form(s) {
+    let (c, reason) = match by_form(s, Level::Statement) {
         Some(c) => (c, None),
         None => lookup(statement, keys, variables),
     };
     (limited(q, s, c), reason)
 }
 
-/// How many rows a SELECT returns by its form, whatever its keys: one with no FROM, at most one
-/// where a WHERE or a HAVING can leave none; one as an aggregate with no GROUP BY, at most one with
-/// a HAVING; and many under ROLLUP, CUBE, GROUPING SETS or ALL, where a row it reads counts in its
-/// own group and again in each total over it ([`crate::grouping`]). `None` where its keys bound
-/// it: a plain GROUP BY returns no more rows than it reads.
-fn by_form(s: &Select) -> Option<Cardinality> {
-    match crate::grouping::of(s) {
+/// How many rows a SELECT that stands at `level` returns by its form, whatever its keys: one as an
+/// aggregate of its own with no GROUP BY, at most one with a HAVING; one with no FROM, at most one
+/// where a WHERE or a HAVING can leave none; and many under ROLLUP, CUBE, GROUPING SETS or ALL,
+/// where a row it reads counts in its own group and again in each total over it
+/// ([`crate::grouping`]). `None` where its keys bound it: a plain GROUP BY returns no more rows than
+/// it reads.
+fn by_form(s: &Select, level: Level) -> Option<Cardinality> {
+    match crate::grouping::of(s, level) {
         Grouping::Sets => Some(Cardinality::Many),
+        Grouping::Whole => Some(if s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }),
         Grouping::None if s.from.is_empty() => Some(if s.selection.is_some() || s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }),
-        Grouping::None if lists_aggregate(s) => Some(if s.having.is_some() { Cardinality::AtMostOne } else { Cardinality::One }),
         Grouping::None | Grouping::Plain => None,
     }
 }
@@ -204,48 +207,10 @@ fn limited(q: &Query, s: &Select, c: Cardinality) -> Cardinality {
     }
 }
 
-/// Whether a query returns at most one row on its face, whatever its keys: by its form
-/// ([`by_form`]), or by `TOP 1` or `FETCH NEXT 1 ROWS ONLY`.
-pub(crate) fn at_most_one_row(q: &Query, s: &Select) -> bool {
-    matches!(limited(q, s, by_form(s).unwrap_or(Cardinality::Many)), Cardinality::One | Cardinality::AtMostOne)
-}
-
-/// Whether the select list calls an aggregate, which with no GROUP BY makes one row of every row
-/// it reads.
-fn lists_aggregate(s: &Select) -> bool {
-    s.projection.iter().any(|item| match item {
-        sqlparser::ast::SelectItem::UnnamedExpr(e) | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => aggregates(e),
-        _ => false,
-    })
-}
-
-/// Whether the expression calls an aggregate outside a window. One with a subquery is not read: the
-/// visit reaches into it, and its aggregates are its own.
-fn aggregates(e: &Expr) -> bool {
-    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct"];
-    let mut found = false;
-    let _ = sqlparser::ast::visit_expressions(e, |e| {
-        // A function named with its schema is the user's own (`dbo.max`), never an aggregate.
-        if let Expr::Function(f) = e {
-            let name = if f.name.0.len() == 1 { f.name.0[0].to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase() } else { String::new() };
-            if f.over.is_none() && AGGREGATES.contains(&name.as_str()) {
-                found = true;
-            }
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    found && !has_subquery(e)
-}
-
-fn has_subquery(e: &Expr) -> bool {
-    let mut found = false;
-    let _ = sqlparser::ast::visit_expressions(e, |e| {
-        if let Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } = e {
-            found = true;
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    found
+/// Whether a subquery returns at most one row on its face, whatever its keys: by its form
+/// ([`by_form`]), its aggregates placed by `levels`, or by `TOP 1` or `FETCH NEXT 1 ROWS ONLY`.
+pub(crate) fn at_most_one_row(q: &Query, s: &Select, levels: &Levels) -> bool {
+    matches!(limited(q, s, by_form(s, Level::Subquery(levels)).unwrap_or(Cardinality::Many)), Cardinality::One | Cardinality::AtMostOne)
 }
 
 fn is_one(e: &Expr) -> bool {
@@ -493,10 +458,12 @@ mod tests {
         let face = |sql: &str| {
             let Statement::Query(q) = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap() else { panic!() };
             let SetExpr::Select(s) = q.body.as_ref() else { panic!() };
-            at_most_one_row(&q, s)
+            at_most_one_row(&q, s, &Levels::text())
         };
         assert!(face("select count(*) as n from t") && face("select 1 as a") && face("select top 1 a, count(*) as n from t group by rollup(a)"));
         assert!(!face("select count(*) as n from t group by rollup(a)") && !face("select count(*) as n from t group by a"));
+        // An aggregate of a query around the subquery returns no row of the subquery's own.
+        assert!(face("select max(t.n) as m from t") && !face("select max(c.id) as m from t") && face("select max(c.id) as m"));
     }
 
     #[test]
