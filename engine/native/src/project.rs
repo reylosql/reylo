@@ -417,6 +417,16 @@ impl Project {
         }
     }
 
+    /// Refuses the generator `name` where its command names a variable nothing sets: by its own key
+    /// alone, since a generator's name may hold a `.` and so look like another's key below it.
+    pub fn generator(&self, name: &str) -> Result<(), String> {
+        let key = format!("generators.{name}");
+        match self.config.unset.get(&key) {
+            Some(names) => Err(self.unset(&key, names)),
+            None => Ok(()),
+        }
+    }
+
     /// The directory of the project's own files, `dir` (`reylo` when absent) beside the project file.
     pub fn home(&self) -> Result<PathBuf, String> {
         self.need("dir")?;

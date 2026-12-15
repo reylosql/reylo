@@ -217,11 +217,31 @@ func (p *projects) root(from, file string) string {
 	return from
 }
 
+// unset is the engine's account of a key whose value names variables nothing sets.
+type unset struct {
+	Key   string   `json:"key"`
+	Names []string `json:"names"`
+}
+
+// refused is the error for key naming the variables names, which neither the environment nor the
+// files envFiles sets, as the engine words it (unset_message in engine/native/src/project.rs).
+func refused(key string, names, envFiles []string) error {
+	named := make([]string, len(names))
+	for i, n := range names {
+		named[i] = "${" + n + "}"
+	}
+	if key == "env" {
+		return fmt.Errorf("\"env\" names %s, which the environment does not set", strings.Join(named, ", "))
+	}
+	return fmt.Errorf("\"%s\" names %s, which neither the environment nor %s sets", key, strings.Join(named, ", "), strings.Join(envFiles, " nor "))
+}
+
 // engineDir reads a project file's dir through the engine's envFiles and config requests, as the
 // engine reads it itself (Project::resolve_from in engine/native/src/project.rs): its variables from
 // the environment, then the .env files it names beside root, the first to set one winning, which the
-// env key itself names from the environment alone. A dir that names a variable nothing sets is
-// refused, as the engine refuses it.
+// env key itself names from the environment alone. A file the engine can't read without a variable
+// nothing sets, or a dir that names one, is refused, as the engine refuses it, since a search that
+// went on would read the project's migrations as queries; any other file it can't read names no dir.
 func engineDir(text, root string) (*string, bool, error) {
 	environment := map[string]string{}
 	for _, pair := range os.Environ() {
@@ -242,9 +262,15 @@ func engineDir(text, root string) (*string, bool, error) {
 	var listed struct {
 		Status string    `json:"status"`
 		Env    *[]string `json:"env"`
+		Error  struct {
+			Unset *unset `json:"unset"`
+		} `json:"error"`
 	}
 	if err := ask(map[string]any{"op": "envFiles", "text": text, "environment": environment}, &listed); err != nil {
 		return nil, false, err
+	}
+	if u := listed.Error.Unset; u != nil {
+		return nil, false, refused(u.Key, u.Names, nil)
 	}
 	if listed.Status != "envFiles" {
 		return nil, false, nil
@@ -267,16 +293,18 @@ func engineDir(text, root string) (*string, bool, error) {
 			Dir   *string             `json:"dir"`
 			Unset map[string][]string `json:"unset"`
 		} `json:"config"`
+		Error struct {
+			Unset *unset `json:"unset"`
+		} `json:"error"`
 	}
 	if err := ask(map[string]any{"op": "config", "text": text, "environment": environment, "files": files}, &answer); err != nil {
 		return nil, false, err
 	}
+	if u := answer.Error.Unset; u != nil {
+		return nil, false, refused(u.Key, u.Names, envFiles)
+	}
 	if names := answer.Config.Unset["dir"]; len(names) > 0 {
-		named := make([]string, len(names))
-		for i, n := range names {
-			named[i] = "${" + n + "}"
-		}
-		return nil, false, fmt.Errorf("\"dir\" names %s, which neither the environment nor %s sets", strings.Join(named, ", "), strings.Join(envFiles, " nor "))
+		return nil, false, refused("dir", names, envFiles)
 	}
 	return answer.Config.Dir, answer.Status == "config", nil
 }

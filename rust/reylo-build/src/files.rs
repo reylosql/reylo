@@ -24,6 +24,9 @@ pub struct Found {
 struct Homes {
     env: std::collections::HashMap<String, String>,
     of: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
+    /// Why a project's Reylo directory can't be told, its `dir` naming a variable nothing sets: a
+    /// search that went on would read its migrations as queries.
+    untold: std::cell::RefCell<Option<String>>,
 }
 
 impl Default for Homes {
@@ -33,7 +36,7 @@ impl Default for Homes {
         if let (Some(file), Ok(cwd)) = (env.get("REYLO_CONFIG").filter(|f| !f.is_empty()).cloned(), std::env::current_dir()) {
             env.insert("REYLO_CONFIG".into(), cwd.join(file).to_string_lossy().into_owned());
         }
-        Homes { env, of: Default::default() }
+        Homes { env, of: Default::default(), untold: Default::default() }
     }
 }
 
@@ -44,7 +47,11 @@ impl Homes {
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
         let Some(key) = find(parent, parent, &self.env).or_else(|| project_package(parent, &self.env)) else { return false };
         let mut of = self.of.borrow_mut();
-        let home = of.entry(key).or_insert_with(|| Project::resolve(parent, self.env.clone()).ok().and_then(|project| project.home().ok()).map(|home| normal(&home)));
+        let home = of.entry(key).or_insert_with(|| {
+            // A project file that can't be read names no directory, as its project has no files of its own to leave out.
+            let project = Project::resolve(parent, self.env.clone()).ok()?;
+            project.home().map(|home| normal(&home)).map_err(|why| self.untold.borrow_mut().get_or_insert(why).clone()).ok()
+        });
         home.as_deref() == Some(dir)
     }
 }
@@ -95,6 +102,9 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
         }
     } else {
         return Err(format!("{path} does not exist"));
+    }
+    if let Some(why) = homes.untold.take() {
+        return Err(why);
     }
     sorted(&mut found.files);
     sorted(&mut found.ignored);
@@ -325,6 +335,20 @@ mod tests {
         let dir = tree();
         assert_eq!(names(&dir, sql_files("src/**/*.sql", &dir).unwrap().files), ["src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
         assert_eq!(names(&dir, sql_files("src/u*", &dir).unwrap().files), ["src/users/get.sql"]);
+    }
+
+    #[test]
+    fn a_search_whose_reylo_directory_names_a_variable_nothing_sets_is_refused() {
+        let dir = std::env::temp_dir().join(format!("reylo-files-untold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [("package.json", "{}"), (".reylo.yaml", "dir: ${REYLO_FILES_TEST_NO_DIR}\n"), ("db/migrations/1_init.sql", "create table t (id int);"), ("q/get.sql", "select 1")] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        // Its migrations would otherwise be read as queries; a path named outright is read as before.
+        assert!(sql_files(".", &dir).unwrap_err().contains("\"dir\" names ${REYLO_FILES_TEST_NO_DIR}"));
+        assert_eq!(names(&dir, sql_files("q/get.sql", &dir).unwrap().files), ["q/get.sql"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

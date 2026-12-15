@@ -78,4 +78,16 @@ func TestReyloDirectoryFromVariables(t *testing.T) {
 	if _, err := read(); err == nil || !strings.Contains(err.Error(), `"dir" names ${REYLO_GO_TEST_NO_DIR}, which neither the environment nor .env.local nor .env sets`) {
 		t.Errorf("with dir naming a variable nothing sets: %v", err)
 	}
+	// A file the engine can't read without a variable nothing sets is refused too, never read as one naming no dir.
+	for text, want := range map[string]string{
+		"env: [.env.${REYLO_GO_TEST_NO_STAGE}]\n":                 `"env" names ${REYLO_GO_TEST_NO_STAGE}, which the environment does not set`,
+		"migrate:\n  strict_checks: ${REYLO_GO_TEST_NO_STRICT}\n": `"migrate.strict_checks" names ${REYLO_GO_TEST_NO_STRICT}, which neither the environment nor .env.local nor .env sets`,
+	} {
+		if err := os.WriteFile(filepath.Join(root, "app", ".reylo.yaml"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := read(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("with %q: %v", text, err)
+		}
+	}
 }

@@ -254,6 +254,8 @@ test("a dir or migrate.exclude that names a variable nothing sets gives migrate 
   const refusal = (key: string, name: string) => `.reylo.yaml: "${key}" names \${${name}}, which neither the environment nor .env.local nor .env sets.`;
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\ndir: ${REYLO_TEST_NO_SUCH_DIR}\n");
   assert.equal((await projectMigrations(root)).error, refusal("dir", "REYLO_TEST_NO_SUCH_DIR"));
+  // A bundle is built again when an env file that may set it changes.
+  for (const file of [".env", ".env.local"]) assert.ok((await projectMigrations(root)).watched.includes(join(root, file)), file);
   assert.equal((await projectFiles(root)).error, refusal("dir", "REYLO_TEST_NO_SUCH_DIR"));
   // The bundle reads no exclude, and carries the migrations; the deploy reads it, and refuses it.
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  exclude:\n    tables: [${REYLO_TEST_NO_SUCH_TABLE}]\n");
