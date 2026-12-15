@@ -413,7 +413,7 @@ export type SavepointOption = {
    * Runs the statement in a savepoint of the transaction it is given, and rolls back to it where the
    * statement fails, so that nothing it did stays and the transaction carries on: on Postgres an
    * error aborts its transaction, and a savepoint is how it goes on. A client outside a transaction,
-   * as a pool, is refused, but on SQLite, where the savepoint is a transaction of its own.
+   * as a pool, is refused.
    */
   readonly savepoint?: boolean | undefined;
 };
@@ -532,18 +532,21 @@ export class SavepointError extends Error {
  * Each database's savepoint, by its name: taking it, rolling back to it, and releasing it where the
  * database releases one (SQL Server keeps each until its transaction ends). `outside` reads the error
  * of a savepoint taken outside a transaction, which Postgres and SQL Server refuse. MySQL takes one
- * and keeps nothing of it, and a SQLite client that runs each statement in a session of its own (a
- * remote libSQL client) loses it, so there the savepoint is rolled back to at once (`kept`), which
- * fails where it is gone.
+ * and keeps nothing of it, so there the savepoint is rolled back to at once (`kept`), which fails
+ * where it is gone. SQLite takes one outside a transaction as a transaction of its own, which another
+ * call's statement sent meanwhile on a shared client would fall into, and a client that runs each
+ * statement in a session of its own (libSQL's) loses it: there a `begin` comes first (`outsideFirst`),
+ * which fails inside a transaction, and where it succeeds is committed at once, holding only what
+ * would have committed by itself, and the call refused.
  */
-const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true } } = {
+const SAVEPOINTS: { readonly [D in Dialect]?: { take(name: string): string; undo(name: string): string; release?(name: string): string; outside?(error: Record<string, unknown> | undefined): boolean; kept?: true; outsideFirst?: true } } = {
   postgres: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outside: (e) => e?.code === "25P01" },
   mysql: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true },
-  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, kept: true },
+  sqlite: { take: (n) => `savepoint ${n}`, undo: (n) => `rollback to savepoint ${n}`, release: (n) => `release savepoint ${n}`, outsideFirst: true },
   sqlserver: { take: (n) => `save transaction ${n}`, undo: (n) => `rollback transaction ${n}`, outside: (e) => e?.number === 628 },
 };
 
-const NEEDS_TRANSACTION = "{ savepoint: true } needs a transaction: pass the client of one, never a pool.";
+const NEEDS_TRANSACTION = "{ savepoint: true } needs a transaction, and this client is outside one: pass the client of a transaction, never a pool.";
 
 let savepoints = 0;
 
@@ -556,26 +559,54 @@ const inTurn = new WeakMap<object, Promise<void>>();
  * transaction carries on, and the call ends as the statement did. A postgres.js transaction rejects
  * its `begin()` with any statement that failed in it, caught or not, so there the statement runs in
  * the transaction's own `savepoint()`. Every other client gets the statements themselves, by the path
- * the statement takes. Where the database ended the transaction itself (a MySQL deadlock, SQLite's
+ * the statement takes, and a client outside a transaction is refused on every database. Where the
+ * database ended the transaction itself (a MySQL deadlock, SQLite's
  * `OR ROLLBACK`, SQL Server's `XACT_ABORT`), the savepoint went with it, and the statement's error
  * stands. A connection's savepoints are a stack, so where an app starts several calls at once on one
  * transaction (`Promise.all`), each waits for the one before it to end: a rollback would undo every
  * statement sent since its savepoint, another call's included. A statement sent without the option
  * meanwhile is undone with it, which no queue of Reylo's can prevent.
  */
-export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
+export function inSavepoint<T>(query: QueryModule, client: AnyClient, run: (c: AnyClient) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
   const c = unwrapped(query, client);
+  // A client that answers at once runs the savepoint, the statement and its release with nothing
+  // between them, so no other call's statement can fall inside it.
+  if (query.runtime.answersAtOnce?.(c, query)) {
+    return new Promise<T>((resolve) =>
+      resolve(
+        inSavepointSync(query, client, () => {
+          const rows = run(client);
+          if (rows !== null && typeof (rows as { then?: unknown })?.then === "function") throw new SavepointError("This client answered with a promise, so a savepoint can't hold its statement alone. Run the statement in a transaction without the option.");
+          return rows as T;
+        }),
+      ),
+    );
+  }
   const before = inTurn.get(c) ?? Promise.resolve();
-  const turn = before.then(() => savepointed(query, client, c, run));
-  const ended = turn.then(
-    () => {},
-    () => {},
-  );
+  // A call that waits for its turn stops waiting, and sends nothing, once its signal aborts.
+  const turn = untilTurn(before, signal).then(() => savepointed(query, client, c, run));
+  // The next call waits for this one's turn to end, and for the turns before it, which a call whose signal ended its wait leaves running.
+  const ended = Promise.all([before, turn.then(() => {}, () => {})]).then(() => {});
   inTurn.set(c, ended);
   void ended.then(() => {
     if (inTurn.get(c) === ended) inTurn.delete(c);
   });
   return turn;
+}
+
+/** `before`, the end of the calls ahead of this one, or a rejection with the signal's reason once it aborts first. */
+function untilTurn(before: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal === undefined) return before;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    before.then(() => {
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    });
+  });
 }
 
 async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClient, run: (c: AnyClient) => T | Promise<T>): Promise<T> {
@@ -603,6 +634,19 @@ async function savepointed<T>(query: QueryModule, client: AnyClient, c: AnyClien
   const steps = savepointSteps(query);
   const name = `reylo_${++savepoints}`;
   const send = (text: string) => execute(client as never, statementOnly(query, text));
+  if (steps.outsideFirst) {
+    let began = false;
+    try {
+      await send("begin");
+      began = true;
+    } catch (error) {
+      if (error instanceof TypeError) throw error;
+    }
+    if (began) {
+      await Promise.resolve(send("commit")).catch(() => {});
+      throw new SavepointError(NEEDS_TRANSACTION);
+    }
+  }
   try {
     await send(steps.take(name));
   } catch (error) {
@@ -644,6 +688,23 @@ export function inSavepointSync<T>(query: QueryModule, client: AnyClient, run: (
   const steps = savepointSteps(query);
   const name = `reylo_${++savepoints}`;
   const send = (text: string) => executeSync(client as never, statementOnly(query, text));
+  if (steps.outsideFirst) {
+    let began = false;
+    try {
+      send("begin");
+      began = true;
+    } catch (error) {
+      if (error instanceof TypeError) throw error;
+    }
+    if (began) {
+      try {
+        send("commit");
+      } catch {
+        // Nothing of the call's ran in it.
+      }
+      throw new SavepointError(NEEDS_TRANSACTION);
+    }
+  }
   try {
     send(steps.take(name));
     if (steps.kept) send(steps.undo(name));

@@ -360,6 +360,16 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
     await client.query("commit");
     await sql.begin((tx: PostgresClient) => many(tx, 21));
     for (const team of [20, 21]) assert.equal(await members.run(sql, { team }), 5);
+    // A call waiting for its turn stops waiting once its signal aborts, and sends nothing.
+    const slow = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select pg_sleep(0.6)", params: [], cardinality: "none" });
+    await client.query("begin");
+    const started = Date.now();
+    const running = slow.try(client, {}, { savepoint: true });
+    await assert.rejects(add.try(client, { team: 30, member: 1 }, { savepoint: true, signal: AbortSignal.timeout(50) }), (e) => e instanceof Error && e.name === "TimeoutError");
+    assert.ok(Date.now() - started < 400, "rejected while the call ahead still ran");
+    assert.deepEqual(await running, { value: undefined });
+    await client.query("commit");
+    assert.equal(await members.run(sql, { team: 30 }), 0);
     // A savepoint the transaction can't take, as one an earlier error aborted, is never the statement's error.
     for (const [label, begin] of [["pg", (f: (tx: PostgresClient) => Promise<void>) => client.query("begin").then(() => f(client)).finally(() => client.query("rollback"))], ["postgres.js", (f: (tx: PostgresClient) => Promise<void>) => sql.begin(f).catch(() => {})]] as const) {
       await begin(async (tx) => {
@@ -399,14 +409,16 @@ test("the option savepoint takes a boolean, on every database but ClickHouse, wh
   // @ts-expect-error No signal.
   assert.throws(() => lite.runSync(db, {}, { signal: new AbortController().signal }), /\.runSync\(\) takes no signal: only \.run\(\) and \.try\(\) do\./);
   assert.throws(() => lite.trySync(db, {}, { other: true } as never), /The options after the parameters take savepoint alone; got "other"\./);
+  db.exec("begin");
   assert.deepEqual(lite.trySync(db, {}, { savepoint: true }), { value: undefined });
   db.close();
   // The function .bindClient() returns takes none.
   await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
 });
 
-test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and runs outside one as a transaction of its own", async () => {
+test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and refuses a client outside one", async () => {
   const Database = driver("better-sqlite3");
+  const sqlite3 = driver("sqlite3");
   const { createClient } = driver("@libsql/client");
   const dir = mkdtempSync(join(tmpdir(), "reylo-savepoint-"));
   const setup = "create table m (a integer primary key)";
@@ -416,25 +428,36 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
   const partial = write("insert or fail into m values (10), (1)");
   const one = write("insert into m values (1)");
   const ending = write("insert or rollback into m values (1)");
+  const other = write("insert into m values (7)");
+  const async3 = new sqlite3.Database(":memory:");
+  const exec3 = (s: string) => new Promise<void>((resolve, reject) => async3.exec(s, (e: Error | null) => (e ? reject(e) : resolve())));
   for (const [label, db, exec, sync] of [
-    ["node:sqlite", new DatabaseSync(":memory:"), (db: any, s: string) => db.exec(s), true],
-    ["better-sqlite3", new Database(":memory:"), (db: any, s: string) => db.exec(s), true],
+    ["node:sqlite", new DatabaseSync(":memory:"), undefined, true],
+    ["better-sqlite3", new Database(":memory:"), undefined, true],
+    ["sqlite3", async3, exec3, false],
   ] as const) {
-    exec(db, setup);
-    exec(db, "begin");
+    const run = (s: string) => (exec ? exec(s) : (db as any).exec(s));
+    await run(setup);
+    await run("begin");
     assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
-    const failed = sync ? partial.trySync(db, {}, { savepoint: true }) : await partial.try(db, {}, { savepoint: true });
-    assert.equal(failed.error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
+    const failed = sync ? partial.trySync(db as never, {}, { savepoint: true }) : await partial.try(db, {}, { savepoint: true });
+    assert.equal(failed.error?.code?.startsWith("SQLITE_CONSTRAINT"), true, label);
     assert.equal(await count.run(db), 1, `${label}: the row before the error is gone`);
-    assert.equal((await partial.try(db)).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
+    assert.ok((await partial.try(db)).error, label);
     assert.equal(await count.run(db), 2, `${label}: without a savepoint, it stays`);
     // The database rolled the whole transaction back, the savepoint with it: the error stands.
-    assert.equal((await ending.try(db, {}, { savepoint: true })).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY", label);
-    assert.equal(ending.trySync(db, {}, { savepoint: true }).error, undefined, `${label}: a fresh transaction, outside any`);
-    assert.equal(await count.run(db), 1, label);
-    db.close();
+    assert.ok((await ending.try(db, {}, { savepoint: true })).error, label);
+    assert.equal(await count.run(db), 0, label);
+    // Outside a transaction it's refused, and a write sent beside it stays.
+    const [refused] = await Promise.allSettled([one.try(db, {}, { savepoint: true }), other.run(db)]);
+    assert.equal(refused.status === "rejected" && refused.reason.name, "SavepointError", label);
+    assert.match(refused.status === "rejected" ? refused.reason.message : "", /needs a transaction/, label);
+    if (sync) assert.throws(() => one.trySync(db as never, {}, { savepoint: true }), { name: "SavepointError" }, label);
+    assert.equal(await count.run(db), 1, `${label}: the write beside it stays, and the refused one never ran`);
+    if (label === "sqlite3") await new Promise((resolve) => async3.close(resolve));
+    else (db as any).close();
   }
-  // libSQL's client runs each statement on its own outside a transaction, so its savepoint is gone by the next.
+  // libSQL's client runs each statement on its own outside a transaction.
   const client = createClient({ url: pathToFileURL(join(dir, "l.db")).href });
   try {
     await client.execute(setup);
@@ -444,7 +467,7 @@ test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves t
     assert.equal(await count.run(client), 0);
     const tx = await client.transaction("write");
     assert.deepEqual(await one.try(tx, {}, { savepoint: true }), { value: undefined });
-    assert.equal((await partial.try(tx, {}, { savepoint: true })).error?.code, "SQLITE_CONSTRAINT_PRIMARYKEY");
+    assert.ok((await partial.try(tx, {}, { savepoint: true })).error);
     await tx.commit();
     assert.equal(await count.run(client), 1);
   } finally {

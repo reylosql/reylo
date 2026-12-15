@@ -28,7 +28,7 @@ import { CLAUSE, columnsOf, countClause, extendModule, isClause, type Clause, ty
 export { limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
 
-export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
+export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor, SyncOptions } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export type { StandardWatchV1 } from "./standard-watch.ts";
@@ -674,7 +674,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     try {
       if (signal?.aborted) return Promise.reject(signal.reason);
       const statement = (c: ClientFor<D>) => execute(c, module, params as Record<string, unknown>, signal);
-      const rows = savepoint ? inSavepoint(module, client as never, statement as never) as Promise<unknown[]> : statement(client);
+      const rows = savepoint ? inSavepoint(module, client as never, statement as never, signal) as Promise<unknown[]> : statement(client);
       return Array.isArray(rows)
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
