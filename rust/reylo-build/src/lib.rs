@@ -664,7 +664,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json => {
+        types::Leaf::Json(_) => {
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::sqlx::types::Json<T>;
@@ -681,6 +681,17 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                     type Bound = #wrapper<#ty>;
                     fn bound(&self) -> Self::Bound {
                         #wrapper(::core::convert::Into::into(::core::clone::Clone::clone(self)))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        types::Leaf::Codec { ty: wrapper_ty, ctor: wrapper_ctor } => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #wrapper_ty;
+                    fn bound(&self) -> Self::Bound {
+                        #wrapper_ctor(::core::convert::Into::into(::core::clone::Clone::clone(self)))
                     }
                 }
             };

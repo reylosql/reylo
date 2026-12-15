@@ -220,4 +220,35 @@ mod tests {
         assert!(got.params.contains("pub status: Option<String>"), "{}", got.params);
         assert!(!got.params.contains("serde"), "{}", got.params);
     }
+
+    #[test]
+    fn ranges_timetz_and_composites_show_clean_rust_types() {
+        let analysis = serde_json::json!({
+            "columns": [
+                { "name": "span", "type": { "kind": "range", "label": "int4range", "subtype": { "kind": "integer", "bits": 32, "label": "int4" } }, "nullable": false },
+                { "name": "at", "type": { "kind": "time", "offset": true, "label": "timetz" }, "nullable": false },
+                {
+                    "name": "buyer",
+                    "type": {
+                        "kind": "struct",
+                        "label": "public.users",
+                        "fields": [
+                            { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } },
+                            { "name": "name", "type": { "kind": "string", "label": "text" } }
+                        ]
+                    },
+                    "nullable": false
+                }
+            ],
+            "cardinality": "one",
+            "params": [],
+            "rewritten": { "sql": "select 1", "order": [] }
+        });
+        let got = shown(reylo_engine_core::dialect::Dialect::Postgres, &analysis).unwrap();
+        assert!(got.returns.contains("span: sqlx::postgres::types::PgRange<i32>"), "{}", got.returns);
+        assert!(got.returns.contains("at: sqlx::postgres::types::PgTimeTz<chrono::NaiveTime, chrono::FixedOffset>"), "{}", got.returns);
+        assert!(got.returns.contains("buyer: Users"), "{}", got.returns);
+        assert!(got.returns.contains("pub struct Users"), "{}", got.returns);
+        assert!(!got.returns.contains("__Reylo"), "{}", got.returns);
+    }
 }

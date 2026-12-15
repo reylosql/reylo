@@ -382,5 +382,134 @@ async fn main() -> Result<(), sqlx::Error> {
     .await?;
     assert_eq!((vec_rows[0].id, vec_rows[0].emb.to_vec()), (1, vec![-0.0, 1.5, -3.0]));
     println!("33. ::rows      {} inserted, {} echoed", inserted.len(), echoed.len());
+
+    // All remaining Postgres types: timetz, ranges, composites, contrib & catalog codecs.
+    let ex = get_extras::Query { id: 1 }.run(&pool).await?.expect("extras 1");
+    assert_eq!(ex.clock.time.to_string(), "12:34:56.780");
+    assert_eq!(ex.clock.offset.local_minus_utc(), 7200);
+    assert_eq!(ex.span, reylo::sqlx::postgres::types::PgRange::from(1..5));
+    let mr_ranges: Vec<reylo::sqlx::postgres::types::PgRange<i32>> = ex.spans.iter().flatten().cloned().collect();
+    assert_eq!(mr_ranges.len(), 2);
+    assert_eq!(ex.fr.start, std::ops::Bound::Excluded(1.5));
+    assert_eq!(ex.fr.end, std::ops::Bound::Included(3.25));
+    assert_eq!((ex.addr.street.as_deref(), ex.addr.zip, ex.addr.email.as_deref(), ex.addr.mood), (Some("123 Main St"), Some(94107), Some("ada@example.com"), Some(get_extras::Mood::Ok)));
+    assert_eq!(ex.addr.meta.as_ref().and_then(|v| v["floor"].as_i64()), Some(2));
+    assert_eq!(ex.vaddr.email.as_deref(), Some("bob@example.com"));
+    assert_eq!(ex.addrs.len(), 1);
+    assert_eq!((ex.ch.as_str(), ex.doc.as_str(), ex.jp.as_str()), ("r", "<note>hi</note>", r#"$."a"."b""#));
+    assert_eq!((ex.mac8.as_str(), ex.lsn.as_str()), ("08:00:2b:01:02:03:04:05", "16/B374D848"));
+    assert_eq!((ex.i2v.as_slice(), ex.oidv.as_slice()), (&[1i16, 2, 3][..], &[reylo::sqlx::postgres::types::Oid(23), reylo::sqlx::postgres::types::Oid(25)][..]));
+    assert_eq!(ex.tsv, "'cat':3 'fat':2A,4B 'rat':1,5");
+    assert_eq!(ex.tsq, "('a' | 'b') & 'c' <-> 'd'");
+    assert_eq!((ex.ci.as_str(), ex.cis.len()), ("Ada", 2));
+    assert_eq!((ex.path.to_string().as_str(), ex.lq.to_string().as_str(), ex.ltx.as_str()), ("Top.Science.Astronomy", "*.Astronomy.*", "Science & !History"));
+    assert_eq!(ex.sv, "{1:1.5,3:-2.5}/5");
+
+    // Round-trip every extra type back through parameters inside a rolled-back transaction.
+    let mut tx = pool.begin().await?;
+    let changed = set_extras::Query {
+        clock: ex.clock.clone(),
+        span: ex.span.clone(),
+        dates: ex.dates.clone(),
+        pos: ex.pos.clone(),
+        fr: ex.fr.clone(),
+        addr: set_extras::MailingAddress {
+            street: ex.addr.street.clone(),
+            zip: ex.addr.zip,
+            meta: ex.addr.meta.clone(),
+            email: ex.addr.email.clone(),
+            mood: ex.addr.mood.map(|m| m.cast()),
+        },
+        vaddr: set_extras::MailingAddress {
+            street: ex.vaddr.street.clone(),
+            zip: ex.vaddr.zip,
+            meta: ex.vaddr.meta.clone(),
+            email: ex.vaddr.email.clone(),
+            mood: ex.vaddr.mood.map(|m| m.cast()),
+        },
+        addrs: ex
+            .addrs
+            .iter()
+            .flatten()
+            .map(|a| set_extras::MailingAddress {
+                street: a.street.clone(),
+                zip: a.zip,
+                meta: a.meta.clone(),
+                email: a.email.clone(),
+                mood: a.mood.map(|m| m.cast()),
+            })
+            .collect(),
+        ch: ex.ch.clone(),
+        doc: ex.doc.clone(),
+        jp: ex.jp.clone(),
+        mac8: ex.mac8.clone(),
+        lsn: ex.lsn.clone(),
+        i2v: ex.i2v.clone(),
+        oidv: ex.oidv.clone(),
+        tsv: ex.tsv.clone(),
+        tsq: ex.tsq.clone(),
+        ci: &ex.ci,
+        cis: ex.cis.iter().flatten().cloned().collect(),
+        path: ex.path.clone(),
+        lq: ex.lq.clone(),
+        ltx: ex.ltx.clone(),
+        cb: ex.cb.clone(),
+        loc: ex.loc.clone(),
+        sv: ex.sv.clone(),
+        id: 1,
+    }
+    .run(&mut *tx)
+    .await?;
+    assert_eq!(changed, 1);
+    let reread = get_extras::Query { id: 1 }.run(&mut *tx).await?.expect("extras 1");
+    tx.rollback().await?;
+    assert_eq!(reread, ex);
+
+    // System & catalog types + round-trip.
+    let sys = get_sys_types::Query.run(&pool).await?.expect("sys");
+    let snap = sys.snap.clone().expect("snap");
+    assert!(sys.tid.starts_with('(') && sys.cur == "cur1" && sys.rel.0 > 0 && sys.typ.0 == 23 && sys.ns.0 > 0);
+    let echoed_sys = echo_sys_types::Query {
+        tid: sys.tid.clone(),
+        xid: sys.xid,
+        xid8: sys.xid8,
+        rel: sys.rel,
+        snap: snap.clone(),
+        cur: sys.cur.clone(),
+    }
+    .run(&pool)
+    .await?;
+    assert_eq!((echoed_sys.tid, echoed_sys.xid, echoed_sys.xid8, echoed_sys.rel, echoed_sys.snap, echoed_sys.cur), (sys.tid, sys.xid, sys.xid8, sys.rel, snap, sys.cur));
+
+    // Exact refusals: 24:00:00 timetz and empty range.
+    assert!(midnight_timetz::Query.run(&pool).await.is_err());
+    assert!(empty_range::Query.run(&pool).await.is_err());
+
+    // Whole-row table, subquery record, and array of subquery records.
+    let u = whole_user::Query { id: 1 }.run(&pool).await?.expect("ada").u;
+    assert_eq!((u.id, u.name.as_str(), u.mood), (1, "ada", Some(whole_user::Mood::Ok)));
+    let sq = subquery_row::Query { id: 2 }.run(&pool).await?.expect("bob").summary;
+    assert_eq!((sq.id, sq.name.as_str(), sq.mood), (2, "bob", Some(subquery_row::Mood::Sad)));
+    let ups = user_post_records::Query.run(&pool).await?;
+    assert_eq!(ups[0].posts.len(), 2);
+    assert_eq!(ups[0].posts[0].title.as_str(), "hello");
+    assert!(ups[1].posts.is_empty());
+
+    // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
+    let ex_rows = read_extra_rows::Query {
+        rows: vec![read_extra_rows::RowInput {
+            span: ex.span.clone(),
+            spans: mr_ranges,
+            clock: ex.clock.clone(),
+            i2v: ex.i2v.clone(),
+            oidv: ex.oidv.clone(),
+            path: ex.path.clone(),
+            cb: ex.cb.clone(),
+        }],
+    }
+    .run(&pool)
+    .await?;
+    assert_eq!((&ex_rows[0].span, &ex_rows[0].spans, &ex_rows[0].clock, &ex_rows[0].i2v, &ex_rows[0].oidv, &ex_rows[0].path, &ex_rows[0].cb), (&ex.span, &ex.spans, &ex.clock, &ex.i2v, &ex.oidv, &ex.path, &ex.cb));
+    println!("34. all types   timetz, ranges, multiranges, composites, extensions, catalog codecs OK");
     Ok(())
 }

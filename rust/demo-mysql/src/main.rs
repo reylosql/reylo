@@ -61,6 +61,13 @@ mod users_from {}
 #[reylo::query("select u.id, u.name from :user::row(id bigint unsigned not null, name varchar(50) not null) as u")]
 mod read_user_row {}
 
+/// Spatial `GEOMETRY` and `POINT`, read and written as SRID-prefixed WKB bytes (`Vec<u8>`).
+#[reylo::query("select pin, shape from places where id = :id")]
+mod get_place {}
+
+#[reylo::query("update places set pin = :pin, shape = :shape where id = :id")]
+mod set_place {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -166,5 +173,15 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(single.len(), 1);
     assert_eq!((single[0].id, single[0].name.as_deref()), (Some(7), Some("ada")));
     println!("12. ::rows      {count} inserted, {single:?}");
+
+    let place = get_place::Query { id: 1 }.run(&pool).await?.expect("place 1");
+    let (pin, shape): (Vec<u8>, Option<Vec<u8>>) = (place.pin.clone(), place.shape.clone());
+    assert_eq!(pin.len(), 25); // 4-byte SRID + 21-byte WKB POINT
+    let mut tx = pool.begin().await?;
+    let changed = set_place::Query { pin: pin.clone(), shape: shape.clone(), id: 1 }.run(&mut *tx).await?;
+    let reread = get_place::Query { id: 1 }.run(&mut *tx).await?.expect("place 1");
+    tx.rollback().await?;
+    assert_eq!((changed, reread.pin, reread.shape), (1, pin, shape));
+    println!("13. geometry    {} bytes", place.pin.len());
     Ok(())
 }
