@@ -1,7 +1,7 @@
 aggregate_as_argument.sql: one () -> { n: int8? }
 aggregate_in_table.sql: many () -> { n: int8? }
 aggregate_of_argument.sql: many () -> { total: int8? }
-aggregate_of_constant.sql: one () -> { total: int8? }
+aggregate_of_constant.sql: one () -> { total: int8 }
 aggregate_of_scalar.sql: one () -> { total: numeric? }
 alias_list.sql: many (p: int8) -> { a: int8, body: text(¬NUL) } key (a)
 anycompatible.sql: many () -> { a: numeric? }

@@ -1,4 +1,4 @@
-agg_having.sql: at_most_one () -> { xs: text(¬NUL)[]?, c: int8 }
+agg_having.sql: at_most_one () -> { xs: text(¬NUL)[], c: int8 }
 agg_inner_join.sql: one () -> { xs: text(¬NUL)[]? }
 agg_json_path.sql: one () -> { xs: text(¬NUL)?[]? }
 agg_json_path_on.sql: one () -> { xs: text(¬NUL)?[]? }

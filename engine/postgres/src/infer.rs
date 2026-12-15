@@ -915,6 +915,12 @@ pub struct Trust {
     /// ultimate base type, or each element of an array, domains over domains resolved. A cast to
     /// a domain runs that coercion, and is decided as the coercion is.
     pub coercions: HashMap<String, Coercion>,
+    /// Whether the statement is one the build describes for another (a probe of the values a
+    /// statement's expressions or its JSON read, an item of its FROM, an arm of its own), whose
+    /// own SELECT may read more rows than the query it stands for: it may leave out a WHERE they
+    /// passed. Only the GROUP BY it carries then says that a group of its holds a row
+    /// ([`statement_nonempty_input`]).
+    pub probe: bool,
     /// Functions the host registers on its own connection, by name, with the type oid each
     /// returns: NULL only when an argument is NULL.
     pub total: HashMap<String, u32>,
@@ -1169,9 +1175,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     // is nulled after it is read ([`GroupingKeys::null`]), and a leaf proves the rest, which the
     // sets leave as they are: an aggregate's arguments, and a column no set nulls.
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if s.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))));
-    // Whether every group the statement's aggregates read holds a row. Every aggregate outside a
-    // subquery is the statement's own.
-    let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && nonempty_input(s, trust, &|_| true));
+    // Whether every group the statement's aggregates read holds a row.
+    let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && statement_nonempty_input(s, trust));
     let windows: &[Node] = match top {
         NodeEnum::SelectStmt(s) => &s.window_clause,
         _ => &[],
@@ -1323,9 +1328,27 @@ pub(crate) fn nonempty_input(s: &SelectStmt, trust: &Trust, owns: &dyn Fn(&proto
     if set_kind(s).is_some() || !s.values_lists.is_empty() {
         return false;
     }
-    (!s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set))
+    groups_formed_from_rows(s)
         || (s.where_clause.is_none() && from_has_a_row(&s.from_clause, &with_scope(s.with_clause.as_ref(), &[]), trust))
         || s.having_clause.as_deref().is_some_and(|having| counts_a_row(having, trust, owns))
+}
+
+/// [`nonempty_input`] of a statement's own SELECT, every aggregate outside whose subqueries is its
+/// own. A probe ([`Trust::probe`]) reads at least the rows of the query it stands for, and the
+/// GROUP BY it carries forms each group from rows as that query's does; but a group of more rows
+/// than the query's may hold a row where the query's holds none, so its FROM and WHERE say
+/// nothing. Its subqueries are the statement's own, as written.
+pub(crate) fn statement_nonempty_input(s: &SelectStmt, trust: &Trust) -> bool {
+    match trust.probe {
+        true => set_kind(s).is_none() && groups_formed_from_rows(s),
+        false => nonempty_input(s, trust, &|_| true),
+    }
+}
+
+/// Whether a GROUP BY never expands to the empty grouping set, so that it forms every group from
+/// rows.
+fn groups_formed_from_rows(s: &SelectStmt) -> bool {
+    !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set)
 }
 
 /// A WITH query a bare name in a FROM may read, with its body where that is a SELECT of a WITH
@@ -6425,6 +6448,14 @@ mod tests {
         assert!(elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t HAVING count(*) > 0)"));
         assert!(!elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t)"));
         assert!(!elements("SELECT ARRAY(SELECT json_agg(t.n) FROM todos t HAVING count(o.id) > 0) FROM owners o GROUP BY o.id"));
+        // A probe's own SELECT may read rows its query's WHERE left out: only the GROUP BY it
+        // carries says its groups hold a row. A subquery in it is the statement's own.
+        let probe = Trust { probe: true, ..Trust::default() };
+        let probed = |sql: &str| first(&plan(sql, Dialect::Postgres, &probe)).non_null;
+        assert!(!probed("SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)"));
+        assert!(!probed("SELECT json_agg(n) FROM todos HAVING count(*) > 0"));
+        assert!(probed("SELECT json_agg(n) FROM todos GROUP BY owner_id"));
+        assert!(probed("SELECT (SELECT json_agg(x) FROM (VALUES (1), (2)) v (x))"));
         // A `count` or a comparison a user also defined proves nothing.
         for name in ["count", ">"] {
             let shadowed = Trust { shadowed: HashSet::from([name.to_string()]), ..Trust::default() };

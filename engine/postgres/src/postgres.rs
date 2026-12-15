@@ -3433,7 +3433,8 @@ impl<'a> Engine<'a> {
         }
         let assumptions = self.assumptions.get();
         self.probing.borrow_mut().push(sql.to_string());
-        let outcome = self.probe_inner(sql, trust);
+        // The probe's own SELECT may read more rows than the query it stands for.
+        let outcome = self.probe_inner(sql, &Trust { probe: true, ..trust.clone() });
         self.probing.borrow_mut().pop();
         if let (true, Some(settled)) = (self.assumptions.get() == assumptions, &outcome) {
             self.settled.borrow_mut().insert(sql.to_string(), settled.clone());
