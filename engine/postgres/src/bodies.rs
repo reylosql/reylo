@@ -258,7 +258,7 @@ fn body_statement(f: &Function) -> Option<String> {
     let parsed = crate::stack::parse(&text).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
-        syntax::postgres::protobuf::node::Node::SelectStmt(s) if s.into_clause.is_none() => crate::stack::deparse(&parsed.protobuf).ok(),
+        syntax::postgres::protobuf::node::Node::SelectStmt(s) if !crate::analyze::creates_table(s) => crate::stack::deparse(&parsed.protobuf).ok(),
         _ => None,
     }
 }

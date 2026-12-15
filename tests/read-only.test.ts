@@ -52,7 +52,18 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
     create function pure_step(int, int) returns int immutable language sql as 'select $1 + $2';
     create aggregate pure_sum(int) (sfunc = pure_step, stype = int);
     create view aggregate_view as select writing_sum(id) as total from t;
-    create function public.timeofday() returns text volatile language sql as 'select nextval(''s'')::text';`);
+    create function public.timeofday() returns text volatile language sql as 'select nextval(''s'')::text';
+    create function touch(t) returns int language plpgsql as $$ begin perform nextval('s'); return 1; end $$;
+    create function label(t) returns text stable language sql as 'select $1.name';
+    create type addr as (street text, city text);
+    create table people (id int primary key, home addr);
+    create function stamp(addr) returns int language plpgsql as $$ begin perform nextval('s'); return 1; end $$;
+    create function next_or(a bigint default nextval('s')) returns bigint stable language sql as 'select $1';
+    create view locking_view as select id from t for update;
+    create view locking_inside as select id from t where id in (select id from t for share);
+    create table lock_guarded (id int primary key);
+    alter table lock_guarded enable row level security;
+    create policy lock_guard on lock_guarded using (exists (select 1 from t for update));`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -85,6 +96,37 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       ["select total from aggregate_view", false],
       ["select pure_sum(id), count(*) from t", true],
       ["select public.timeofday()", false],
+      // A view or a policy is read wherever the statement names it, and a name a WITH query
+      // shares is the table's where that query is not in scope.
+      ["select (select array_agg(w) from writing_view)[1]", false],
+      ["select 1 limit (select max(w) from writing_view)", false],
+      ["values ((select max(w) from writing_view))", false],
+      ["select case (select max(w) from writing_view) when 1 then 'a' end", false],
+      ["select count(*) filter (where exists (select 1 from writing_view)) from t", false],
+      ["select row_number() over (order by (select max(w) from writing_view)) from t", false],
+      ["select array[(select max(w) from writing_view)]", false],
+      ["select make_interval(days => (select max(w) from writing_view))", false],
+      ["select id from guarded tablesample system (100)", false],
+      ["with writing_view as (select * from writing_view) select id from writing_view", false],
+      ["with a as (select id from writing_view), writing_view as (select 1 as id) select id from a", false],
+      ["select (select max(id) from plain_view) limit (select count(*) from t)", true],
+      // A field selection calls a function of its name where the row has no such column.
+      ["select t.touch from t", false],
+      ["select (t).touch from t", false],
+      ["select (p.home).stamp from people p", false],
+      ["select t.label, t.name from t", true],
+      ["select ('s'::regclass).nextval", false],
+      // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
+      ["select * into t3 from t union all select * from t", false],
+      // An argument a call leaves out runs its default.
+      ["select next_or()", false],
+      // A view or a policy that locks the rows it reads.
+      ["select id from locking_view", false],
+      ["select id from locking_inside", false],
+      ["select id from lock_guarded", false],
+      // Assigns the transaction an ID, though labelled stable.
+      ["select txid_current()", false],
+      ["select pg_current_xact_id()", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {

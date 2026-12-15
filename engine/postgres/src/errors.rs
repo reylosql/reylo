@@ -80,12 +80,15 @@ macro_rules! relname {
 /// A server newer than 19 may raise a code the run time's list lacks (its list is 19's). An `open` row's last column is
 /// `reads` where what it finds cannot write ([`read_only`]): a type's input and output, or a function
 /// that is not volatile. One row `('present', oid)` for
-/// each type of a user's present, which [`OPERATORS_QUERY`] takes. One row `('runs', name, 'built in' or
-/// NULL)` for each volatile function, or aggregate over one, that a view or a policy a read reaches
+/// each type of a user's present, which [`OPERATORS_QUERY`] takes. The stored expressions a read
+/// runs are those of the views and the policies it reaches, and the argument defaults of each function
+/// of a name in `$3`, which Postgres puts in place of an argument a call leaves out. One row `('runs',
+/// name, 'built in' or NULL)` for each volatile function, or aggregate over one, that one of them
 /// calls, read from the stored expression, since `pg_depend` records nothing for a built-in and every
-/// aggregate is labelled immutable ([`read_only`]), and one `('calls', name)` for each function of
+/// aggregate is labelled immutable ([`read_only`]); one `('calls', name)` for each function of
 /// a user's or an extension's not labelled volatile that one calls, whose body may still be
-/// ([`reached_functions`]). A materialized view is a stored relation: what its definition calls
+/// ([`reached_functions`]); and one `('locks')` where one locks the rows it reads (`FOR UPDATE`,
+/// `FOR SHARE`, at any level of it), as the statement's own locking clause would. A materialized view is a stored relation: what its definition calls
 /// runs at a refresh, and a read of it reaches none of the relations it was made from. A policy's relations are among what a read reaches, and never among what a write does: it only reads them.
 pub const ERRORS_QUERY: &str = concat!(
     "WITH RECURSIVE \
@@ -144,10 +147,12 @@ pub const ERRORS_QUERY: &str = concat!(
         SELECT t.typbasetype UNION ALL SELECT t.typelem UNION ALL SELECT t.typarray \
         UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
         UNION ALL SELECT g.rngsubtype FROM pg_catalog.pg_range g WHERE g.rngtypid OPERATOR(pg_catalog.=) t.oid) AS y(oid) WHERE y.oid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid), \
-    reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM r \
-      CROSS JOIN LATERAL (SELECT q.ev_action::pg_catalog.text FROM pg_catalog.pg_rewrite q JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class \
-          WHERE q.ev_class OPERATOR(pg_catalog.=) r.oid AND q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
-        UNION ALL SELECT y.polqual::pg_catalog.text FROM pg_catalog.pg_policy y WHERE y.polrelid OPERATOR(pg_catalog.=) r.oid) AS t(tree) \
+    trees(tree) AS ( \
+      SELECT q.ev_action::pg_catalog.text FROM r JOIN pg_catalog.pg_rewrite q ON q.ev_class OPERATOR(pg_catalog.=) r.oid JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class \
+        WHERE q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
+      UNION ALL SELECT y.polqual::pg_catalog.text FROM r JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) r.oid \
+      UNION ALL SELECT p.proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) AND p.proargdefaults IS NOT NULL), \
+    reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM trees t \
       CROSS JOIN LATERAL pg_catalog.regexp_matches(t.tree, ':(?:funcid|opfuncid|aggfnoid|winfnoid) ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found)) \
     SELECT 'open'::pg_catalog.text, 'a server newer than 19'::pg_catalog.text, NULL::pg_catalog.text, NULL::pg_catalog.text \
       WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.>=) '200000'::pg_catalog.numeric \
@@ -233,7 +238,8 @@ pub const ERRORS_QUERY: &str = concat!(
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
     UNION ALL SELECT DISTINCT 'calls', p.proname::pg_catalog.text, NULL, NULL FROM reached \
       JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
-      WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\""
+      WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" \
+    UNION ALL SELECT 'locks', NULL, NULL, NULL WHERE EXISTS (SELECT 1 FROM trees t WHERE t.tree OPERATOR(pg_catalog.~) ':rowMarks [(]'::pg_catalog.text)"
 );
 
 /// Every operator a user or an extension defined, by name: the only ones [`OPERATORS_QUERY`] can find.
@@ -276,7 +282,8 @@ pub(crate) struct Request {
 
 pub(crate) fn request(rewritten: &str) -> Option<Request> {
     let parsed = analyze::analyze(rewritten).ok()?;
-    if parsed.functions.iter().any(|f| RUNS_SQL.contains(&f.as_str()) || f == "ts_stat" || f == "ts_rewrite") {
+    let called = parsed.calls();
+    if called.iter().any(|f| RUNS_SQL.contains(f) || *f == "ts_stat" || *f == "ts_rewrite") {
         return None;
     }
     let none: &[&str] = &[];
@@ -286,8 +293,8 @@ pub(crate) fn request(rewritten: &str) -> Option<Request> {
     // One asked of nothing, for what holds of every statement.
     let mut each = vec![ask(none, none, none, none)];
     each.extend(names(&parsed.write_set).into_iter().map(|t| ask(&[t], none, none, none)));
-    each.extend(names(&parsed.read_set).into_iter().map(|t| ask(none, &[t], none, none)));
-    each.extend(names(&parsed.functions).into_iter().map(|f| ask(none, none, &[f], none)));
+    each.extend(names(&parsed.named).into_iter().map(|t| ask(none, &[t], none, none)));
+    each.extend(called.into_iter().map(|f| ask(none, none, &[f], none)));
     each.extend(names(&parsed.types).into_iter().map(|t| ask(none, none, none, &[t])));
     // In a fixed order: the parse gives the tables in none, and a need is named by what it asks.
     each.sort_by_key(|ask| serde_json::to_string(ask).unwrap_or_default());
@@ -371,18 +378,20 @@ pub fn calls_nothing_volatile(body: &str, host: &Host) -> Lazy<bool> {
 }
 
 fn only_reads(sql: &str, volatile_reads: &[&str], host: &Host) -> Lazy<bool> {
-    use syntax::postgres::protobuf::node::Node as N;
+    // A SELECT with no write anywhere: `SELECT … INTO`, which creates a table, is a command the
+    // analysis does not read.
     let Ok(parsed) = analyze::analyze(sql) else { return Some(false) };
-    let Ok(tree) = crate::stack::parse(sql) else { return Some(false) };
-    let Some(N::SelectStmt(select)) = tree.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Some(false) };
-    if parsed.kind != analyze::StatementKind::Query || parsed.has_locking || select.into_clause.is_some() {
+    if parsed.kind != analyze::StatementKind::Query || parsed.has_locking {
+        return Some(false);
+    }
+    let called = parsed.calls();
+    // One of the server's functions that does more than read rows, whatever its label: what the
+    // statement may do says so too ([`crate::capabilities`]).
+    if called.iter().any(|f| crate::capabilities::has_effect(f)) {
         return Some(false);
     }
     let Some(request) = request(sql) else { return Some(false) };
     let rows = catalog_rows(request, host);
-    let mut called = names(&parsed.functions);
-    called.sort_unstable();
-    called.dedup();
     let functions = host.query_each(crate::cardinality::FUNCTIONS_QUERY, called.iter().map(|f| vec![json!([f])]), Scope::Statement);
     let (rows, functions) = (rows?, functions?);
     let (Some(rows), Ok(functions)) = (rows, functions) else { return Some(false) };
@@ -392,9 +401,15 @@ fn only_reads(sql: &str, volatile_reads: &[&str], host: &Host) -> Lazy<bool> {
     let reach_nothing = rows.iter().filter(|row| tagged(row, "runs")).all(|row| text(row, 2).as_deref() == Some("built in") && text(row, 1).is_some_and(|f| volatile_reads.contains(&f.as_str())));
     // A user's function of a name in VOLATILE_READS may be the one called.
     let a_users = |f: &str| rows.iter().filter(|row| tagged(row, "open")).any(|row| text(row, 1).as_deref() == Some("function") && text(row, 2).as_deref() == Some(f));
-    // Each is in the catalog, none of them volatile.
-    let not_volatile = called.iter().all(|f| (volatile_reads.contains(f) && !a_users(f)) || functions.iter().any(|row| row.first().and_then(Value::as_str) == Some(f) && row.get(2).and_then(reylo_engine_core::host::as_bool) == Some(false)));
-    Some(reads && reach_nothing && not_volatile)
+    // Each function it calls is in the catalog, and nothing it may call is volatile: a name a field
+    // selection writes is a column's or a field's where no function has it.
+    let not_volatile = called.iter().all(|f| {
+        let volatile = functions.iter().find(|row| row.first().and_then(Value::as_str) == Some(*f)).map(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false));
+        (volatile_reads.contains(f) && !a_users(f)) || volatile.map_or(!parsed.functions.iter().any(|n| n == f), |volatile| !volatile)
+    });
+    // A view or a policy it reaches that locks the rows it reads.
+    let locks = rows.iter().any(|row| tagged(&row, "locks"));
+    Some(reads && reach_nothing && not_volatile && !locks)
 }
 
 /// What [`ERRORS_QUERY`]'s rows say: nothing where one opens the statement.
@@ -411,8 +426,9 @@ fn narrowed(rows: &[Vec<Value>]) -> Option<Errors> {
             // A type of a user's the statement's objects hold, which [`OPERATORS_QUERY`] reads.
             Some("present") => {}
             // What [`read_only`] and [`reached_functions`] read: a built-in's errors are the
-            // server's own, and a user's function a view or a policy calls opens a row of its own.
-            Some("runs") | Some("calls") => {}
+            // server's own, a user's function a view or a policy calls opens a row of its own, and
+            // a lock names nothing.
+            Some("runs") | Some("calls") | Some("locks") => {}
             _ => return None,
         }
     }

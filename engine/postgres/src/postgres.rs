@@ -1454,7 +1454,8 @@ impl<'a> Engine<'a> {
             false => Cardinality::Many,
         };
         Some(Analysis {
-            kind: Some(StatementKind::of(&kind)),
+            // None of the five, `SELECT … INTO` included, which creates the table it fills.
+            kind: Some(StatementKind::Other),
             comment: None,
             params,
             columns,

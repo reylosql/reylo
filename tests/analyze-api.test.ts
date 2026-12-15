@@ -161,9 +161,16 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create table owners (id int8 primary key);
     create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
     create table queue (id int8 primary key, ticket int8 default nextval('tickets'), note text);
+    create sequence dom_ids;
+    create domain dom_id as int8 default nextval('dom_ids');
+    create table dommed (id dom_id, note text);
+    create view open_jobs as select id from jobs where not done for update;
+    create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
+    create view audited_jobs as select id, audited() as a from jobs;
+    create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -181,6 +188,15 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "update owners set id = :id where id = :old",
       "update queue set (ticket, note) = (default, 'retry') where id = :id",
       "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
+      "insert into dommed (note) values (:note)",
+      "select id from open_jobs",
+      "values ((select max(a) from audited_jobs))",
+      "with audited_jobs as (select * from audited_jobs) select id from audited_jobs",
+      "select j.stamp from jobs j",
+      "select id from jobs",
+      "select ('tickets'::regclass).nextval",
+      "select txid_current()",
+      "select * into jobs_copy from jobs union all select * from jobs",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -207,6 +223,22 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
     assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
     assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    // A column with no default of its own takes its domain's, which writes its sequence.
+    assert.deepEqual(domained!.capabilities, { tables: { "public.dom_ids": "write", "public.dommed": "write" } });
+    // A view that locks the rows it reads locks them for a read of it.
+    assert.deepEqual(lockingView!.capabilities, { tables: { "public.jobs": "readlock", "public.open_jobs": "readlock" } });
+    // A view read in any clause, or under a WITH query's name where that query is not in scope, runs what it calls.
+    const unread = { tables: "unknown", ddl: true, session: true, external: true };
+    assert.deepEqual(hidden!.capabilities, unread);
+    assert.deepEqual(shadowed!.capabilities, unread);
+    // A field selection calls the function of its name, and a table a function takes the rows of is read alone where none is called.
+    assert.deepEqual(stamped!.capabilities, unread);
+    assert.deepEqual(jobs!.capabilities, { tables: { "public.jobs": "read" } });
+    assert.deepEqual(called!.capabilities, { tables: "unknown" });
+    assert.deepEqual(xid!.capabilities, { tables: {}, external: true });
+    // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
+    assert.equal(into!.kind, "other");
+    assert.deepEqual(into!.capabilities, unread);
   } finally {
     await db.drop();
   }
