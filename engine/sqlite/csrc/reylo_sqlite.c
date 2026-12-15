@@ -1397,6 +1397,87 @@ static int methodIndex(const char *zDdl){
   return 0;
 }
 
+/* The next token of z that is no space or comment, with its type and length; 0 at the end. */
+static const unsigned char *nextToken(const unsigned char *z, int *pTk, int *pn){
+  while( *z ){
+    int n = (int)sqlite3GetToken(z, pTk);
+    if( n<=0 ) return 0;
+    if( *pTk!=TK_SPACE && *pTk!=TK_COMMENT ){ *pn = n; return z; }
+    z += n;
+  }
+  return 0;
+}
+
+/* Whether a token is a name where SQLite's grammar takes one (its `nm`): a word, quoted or not, or
+** a keyword that falls back to one. */
+static int nameToken(int tk){
+  return tk==TK_ID || tk==TK_STRING || tk==TK_INDEXED || tk==TK_JOIN_KW || (tk<TK_SPACE && sqlite3ParserFallback(tk)==TK_ID);
+}
+
+/* The table a replay step makes, as SQLite's grammar reads CREATE [TEMP] [VIRTUAL] TABLE [IF NOT
+** EXISTS] [schema.]name [USING module], with its own tokenizer: the name, dequoted, and a virtual
+** table's module, in *pzModule. 0 for a step that makes no table. The caller frees both. */
+static char *tableStep(const char *zDdl, char **pzModule){
+  const unsigned char *z = (const unsigned char*)zDdl;
+  const unsigned char *az[12];
+  int aTk[12], an[12], nTk = 0, k = 1, bVirtual = 0;
+  char *zName;
+  *pzModule = 0;
+  while( nTk<12 && (z = nextToken(z, &aTk[nTk], &an[nTk]))!=0 ){ az[nTk] = z; z += an[nTk++]; }
+  if( nTk<3 || aTk[0]!=TK_CREATE ) return 0;
+  if( aTk[k]==TK_TEMP ) k++;
+  if( aTk[k]==TK_VIRTUAL ){ bVirtual = 1; k++; }
+  if( k>=nTk || aTk[k++]!=TK_TABLE ) return 0;
+  if( k+2<nTk && aTk[k]==TK_IF && aTk[k+1]==TK_NOT && aTk[k+2]==TK_EXISTS ) k += 3;
+  if( k+2<nTk && aTk[k+1]==TK_DOT ) k += 2;
+  if( k>=nTk || !nameToken(aTk[k]) ) return 0;
+  if( bVirtual && (k+2>=nTk || aTk[k+1]!=TK_USING || !nameToken(aTk[k+2])) ) return 0;
+  zName = sqlite3_mprintf("%.*s", an[k], az[k]);
+  if( zName ) sqlite3Dequote(zName);
+  if( zName && bVirtual ){
+    *pzModule = sqlite3_mprintf("%.*s", an[k+2], az[k+2]);
+    if( *pzModule ) sqlite3Dequote(*pzModule);
+    else{ sqlite3_free(zName); zName = 0; }
+  }
+  return zName;
+}
+
+/* Whether zName is a shadow table's name of the virtual table zVtab of the module zModule, by
+** SQLite's own test (sqlite3IsShadowTableOf), which it puts to a virtual table it holds and the
+** replay to one it has not made yet: the virtual table's name, an underscore, and a name the
+** module's xShadowName takes, of a module the replay has. */
+static int shadowOf(const char *zVtab, const char *zModule, const char *zName){
+  const int nVtab = sqlite3Strlen30(zVtab);
+  const Module *pMod = (const Module*)sqlite3HashFind(&gDb->aModule, zModule);
+  if( sqlite3_strnicmp(zName, zVtab, nVtab)!=0 || zName[nVtab]!='_' ) return 0;
+  if( pMod==0 || pMod->pModule->iVersion<3 || pMod->pModule->xShadowName==0 ) return 0;
+  return pMod->pModule->xShadowName(zName+nVtab+1);
+}
+
+/* For each replay step that makes a shadow table of a virtual table a later step makes, that later
+** step; -1 for every other step. 0 where there is none. The caller frees it. */
+static int *shadowMakers(const char *const *azDdl, int nDdl){
+  char **azName = sqlite3_malloc64(sizeof(char*)*2*(sqlite3_uint64)nDdl);
+  char **azModule = azName ? &azName[nDdl] : 0;
+  int *aMaker = sqlite3_malloc64(sizeof(int)*2*(sqlite3_uint64)nDdl);
+  int *aVtab = aMaker ? &aMaker[nDdl] : 0; /* the steps that make a virtual table */
+  int i, j, nVtab = 0, nShadow = 0;
+  for(i=0; azName && aMaker && i<nDdl; i++){
+    azName[i] = tableStep(azDdl[i], &azModule[i]);
+    aMaker[i] = -1;
+    if( azModule[i] ) aVtab[nVtab++] = i;
+  }
+  for(i=0; azName && aMaker && i<nDdl; i++){
+    for(j=0; azName[i] && !azModule[i] && j<nVtab && aMaker[i]<0; j++){
+      if( aVtab[j]>i && shadowOf(azName[aVtab[j]], azModule[aVtab[j]], azName[i]) ){ aMaker[i] = aVtab[j]; nShadow++; }
+    }
+  }
+  for(i=0; azName && aMaker && i<nDdl; i++){ sqlite3_free(azName[i]); sqlite3_free(azModule[i]); }
+  sqlite3_free(azName);
+  if( nShadow==0 ){ sqlite3_free(aMaker); return 0; }
+  return aMaker;
+}
+
 /* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
 ** unwritten one is, `after` or `instead`) and its event, which say which rows a trigger may skip.
 ** SQLite calls this before it checks what the header names and before it reads the body, so the
@@ -1471,7 +1552,8 @@ static int openSchema(
   sqlite3_str *k = sqlite3_str_new(0);
   char *zKey;
   char *aMissing = 0;
-  int i, rc;
+  int *aMaker;
+  int i, j, rc;
   const int flags = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
   const int nBefore = sqlite3_str_length(errors);
   for(i=0; i<nFn; i++){ sqlite3_str_appendf(k, "%s/%d", azFn[i], aFnArg[i]); sqlite3_str_appendchar(k, 1, '\2'); }
@@ -1525,10 +1607,24 @@ static int openSchema(
   gHeaders = sqlite3_str_new(0); gStandIns = sqlite3_str_new(0); gnHeaders = 0;
   sqlite3_str_appendchar(gHeaders, 1, '[');
   reylo_trigger_hook = triggerHook;
+  /* A virtual table's module makes its shadow tables as it makes the virtual table, and SQLite
+  ** writes their steps after the virtual table's. VACUUM writes every ordinary table's step first
+  ** and a virtual table's last, with the views and triggers, so in its order the shadow tables
+  ** would be made plain tables first, and the module would then fail to make them. So a virtual
+  ** table that a later step makes is made before the first step of its shadow tables where it can
+  ** be, and its own step is left out: at once, or where an FTS4 table takes its columns from a
+  ** content table named as its shadow table would be, once that table is made. */
+  aMaker = shadowMakers(azDdl, nDdl);
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
     int nTry, rcExec = SQLITE_OK;
     const int nHeaders = gnHeaders;
+    const int iMaker = aMaker ? aMaker[i] : -1;
+    if( iMaker==-2 ) continue;
+    if( iMaker>=0 && sqlite3_exec(gDb, azDdl[iMaker], 0, 0, 0)==SQLITE_OK ){
+      for(j=i; j<nDdl; j++) if( aMaker[j]==iMaker ) aMaker[j] = -1;
+      aMaker[iMaker] = -2;
+    }
     /* A CHECK, an index's expression or a generated column that calls a function the host's
     ** connection does not have (an extension the application loads, such as sqlite-jsonschema's
     ** jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading the table never
@@ -1554,6 +1650,7 @@ static int openSchema(
     }
     sqlite3_free(zErr);
   }
+  sqlite3_free(aMaker);
   reylo_trigger_hook = 0;
   settleTriggers();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual

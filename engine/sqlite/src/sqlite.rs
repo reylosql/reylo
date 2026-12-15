@@ -6247,6 +6247,120 @@ mod tests {
     }
 
     #[test]
+    fn a_vacuumed_schema_replays_its_virtual_tables() {
+        // `sqlite_schema` by rowid, as SQLite 3.53.4 wrote it for these statements, and again after
+        // VACUUM, which copies the ordinary tables and indexes first and then the rows of the views,
+        // triggers and virtual tables, so that each virtual table's row follows its shadow tables':
+        //   create table t (id integer primary key autoincrement, v text);
+        //   create virtual table ft using fts5(body); create index ft_body on ft_content(c0);
+        //   create virtual table rt using rtree(id, minx, maxx); create virtual table g using geopoly(name);
+        //   create virtual table f3 using fts3(body);
+        //   create table notes_content(title, body); create virtual table notes using fts4(content=notes_content);
+        //   create table docs_content(id integer primary key, body text);
+        //   create virtual table docs using fts5(body, content=docs_content, content_rowid=id);
+        //   create view recent as select id, v from t;
+        // The content tables are named as the full-text tables' own content tables would be, which
+        // makes each a shadow table to SQLite; an FTS4 table with no columns of its own takes its
+        // content table's as it is made.
+        let created = [
+            "CREATE TABLE t (id integer primary key autoincrement, v text)",
+            "CREATE TABLE sqlite_sequence(name,seq)",
+            "CREATE VIRTUAL TABLE ft using fts5(body)",
+            "CREATE TABLE 'ft_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
+            "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE INDEX ft_body on ft_content(c0)",
+            "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
+            "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
+            "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"rt_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE VIRTUAL TABLE g using geopoly(name)",
+            "CREATE TABLE \"g_rowid\"(rowid INTEGER PRIMARY KEY,nodeno,a0,a1)",
+            "CREATE TABLE \"g_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"g_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE VIRTUAL TABLE f3 using fts3(body)",
+            "CREATE TABLE 'f3_content'(docid INTEGER PRIMARY KEY, 'c0body')",
+            "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE notes_content(title, body)",
+            "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
+            "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE TABLE docs_content(id integer primary key, body text)",
+            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
+            "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE VIEW recent as select id, v from t",
+        ];
+        let vacuumed = [
+            "CREATE TABLE t (id integer primary key autoincrement, v text)",
+            "CREATE TABLE sqlite_sequence(name,seq)",
+            "CREATE TABLE 'ft_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'ft_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'ft_content'(id INTEGER PRIMARY KEY, c0)",
+            "CREATE TABLE 'ft_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE TABLE \"rt_rowid\"(rowid INTEGER PRIMARY KEY,nodeno)",
+            "CREATE TABLE \"rt_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"rt_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE TABLE \"g_rowid\"(rowid INTEGER PRIMARY KEY,nodeno,a0,a1)",
+            "CREATE TABLE \"g_node\"(nodeno INTEGER PRIMARY KEY,data)",
+            "CREATE TABLE \"g_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)",
+            "CREATE TABLE 'f3_content'(docid INTEGER PRIMARY KEY, 'c0body')",
+            "CREATE TABLE 'f3_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'f3_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE notes_content(title, body)",
+            "CREATE TABLE 'notes_segments'(blockid INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'notes_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))",
+            "CREATE TABLE 'notes_docsize'(docid INTEGER PRIMARY KEY, size BLOB)",
+            "CREATE TABLE 'notes_stat'(id INTEGER PRIMARY KEY, value BLOB)",
+            "CREATE TABLE docs_content(id integer primary key, body text)",
+            "CREATE TABLE 'docs_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE 'docs_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+            "CREATE TABLE 'docs_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            "CREATE TABLE 'docs_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            "CREATE INDEX ft_body on ft_content(c0)",
+            "CREATE VIRTUAL TABLE ft using fts5(body)",
+            "CREATE VIRTUAL TABLE rt using rtree(id, minx, maxx)",
+            "CREATE VIRTUAL TABLE g using geopoly(name)",
+            "CREATE VIRTUAL TABLE f3 using fts3(body)",
+            "CREATE VIRTUAL TABLE notes using fts4(content=notes_content)",
+            "CREATE VIRTUAL TABLE docs using fts5(body, content=docs_content, content_rowid=id)",
+            "CREATE VIEW recent as select id, v from t",
+        ];
+        for (order, rows) in [("created", &created), ("vacuumed", &vacuumed)] {
+            let schema: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+            let a = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            for sql in [
+                "select rowid, body from ft where ft match :q",
+                "insert into ft (body) values (:b) returning rowid",
+                "select c0 from ft_content where c0 = :c",
+                "select id, minx from rt where maxx > :x",
+                "select _shape, name from g",
+                "select docid, body from f3 where f3 match :q",
+                "select title, body from notes where notes match :q",
+                "insert into notes_content (title, body) values (:t, :b)",
+                "select rowid, body from docs where docs match :q",
+                "insert into docs_content (body) values (:b) returning id",
+                "select seq from sqlite_sequence where name = :n",
+                "select id, v from recent",
+            ] {
+                let got = a(sql);
+                assert!(got.diagnostics.is_empty(), "{order}: {sql}: {:?}", got.diagnostics);
+            }
+            assert_eq!(a("insert into docs_content (body) values (:b) returning id").cardinality, "one", "{order}");
+            // Every step replayed: a statement's error is reported alone.
+            assert_eq!(a("select nope from t").diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["no such column: nope"], "{order}");
+        }
+    }
+
+    #[test]
     fn a_double_quoted_word_that_names_no_column_is_refused_as_the_drivers_refuse_it() {
         // A schema that holds one replays, as SQLite reads it from a file.
         let schema = vec!["create table t (id integer primary key, v text default \"none\" check (v <> \"bad\"))".to_string()];
