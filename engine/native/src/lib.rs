@@ -211,7 +211,8 @@ fn failed(e: &ReplayError<HostError>, gone: bool) -> Value {
 }
 
 /// A request a program answers over one of its connections, by the name the host gives it in `op`:
-/// open a connection, analyze a statement over it (its plan's note included), describe a statement
+/// open a connection, analyze a statement over it (its plan's note included, unless the request
+/// asks for none: [`plans`]), describe a statement
 /// (Postgres), run a host's own query, read the schema's fingerprint, forget what was learned of the
 /// schema, close it. Every program matches on all of them, so that one added here is one each
 /// program answers or leaves to the core, and one the walk of every request under another session's
@@ -247,6 +248,14 @@ impl Op {
             Op::Close => "close",
         }
     }
+}
+
+/// Whether a `run` request has its statement planned for the tables it reads every row of, which
+/// the analysis then carries as notes for the type check's hover ([`scans::note`]): every one but
+/// one that says `"scans": false`, as a statement's descriptor asks (src/analyze-api.ts), which
+/// holds no notes and so has no use for the plan's round trips.
+pub fn plans(request: &Value) -> bool {
+    request["scans"].as_bool() != Some(false)
 }
 
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.
