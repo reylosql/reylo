@@ -24,7 +24,7 @@ pub struct Found {
 struct Homes {
     env: std::collections::HashMap<String, String>,
     of: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
-    /// The projects whose Reylo directory can't be told, by the directory they hold, and why: a
+    /// The projects whose Reylo directory can't be told, by their key ([`Homes::project`]), and why: a
     /// variable nothing sets in their `dir`, or one their file can't be read without. A search that
     /// read their files would read their migrations as queries.
     untold: std::cell::RefCell<Vec<(PathBuf, String)>>,
@@ -42,15 +42,35 @@ impl Default for Homes {
 }
 
 impl Homes {
-    fn is_home(&self, dir: &Path) -> bool {
-        use reylo_engine::project::{find, project_package, Project};
-        let Some(parent) = dir.parent() else { return false };
+    /// The project the directory `dir` belongs to, by its project file, else its package's directory,
+    /// as the engine finds it.
+    fn project(&self, dir: &Path) -> Option<PathBuf> {
+        use reylo_engine::project::{find, project_package};
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
-        let Some(key) = find(parent, parent, &self.env).or_else(|| project_package(parent, &self.env)) else { return false };
+        find(dir, dir, &self.env).or_else(|| project_package(dir, &self.env))
+    }
+
+    /// Why a search that read `files` can't go on: one of them is a project's whose Reylo directory
+    /// can't be told.
+    fn untold(&self, files: &[PathBuf]) -> Option<String> {
+        let untold = self.untold.borrow();
+        if untold.is_empty() {
+            return None;
+        }
+        files.iter().find_map(|file| {
+            let key = self.project(file.parent()?)?;
+            untold.iter().find(|(project, _)| *project == key).map(|(_, why)| why.clone())
+        })
+    }
+
+    fn is_home(&self, dir: &Path) -> bool {
+        use reylo_engine::project::Project;
+        let Some(parent) = dir.parent() else { return false };
+        let Some(key) = self.project(parent) else { return false };
         let mut of = self.of.borrow_mut();
-        let holds = if key.is_file() { key.parent().unwrap_or(&key).to_path_buf() } else { key.clone() };
+        let project = key.clone();
         let home = of.entry(key).or_insert_with(|| {
-            let untold = |why: String| self.untold.borrow_mut().push((normal(&holds), why));
+            let untold = |why: String| self.untold.borrow_mut().push((project.clone(), why));
             match Project::read_from(parent, parent, self.env.clone()) {
                 Ok(project) => project.home().map(|home| normal(&home)).map_err(untold).ok(),
                 Err(unread) if unread.unset => {
@@ -112,8 +132,8 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
     } else {
         return Err(format!("{path} does not exist"));
     }
-    // Only where a file the search read is the project's: a project git ignores whole reads none.
-    if let Some((_, why)) = homes.untold.take().into_iter().find(|(holds, _)| found.files.iter().any(|f| f.starts_with(holds))) {
+    // Only where a file the search read is that project's: a project git ignores whole reads none.
+    if let Some(why) = homes.untold(&found.files) {
         return Err(why);
     }
     sorted(&mut found.files);
@@ -373,6 +393,12 @@ mod tests {
         std::fs::write(nested.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
         std::fs::write(dir.join(".reylo.yaml"), "dir: db\n").unwrap();
         assert_eq!(names(&dir, sql_files(".", &dir).unwrap().files), ["other.sql"]);
+        // Nor is a project whose files the search reads none of, though they lie below it: those of a package of its own are that package's.
+        std::fs::write(dir.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
+        std::fs::remove_file(dir.join("other.sql")).unwrap();
+        std::fs::write(nested.join(".reylo.yaml"), "dir: db\n").unwrap();
+        std::fs::write(nested.join("q.sql"), "select 1").unwrap();
+        assert_eq!(names(&dir, sql_files(".", &dir).unwrap().files), ["nested/q.sql"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
