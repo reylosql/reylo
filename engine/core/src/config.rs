@@ -436,8 +436,7 @@ pub fn read(text: &str, variables: Variables) -> Result<Project, ConfigError> {
     if blank(text) {
         return Ok(Project::default());
     }
-    let masked = Masked::new(text, variables);
-    let project: Project = masked.parse(text, variables)?;
+    let (masked, project) = Masked::parse::<Project>(text, variables)?;
     // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
     validate_generators(text, &project.generators).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
     let mut project = masked.substituted(project, variables)?;
@@ -459,8 +458,8 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
         return Ok(None);
     }
     let variables = Variables { environment: Some(environment), files: None };
-    let masked = Masked::new(text, variables);
-    let files = masked.parse::<Env>(text, variables)?.env;
+    let (masked, read) = Masked::parse::<Env>(text, variables)?;
+    let files = read.env;
     let Some(files) = files else { return Ok(None) };
     let mut read = Vec::with_capacity(files.len());
     for file in files {
@@ -513,6 +512,10 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
 /// in [`Reading::unset`].
 const UNSET: &str = "\u{0}a variable nothing sets";
 
+/// What a key that isn't text says when a variable's value holds a mark; the marks are in
+/// [`Reading::met`].
+const MARKED: &str = "\u{0}a value that holds a mark";
+
 /// The variables of a parse under way, which a key that isn't text reads a variable's value with
 /// ([`typed`]): a parse can't hand them to a field's deserializer any other way.
 struct Reading {
@@ -522,6 +525,9 @@ struct Reading {
     files: HashMap<String, String>,
     /// The variables a key's value needs that nothing sets, where the parse stopped at one.
     unset: Vec<String>,
+    /// The marks a value read from a variable turned out to hold, where the parse stopped at one:
+    /// the file is read again with others ([`Masked::parse`]).
+    met: Vec<char>,
 }
 
 thread_local! {
@@ -552,6 +558,39 @@ fn held<T: serde::de::DeserializeOwned>(held: &str, environment_only: bool) -> R
             }
         });
         return Err(UNSET.to_string());
+    }
+    // A value holds a mark only where a variable's value put it there, once read as YAML for a
+    // whole variable, and the braces given back would take it for one: the file is read again with
+    // other marks.
+    let met = READING.with(|reading| {
+        let mut reading = reading.borrow_mut();
+        let reading = reading.as_mut()?;
+        let marks = [reading.open, reading.close];
+        let mut found: Vec<char> = marks.into_iter().filter(|m| read.text.contains(*m)).collect();
+        if whole {
+            fn strings(value: &serde_yaml::Value, out: &mut dyn FnMut(&str)) {
+                use serde_yaml::Value;
+                match value {
+                    Value::String(s) => out(s),
+                    Value::Sequence(items) => items.iter().for_each(|item| strings(item, out)),
+                    Value::Mapping(map) => map.iter().for_each(|(k, v)| {
+                        strings(k, out);
+                        strings(v, out);
+                    }),
+                    Value::Tagged(tagged) => strings(&tagged.value, out),
+                    _ => {}
+                }
+            }
+            if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&read.text) {
+                strings(&value, &mut |s| found.extend(marks.into_iter().filter(|m| s.contains(*m))));
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        (!found.is_empty()).then(|| reading.met.extend(found))
+    });
+    if met.is_some() {
+        return Err(MARKED.to_string());
     }
     if whole {
         // A position in what the variable holds is no position in the file.
@@ -693,23 +732,18 @@ struct Masked {
 }
 
 impl Masked {
-    fn new(text: &str, variables: Variables) -> Masked {
-        // The marks are two characters the reader meets nowhere else: not in the text or a value a
-        // variable holds, and not spelled by an escape in either (`\uE000`, `\U0000E000`), since a
-        // variable that is a whole value is read as YAML too. So every mark a value holds is one the
-        // masking put there. The Private Use Area holds 6,400 characters; a file meeting every one
-        // would be no project file.
+    fn new(text: &str, held: &std::collections::HashSet<char>) -> Masked {
+        // The marks are two characters the file never holds: not in its text, and not spelled by
+        // one of its escapes (`\uE000`, `\U0000E000`), so that every mark its own values hold is
+        // one the masking put there; nor one a variable's value was found to hold (`held`). The
+        // Private Use Area holds 6,400 characters; a file meeting every one would be no project file.
         let pua = |c: &char| ('\u{E000}'..='\u{F8FF}').contains(c);
-        let mut met = std::collections::HashSet::new();
-        let values = [variables.environment, variables.files].into_iter().flatten().flat_map(|vars| vars.values());
-        for read in std::iter::once(text).chain(values.map(String::as_str)) {
-            met.extend(read.chars().filter(pua));
-            for (at, _) in read.match_indices('\\') {
-                let after = &read[at + 1..];
-                let digits = if after.starts_with('u') { 4 } else if after.starts_with('U') { 8 } else { continue };
-                if let Some(c) = after.get(1..1 + digits).and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32).filter(pua) {
-                    met.insert(c);
-                }
+        let mut met: std::collections::HashSet<char> = text.chars().filter(pua).chain(held.iter().copied()).collect();
+        for (at, _) in text.match_indices('\\') {
+            let after = &text[at + 1..];
+            let digits = if after.starts_with('u') { 4 } else if after.starts_with('U') { 8 } else { continue };
+            if let Some(c) = after.get(1..1 + digits).and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32).filter(pua) {
+                met.insert(c);
             }
         }
         let mut free = ('\u{E000}'..='\u{F8FF}').filter(|c| !met.contains(c));
@@ -767,8 +801,23 @@ impl Masked {
         self.unmasked(&s.replace(&escaped(self.open), "{").replace(&escaped(self.close), "}"))
     }
 
-    /// The file parsed as `T`, a key that isn't text reading a variable with `variables`.
-    fn parse<T: serde::de::DeserializeOwned>(&self, text: &str, variables: Variables) -> Result<T, ConfigError> {
+    /// The file masked and parsed as `T`, a key that isn't text reading a variable with `variables`,
+    /// and read again with other marks wherever a variable's value turns out to hold one.
+    fn parse<T: serde::de::DeserializeOwned>(text: &str, variables: Variables) -> Result<(Masked, T), ConfigError> {
+        let mut held = std::collections::HashSet::new();
+        loop {
+            let masked = Masked::new(text, &held);
+            match masked.parse_once(text, variables) {
+                Ok(read) => return Ok((masked, read)),
+                Err(Ok(error)) => return Err(error),
+                // Each mark found is one `held` didn't have, so this ends.
+                Err(Err(met)) => held.extend(met),
+            }
+        }
+    }
+
+    /// The file parsed as `T` with these marks, or the marks a variable's value turned out to hold.
+    fn parse_once<T: serde::de::DeserializeOwned>(&self, text: &str, variables: Variables) -> Result<T, Result<ConfigError, Vec<char>>> {
         struct Done;
         impl Drop for Done {
             fn drop(&mut self) {
@@ -776,20 +825,25 @@ impl Masked {
             }
         }
         READING.with(|reading| {
-            *reading.borrow_mut() = Some(Reading { open: self.open, close: self.close, environment: variables.environment.cloned().unwrap_or_default(), files: variables.files.cloned().unwrap_or_default(), unset: Vec::new() })
+            *reading.borrow_mut() = Some(Reading { open: self.open, close: self.close, environment: variables.environment.cloned().unwrap_or_default(), files: variables.files.cloned().unwrap_or_default(), unset: Vec::new(), met: Vec::new() })
         });
         let _done = Done;
-        serde_yaml::from_str::<T>(&self.text).map_err(|e| {
+        let read = serde_yaml::from_str::<T>(&self.text);
+        let met = READING.with(|reading| reading.borrow_mut().as_mut().map(|reading| std::mem::take(&mut reading.met))).unwrap_or_default();
+        if !met.is_empty() {
+            return Err(Err(met));
+        }
+        read.map_err(|e| {
             let start = self.original(e.location().map_or(0, |l| l.index()));
             let message = message(&e);
             let unset = READING.with(|reading| reading.borrow_mut().as_mut().map(|reading| std::mem::take(&mut reading.unset))).unwrap_or_default();
-            match message.strip_suffix(UNSET).and_then(|key| key.strip_suffix(": ")) {
+            Ok(match message.strip_suffix(UNSET).and_then(|key| key.strip_suffix(": ")) {
                 Some(key) if !unset.is_empty() => {
                     let end = text[start.min(text.len())..].find(['\n']).map_or(text.len(), |n| start + n);
                     unset_error(key, &unset, start, end)
                 }
                 _ => error(text, start, &self.written(&message)),
-            }
+            })
         })
     }
 
@@ -1175,6 +1229,8 @@ mod tests {
         // A character an escape spells, or a variable's value holds, is kept as it is, whatever marks the braces.
         let p = at("dir: \"\\uE000scratch\\U0000E001\"\nurl: ${U}\nmigrate:\n  exclude:\n    tables: ${T}\n", &[("U", "\u{E003}${X}"), ("T", "[a\u{E002}b, \"c\\uE004d\"]")]).unwrap();
         assert_eq!((p.dir.as_deref(), p.url.as_deref(), p.migrate.exclude.tables.as_slice()), (Some("\u{E000}scratch\u{E001}"), Some("\u{E003}${X}"), ["a\u{E002}b".to_string(), "c\u{E004}d".to_string()].as_slice()));
+        // So is one a fallback's escape spells only once YAML has read the file.
+        assert_eq!(env_files("env: \"${FILES:-[\\\".env.stage\\x5CuE000\\\"]}\"\n", &HashMap::new()).unwrap(), Some(vec![".env.stage\u{E000}".to_string()]));
         // A key is never a variable's.
         let e = at("${KEY}: true\n", &[("KEY", "sqlcommenter")]).unwrap_err();
         assert!(e.message.starts_with("unknown field `${KEY}`"), "{}", e.message);
