@@ -136,6 +136,7 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       // A relation's column wins over a function of its name, as Postgres reads it.
       ["select c.system, c.code from codings c", true],
       ["select p.id, p.is_admin from profiles p", true],
+      ["select public.profiles.is_admin from public.profiles", true],
       ["select new.is_admin as new_admin, old.is_admin as old_admin from profiles old join profiles new on new.id = old.id", true],
       // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
       ["select * into t3 from t union all select * from t", false],

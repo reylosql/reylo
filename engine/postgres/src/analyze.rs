@@ -436,6 +436,11 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let parts = node.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
             match parts.iter().map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect::<Vec<_>>().as_slice() {
                 [Some(t), Some(f)] => qualified.push((t.to_string(), f.to_string())),
+                // `s.t.f`, a relation named with its schema, which no alias renames.
+                [Some(s), Some(t), Some(f)] => {
+                    push_name(&mut fields, &parts[1]);
+                    qualified.push((relation_name(s, t), f.to_string()));
+                }
                 _ => parts.iter().skip(1).for_each(|n| push_name(&mut fields, n)),
             }
         }
@@ -849,7 +854,12 @@ fn relations(tree: &Value) -> Relations {
                     // A WITH query's rows are no relation's, and an alias that names columns renames them.
                     let renamed = val.pointer("/alias/colnames").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
                     let relation = (!renamed && !(schema.is_empty() && found.all_ctes.iter().any(|cte| cte == relname))).then(|| relation_name(schema, relname));
-                    found.all.bound.push((val.pointer("/alias/aliasname").and_then(Value::as_str).unwrap_or(relname).to_string(), relation));
+                    let alias = val.pointer("/alias/aliasname").and_then(Value::as_str);
+                    // A relation named with its schema and no alias goes by that name too (`s.t.f`).
+                    if alias.is_none() && !schema.is_empty() {
+                        found.all.bound.push((relation_name(schema, relname), relation.clone()));
+                    }
+                    found.all.bound.push((alias.unwrap_or(relname).to_string(), relation));
                     found.read.push((schema.to_string(), relname.to_string()));
                     if !(schema.is_empty() && scope.iter().any(|cte| cte == relname)) {
                         found.all.named.push(relation_name(schema, relname));
@@ -1198,6 +1208,7 @@ mod tests {
         let columns = |sql: &str| analyze(sql).unwrap().columns;
         let pair = |t: &str, f: &str| (t.to_string(), f.to_string());
         assert_eq!(columns("SELECT t.name, u.path FROM t JOIN app.pages u ON true WHERE (t).x = 1"), [pair("app.pages", "path"), pair("t", "name")]);
+        assert_eq!(columns("SELECT app.pages.path, pages.id FROM app.pages"), [pair("app.pages", "id"), pair("app.pages", "path")]);
         assert_eq!(columns("UPDATE t AS w SET a = 1 FROM u WHERE w.name = u.name RETURNING w.path"), [pair("t", "name"), pair("t", "path"), pair("u", "name")]);
         // A FROM item that is no relation, a WITH query, a function, a join's alias, and a name two
         // FROM items share with different relations.
