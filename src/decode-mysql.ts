@@ -277,7 +277,7 @@ function mysqlLiteral(v: unknown, m: AnyClient, escapes: boolean): string {
     case "bigint":
       return String(v);
     case "number": {
-      if (!Number.isFinite(v)) throw new TypeError(`reylo cannot write ${v} into a MySQL statement, which it runs through mysql2's query() on a server that refuses prepared statements: MySQL has no such number.`);
+      if (!Number.isFinite(v)) throw new TypeError(`reylo cannot write ${v} into a MySQL statement, as it writes each value into one where the driver binds none: MySQL has no such number.`);
       if (Object.is(v, -0)) return "-0e0";
       if (Number.isSafeInteger(v)) return String(v);
       const s = String(v);
@@ -293,14 +293,14 @@ function mysqlLiteral(v: unknown, m: AnyClient, escapes: boolean): string {
   return stringLiteral(JSON.stringify(v), escapes);
 }
 
-/** `text` with the placeholder at each mark replaced by its value's literal, for a session that reads a backslash in a string as an escape (`escapes`) or as itself. */
-function inlineMysql(text: string, marks: Marks, values: unknown[], m: AnyClient, escapes: boolean): string {
+/** `text` with the placeholder at each mark replaced by its value's `literal`. */
+function inlineMysql(text: string, marks: Marks, values: unknown[], literal: (v: unknown) => string): string {
   if (marks.length !== values.length) throw new TypeError(`reylo has ${marks.length} placeholders for ${values.length} values in this MySQL statement.`);
   let out = "";
   let at = 0;
   marks.forEach(([start, end], i) => {
     if (text.slice(start, end) !== "?") throw new TypeError(`reylo cannot write a value into this MySQL statement at ${start}, which holds ${JSON.stringify(text.slice(start, end))}, not a placeholder ?.`);
-    out += text.slice(at, start) + mysqlLiteral(values[i], m, escapes);
+    out += text.slice(at, start) + literal(values[i]);
     at = end;
   });
   return out + text.slice(at);
@@ -338,7 +338,7 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
   const pool = typeof m.getConnection === "function" && typeof m.release !== "function";
   return await inTurn(pool ? undefined : (m.connection ?? m), false, async (handed) => {
     // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
-    if (built === undefined && !wide && !values.some((v) => textOf(v)?.includes("\\"))) return await handing(m.query({ sql: inlineMysql(text, marks, values, m, true), ...options }), handed);
+    if (built === undefined && !wide && !values.some((v) => textOf(v)?.includes("\\"))) return await handing(m.query({ sql: inlineMysql(text, marks, values, (v) => mysqlLiteral(v, m, true)), ...options }), handed);
     // A promise Pool hands out a PoolConnection, so that the probe and the statement share one session.
     const pooled = pool ? await m.getConnection() : undefined;
     const conn = pooled ?? m;
@@ -352,7 +352,7 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
       if (wide && !String(rows[0][1]).startsWith("utf8")) {
         throw new Error(`reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and this session reads it in ${String(rows[0][1])}, not UTF-8, as after SET NAMES, so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
       }
-      return await handing(conn.query({ sql: inlineMysql(text, marks, values, m, mode.backslashEscapes), ...options }), handed);
+      return await handing(conn.query({ sql: inlineMysql(text, marks, values, (v) => mysqlLiteral(v, m, mode.backslashEscapes)), ...options }), handed);
     } finally {
       pooled?.release();
     }
@@ -443,49 +443,25 @@ type MariadbCast = { type: string; buffer(): unknown; string(): string | null };
 
 type MariadbColumn = { type?: string; columnType?: number; name?: string | (() => string); isSet?: () => boolean; scale?: number };
 
-// mariadb writes each value into the statement's text itself, escaping it as its escape() does: a
-// backslash as it is or after another, and a quote doubled, which every session reads alike, or
-// after a backslash (doubled in every sql_mode from 3.5.6). Either way the session must read a
-// backslash as the driver took it. The two hazards of mysql2's query() hold here too: the server's
-// NO_BACKSLASH_ESCAPES status flag, which the driver may go by, can be stale after a stored routine
-// changes sql_mode, and a charset other than UTF-8 can write a character outside ASCII with a
-// quote's or a backslash's byte. A third is this driver's alone: in big5, cp932, gb18030, gbk and
-// sjis a character's second byte may be a backslash's, so a session in one of them can read a byte
-// of 0x80 or above and the backslash the driver writes after it as one character, and the quote or
-// backslash that backslash escaped stands bare. Some versions of the driver write such bytes as the
-// session reads them and some do not, and nothing on the client tells which. So where a value holds
-// a backslash, a quote the driver writes after one, or a character outside ASCII, the session's
-// sql_mode and character_set_client, the charset it reads the statement in, are read first, on the
-// connection the statement then runs on, and a value the session would read otherwise than the
-// driver wrote it is refused: on those five charsets, wherever the driver writes backslashes, that
-// is bytes with a quote or a backslash after a byte of 0x80 or above. A driver from before mariadb
-// 3.2.5, 3.3.4, 3.4.7 and 3.5.4 writes backslashes on every session, so where it was told the
-// session is in NO_BACKSLASH_ESCAPES a value holding a double quote or a control character is read
-// for too. And the driver finds the statement's placeholders with a scan of its own, which reads
-// the text as the default sql_mode does, or from mariadb 3.2.7, 3.3.6, 3.4.9 and 3.5.6 as the
-// server's NO_BACKSLASH_ESCAPES flag says, and nothing on the client tells which. So a statement
-// whose build read its strings otherwise than the default is refused (scansAsBuilt), and one whose
-// build read them so runs only on a session that reads them so too and whose flag says so.
+// mariadb's query() writes a statement's values into its text itself: it finds the placeholders
+// with a scan of its own and escapes each value as the server last reported the session's
+// sql_mode. Neither matches how the server reads the text. The scan reads past the byte after a
+// placeholder and ends some comments where MySQL does not (`?/* it's */`); before mariadb 3.2.7,
+// 3.3.6, 3.4.9 and 3.5.6 it reads a string under NO_BACKSLASH_ESCAPES as the default sql_mode
+// does, and from them as the server's report says, which a stored routine that sets sql_mode
+// leaves stale; and it reads a multibyte character whose second byte is a backslash's as an
+// escape. A value written where the build found a string or a comment ends it, and the rest of the
+// value runs as SQL. So Reylo writes each value in itself, at the marks its build found, as it does
+// for mysql2 (inlineMysql), and hands query() the text alone, which the driver sends as it is.
 
-const QUOTE = 0x27, BACKSLASH = 0x5c;
+/** A GeoJSON geometry, which mariadb writes as one (`ST_PointFromText('POINT(1 2)')`, from its coordinates alone): the literal its escape() gives. */
+const isGeometry = (v: unknown) => v !== null && typeof v === "object" && !(v instanceof Uint8Array) && GEO_TYPES.has((v as { type?: unknown }).type as string);
 
-/** The client charsets of MySQL in which a character's second byte may be a backslash's, 0x5c. */
-const BACKSLASH_TRAILS = new Set(["big5", "cp932", "gb18030", "gbk", "sjis"]);
+/** A stream, which mariadb's execute() sends as long data and no statement's text can hold. */
+const isStream = (v: unknown) => v !== null && typeof v === "object" && typeof (v as { pipe?: unknown }).pipe === "function" && typeof (v as { read?: unknown }).read === "function";
 
-/** Whether a value is bytes with one of `codes` directly after a byte of 0x80 or above. */
-const highBefore = (v: unknown, codes: readonly number[]) => v instanceof Uint8Array && v.some((byte, i) => byte >= 0x80 && codes.includes(v[i + 1]!));
-
-/** Whether a value is bytes with a character the driver writes a backslash before (a quote, a backslash, a double quote or NUL) directly after a byte of 0x80 or above, a byte those charsets may read with that backslash as one character. */
-const leadsAnEscape = (v: unknown) => highBefore(v, [QUOTE, BACKSLASH, 0x22, 0x00]);
-
-/** How the charsets whose second byte may be a backslash's write 中, which the read has the driver write, so that its bytes show the charset the driver writes text in. */
-const FAMILY_WRITING: Readonly<Record<string, string>> = { E4B8AD: "utf8", A4A4: "big5", D6D0: "gbk", "9286": "sjis" };
-
-/** A charset as the family that writes 中 alike: UTF-8, big5, gbk and gb18030, sjis and cp932, or another. */
-const familyOf = (charset: string) => (charset.startsWith("utf8") ? "utf8" : charset === "big5" ? "big5" : charset === "gbk" || charset === "gb18030" ? "gbk" : charset === "sjis" || charset === "cp932" ? "sjis" : "other");
-
-/** Whether a value holds the character `code`: in its text, or in its bytes, which mariadb escapes as it does a string's. */
-const holds = (v: unknown, code: number) => (v instanceof Uint8Array ? v.includes(code) : (textOf(v)?.includes(String.fromCharCode(code)) ?? false));
+/** What UTF-8 writes 中 as, which `hex(_binary '中')` shows where the driver writes the statement's text in UTF-8. */
+const UTF8_ZHONG = "E4B8AD";
 
 /** A mariadb call's answer: its promise API returns a promise, its callback API answers through the callback. */
 function answer<T>(call: (done: (error: Error | null, value?: T) => void) => unknown): Promise<T> {
@@ -495,18 +471,10 @@ function answer<T>(call: (done: (error: Error | null, value?: T) => void) => unk
   });
 }
 
-/** The characters other than a quote and a backslash that mariadb, writing backslashes, writes one before: a double quote, NUL, and before 3.5 the control characters too. */
-const OTHER_ESCAPED = [0x22, 0x00, 0x08, 0x09, 0x0a, 0x0d, 0x1a];
-
-/** The server's status flag NO_BACKSLASH_ESCAPES, which the driver keeps from each reply in `info.status`. */
-const STATUS_NO_BACKSLASH_ESCAPES = 1 << 9;
-
 /**
- * How mariadb and PlanetScale find the placeholders in a statement's text, each with a scan of its
- * own: as a session whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES reads it, a
- * backslash in a string escaping the character after it and a double quote opening a string.
- * mariadb 3.2.7, 3.3.6, 3.4.9, 3.5.6 and later read a backslash as itself where the server reports
- * NO_BACKSLASH_ESCAPES, so a statement this reading moves runs on mariadb only where it reports none.
+ * How PlanetScale finds the placeholders in a statement's text, with a scan of its own: as a session
+ * whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES reads it, a backslash in a string
+ * escaping the character after it and a double quote opening a string.
  */
 const SCANS: SqlMode = { backslashEscapes: true, ansiQuotes: false };
 
@@ -516,112 +484,59 @@ const sameReading = (a: SqlMode, b: SqlMode) => a.backslashEscapes === b.backsla
  * A statement whose strings each sql_mode reads otherwise carries the mode its build read it under
  * (`built`), and its placeholders are the ones that reading found. A driver whose scan reads it
  * otherwise would write a value at a place the build read as inside a string, where the value's
- * own quote ends that string and the rest of the value is read as SQL, so it is refused. mariadb
- * from 3.2.7, 3.3.6, 3.4.9 and 3.5.6 reads it as the server's NO_BACKSLASH_ESCAPES flag says, which
- * may be the build's reading, but an older one reads it as SCANS on every session, and nothing on
- * the client tells which.
+ * own quote ends that string and the rest of the value is read as SQL, so it is refused.
  */
 function scansAsBuilt(driver: string, built: SqlMode | undefined) {
   if (built === undefined || sameReading(built, SCANS)) return;
   throw new Error(`reylo cannot run this mysql statement through ${driver}, which finds the placeholders in its text as a session reads them whose sql_mode ${modeWords(SCANS)}, and the build found them as a session reads them whose sql_mode ${modeWords(built)}, which reads the statement's strings otherwise, so ${driver} could write a value where the build found a string. Build against a server whose sql_mode ${modeWords(SCANS)}, or run the statement through mysql2.`);
 }
 
+/** Where Reylo runs mariadb's query(), the start of every refusal of a statement it can't write its values into. */
+const MARIADB_QUERY = "reylo cannot run this mysql statement through mariadb's query(), which it runs on mariadb 2 and where the server refuses prepared statements, as Cloudflare Hyperdrive does";
+
 /**
- * `run` on a session that reads each value as mariadb writes it, and the statement's strings as its
- * build did (`built`); a client without escape() is taken to write a quote after a backslash. A Pool
- * hands out a PoolConnection first, so that the read and the statement share one session.
+ * `run`, which hands mariadb's query() the text given on the connection given, with `values`
+ * written into `text` at `marks`, on a session that reads the text as its build did (`built`).
+ * Where a value holds a backslash or a character outside ASCII, or the statement's strings turn on
+ * the sql_mode, the session is read first, on the connection the statement then runs on: a Pool
+ * hands out a PoolConnection, so that the read and the statement share one session.
  */
-async function asWritten<T>(c: AnyClient, values: unknown[], built: SqlMode | undefined, run: (conn: AnyClient) => Promise<T>, held = false): Promise<T> {
+async function mariadbWritten<T>(c: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], run: (conn: AnyClient, sql: string) => Promise<T>, held = false): Promise<T> {
+  if (values.length && marks === undefined) throw new TypeError(`${MARIADB_QUERY}: Reylo writes the values into the statement at its placeholders, and a query defined by hand needs \`marks\` there, the place of each placeholder in its text, which a build step writes.`);
+  if (values.some(isStream)) throw new TypeError(`${MARIADB_QUERY}: Reylo writes each value into the statement, which can't hold a stream. Pass its bytes.`);
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
-  const backslash = values.some((v) => holds(v, BACKSLASH));
-  const quote = values.some((v) => holds(v, QUOTE));
-  const other = values.some((v) => OTHER_ESCAPED.some((code) => holds(v, code)));
-  // Bytes whose high byte a charset may read with the byte after it as one character.
-  const trailed = values.some(leadsAnEscape);
-  const plain = !wide && !backslash && !quote && !other && !trailed && built === undefined;
+  const reads = values.length > 0 && (built !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
   const pool = typeof c.getConnection === "function" && typeof c.release !== "function";
+  const written = (conn: AnyClient, escapes: boolean) => (values.length ? inlineMysql(text, marks!, values, (v) => (isGeometry(v) ? conn.escape(v) : mysqlLiteral(v, conn, escapes))) : text);
   const body = async (handed: () => void) => {
     // Where the session needs no read, the statement goes to the driver before anything is awaited,
     // so that a call made on the connection next, its own rollback() too, follows it.
-    if (plain || (!pool && !mustRead(c))) return await handing(run(c), handed);
+    if (!reads) return await handing(run(c, written(c, true)), handed);
     const pooled = pool ? await answer<AnyClient>((done) => c.getConnection(done)) : undefined;
     const conn = pooled ?? c;
     try {
-      if (mustRead(conn)) await readFor(conn);
-      return await handing(run(conn), handed);
+      // Where a value holds a character outside ASCII, the read also has the driver write 中, whose
+      // bytes show the charset it writes the text in: the session's charset says how the server
+      // reads the text, not how the driver writes it, which a server that reports no change of
+      // charset leaves as it was.
+      const [[mode, charset, hex]] = await answer<[[unknown, unknown, unknown?]]>((done) => conn.query({ sql: wide ? `${SESSION_READ}, hex(_binary '中')` : SESSION_READ, ...MARIADB_OPTIONS, rowsAsArray: true }, [], done));
+      const reading = readsText(String(mode));
+      if (built !== undefined && !sameReading(reading, built)) {
+        throw new Error(`${MARIADB_QUERY}: Reylo writes the values into the statement at its placeholders, which the build found as a session reads them whose sql_mode ${modeWords(built)}, and this session's sql_mode ${modeWords(reading)}, so it reads the statement's strings otherwise. Set the session's sql_mode as the build's was, or build against a server whose sql_mode is this one's.`);
+      }
+      if (wide && !String(charset).startsWith("utf8")) {
+        throw new Error(`${MARIADB_QUERY}: Reylo writes each value into the statement, and this session reads it in ${String(charset)}, not UTF-8, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.`);
+      }
+      if (wide && String(hex).toUpperCase() !== UTF8_ZHONG) {
+        throw new Error(`${MARIADB_QUERY}: Reylo writes each value into the statement, and on this connection the driver writes text in a charset that is not UTF-8 while the session reads it as UTF-8, as after SET NAMES on a server that reports no change of charset, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ソ). Connect with utf8mb4.`);
+      }
+      return await handing(run(conn, written(conn, reading.backslashEscapes)), handed);
     } finally {
       if (pooled) await answer((done) => pooled.release(done));
     }
   };
   // Inside a turn its caller holds already (`held`), it takes none of its own.
-  return held ? await body(() => {}) : await inTurn(pool ? undefined : c, !plain, body);
-
-  /**
-   * How the driver writes a backslash on this connection, after another or as itself, and so how
-   * the session must read one, and whether it writes a quote after a backslash or doubled (which
-   * every session reads alike), each asked of the driver itself: mariadb 3.5.6 doubles a quote in
-   * every sql_mode and still writes a backslash after another outside NO_BACKSLASH_ESCAPES. The
-   * driver goes by the flag of the last answer it had, so this is read with no run of Reylo's still
-   * waiting on the connection (inTurn), and again after the session's read, the last answer before
-   * the statement.
-   */
-  function writes(conn: AnyClient) {
-    const asked = typeof conn.escape === "function";
-    const escapes = !asked || conn.escape("\\") !== "'\\'";
-    const quoteSlashed = !asked || conn.escape("'") === "'\\''";
-    // A driver that writes backslashes on a session it was told is in NO_BACKSLASH_ESCAPES goes by
-    // no flag (mariadb before 3.2.5, 3.3.4, 3.4.7 and 3.5.4), and such a session would keep the
-    // backslash it writes before a double quote or a control character: `say "hi"` stored as
-    // `say \"hi\"`. A flag left stale by a stored routine that took NO_BACKSLASH_ESCAPES out is not
-    // read for here: that would cost a statement for nearly every JSON value.
-    const told = ((Number(conn.info?.status) || 0) & STATUS_NO_BACKSLASH_ESCAPES) !== 0;
-    return { escapes, quoteSlashed, told, slashed: backslash || (quote && quoteSlashed) || (escapes && other && told) };
-  }
-
-  /** Whether the session must be read before the statement goes to the driver. */
-  function mustRead(conn: AnyClient) {
-    return wide || trailed || writes(conn).slashed || built !== undefined;
-  }
-
-  /** The session's read, which refuses a value the session would read otherwise than the driver writes it. */
-  async function readFor(conn: AnyClient): Promise<void> {
-    // Where a value holds a character outside ASCII or such bytes, the read also has the driver
-    // write 中, whose bytes show the charset it writes text in: the session's charset says how the
-    // server reads text, not how the driver writes it, which a server that reports no change of
-    // charset leaves as it was.
-    const encoded = wide || trailed;
-    const [[mode, charset, hex]] = await answer<[[unknown, unknown, unknown?]]>((done) => conn.query({ sql: encoded ? `${SESSION_READ}, hex(_binary ?)` : SESSION_READ, ...MARIADB_OPTIONS, rowsAsArray: true }, encoded ? ["中"] : [], done));
-    const { escapes, quoteSlashed, told, slashed } = writes(conn);
-    const reading = readsText(String(mode));
-    const reads = String(charset);
-    const writing = FAMILY_WRITING[String(hex).toUpperCase()] ?? "other";
-    if (built !== undefined && !sameReading(reading, built)) {
-      throw new Error(`reylo cannot run this mysql statement through mariadb: the build found its placeholders as a session reads them whose sql_mode ${modeWords(built)}, and this session's sql_mode ${modeWords(reading)}, so it reads the statement's strings otherwise. Set the session's sql_mode as the build's was.`);
-    }
-    // The build read the statement as the scan of every version does where the server reports no
-    // NO_BACKSLASH_ESCAPES; where it reports one the session no longer has, a scan that goes by the
-    // report would find other placeholders.
-    if (built !== undefined && told) {
-      throw new Error(`reylo cannot run this mysql statement through mariadb: this session's sql_mode ${modeWords(reading)}, as the build's was, and the server reports NO_BACKSLASH_ESCAPES to the driver, as after a stored routine that set it, so mariadb 3.2.7, 3.3.6, 3.4.9, 3.5.6 and later would find the statement's placeholders as a session in NO_BACKSLASH_ESCAPES reads them and could write a value where the build found a string. Set the session's sql_mode again (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date.`);
-    }
-    if (slashed && reading.backslashEscapes !== escapes) {
-      throw new Error(`reylo cannot run this mysql statement through mariadb: mariadb writes each value into the statement ${escapes ? `with a backslash before each ${quoteSlashed ? "quote, " : ""}double quote and backslash, and this session's sql_mode, with NO_BACKSLASH_ESCAPES, reads a backslash as itself` : "with each quote doubled and each backslash as it is, and this session's sql_mode, without NO_BACKSLASH_ESCAPES, reads a backslash as an escape"}, so it would read a value holding ${escapes ? `${quoteSlashed ? "a quote, " : ""}a double quote, a backslash or a control character otherwise than the driver wrote it. Take NO_BACKSLASH_ESCAPES out of the session's sql_mode, or use mariadb 3.2.5, 3.3.4, 3.4.7, 3.5.4 or later, which write each value as such a session reads it, or, if a stored routine set sql_mode, set it again after the call (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date.` : "a backslash otherwise than the driver wrote it. Set the session's sql_mode again (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date, as after a stored routine that set it."}`);
-    }
-    if (wide && !reads.startsWith("utf8")) {
-      throw new Error(`reylo cannot run a mysql statement through mariadb with a value holding a character outside ASCII: mariadb writes each value into the statement, and this connection's charset, ${reads}, is not UTF-8, so such a character could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.`);
-    }
-    if (wide && writing !== "utf8") {
-      throw new Error(`reylo cannot run a mysql statement through mariadb with a value holding a character outside ASCII: mariadb writes each value into the statement, and on this connection it writes text in a charset that is not UTF-8 while the session reads it as UTF-8, as after SET NAMES on a server that reports no change of charset, so such a character could reach the server as a quote or a backslash (as SJIS writes ソ). Connect with utf8mb4.`);
-    }
-    if (escapes && BACKSLASH_TRAILS.has(reads) && trailed) {
-      throw new Error(`reylo cannot run a mysql statement through mariadb with bytes holding a quote, a double quote, a backslash or NUL directly after a byte of 0x80 or above: mariadb writes each value into the statement with a backslash before each of them, and this connection's charset, ${reads}, can read such a byte and that backslash as one character, so the character after them could end the value's literal or escape its closing quote, or be stored with the byte altered. Connect with utf8mb4.`);
-    }
-    // A driver that writes in one of those charsets leaves a backslash that follows such a byte as
-    // it is, the second byte of one character, which a session in another charset reads as an escape.
-    if (writing !== "other" && writing !== "utf8" && writing !== familyOf(reads) && values.some((v) => highBefore(v, [BACKSLASH]))) {
-      throw new Error(`reylo cannot run a mysql statement through mariadb with bytes holding a backslash directly after a byte of 0x80 or above: on this connection mariadb writes text in ${writing}, which reads such a byte and the backslash as one character and so leaves the backslash as it is, and the session reads the text in ${reads}, which reads that backslash as an escape. Connect with utf8mb4.`);
-    }
-  }
+  return held ? await body(() => {}) : await inTurn(pool ? undefined : c, false, body);
 }
 
 /** A TIME's text with its column's `digits` of fraction, where execute() writes six, or none where they are all zero. */
@@ -645,8 +560,8 @@ const geometryColumns = new WeakMap<Columns, boolean>();
  * options. mariadb 3 runs each statement through execute(), so that the server reads every value as
  * a value, whatever the session's sql_mode or charset, and no read of the session stands between a
  * run and its statement. mariadb 2 has no execute(), and a server that refuses prepared statements,
- * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
- * (asWritten).
+ * as Cloudflare Hyperdrive does, takes query(), on the text with each value written in by Reylo
+ * (mariadbWritten).
  */
 export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
@@ -655,22 +570,14 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
   const options = { sql: text, ...MARIADB_OPTIONS, rowsAsArray: Boolean(columns?.length), ...(exact ? { typeCast: geometry ? mariadbExactGeometry : mariadbExact } : geometry ? { typeCast: mariadbGeometry } : {}) };
   // The promise API resolves to the rows with their `meta`; the callback API hands the meta over as a third argument.
   let callbackMeta: MariadbColumn[] | undefined;
-  const call = (conn: AnyClient, method: "execute" | "query", bound: unknown[]) =>
+  const call = (conn: AnyClient, method: "execute" | "query", bound: unknown[], sql = text) =>
     new Promise((resolve, reject) => {
-      // Without values, query() gets none at all, so that the driver sends the text as it is rather than scanning it for placeholders as a session without NO_BACKSLASH_ESCAPES reads it.
-      const returned = conn[method](options, method === "query" && !bound.length ? undefined : bound, (error: Error | null, rows: unknown, meta?: MariadbColumn[]) => (error ? reject(error) : ((callbackMeta = meta), resolve(rows))));
+      // query() gets no values at all, so that the driver sends the text as it is rather than scanning it for placeholders.
+      const returned = conn[method]({ ...options, sql }, method === "query" ? undefined : bound, (error: Error | null, rows: unknown, meta?: MariadbColumn[]) => (error ? reject(error) : ((callbackMeta = meta), resolve(rows))));
       if (typeof returned?.then === "function") returned.then(resolve, reject);
     });
-  // query(), each value held to how the session reads it, in the turn its caller holds where it holds one.
-  const written = (held: boolean) => {
-    // Without values the driver writes nothing into the text, so no place can be misread. A query
-    // defined by hand carries no reading of its own: where its text holds a backslash or a double
-    // quote, which the sql_mode can read otherwise, it runs only on a session that reads it as the
-    // driver's scan does.
-    const placed = !values.length ? undefined : (built ?? (marks === undefined && /["\\]/.test(text) ? SCANS : undefined));
-    scansAsBuilt("mariadb", placed);
-    return asWritten(c, values, placed, (conn) => call(conn, "query", values), held);
-  };
+  // query(), its values written into its text by Reylo, in the turn its caller holds where it holds one.
+  const written = (held: boolean) => mariadbWritten(c, text, marks, built, values, (conn, sql) => call(conn, "query", [], sql), held);
   // A connection's refusal is remembered on its info, which every wrapper a pool hands out over it shares.
   const key = (typeof c.info === "object" && c.info) || preparesKey(c);
   const pool = typeof c.getConnection === "function" && typeof c.release !== "function";
@@ -915,8 +822,8 @@ const GEO_TYPES = new Set(["Point", "LineString", "Polygon", "MultiPoint", "Mult
  * JSON text, as that text, since the app's permitSetMultiParamEntries would write it as `key` =
  * value pairs, which a per-query option does not turn off on mariadb 3. An object the driver
  * writes otherwise stays the driver's to write: bytes, a Date (one of another realm made one of this
- * realm's), a stream (an object with pipe() and read()), a GeoJSON geometry and one with
- * toSqlString(); a boxed string goes as its string. A long.js Long goes as the BigInt it holds, which every version writes as
+ * realm's), a stream (an object with pipe() and read()) and a GeoJSON geometry; a boxed string goes
+ * as its string, and so does one with toSqlString(), as execute() binds it. A long.js Long goes as the BigInt it holds, which every version writes as
  * one integer: mariadb 2 writes a Long as its integer, and mariadb 3 as any other object.
  */
 function asMariadbValue(v: unknown): unknown {
@@ -931,7 +838,8 @@ function asMariadbValue(v: unknown): unknown {
     const bits = (BigInt((own.high as number) >>> 0) << 32n) | BigInt((own.low as number) >>> 0);
     return own.unsigned === true ? bits : BigInt.asIntN(64, bits);
   }
-  if ((typeof own.pipe === "function" && typeof own.read === "function") || typeof own.toSqlString === "function" || GEO_TYPES.has(own.type as string)) return v;
+  if (typeof own.toSqlString === "function") return String(own.toSqlString());
+  if ((typeof own.pipe === "function" && typeof own.read === "function") || GEO_TYPES.has(own.type as string)) return v;
   return JSON.stringify(v);
 }
 
