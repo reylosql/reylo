@@ -1101,9 +1101,12 @@ static int hostDefines(const char *zName){
 }
 
 /* Whether an expression of a table's schema calls a function of the host's (hostDefines), or one no
-** SQLite here has, which its DEFAULT names (stubDefaults). */
+** SQLite here has, which its DEFAULT names (stubDefaults); or, for a generated column's, reads a
+** generated column of the table marked in gColumnCalls, whose value calls one. */
+static u8 *gColumnCalls;
 static int hostCallIn(Walker *pWalker, Expr *p){
   if( p->op==TK_FUNCTION && !ExprHasProperty(p, EP_IntValue) && hostDefines(p->u.zToken) ){ pWalker->eCode = 1; return WRC_Abort; }
+  if( p->op==TK_COLUMN && gColumnCalls && p->iColumn>=0 && gColumnCalls[p->iColumn] ){ pWalker->eCode = 1; return WRC_Abort; }
   return WRC_Continue;
 }
 static int callsHost(ExprList *pList, Expr *pExpr){
@@ -1142,6 +1145,27 @@ static void hostTables(sqlite3_str *s){
       key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
       kv_bool(s, "deletes", bDelete);
       kv_bool(s, "checks", bCheck);
+      /* A VIRTUAL generated column is computed wherever a statement reads it: each whose value
+      ** calls one, itself or through another generated column. */
+      key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
+      gColumnCalls = (u8*)sqlite3_malloc64((sqlite3_uint64)pTab->nCol + 1);
+      if( gColumnCalls ){
+        int changed = 1;
+        memset(gColumnCalls, 0, (size_t)pTab->nCol + 1);
+        while( changed ){
+          changed = 0;
+          for(i=0; i<pTab->nCol; i++){
+            Column *pCol = &pTab->aCol[i];
+            if( gColumnCalls[i] || !(pCol->colFlags & COLFLAG_GENERATED) ) continue;
+            if( callsHost(0, sqlite3ColumnExpr(pTab, pCol)) ){ gColumnCalls[i] = 1; changed = 1; }
+          }
+        }
+        for(i=0; i<pTab->nCol; i++){
+          if( gColumnCalls[i] && (pTab->aCol[i].colFlags & COLFLAG_VIRTUAL) ){ js(s, pTab->aCol[i].zCnName); sqlite3_str_appendchar(s, 1, ','); }
+        }
+        sqlite3_free(gColumnCalls); gColumnCalls = 0;
+      }
+      closeArr(s); sqlite3_str_appendchar(s, 1, ',');
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
   }

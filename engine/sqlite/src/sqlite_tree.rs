@@ -144,12 +144,14 @@ pub struct VirtualTable {
 /// A table whose schema calls a function of the host's: in a default or a CHECK, which an INSERT or
 /// an UPDATE runs; where `deletes`, in an index or a generated column, which a DELETE runs too; and
 /// where `checks`, in a CHECK, an index or a generated column, which `PRAGMA integrity_check` and
-/// `quick_check` run.
+/// `quick_check` run; and in each of `columns`, a VIRTUAL generated column, which SQLite computes
+/// wherever a statement reads it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostTable {
     pub deletes: bool,
     pub checks: bool,
+    pub columns: Vec<String>,
 }
 
 impl HostTable {

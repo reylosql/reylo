@@ -53,11 +53,16 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
         }
     }
     // A function of the host's runs code the engine does not read (`load_extension`, which this
-    // SQLite leaves out, is one where the host's SQLite has it), called by the statement or, as it
-    // writes a row, by the table's schema. A read runs one of the schema's only in a virtual
-    // generated column, which SQLite allows a deterministic function alone, or as a PRAGMA that
-    // checks the tables does.
-    if t.host_calls || t.dml.as_ref().is_some_and(|dml| t.host_tables.get(&dml.table).is_some_and(|host| host.runs(dml.kind == "delete"))) {
+    // SQLite leaves out, is one where the host's SQLite has it): one the statement calls, in a view
+    // it reads too; one the table's schema calls as the statement writes a row; and one a VIRTUAL
+    // generated column calls, which SQLite computes where the statement reads it.
+    let mut computes = false;
+    t.each_node(&mut |n, _| {
+        computes |= n.op == "column"
+            && n.generated
+            && n.table.as_ref().and_then(|table| t.host_tables.get(table)).zip(n.column.as_ref()).is_some_and(|(host, column)| host.columns.iter().any(|c| c.eq_ignore_ascii_case(column)));
+    });
+    if computes || t.host_calls || t.dml.as_ref().is_some_and(|dml| t.host_tables.get(&dml.table).is_some_and(|host| host.runs(dml.kind == "delete"))) {
         unread(&mut capabilities);
     }
     for name in &t.unsafe_calls {
@@ -213,9 +218,12 @@ fn vacuums_into(sql: &str) -> bool {
 /// that refers to it, and its check reads the other side.
 pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     let Some(mut capabilities) = analysis.capabilities.clone() else { return Some(None) };
-    let CapabilityTables::Named(tables) = &capabilities.tables else { return Some(Some(capabilities)) };
-    let written: Vec<String> = tables.iter().filter(|(_, access)| **access == Access::Write).map(|(name, _)| name.clone()).collect();
-    if written.is_empty() {
+    // The table the statement writes, whatever else its capabilities say: a trigger on it, or a
+    // key's action, adds what they do though the tables it reads are not named. Code the engine does
+    // not read already says all there is.
+    let written: Vec<String> = analysis.tables.as_ref().map(|tables| tables.write.clone()).unwrap_or_default();
+    let all = capabilities.tables_unknown() && capabilities.ddl && capabilities.session && capabilities.external;
+    if written.is_empty() || all {
         return Some(Some(capabilities));
     }
     let Ok(rows) = host.query(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {

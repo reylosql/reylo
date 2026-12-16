@@ -208,13 +208,18 @@ test("analyze says a SQLite delete runs the defaults and CHECKs of the rows a ke
     create table node (id integer primary key, parent_id integer default (app_root()) references node (id) on delete set default);
     create table parent (id integer primary key);
     create table child (id integer primary key, parent_id integer references parent on delete cascade, data text check (app_valid(data)));
+    create table logs (what text);
+    create table audit (what text);
+    create trigger audited after insert on logs begin insert into audit (what) values (new.what); end;
   `);
   db.close();
-  const [reset, cascaded] = await same(`file:${file}`, ["delete from node where id = :id", "delete from parent where id = :id"]);
+  const [reset, cascaded, triggered] = await same(`file:${file}`, ["delete from node where id = :id", "delete from parent where id = :id", "insert into logs (what) select name from dbstat"]);
   // Deleting a node sets its children's parent_id to the default, which calls app_root().
   assert.deepEqual(reset!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
   // A delete that cascades runs no CHECK of the rows it deletes.
   assert.deepEqual(cascaded!.capabilities, { tables: { child: "write", parent: "write" } });
+  // A trigger on the table written runs code the engine does not read, though dbstat's read names no table.
+  assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
 });
 
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {

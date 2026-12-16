@@ -5470,6 +5470,22 @@ mod tests {
                 assert_eq!(analyze_ddl(sql, &schema, extras).analysis.capabilities.unwrap(), capabilities, "{sql}");
             }
         }
+        // A VIRTUAL generated column is computed where a statement reads it, through another
+        // generated column and a view too; a STORED one where a row is written.
+        let generated = [
+            "create table docs (body text, valid int generated always as (app_valid(body)) virtual, flag int generated always as (valid + 1) virtual, slug text generated always as (lower(body)) virtual, kept int generated always as (app_valid(body)) stored)",
+            "create view checked_docs as select valid from docs",
+        ]
+        .map(String::from);
+        for extras in [&calls, &Extras::default()] {
+            for (sql, runs) in [("select valid from docs", true), ("select flag from docs", true), ("select * from docs", true), ("select valid from checked_docs", true), ("select slug, kept, body from docs", false), ("select count(*) as n from docs", false)] {
+                let analysis = analyze_ddl(sql, &generated, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                let expected = if runs { unread() } else { named(&[("docs", crate::types::Access::Read)]) };
+                assert_eq!(analysis.capabilities.unwrap(), expected, "{sql}");
+                assert_eq!(analysis.read_only, !runs, "{sql}");
+            }
+        }
         // A check of the tables runs no default.
         let defaults = ["create table ids (id text default (app_id()), n integer)".to_string()];
         for sql in ["select * from pragma_integrity_check", "pragma quick_check"] {
