@@ -268,24 +268,24 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
 });
 
 // An app or test package of a workspace runs the migrations another package owns, which the
-// plugin's `migrations` option names, relative to Vite's root; a project there with no migrations
+// plugin's `project` option names, relative to Vite's root; a project there with no migrations
 // fails the build.
-test("reylo/vite takes the migrations of the project its migrations option names, and fails the build where it names none", async () => {
+test("reylo/vite takes the migrations of the project its project option names, and fails the build where it names none", async () => {
   const { db, app } = workspace();
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   const load = (plugin: ReturnType<typeof reylo>) => plugin.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder) as Promise<{ code: string } | null>;
-  const named = reylo({ migrations: "../../packages/db" });
+  const named = reylo({ project: "../../packages/db" });
   named.configResolved({ root: app });
   assert.match((await load(named))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
   const own = reylo();
   own.configResolved({ root: app });
   assert.equal((await load(own))?.code, "export const embedded = undefined;\nexport const files = undefined;\n");
-  const none = reylo({ migrations: "." });
+  const none = reylo({ project: "." });
   none.configResolved({ root: app });
-  await assert.rejects(load(none), /^Error: reylo: The migrations option names .*migrator, and its project has no migrations directory/);
+  await assert.rejects(load(none), /^Error: reylo: The project option names .*migrator, and its project has no migrations directory/);
   // A key it doesn't take, or a value that isn't a path, is refused where the plugin is made.
-  assert.throws(() => reylo({ migration: db } as never), /takes no "migration" option/);
-  assert.throws(() => reylo({ migrations: 1 } as never), /the migrations option is a directory/);
+  assert.throws(() => reylo({ migrations: db } as never), /takes no "migrations" option/);
+  assert.throws(() => reylo({ project: 1 } as never), /the project option is a directory/);
 });
 
 // Vitest loads a package from node_modules with Node's own loader, which no plugin sees: the

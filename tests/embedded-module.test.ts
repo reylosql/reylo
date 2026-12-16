@@ -318,7 +318,7 @@ test("no module reads reylo's placeholder with `in`, on which webpack and Rspack
   assert.ok(readers > 0);
 });
 
-// A bundler plugin's `migrations` option names the project whose migrations the bundle carries,
+// A bundler plugin's `project` option names the project whose migrations the bundle carries,
 // where the build runs in another package: an app, or the tests of one, that runs the migrations
 // a database package owns.
 test("a named directory gives the bundle its project's migrations, from wherever the build runs, and fails the build where there are none", async () => {
@@ -343,8 +343,8 @@ test("a named directory gives the bundle its project's migrations, from wherever
     else process.env.REYLO_CONFIG = before;
   }
   // A project with no migrations, or a directory that isn't there, fails the build, rather than a deploy that finds none.
-  assert.match((await embeddedModule(app, true)).error ?? "", /^The migrations option names .*migrator, and its project has no migrations directory, .*migrator\/reylo\/migrations/);
-  assert.match((await embeddedModule(join(app, "nope"), true)).error ?? "", /^The migrations option names .*nope, which is not a directory/);
+  assert.match((await embeddedModule(app, true)).error ?? "", /^The project option names .*migrator, and its project has no migrations directory, .*migrator\/reylo\/migrations/);
+  assert.match((await embeddedModule(join(app, "nope"), true)).error ?? "", /^The project option names .*nope, which is not a directory/);
   // An empty migrations directory is a project before its first migration, and builds.
   mkdirSync(join(app, "reylo", "migrations"), { recursive: true });
   assert.equal((await embeddedModule(app, true)).error, undefined);

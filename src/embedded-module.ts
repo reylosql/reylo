@@ -331,7 +331,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">, 
  * the build watches: the files it read, which an edit to changes it, and the directories it listed,
  * which a file added or removed changes as well.
  *
- * With `named`, `root` is a directory the plugin's `migrations` option names, which the build was
+ * With `named`, `root` is a directory the plugin's `project` option names, which the build was
  * told to take the migrations from: its project is the one that directory is in, whatever
  * `REYLO_CONFIG` says, and a directory that isn't there, or a project with no migrations, fails the
  * build with `error` rather than leaving `migrate` to find none when the bundle runs.
@@ -339,7 +339,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">, 
 export async function embeddedModule(root: string, named = false): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string; error?: string }> {
   const fallback = { watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml")], dirs: [join(root, "reylo")] };
   if (named && !statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
-    return { code: "", watched: [], dirs: [dirname(root)], error: `The migrations option names ${root}, which is not a directory: name a directory in the project whose migrations the bundle runs.` };
+    return { code: "", watched: [], dirs: [dirname(root)], error: `The project option names ${root}, which is not a directory: name a directory in the project whose migrations the bundle runs.` };
   }
   const env = named ? { ...process.env, REYLO_CONFIG: undefined } : process.env;
   try {
@@ -348,7 +348,7 @@ export async function embeddedModule(root: string, named = false): Promise<{ cod
     const value = error !== undefined ? { error } : list;
     const read = { watched: [...new Set([...watched, ...raw.watched])], dirs: [...new Set([...dirs, ...raw.dirs])] };
     if (named && error === undefined && raw.error === undefined && raw.files === undefined) {
-      return { code: "", ...read, error: `The migrations option names ${root}, and its project has no migrations directory, ${dirs[0]}: name a directory in the project whose migrations the bundle runs.` };
+      return { code: "", ...read, error: `The project option names ${root}, and its project has no migrations directory, ${dirs[0]}: name a directory in the project whose migrations the bundle runs.` };
     }
     return {
       code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,

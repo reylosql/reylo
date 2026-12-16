@@ -122,7 +122,7 @@ function sameBaseline(a: WorkspaceListing, b: WorkspaceListing) {
 export default function reylo(options?: PluginOptions) {
   const given = pluginOptions(options);
   // The build's root: Vite's, else the working directory. The bundle carries the migrations of its
-  // project, or of the project the `migrations` option names.
+  // project, or of the project the `project` option names.
   let root = process.cwd();
   let build: object | undefined;
   let disabled = false;
