@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -83,21 +83,36 @@ test("sqlite: a migration between reads of a module on node:sqlite is read on th
     // node:sqlite's own rows, its integers read as BigInts as Reylo's statement reads them: a column a
     // query declares, by name, read by that column's kind (the id a number, or its text), and one it
     // doesn't as read. A query that declares no columns reads every integer as a number.
-    const read = (declared: Record<string, (v: bigint) => unknown> | undefined) => () => {
-      const st = db.prepare(items.sql);
-      st.setReadBigInts(true);
-      const value = ([name, v]: [string, unknown]) => {
+    const as = (declared: Record<string, (v: bigint) => unknown> | undefined, rows: unknown[]) => {
+      const value = (name: string, v: unknown) => {
         if (typeof v !== "bigint") return v;
         if (declared === undefined) return Number(v);
         return declared[name] === undefined ? v : declared[name](v);
       };
-      return (st.all() as Record<string, unknown>[]).map((row) => Object.fromEntries(Object.entries(row).map(([name, v]) => [name, value([name, v])])));
+      return (rows as Record<string, unknown>[]).map((row) => Object.fromEntries(Object.entries(row).map(([name, v]) => [name, value(name, v)])));
     };
-    const expected = new Map<any, () => Record<string, unknown>[]>([
-      [items, read({ id: Number })],
-      [asText, read({ id: String })],
-      [untyped, read(undefined)],
+    const queries = new Map<any, Record<string, (v: bigint) => unknown> | undefined>([
+      [items, { id: Number }],
+      [asText, { id: String }],
+      [untyped, undefined],
     ]);
+    // Each Reylo statement's rows are held to those of node:sqlite's own statement, kept beside it (one per client, and per statement: the queries that declare columns share Reylo's) and read just before it. After a schema change, that read is as wide as node:sqlite reads on this runtime: on Node 24 before 24.20, 25, and 26 before 26.6, as wide as the statement was.
+    const own = new Map<string, StatementSync>();
+    const ownRead = (key: string) => {
+      let st = own.get(key);
+      if (st === undefined) {
+        own.set(key, (st = db.prepare(items.sql)));
+        st.setReadBigInts(true);
+      }
+      return st.all();
+    };
+    const outcome = <T>(f: () => T): T | Error => {
+      try {
+        return f();
+      } catch (e) {
+        return e as Error;
+      }
+    };
     const migrations = [
       "",
       "alter table items add column qty integer default 7",
@@ -113,12 +128,21 @@ test("sqlite: a migration between reads of a module on node:sqlite is read on th
       // Each migration compiles every statement on the database again at its next read.
       if (migration) compiled.count++;
       for (const [name, client] of Object.entries(clients)) {
-        for (const [query, rows] of expected) {
+        for (const [query, declared] of queries) {
+          const key = `${name} ${query === untyped ? "untyped" : "typed"}`;
           for (let i = 0; i < 2; i++) {
-            const got = query.runSync(client) as Record<string, unknown>[];
-            const want = rows();
-            assert.deepEqual(got, want, `${name}, after ${JSON.stringify(migration)}`);
-            assert.deepEqual(Object.keys(got[0]!), Object.keys(want[0]!), `${name}, after ${JSON.stringify(migration)}`);
+            const where = `${name}, after ${JSON.stringify(migration)}`;
+            const want = outcome(() => as(declared, ownRead(key)));
+            const got = outcome(() => query.runSync(client) as Record<string, unknown>[]);
+            if (want instanceof Error) {
+              // Where node:sqlite's count of the columns is the statement's before a column was dropped, its objects throw: Reylo's statement throws the same where it read objects, and holds the columns the statement has now where it read arrays.
+              if (got instanceof Error) assert.equal(got.message, want.message, where);
+              else assert.deepEqual(got, as(declared, ownRead(key)), where);
+              continue;
+            }
+            if (got instanceof Error) throw got;
+            assert.deepEqual(got, want, where);
+            assert.deepEqual(Object.keys(got[0]!), Object.keys(want[0]!), where);
           }
         }
       }
