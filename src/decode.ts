@@ -706,26 +706,38 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   return pgFamilyRows(c, types, result, columns, load, exact);
 }
 
-/** pg's own Pool whose query() is pg's own, not one a wrapper replaced, nor in pipeline mode, where more than one statement runs at once. */
+/** pg's own Pool whose query() and connect() are pg-pool's own, not ones a wrapper replaced, and not in pipeline mode, where more than one statement runs at once. */
 function cancellable(c: AnyClient): boolean {
   if (!pgPool(c) || c.options?.pipeline) return false;
-  let proto = Object.getPrototypeOf(c);
-  while (proto && !Object.prototype.hasOwnProperty.call(proto, "connect")) proto = Object.getPrototypeOf(proto);
-  return proto != null && c.query === proto.query && c.connect === proto.connect;
+  return c.query === deepest(c, "query")?.query && c.connect === deepest(c, "connect")?.connect;
 }
 
-/** Once `client` has run every statement queued on it, or the signal's reason when it aborts first. */
+/** The last prototype of `c`'s chain that defines `key` itself: the base class's. */
+function deepest(c: AnyClient, key: string): AnyClient | undefined {
+  let found: AnyClient | undefined;
+  for (let proto = Object.getPrototypeOf(c); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    if (Object.prototype.hasOwnProperty.call(proto, key)) found = proto;
+  }
+  return found;
+}
+
+/** Once `client` has run every statement queued on it; its error if its connection ends first, or the signal's reason if that aborts first. */
 function drained(client: AnyClient, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const done = () => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    };
-    const abort = () => {
+    const settle = (error?: unknown) => {
       client.off("drain", done);
-      reject(signal.reason);
+      client.off("error", lost);
+      client.off("end", lost);
+      signal.removeEventListener("abort", abort);
+      if (error === undefined) resolve();
+      else reject(error);
     };
+    const done = () => settle();
+    const lost = (error?: unknown) => settle(error ?? new Error("Connection terminated"));
+    const abort = () => settle(signal.reason);
     client.once("drain", done);
+    client.once("error", lost);
+    client.once("end", lost);
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
   });
