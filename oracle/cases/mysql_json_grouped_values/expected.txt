@@ -87,6 +87,7 @@ rollup_top.sql: many () -> { o: json { t: any, c: any, a: any[]?, m: any } }
 rollup_top_arrayagg.sql: many () -> { o: json { t: string?, a: int32[]? } }
 rollup_truth_aggregated.sql: many () -> { o: json ({ k: boolean })[]? }
 rollup_truth_not_key.sql: many () -> { o: json { k: (boolean | int64)?, l: (boolean | int64)? }? }
+rollup_truth_total.sql: many () -> { o: json { total: (boolean | int64)?, user: int32?, kind: boolean? }? }
 rollup_ungrouped_arrayagg.sql: many () -> { id: int | bigint?, o: json { k: int32?, a: int32?[]? }? }
 rollup_window_in_object.sql: many () -> { user_id: int | bigint?, o: json { w: int32?[] } }
 rollup_window_items.sql: many () -> { user_id: int | bigint?, w: json int32?[] }

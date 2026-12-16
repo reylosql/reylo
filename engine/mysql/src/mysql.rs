@@ -3292,6 +3292,17 @@ fn param_type(code: u32, charset: u32) -> Type {
     }
 }
 
+/// Whether a leaf is a guard around a constructor ([`crate::mysql_shape::Plan::guards`]) a cast to JSON
+/// reads, and whether it is still the constructor's document: the server types it JSON, or text where
+/// the cast parses it, and no `?` reaches it, which a driver may send as text. `None` for any other.
+fn guard(plan: &crate::mysql_shape::Plan, outcomes: &[Option<MysqlDescribe>], flows: &[Vec<u8>], at: (usize, usize)) -> Option<(bool, bool)> {
+    let cast = plan.guards.get(&at)?.cast;
+    let c = outcomes.get(at.0)?.as_ref()?.columns.get(at.1)?;
+    let reached = flows.get(at.0).and_then(|f| f.get(at.1)).copied().unwrap_or(ANY);
+    let text = cast && matches!(crate::mysql_types::of(c.r#type, c.flags, c.charset, c.length).kind, TyKind::String(_));
+    Some((cast, reached & (ANY | PLACEHOLDERS) == 0 && (c.r#type == 245 || text)))
+}
+
 /// One shape plus its probes' prepares as the column's type and whether it is never NULL. A leaf
 /// stored under its definition ([`stored_column`]) takes its narrowing, its `TEXT`'s capacity
 /// counted in code points, since the probe's origin may be a derived column's own name; text
@@ -3314,6 +3325,10 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
             (Type::array(Slot::new(ty, !nn)), *non_null)
         }
+        // A guard around a constructor is the document the constructor builds where the server keeps
+        // it JSON, and otherwise a value of the guard's own type, which a cast to JSON makes a string.
+        Shape::Column { probe, index } if matches!(guard(plan, outcomes, flows, (*probe, *index)), Some((_, true))) => resolve(&plan.guards[&(*probe, *index)].shape, outcomes, plan, flows, documents, views, inside),
+        Shape::Column { probe, index } if matches!(guard(plan, outcomes, flows, (*probe, *index)), Some((true, false))) => (Type::unknown(), false),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), c.flags & 1 != 0),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
