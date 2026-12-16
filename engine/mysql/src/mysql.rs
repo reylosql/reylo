@@ -3926,7 +3926,9 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 
 /// Whether a key column of this class compared with a value of this one compares the column as
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
-/// class. A date or time column converts a constant to its own type where it is a valid one; a
+/// class, or a placeholder, which [`crate::mysql_keys`] takes beside a BIGINT or a wide DECIMAL only
+/// where the server folds the comparison. A date or time column converts a constant to its own
+/// type where it is a valid one; a
 /// DATETIME to a hundredth of a second compares any other number as a double, which
 /// [`crate::mysql_keys`] refuses where it reads the value. A BIT of more than 53 bits compares
 /// exactly with an exact number alone. A FLOAT or DOUBLE key
@@ -4014,10 +4016,10 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
 /// integer or a DECIMAL, `DIV`, arithmetic over exact numbers, the negation or a rounding built-in
 /// of one, and a length. Anything else may be a DOUBLE: a literal with an exponent, a string in
 /// arithmetic (`'1' + 0`), a cast to a FLOAT or DOUBLE, a placeholder a driver binds as one, a
-/// built-in not listed. The engine relies on no conversion the server makes of such a constant to
-/// a key's type, which depends on where and what it is: it converts a literal (`1e0`) to a
-/// DECIMAL's type only where it folds the comparison, in a WHERE and not in an outer join's ON, and
-/// any constant to a BIGINT's only within its range, and nothing to a BIT's.
+/// built-in not listed. The server converts such a value to a key's type only in part: a literal
+/// (`1e0`) or a placeholder to a BIGINT's or a DECIMAL's where it folds the comparison, in a WHERE
+/// and not in an outer join's ON, which [`crate::mysql_keys`] reads, any constant to a BIGINT's
+/// within its range, and nothing to a BIT's.
 fn exact(e: &Expr) -> bool {
     use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus};
     use ast::UnaryOperator as Unary;
@@ -4640,7 +4642,7 @@ mod tests {
         // the comparison, so a literal with an exponent may be a double too.
         let doubles = [
             "cast(1 as double)", "cast('1' as float)", "1 + 0e0", "'1' + 0", "-'1'", "abs('1')", "round(1e0)", "abs(cast(1 as real))", "abs(concat('1', ''))",
-            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "1e0", "-1e0", "~unhex('ce') + 0",
+            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "-(-1e0)", "~unhex('ce') + 0",
         ];
         for value in doubles {
             for sql in [
@@ -4665,7 +4667,7 @@ mod tests {
         }
         // An integer or a DECIMAL compares exactly with any exact key, through casts to one,
         // `DIV`, `NOT`, a length and arithmetic or rounding over exact numbers.
-        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "(-(1))", "?"] {
+        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "(-(1))"] {
             for sql in [
                 format!("select amount from money where amount = {value}"),
                 format!("select amount from (select distinct amount from money) q where amount = {value}"),
@@ -4673,6 +4675,28 @@ mod tests {
                 format!("select id from posts where id = {value}"),
             ] {
                 assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // Where it folds the comparison, in a WHERE or an inner join's ON, the server converts a
+        // placeholder or a literal to a BIGINT's or a DECIMAL's type; in an outer join's ON, or in a
+        // join inside one, it compares one bound or written as a double as a double.
+        for value in ["?", "1e0", "-1e0", "(+1e0)"] {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select amount, count(*) as n from money where amount = {value} group by amount"),
+                format!("select m.amount from users u join money m on m.amount = {value} where u.id = 1"),
+                format!("select id from posts where id in ({value})"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+            for sql in [
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from money m right join users u on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from users u left join (users v join money m on m.amount = {value}) on v.id = u.id where u.id = 1"),
+                format!("select bits from flags where bits = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
             }
         }
         // A BIT of 64 bits compares the bytes the run time binds as a string, so as a double.

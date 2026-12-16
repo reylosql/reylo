@@ -39,7 +39,7 @@ key_double_arithmetic.sql: many (x: double) -> { id: bigint }
 key_double_cast.sql: many (x: double) -> { id: bigint }
 key_double_constant_cast.sql: many () -> { id: bigint }
 key_double_function.sql: many (x: double) -> { id: bigint }
-key_double_literal.sql: many () -> { id: bigint }
+key_double_literal.sql: at_most_one () -> { id: bigint }
 key_dropped.sql: many (t: text) -> { title: text(≤65535) }
 key_exact_function.sql: many (x: int32) -> { id: bigint }
 key_fixed_inside.sql: at_most_one (p: bigint, t: varchar) -> { tag: varchar(≤100) }

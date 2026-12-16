@@ -426,8 +426,9 @@ impl<'a> From<'a> {
     ///
     /// A row compares field by field, each field against the value at its place: `(a, b) = (x,
     /// y)`, `(a, b) = (SELECT x, y …)`, and `(a, b) IN (SELECT x, y …)` of one row at most. An IN
-    /// list of one value is that value's `=`.
-    fn equates(&self, e: &Expr, i: usize, column: &str, class: Option<Class>, done: &[bool]) -> bool {
+    /// list of one value is that value's `=`. `folded` says the server folds the comparison
+    /// ([`From::compares`]).
+    fn equates(&self, e: &Expr, i: usize, column: &str, class: Option<Class>, done: &[bool], folded: bool) -> bool {
         let own = |side: &Expr| matches!(self.place_expr(side), Some(Placed::Item(j, c)) if j == i && c == column);
         let eq = |left: &Expr, right: &Expr| Expr::BinaryOp { left: Box::new(left.clone()), op: ast::BinaryOperator::Eq, right: Box::new(right.clone()) };
         match e {
@@ -439,15 +440,15 @@ impl<'a> From<'a> {
             // its values by a type of its own, which for a temporal key and a number is not the
             // key's. `IN ((SELECT …))` is an IN of the subquery's every row, however the
             // parentheses read.
-            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done),
+            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done, folded),
             Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
-                (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done)),
+                (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done, folded)),
                 (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false)),
                 _ => [(left, right), (right, left)].into_iter().any(|(side, value)| {
                     own(side)
                         && match value.as_ref() {
                             Expr::Subquery(q) => self.subquery_value(q, 0, 1, class, i, done, false),
-                            value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value),
+                            value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value, folded),
                         }
                 }),
             },
@@ -570,8 +571,9 @@ impl<'a> From<'a> {
     }
 
     /// Whether a key column of `class` compared with `value` compares as it is, and the value is
-    /// one value for every row.
-    fn compares(&self, class: Option<Class>, value: &Expr) -> bool {
+    /// one value for every row. `folded` says the server folds the comparison, which it does in a
+    /// WHERE and in an inner join's ON outside any outer join, and not in an outer join's ON.
+    fn compares(&self, class: Option<Class>, value: &Expr, folded: bool) -> bool {
         if !reads_column(value) {
             let read = value_class(value);
             // A DATETIME to a hundredth of a second compares a number as a double, which its
@@ -585,6 +587,12 @@ impl<'a> From<'a> {
             let string = read == Some(Class::Text) || (matches!(top, Expr::Cast { .. } | Expr::Convert { .. }) && casts_to_text(top));
             if class == Some(Class::Fine) && read.is_some() && !string && !temporal {
                 return false;
+            }
+            // Where it folds the comparison, the server converts a placeholder or a literal (`1e0`,
+            // `-1e0`) to a BIGINT's or a wide DECIMAL's type, or finds it out of range; elsewhere it
+            // compares one a driver binds as a double, or a literal with an exponent, as a double.
+            if class == Some(Class::Wide) && (read.is_none() || (read == Some(Class::Computed) && literal(value))) {
+                return folded && deterministic(value);
             }
             return deterministic(value) && compares_as_is(class, read);
         }
@@ -605,7 +613,7 @@ impl<'a> From<'a> {
             None => true,
             Some(may) => may.contains(&i) && (!constant || (c.inner && !item.nullable)),
         };
-        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, part.class, done))))
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, part.class, done, c.may_pin.is_none() || (c.inner && !item.nullable)))))
     }
 
     /// The unique keys of item `i`'s rows, each column by the name the item gives it.
@@ -693,7 +701,7 @@ impl<'a> From<'a> {
                 (constant[i] && !varies) || !varies && {
                     let class = self.class(i, &column);
                     let none = vec![false; self.items.len()];
-                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, class, &none))
+                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, class, &none, true))
                 }
             }
             Some(_) => false,
@@ -1209,7 +1217,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
         }
         // A key column of a table the select list leaves out still counts where the WHERE pins
         // it to one value.
-        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, p.class, &vec![false; n]));
+        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, p.class, &vec![false; n], true));
         for key in &all[r] {
             out.extend(
                 key.iter()
@@ -1536,6 +1544,22 @@ pub(crate) fn tables_anywhere(q: &Query, schema: Option<&str>) -> Vec<String> {
 }
 
 /// Whether `e` is a subquery, inside any parentheses.
+/// Whether a value is a number literal or one negated, which the server folds into a key's type
+/// where it folds the comparison: `1e0`, `-1e0`, `(+1e0)`, and not `-(-1e0)`.
+fn literal(e: &Expr) -> bool {
+    fn bare(e: &Expr) -> &Expr {
+        match e {
+            Expr::Nested(inner) | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => bare(inner),
+            e => e,
+        }
+    }
+    let e = match bare(e) {
+        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => bare(expr),
+        e => e,
+    };
+    matches!(e, Expr::Value(v) if matches!(v.value, ast::Value::Number(..)))
+}
+
 fn is_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) => true,

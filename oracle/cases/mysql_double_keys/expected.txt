@@ -1,4 +1,6 @@
 bigint_in_range.sql: at_most_one () -> { id: int }
+bigint_param_inner.sql: at_most_one (v: bigint) -> { id: int }
+bigint_param_left.sql: many (v: bigint) -> { id: int? }
 bigint_past_range.sql: many () -> { id: int }
 bigint_past_range_left.sql: many () -> { id: int? }
 bit_literal.sql: many () -> { id: int }
@@ -32,5 +34,5 @@ narrow_decimal_double.sql: at_most_one () -> { id: int }
 nested_join_literal.sql: many () -> { id: int? }
 union_string_sum.sql: many () -> { amount: decimal }
 view_temptable.sql: many () -> { amount: decimal }
-where_literal.sql: many () -> { id: int }
+where_literal.sql: at_most_one () -> { id: int }
 with_query_abs.sql: many () -> { amount: decimal(30,20) }

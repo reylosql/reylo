@@ -1,8 +1,8 @@
 -- A DECIMAL, a BIT or a BIGINT key compares a value that may be a DOUBLE as a double, where two of
 -- its values are one: 1 and 1.00000000000000000001, 1000000000000000 and 1000000000000000.01, 2^53
--- and 2^53 + 1, and a BIGINT's largest values. The server converts a literal to a DECIMAL's type
--- only where it folds the comparison, in a WHERE and never in an outer join's ON, a constant to a
--- BIGINT's only within its range, and nothing to a BIT's. A BIT of more than 53 bits compares the
+-- and 2^53 + 1, and a BIGINT's largest values. The server converts a literal or a placeholder to a
+-- BIGINT's or a DECIMAL's type only where it folds the comparison, in a WHERE and never in an outer
+-- join's ON, a constant to a BIGINT's only within its range, and nothing to a BIT's. A BIT of more than 53 bits compares the
 -- bytes a driver writes into the statement for a placeholder as a string, so as a double. Each key
 -- here is one the server cannot look a value up in (INVISIBLE, or IGNORE INDEX), so that each
 -- comparison runs on every row.
