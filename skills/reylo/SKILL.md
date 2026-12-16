@@ -60,7 +60,7 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 
 ## Writing a query
 
-- On Postgres, pass a plain value or an ID from the same primary key. TypeScript distinguishes direct integer, text, `varchar`, and UUID keys by schema, table, and column. A foreign key with one unambiguous target takes its ID type. If two IDs are swapped, correct the arguments rather than widening their types.
+- On Postgres, pass a plain value or an ID from the same primary key. TypeScript distinguishes direct integer, text, `varchar`, and UUID keys by schema, table, and column unless the project sets `js.brand_ids` to `false`. A foreign key with one unambiguous target takes its ID type. If two IDs are swapped, correct the arguments rather than widening their types.
 
 - One statement per `.sql` file, imported by a relative path: `import getUser from "./get_user.sql"`. The statement can be any one the database prepares: a query, an insert, an update, a delete. A file of several statements, such as a migration, is an error in the type check and fails a build, and a migration's `create table` fails once the table exists; leave migrations out with `exclude` in `tsconfig.json`, as in `"exclude": ["db/**"]`. On SQL Server a file holds a T-SQL batch, whose one result set is typed (`references/running.md`).
 - Each `.sql` module also exports its types: `Row`, one row of its result, and `Params`, the parameters `.run()` takes, as in `import type { Row } from "./get_user.sql"`. Name a query's row or parameters with them rather than declaring the shape again, which the type check can't keep in step with the query.

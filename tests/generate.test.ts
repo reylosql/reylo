@@ -325,6 +325,17 @@ test("Postgres: the module carries JSON shapes and enum types, and runs on a dri
     const run = spawnSync(process.execPath, [join(root, "main.ts")], { cwd: root, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual(JSON.parse(run.stdout), { mood: "happy", card: { id: 1, name: "ada" }, tags: ["x"] });
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    const plain = reylo(root, ["generate", "-g", "typescript", "sql", "--out", "queries.ts"]);
+    assert.equal(plain.status, 0, plain.err);
+    const generated = readFileSync(join(root, "queries.ts"), "utf8");
+    assert.doesNotMatch(generated, /~reylo:id|Id</);
+    assert.match(generated, /type Params = \{ id: number \}/);
+    assert.match(generated, /type Row = \{ id: number \}/);
+    writeFileSync(join(root, "main.ts"), `import { getPerson, getTeam } from "./queries.ts";
+declare const person: getPerson.Row;
+getTeam.bindParams({ id: person.id });`);
+    assert.equal(typecheck(root), "");
   } finally {
     await drop();
   }

@@ -344,6 +344,43 @@ if (a && p) {
   }
 });
 
+test("Postgres: js.brand_ids changes an incremental type check without changing the queries", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_brand_ids", "create table users(id uuid primary key); create table posts(id uuid primary key, author uuid not null references users)");
+  try {
+    const queries = {
+      "user.sql": "select id from users where id = :id",
+      "post.sql": "select id, author from posts where id = :id",
+    };
+    const { root, tsc } = tscProject(undefined, {
+      ...queries,
+      ".reylo.yaml": "js: {}\n",
+      "main.ts": `import user from "./user.sql";
+import type { Row } from "./post.sql";
+declare const post: Row;
+user.bindParams({ id: post.author });
+user.bindParams({ id: post.id });`,
+    }, own.url);
+    const check = () => tsc("--incremental", "--tsBuildInfoFile", "app.tsbuildinfo");
+    const branded = check();
+    assert.equal(branded.filter((line) => line.includes("error TS")).length, 1);
+    assert.match(branded.join("\n"), /main\.ts\(5,\d+\): error TS2322: .*public\.posts\.id.*public\.users\.id/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    assert.deepEqual(check(), []);
+    const files = await declarations(root, queries);
+    for (const text of Object.values(files)) {
+      assert.doesNotMatch(text, /~reylo:id|Id</);
+      assert.match(text, /export type Params = \{ id: string \}/);
+      assert.match(text, /decode\(value: string\): string/);
+    }
+    assert.match(files["post.sql"]!, /export type Row = \{ id: string; author: string \}/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: true\n");
+    assert.deepEqual(check(), branded);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a custom equality operator does not identify its parameter with a key", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_id_operator", `
     create table tags(id varchar(20) primary key);
@@ -597,7 +634,7 @@ function tscProject(setup: string | undefined, files: Record<string, string>, ur
     const r = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false", ...flags], { cwd: root, encoding: "utf8" });
     return (r.stdout + r.stderr).trim().split("\n").filter(Boolean).sort();
   };
-  return { db, tsc };
+  return { root, db, tsc };
 }
 
 test("SQLite: an error in a .sql file leaves the project's type errors in tsc's output", () => {

@@ -109,7 +109,7 @@ async function render(session: Session, source: string, written: string, sql: st
   const analysis = analysisWithBases(outcome.analysis);
   const dialect = project.dialect;
   if (dialect === 'postgres' && analysis.kind === undefined) return { error: 'the statement is empty' };
-  const types = moduleTypes(sql, outcome.analysis, dialect, lexed, strict);
+  const types = moduleTypes(sql, outcome.analysis, dialect, lexed, { strictParams: strict });
   if (types.diagnostics.length) return { error: types.diagnostics.map((d) => d.message).join('; ') };
   const leading = leadingComment(written, dialect);
   const compiled = analysis.rewritten.sql.trimEnd();

@@ -145,7 +145,7 @@ async function typesOf(dialect: Dialect, schema: string, written: string): Promi
   if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('\n') };
   const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
   if (untyped.length && s.project.strictParams) return { error: `Nothing in the statement types ${untyped.map((q) => `:${q.name}`).join(', ')}; give it a cast.` };
-  const { params, row, cardinality } = moduleTypes(written, outcome.analysis, dialect, undefined, false);
+  const { params, row, cardinality } = moduleTypes(written, outcome.analysis, dialect, undefined, { strictParams: false });
   if (!cardinality) return { error: 'The statement has no type.' };
   return { params: analysis.params.length ? params : undefined, row, cardinality };
 }

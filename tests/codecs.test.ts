@@ -140,10 +140,10 @@ test("a codec position is declared its codec's type, through every part Reylo de
     diagnostics: [],
     rewritten: { sql: "", order: ["since"], spans: [] },
   } as any;
-  const types = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, true, ".reylo.yaml", every);
+  const types = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, { codecs: every });
   assert.match(types.row, /id: bigint;[\s\S]*price: number;[\s\S]*total: number \| null;[\s\S]*at: Temporal\.Instant;[\s\S]*took: Temporal\.Duration/);
   assert.match(types.params, /since: Temporal\.Instant/);
-  const plain = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, true);
+  const plain = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] });
   assert.match(plain.row, /id: bigint;[\s\S]*price: string;[\s\S]*at: string/);
 });
 
@@ -340,7 +340,7 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     // A column declared DATETIME holds whatever was written, which SQLite does not check, so it
     // takes no date's codec and keeps the type of what it may hold.
     assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, null, null, "bytes:string"]);
-    const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), true, ".reylo.yaml", session.project.codecs);
+    const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), session.project);
     assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
     assert.match(types.params, /id: number \| bigint/);
     const { code } = await sqlModule(file, sql);
