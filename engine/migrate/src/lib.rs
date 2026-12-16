@@ -91,13 +91,6 @@ impl Error {
     pub fn timed_out(&self) -> bool {
         matches!(self.code.as_deref(), Some("55P03" | "1205" | "57014" | "3024"))
     }
-
-    /// Whether the database stopped a statement rather than refused what it does: at a limit on its
-    /// time ([`Error::timed_out`]), or on a cancel request, which Postgres gives as `query_canceled`
-    /// (57014) too and MySQL's `KILL QUERY` as `ER_QUERY_INTERRUPTED` (1317).
-    pub fn stopped(&self) -> bool {
-        self.timed_out() || self.code.as_deref() == Some("1317")
-    }
 }
 
 impl std::fmt::Display for Error {

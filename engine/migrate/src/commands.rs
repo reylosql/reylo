@@ -1655,7 +1655,8 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            // Its code kept, so that the refusal still says a lock stopped it.
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: e.code.clone(), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
         }
     }
 }
@@ -6490,10 +6491,14 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
     let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
-    // Stopped at a time limit or on a cancel, as a deploy on a host with a deadline of its own is:
-    // nothing in the file failed, so it runs again as it is.
-    if e.stopped() {
-        return problem.note("The database stopped it at a time limit or on a cancel request, so the file needs no change.").fix("Deploy again with time for it to finish", &["reylo migrate deploy"]);
+    // Stopped rather than refused, by a lock another session held or at a limit on its time (which a
+    // cancel request gives Postgres's code of too): nothing in its SQL failed, so what stopped it is
+    // what to change, which may still be a limit the file sets itself.
+    if e.waited_for_a_lock() {
+        return problem.note("Another session held a lock it needed, rather than its SQL failing.").fix("Deploy again once that session's transaction ends", &["reylo migrate deploy"]);
+    }
+    if e.timed_out() {
+        return problem.note("The database stopped it at a time limit or on a cancel request, rather than its SQL failing.").fix("Raise the limit or stop the cancel, then deploy again", &["reylo migrate deploy"]);
     }
     problem
         .fix("Fix the file, update the lock, then deploy again", &["reylo migrate dev", "reylo migrate deploy"])
@@ -15053,6 +15058,23 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 mod tests {
     fn lines(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_migration_the_database_stopped_is_not_blamed_on_its_sql() {
+        let m = Migration { name: "20261027110000_b.sql".into(), time: "20261027110000".into(), path: "b.sql".into(), sql: String::new() };
+        let advice = |code: &str| {
+            let e = Error { code: Some(code.into()), ..Error::new("stopped".into()) };
+            deploy_failure(&m, &e, Dialect::Postgres, false, true).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
+        };
+        // A lock wait, as a run that used up its tries gives it too, and a time limit or a cancel.
+        for code in ["55P03", "1205", "SQLITE_BUSY"] {
+            assert_eq!(advice(code), ["Deploy again once that session's transaction ends"], "{code}");
+        }
+        for code in ["57014", "3024"] {
+            assert_eq!(advice(code), ["Raise the limit or stop the cancel, then deploy again"], "{code}");
+        }
+        assert_eq!(advice("42601")[0], "Fix the file, update the lock, then deploy again");
     }
 
     #[test]
