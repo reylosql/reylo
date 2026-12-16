@@ -1778,7 +1778,7 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having coalesce(sum(amt), 42) > 0",
             "select sum(amt), json_arrayagg(id) from sales having sum(amt) <=> 0",
             "select sum(amt), json_arrayagg(id) from sales having count(*) over () > 0",
-            "select sum(amt), json_arrayagg(id) from sales having `count`(*) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having `count`(amt) > 0",
             "select sum(amt), json_arrayagg(id) from sales having app.count(amt) > 0",
             "select sum(amt), json_arrayagg(id) from sales having group_concat(amt) is not null",
             "select sum(amt), json_arrayagg(id) from sales having (select count(*) from pending) > 0",

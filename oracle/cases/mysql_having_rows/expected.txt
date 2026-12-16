@@ -25,6 +25,8 @@ rollup.sql: many () -> { store: int | bigint?, total: decimal?, ids: json int32[
 rows_either_arm.sql: many () -> { total: decimal, ids: json int32[] }
 scalar_subquery_outer.sql: many () -> { ids: json? }
 scalar_subquery_own.sql: many () -> { id: int, ids: json int32[]? }
+subquery_aggregate_derived.sql: many () -> { id: int, best: int | bigint? }
+uncertain_alias.sql: many () -> { id: int, best: bigint | int? }
 ungrouped_count_star.sql: many () -> { qty: decimal, ids: json int32[] }
 ungrouped_no_match.sql: many () -> { qty: decimal, ids: json int32[] }
 view.sql: many () -> { store: int | bigint, best: decimal }
@@ -35,5 +37,6 @@ volatile_select_all.sql: many () -> { best: int | bigint? }
 volatile_view.sql: many () -> { store: int | bigint, best: decimal? }
 volatile_with.sql: many () -> { best: int | bigint? }
 window.sql: many () -> { id: int, best: decimal? }
+window_derived.sql: many () -> { best: decimal }
 window_over_aggregate.sql: many () -> { top: decimal, ids: json int32[] }
 zero_allowed.sql: many () -> { total: decimal?, ids: json int32[]? }
