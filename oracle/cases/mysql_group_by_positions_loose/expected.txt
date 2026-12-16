@@ -1,0 +1,7 @@
+constant_after_star.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
+constant_before_star.sql: at_most_one () -> { fixed: bigint | int, label: varchar(≤10), id: int }
+rollup_beside_subquery.sql: many () -> { s: bigint | int, id: int | bigint?, code: varchar(≤10) }
+rollup_beside_subquery_last.sql: many () -> { s: bigint | int, code: varchar(≤10), id: int | bigint? }
+rollup_beside_subquery_odbc.sql: many () -> { s: bigint | int, id: int | bigint?, code: varchar(≤10) }
+rollup_beside_subquery_plus.sql: many () -> { s: bigint | int, id: int | bigint?, note: varchar(≤10)? }
+rollup_on_subquery.sql: many () -> { s: bigint | int?, id: int }

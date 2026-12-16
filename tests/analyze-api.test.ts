@@ -8,9 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
+import { descriptor } from "../src/descriptor.ts";
+import { engine, type Analysis } from "../src/engine.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -143,6 +145,85 @@ using fts5(body);
   assert.deepEqual(commented!.capabilities, { tables: {} });
 });
 
+test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
+  const url = `file:${sqliteFile(`
+    create table t (id integer primary key, name text, data text);
+    create index t_name on t (name);
+    create virtual table docs using fts5(body);
+  `)}`;
+  const [optimize, optimized, checked, info, stat, arrow, search, extension] = await same(url, [
+    "select * from pragma_optimize",
+    "select * from pragma_optimize(0x10002)",
+    "select * from pragma_foreign_key_check",
+    "select name from pragma_table_info('t')",
+    "select name, pageno from dbstat",
+    "select data ->> '$.a' as a from t",
+    "select body from docs where docs match :q",
+    "select load_extension('x') as e",
+  ]);
+  // A PRAGMA read as a table runs the PRAGMA: optimize may run ANALYZE, which writes sqlite_stat1, and a check reads every table.
+  assert.deepEqual(optimize!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(optimized!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(checked!.capabilities, { tables: "unknown" });
+  assert.deepEqual(info!.capabilities, { tables: {} });
+  // dbstat reads every table's pages.
+  assert.deepEqual(stat!.capabilities, { tables: "unknown" });
+  // SQLite's own operators and modules reach no further than the tables the statement names.
+  assert.deepEqual(arrow!.capabilities, { tables: { t: "read" } });
+  assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
+  // A function only the connection's SQLite has runs code the engine does not read.
+  assert.deepEqual(extension!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+});
+
+test("analyze says a SQLite write runs the functions its tables' schemas call, through a foreign key's action too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("slugify", { deterministic: true }, (name) => String(name).toLowerCase());
+  db.exec(`
+    create table parent (id integer primary key);
+    create table child (id integer primary key, name text, parent_id integer references parent on delete cascade);
+    create index child_slug on child (slugify(name));
+    create table ids (id text default (app_id()), n integer);
+  `);
+  db.close();
+  const [cascaded, deleted, read, defaulted] = await same(`file:${file}`, [
+    "delete from parent where id = :id",
+    "delete from child where id = :id",
+    "select name from child where name = :name",
+    "insert into ids (n) values (:n)",
+  ]);
+  const unread = { tables: "unknown", ddl: true, session: true, external: true };
+  // Deleting a row finds its index entry, whose key calls the application's slugify.
+  assert.deepEqual(deleted!.capabilities, unread);
+  assert.deepEqual(cascaded!.capabilities, unread);
+  assert.deepEqual(read!.capabilities, { tables: { child: "read" } });
+  // A DEFAULT that calls a function no SQLite here has still lets the INSERT prepare.
+  assert.deepEqual(defaulted!.diagnostics, []);
+  assert.deepEqual(defaulted!.capabilities, unread);
+});
+
+test("analyze says a SQLite delete runs the defaults and CHECKs of the rows a key's action updates, its own table's too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("app_valid", { deterministic: true }, (data) => (data === null ? 0 : 1));
+  db.exec(`
+    create table node (id integer primary key, parent_id integer default (app_root()) references node (id) on delete set default);
+    create table parent (id integer primary key);
+    create table child (id integer primary key, parent_id integer references parent on delete cascade, data text check (app_valid(data)));
+    create table logs (what text);
+    create table audit (what text);
+    create trigger audited after insert on logs begin insert into audit (what) values (new.what); end;
+  `);
+  db.close();
+  const [reset, cascaded, triggered] = await same(`file:${file}`, ["delete from node where id = :id", "delete from parent where id = :id", "insert into logs (what) select name from dbstat"]);
+  // Deleting a node sets its children's parent_id to the default, which calls app_root().
+  assert.deepEqual(reset!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+  // A delete that cascades runs no CHECK of the rows it deletes.
+  assert.deepEqual(cascaded!.capabilities, { tables: { child: "write", parent: "write" } });
+  // A trigger on the table written runs code the engine does not read, though dbstat's read names no table.
+  assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+});
+
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_capabilities", `
     create table users (id int8 primary key generated always as identity, email text not null);
@@ -161,9 +242,26 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create table owners (id int8 primary key);
     create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
     create table queue (id int8 primary key, ticket int8 default nextval('tickets'), note text);
+    create sequence dom_ids;
+    create domain dom_id as int8 default nextval('dom_ids');
+    create table dommed (id dom_id, note text);
+    create table domless (id dom_id default 1, note text);
+    create schema auth;
+    create function auth.email() returns text stable language sql as 'select ''x''::text';
+    create table slots (id int8 primary key, remaining int8 not null);
+    create table bookings (slot_id int8 not null);
+    alter table bookings enable row level security;
+    create policy booked on bookings for insert with check ((select remaining > 0 from slots s where s.id = slot_id for update));
+    create view document as select table_to_xml('audit', true, false, '') as d;
+    create table legacy (id int8 default nextval(('public.tickets'::text)::regclass), note text);
+    create table counters (id int8 primary key, nextval int8, stamp int8);
+    create view open_jobs as select id from jobs where not done for update;
+    create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
+    create view audited_jobs as select id, audited() as a from jobs;
+    create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter, returned] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -181,6 +279,23 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "update owners set id = :id where id = :old",
       "update queue set (ticket, note) = (default, 'retry') where id = :id",
       "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
+      "insert into dommed (note) values (:note)",
+      "select id from open_jobs",
+      "values ((select max(a) from audited_jobs))",
+      "with audited_jobs as (select * from audited_jobs) select id from audited_jobs",
+      "select j.stamp from jobs j",
+      "select id from jobs",
+      "select ('tickets'::regclass).nextval",
+      "select txid_current()",
+      "select * into jobs_copy from jobs union all select * from jobs",
+      "insert into domless (note) values (:note)",
+      "select u.email from users u",
+      "insert into bookings (slot_id) values (:slot::int8)",
+      "select d from document",
+      "select x.pg_terminate_backend from unnest(array[1]) x",
+      "insert into legacy (note) values (:note)",
+      "select c.nextval, nextval('tickets') as n from counters c",
+      "insert into counters (id, stamp) values (:id, 1) on conflict (id) do update set stamp = excluded.stamp + counters.nextval",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -207,6 +322,37 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
     assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
     assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    // A column with no default of its own takes its domain's, which writes its sequence.
+    assert.deepEqual(domained!.capabilities, { tables: { "public.dom_ids": "write", "public.dommed": "write" } });
+    // A view that locks the rows it reads locks them for a read of it.
+    assert.deepEqual(lockingView!.capabilities, { tables: { "public.jobs": "readlock", "public.open_jobs": "readlock" } });
+    // A view read in any clause, or under a WITH query's name where that query is not in scope, runs what it calls.
+    const unread = { tables: "unknown", ddl: true, session: true, external: true };
+    assert.deepEqual(hidden!.capabilities, unread);
+    assert.deepEqual(shadowed!.capabilities, unread);
+    // A field selection calls the function of its name, and a table a function takes the rows of is read alone where none is called.
+    assert.deepEqual(stamped!.capabilities, unread);
+    assert.deepEqual(jobs!.capabilities, { tables: { "public.jobs": "read" } });
+    assert.deepEqual(called!.capabilities, { tables: "unknown" });
+    assert.deepEqual(xid!.capabilities, { tables: {} });
+    // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
+    assert.equal(into!.kind, "other");
+    assert.deepEqual(into!.capabilities, unread);
+    assert.deepEqual(domless!.capabilities, { tables: { "public.domless": "write" } });
+    // A column is no call of a function of its name that takes no row, as auth.email() is.
+    assert.deepEqual(qualified!.capabilities, { tables: { "public.users": "read" } });
+    // A write runs the WITH CHECK of the policies of its table, which here locks the slot it reads.
+    assert.deepEqual(booked!.capabilities, { tables: { "public.bookings": "write", "public.slots": "readlock" } });
+    // A view that runs a query of a table it names in text may run anything.
+    assert.deepEqual(document!.capabilities, unread);
+    // A function in FROM that returns one value is that value under its alias, which column notation passes to the function of its name.
+    assert.deepEqual(scalar!.capabilities, { tables: {}, external: true });
+    // A default that names its sequence in text writes one the catalog cannot say ahead of the run.
+    assert.deepEqual(legacy!.capabilities, { tables: "unknown" });
+    // A column of the name is no call of the sequence function.
+    assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
+    // The row an insert proposes is its table's, whose columns win over a function of their name.
+    assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
   } finally {
     await db.drop();
   }
@@ -231,14 +377,126 @@ test("analyze names an extension's own tables only where the statement runs that
   }
 });
 
-test("analyze reads the catalog as it stands at each call, though calls share a connection", { skip: pgLive }, async () => {
+/** Whether `body` is typed nullable in `select body from notes`, at `url`. */
+const bodyNullable = async (url: string) => (await analyze({ url, sql: "select body from notes" })).result.columns[0]!.nullable === true;
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on SQLite", async () => {
+  const file = sqliteFile("create table notes (id integer primary key, body text) strict");
+  const url = `file:${file}`;
+  assert.equal(await bodyNullable(url), true);
+  assert.equal(await bodyNullable(url), true);
+  const db = new DatabaseSync(file);
+  db.exec("drop table notes; create table notes (id integer primary key, body text not null) strict");
+  db.close();
+  assert.equal(await bodyNullable(url), false);
+});
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on Postgres", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_fresh", "create table notes (id int primary key, body text)");
   try {
-    const before = await analyze({ url: db.url, sql: "select body from notes" });
-    assert.equal(before.result.columns[0]!.nullable, true);
+    assert.equal(await bodyNullable(db.url), true);
+    assert.equal(await bodyNullable(db.url), true);
     await db.sql`alter table notes alter column body set not null`;
-    const after = await analyze({ url: db.url, sql: "select body from notes" });
-    assert.equal(after.result.columns[0]!.nullable, undefined);
+    assert.equal(await bodyNullable(db.url), false);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze reads the catalog as it stands at each call, though calls share a connection: on MySQL", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_fresh", "create table notes (id int primary key, body text)");
+  try {
+    assert.equal(await bodyNullable(db.url), true);
+    assert.equal(await bodyNullable(db.url), true);
+    await db.db.query("alter table notes modify body text not null");
+    assert.equal(await bodyNullable(db.url), false);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze opens its connection again where the server closed it between calls", { skip: pgLive || mysqlLive }, async () => {
+  const pg = await postgresDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  const my = await mysqlDatabase("reylo_analyze_api_gone", "create table notes (id int primary key, body text)");
+  try {
+    assert.equal(await bodyNullable(pg.url), true);
+    assert.equal(await bodyNullable(my.url), true);
+    const ended = await pg.sql`select pg_terminate_backend(pid) as ended from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`;
+    assert.ok(ended.length > 0);
+    const [others] = await my.rows("select group_concat(id) as ids from information_schema.processlist where db = database() and id <> connection_id()");
+    const ids = String((others as { ids: string | null }).ids ?? "").split(",").filter(Boolean);
+    assert.ok(ids.length > 0);
+    for (const id of ids) await my.db.query(`kill ${Number(id)}`);
+    assert.equal(await bodyNullable(pg.url), true);
+    assert.equal(await bodyNullable(my.url), true);
+  } finally {
+    await pg.drop();
+    await my.drop();
+  }
+});
+
+/**
+ * Holds that `analyze` reads the descriptor of a statement that reads every row of `posts` with no
+ * plan of it, whose notes a descriptor has no place for, while every other read keeps them: the
+ * type check's hover, kept under a label or not (`store: false`), and a plain analysis. `target` is
+ * the database as the engine opens it, and `name` the database's name in a note.
+ */
+async function leavesOutThePlan(dialect: "sqlite" | "postgres" | "mysql", url: string, target: string, name: string): Promise<void> {
+  const sql = "select p.id, p.topic from posts p where p.topic = :topic";
+  const e = await engine(dialect);
+  const open = e.open;
+  const read: Analysis[] = [];
+  e.open = async (...args) => {
+    const c = await open.apply(e, args);
+    return {
+      ...c,
+      analyze: async (...asked) => {
+        const analysis = await c.analyze(...asked);
+        read.push(analysis);
+        return analysis;
+      },
+    };
+  };
+  let found: StatementDescriptor;
+  try {
+    found = await analyze({ url, sql });
+  } finally {
+    e.open = open;
+  }
+  const c = await e.open(target);
+  try {
+    const planned = await c.analyze(sql);
+    assert.ok(planned.notes?.some((note) => note.startsWith(`${name} reads every row of posts: no index serves its filter`)), JSON.stringify(planned.notes));
+    assert.deepEqual((await c.analyzeFor(sql)).analysis.notes, planned.notes);
+    assert.deepEqual((await c.analyzeFor(sql, "a label")).analysis.notes, planned.notes);
+    const { notes: _, ...unplanned } = planned;
+    assert.deepEqual(read, [unplanned]);
+    assert.deepEqual(found, descriptor(sql, dialect, c.version, planned));
+  } finally {
+    await c.close();
+  }
+}
+
+const POSTS = "create table posts (id integer primary key, author_id integer not null, topic varchar(60) not null)";
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on SQLite", async () => {
+  const file = sqliteFile(POSTS);
+  await leavesOutThePlan("sqlite", `file:${file}`, file, "SQLite");
+});
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on Postgres", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_api_plan", POSTS);
+  try {
+    await leavesOutThePlan("postgres", db.url, db.url, "Postgres");
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on MySQL", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_plan", POSTS);
+  try {
+    await leavesOutThePlan("mysql", db.url, db.url, "MySQL");
   } finally {
     await db.drop();
   }
@@ -259,6 +517,51 @@ test("analyze reads MySQL, its server's version and the server's own error codes
   }
 });
 
+test("analyze says what a ClickHouse statement may do: the tables it reads through views, what it writes, and where it reaches past the database", { skip: clickhouseLive }, async () => {
+  const db = await clickhouseDatabase("reylo_analyze_api_capabilities", `create table t (id UInt64, name String) engine = MergeTree order by id;
+    create table fed (id UInt64) engine = MergeTree order by id;
+    create table copies (id UInt64) engine = MergeTree order by id;
+    create materialized view feeds to copies as select id from fed;
+    create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
+    create view plain_view as select id, name from t`);
+  try {
+    const [read, view, remote, fetched, generated, merged, inserted, fedInsert, deleted, updated, fed] = await same(db.url, [
+      "select id, name from t where id = {id:UInt64}",
+      "select id from plain_view",
+      "select a from remote_rows",
+      "select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')",
+      "select number from numbers(3)",
+      "select id from merge(currentDatabase(), '^t$')",
+      "insert into t (id, name) values ({id:UInt64}, {name:String})",
+      "insert into fed (id) values ({id:UInt64})",
+      "delete from t where id in (select id from plain_view where name = {name:String})",
+      "alter table t update name = {name:String} where id = {id:UInt64}",
+      "select id from feeds",
+    ]);
+    const t = (table: string) => `${new URL(db.address).pathname.slice(1)}.${table}`;
+    assert.deepEqual(read!.capabilities, { tables: { [t("t")]: "read" } });
+    // A view reads the tables its query does.
+    assert.deepEqual(view!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "read" } });
+    // A table whose engine reads a URL, and a table function that does, reach past the database.
+    assert.deepEqual(remote!.capabilities, { tables: { [t("remote_rows")]: "read" }, external: true });
+    assert.deepEqual(fetched!.capabilities, { tables: "unknown", external: true });
+    assert.deepEqual(generated!.capabilities, { tables: {} });
+    // merge() reads tables its arguments choose, of any engine, which the server's tree does not show.
+    assert.deepEqual(merged!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(inserted!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view's query runs on each insert into its table, and the engine does not read it.
+    assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
+    assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view is read as the table it writes, where the server names it.
+    const targets = await db.client.query({ query: "select count() as n from system.columns where database = 'system' and table = 'tables' and name = 'target_table'", format: "JSONEachRow" });
+    const named = Number(((await targets.json()) as { n: string | number }[])[0]!.n) > 0;
+    assert.deepEqual(fed!.capabilities, named ? { tables: { [t("copies")]: "read", [t("feeds")]: "read" } } : { tables: "unknown", ddl: true, session: true, external: true });
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze says what a MySQL statement may do: the tables it reaches, and what it does beyond their rows", { skip: mysqlLive }, async () => {
   const db = await mysqlDatabase("reylo_analyze_api_capabilities", `
     create table users (id bigint primary key auto_increment, email varchar(255) not null);
@@ -272,10 +575,11 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create view open_jobs as select id, done from jobs where get_lock('jobs', 0) with check option;
   `);
   try {
-    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
+    const [read, view, deleted, led, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
+      "with gone as (select :id as id) delete from users where id in (select id from gone)",
       "select id from jobs where not done for update",
       "update jobs set done = true where id = :id",
       "set @user = 1",
@@ -295,6 +599,8 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     assert.deepEqual(view!.capabilities, { tables: { [t("posts")]: "read", [t("titles")]: "read", [t("users")]: "read" } });
     // ON DELETE CASCADE deletes from the table that refers.
     assert.deepEqual(deleted!.capabilities, { tables: { [t("posts")]: "write", [t("users")]: "write" } });
+    // A WITH clause before a write leaves it the write.
+    assert.deepEqual([led!.kind, led!.result.cardinality, led!.capabilities], ["delete", "none", deleted!.capabilities]);
     assert.deepEqual(locked!.capabilities, { tables: { [t("jobs")]: "readlock" } });
     // A trigger's body is not read: any table.
     assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });

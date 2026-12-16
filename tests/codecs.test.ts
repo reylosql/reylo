@@ -14,7 +14,7 @@ import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
 import { clickhouseDatabase, clickhouseLive, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
-import { decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codecs, type DecimalClass } from "../src/codecs.ts";
+import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
 import { codecRuntime, definePostgresQuery, defineQuery } from "../src/index.ts";
@@ -260,6 +260,65 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   assert.equal(encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456"), "t", "postgres"), "10:00:00.123456");
 });
 
+test("a value whose class is a codec's type names its codec, and binds as a parameter of it on each database with a column of it", async () => {
+  // The setting that gives each codec, by which leafCodec holds each type to the codec it names.
+  const setting: Record<string, Codecs> = {
+    date: { date: "Temporal.PlainDate" },
+    time: { time: "Temporal.PlainTime" },
+    datetime: { datetime: "Temporal.PlainDateTime" },
+    instant: { instant: "Temporal.Instant" },
+    duration: { duration: "Temporal.Duration" },
+    "decimal:decimal.js": { decimal: "decimal.js" },
+    "decimal:bignumber.js": { decimal: "bignumber.js" },
+    "decimal:big.js": { decimal: "big.js" },
+    "vector:float32": { vector: "TypedArray" },
+    "vector:float16": { vector: "TypedArray" },
+    "inet:ip-address": { inet: "ip-address" },
+  };
+  // Every codec whose type is a class of its own, and no other: a number, a string, an array or a
+  // GeoJSON object is a value a clause binds as it is, or refuses, whatever its column.
+  const classes = (Object.keys(CODEC_TYPE) as Codec[]).filter((c) => !/^(?:number|string|string\[\]|import\("geojson"\).*)$/.test(CODEC_TYPE[c]));
+  assert.deepEqual(Object.keys(CLASS_TYPES).sort(), classes.sort());
+  for (const [codec, types] of Object.entries(CLASS_TYPES)) {
+    for (const [dialect, type] of Object.entries(types!)) assert.equal(leafCodec(type!, dialect as "postgres" | "mysql", setting[codec]!), codec, `${codec} on ${dialect}`);
+  }
+  // Each class's value, and on Postgres the type its codec's column has there.
+  const { Address4 } = await import("ip-address");
+  const Float16 = (globalThis as { Float16Array?: new (v: number[]) => unknown }).Float16Array;
+  const samples: [unknown, Codec][] = [
+    [Temporal.PlainDate.from("2026-10-20"), "date"],
+    [Temporal.PlainTime.from("10:00"), "time"],
+    [Temporal.PlainDateTime.from("2026-10-20T10:00"), "datetime"],
+    [Temporal.Instant.from("2026-10-20T10:00:00Z"), "instant"],
+    [Temporal.Duration.from("PT1H"), "duration"],
+    [new Decimal("1.5"), "decimal:decimal.js"],
+    [new BigNumber("1.5"), "decimal:bignumber.js"],
+    [new Big("1.5"), "decimal:big.js"],
+    [new Float32Array([1, 2]), "vector:float32"],
+    ...(Float16 ? [[new Float16([1, 2]), "vector:float16"] as [unknown, Codec]] : []),
+    [new Address4("10.0.0.0/8"), "inet:ip-address"],
+  ];
+  const kinds: Partial<Record<Codec, string>> = { date: "date", time: "text", datetime: "timestamp", instant: "timestamptz", duration: "interval", "vector:float32": "vector", "vector:float16": "vector", "inet:ip-address": "text" };
+  const names: Partial<Record<Codec, string>> = { date: "date", time: "time", datetime: "timestamp", instant: "timestamptz", duration: "interval", "vector:float32": "vector", "vector:float16": "halfvec", "inet:ip-address": "inet" };
+  for (const [v, codec] of samples) assert.deepEqual(codecRuntime.bindingOf(v, "postgres"), { plan: codec, type: CLASS_TYPES[codec]!.postgres, kind: kinds[codec] ?? "decimal", cast: ["", `::${names[codec] ?? "numeric"}`] }, codec);
+  // MySQL casts to its own types, and reads a VECTOR's text with to_vector, as a statement's own parameter takes it.
+  const mysqlCast = (v: unknown) => (codecRuntime.bindingOf(v, "mysql") as { cast: readonly string[] }).cast.join("?");
+  assert.deepEqual([Temporal.PlainDate.from("2026-10-20"), Temporal.PlainDateTime.from("2026-10-20T10:00"), Temporal.Duration.from("PT1H"), new Decimal("1.5"), new Float32Array([1])].map(mysqlCast), ["cast(? as date)", "cast(? as datetime(6))", "?", "?", "to_vector(?)"]);
+  // MySQL keeps no instant, time of day or network address, and SQLite no column of any of these types: the value is named for the error.
+  assert.equal(codecRuntime.bindingOf(Temporal.Instant.from("2026-10-20T10:00:00Z"), "mysql"), "a Temporal.Instant");
+  assert.equal(codecRuntime.bindingOf(new Address4("10.0.0.0/8"), "mysql"), "a network address from ip-address");
+  assert.equal(codecRuntime.bindingOf(new Decimal("1.5"), "sqlite"), "a Decimal from decimal.js");
+  assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql, kind: "text", cast: ["", ""] });
+  // What no codec's class is binds as it is or is refused as it is.
+  for (const v of ["2026-10-20", 1.5, 1n, null, {}, new Date(0), [1, 2], Uint8Array.of(1)]) assert.equal(codecRuntime.bindingOf(v, "postgres"), undefined);
+  // A Postgres array of one codec's values, at any depth and with nulls, is an array of its type; one that mixes them is named.
+  const day = Temporal.PlainDate.from("2026-10-20");
+  assert.deepEqual(codecRuntime.bindingOf([[day, null], [day, day]], "postgres"), { plan: { array: "date" }, type: { kind: "array", element: { nullable: true, type: CLASS_TYPES.date!.postgres } }, kind: "date[]", cast: ["", "::date[]"] });
+  assert.equal(codecRuntime.bindingOf([day, "2026-10-20"], "postgres"), "an array holding values of more than one type");
+  assert.equal(codecRuntime.bindingOf([day, Temporal.Instant.from("2026-10-20T10:00:00Z")], "postgres"), "an array holding values of more than one type");
+  assert.equal(codecRuntime.bindingOf([day], "mysql"), "an array");
+});
+
 test("run gives a codec's columns their type and binds its parameters, on a real driver", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("create table events (id bigint primary key, at datetime not null, data blob)");
@@ -309,7 +368,7 @@ test("a Standard Query gives a codec's columns the same type as run, by decode a
 
 test("a query defined by its dialect's define function whose columns name a codec is refused without the codecs' run time, which defineQuery passes itself", async () => {
   const q = definePostgresQuery<{}, { at: unknown }, "many">({ sql: "select at from t", params: [], cardinality: "many", columns: [["at", "timestamptz"]], codecs: { at: "instant" }, readers: { timestamptz: readTimestamptz }, source: "at.sql" });
-  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
+  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate:typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
   // `.run()` refuses it before the statement runs, so a write that returns such a column never commits.
   const calls: unknown[] = [];
   await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type/ });

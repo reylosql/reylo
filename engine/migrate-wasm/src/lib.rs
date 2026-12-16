@@ -25,9 +25,9 @@
 //! - `reylo_end(handle)`, and `reylo_alloc(len)` and `reylo_free(ptr, len)` for the host's texts.
 //! - `reylo_panic() -> u64`: the message of the panic that stopped the module, which a host reads
 //!   once a call has trapped, and calls nothing else after.
-//! - `reylo_config(ptr, len) -> u64`: a project file's text read as the engine's `config` request
-//!   answers it, `{ "status": "config", "config" }` or `{ "status": "configError", "error" }`, for a
-//!   host with no engine that has to find the project's migrations.
+//! - `reylo_config(ptr, len) -> u64`: the engine's `config` or `envFiles` request, as JSON, answered
+//!   as the engine answers it (`reylo_engine_core::api::project_file`), for a host with no engine
+//!   that has to find the project's migrations.
 //!
 //! - `reylo_abi() -> u32`: the version of these calls, [`ABI`], which a host checks before any other.
 //!
@@ -308,7 +308,7 @@ unsafe fn text_at(ptr: *mut u8, len: usize) -> String {
 }
 
 /// The version of the calls above, raised by any change a host must follow.
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 
 #[no_mangle]
 pub extern "C" fn reylo_abi() -> u32 {
@@ -333,13 +333,9 @@ pub unsafe extern "C" fn reylo_free(ptr: *mut u8, len: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn reylo_config(ptr: *mut u8, len: usize) -> u64 {
     // SAFETY: the caller's.
-    let text = unsafe { text_at(ptr, len) };
-    let response = match reylo_engine_core::config::parse(&text) {
-        Ok(config) => reylo_engine_core::api::Response::Config { config },
-        Err(error) => reylo_engine_core::api::Response::ConfigError { error },
-    };
+    let request = unsafe { text_at(ptr, len) };
     CONFIG.with(|c| {
-        *c.borrow_mut() = serde_json::to_string(&response).unwrap_or_default();
+        *c.borrow_mut() = reylo_engine_core::api::project_file(&request);
         give(&c.borrow())
     })
 }

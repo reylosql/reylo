@@ -3,6 +3,13 @@ import { basename, dirname, join, resolve } from "node:path";
 
 export type FileStamp = { identity: string; version: string };
 
+/** Workspace discovery does not descend into dependencies, build output or hidden directories. */
+export function workspaceDirectory(name: string): boolean {
+  return !name.startsWith(".") && !SKIPPED.has(name);
+}
+
+const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
+
 /** Watchers may name the same input through different symlinks or Windows short names.
  * Resolve a missing input through its nearest existing ancestor. */
 export function canonical(path: string): string {
@@ -20,7 +27,7 @@ export function canonical(path: string): string {
 /** A build writing ordinary files in a workspace must not change its listing. */
 export function listedChildren(dir: string): string | undefined {
   try {
-    return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort());
+    return JSON.stringify(readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && workspaceDirectory(e.name)).map((e) => e.name).sort());
   } catch {
     return undefined;
   }

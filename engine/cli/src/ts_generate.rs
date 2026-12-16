@@ -1,4 +1,4 @@
-//! `reylo generate -g typescript`: every `.sql` file the paths name, written into one TypeScript
+//! `reylo generate:typescript`: every `.sql` file the paths name, written into one TypeScript
 //! module of an export each, using the same module emitter (`crate::ts_module`) as every JS
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime};
 const ANALYSES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
-pub(crate) const USAGE: &str = "Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
+pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
                       --out <file.ts> [--url <url>]
 
 Writes every .sql file's query into one TypeScript module, typed by the
@@ -48,11 +48,11 @@ workspace, declares, or those js.drivers names in the project file. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
-const MARK: &str = "// Written by `reylo generate -g typescript`";
-/// The header written before `reylo generate` took `-g`, still accepted when overwriting an existing file.
-const OLD_MARK: &str = "// Written by `reylo generate typescript`";
+const MARK: &str = "// Written by `reylo generate:typescript`";
+/// The headers earlier versions wrote, still accepted when overwriting an existing file.
+const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g typescript`", "// Written by `reylo generate typescript`"];
 
-/// `reylo generate -g typescript` entrypoint from `engine/cli/src/lib.rs`.
+/// `reylo generate:typescript`, from `engine/cli/src/lib.rs`.
 pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
     if paths.is_empty() {
         return usage("name the .sql files, the directories or a glob to read, as 'src/**/*.sql'");
@@ -94,7 +94,7 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32
 }
 
 fn usage(message: &str) -> i32 {
-    eprintln!("reylo generate: {message} (reylo generate -g typescript --help)");
+    eprintln!("reylo generate:typescript: {message} (reylo generate:typescript --help)");
     2
 }
 
@@ -121,7 +121,7 @@ struct GeneratedQuery {
     geojson: bool,
 }
 
-/// Pooled database sessions + project cache for one `reylo generate -g typescript` run.
+/// Pooled database sessions + project cache for one `reylo generate:typescript` run.
 struct Runner {
     cwd: PathBuf,
     env: HashMap<String, String>,
@@ -263,8 +263,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let package = project.package.clone();
     let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
-    let cache_dir = project_root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
+    let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
     let codecs = serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null);
+    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
     let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
     let allow_nested_arrays = project.config.allow_nested_arrays.unwrap_or(false);
@@ -534,7 +535,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
-        format!("Query<{}, {}, {count}, {}, {}> & QueryColumns<{name}.Row> & {{", types.params, types.row, js_string(dialect.name()), types.query_error),
+        // Reference the namespace members declared below rather than repeating parameter, row and
+        // error types inline: structurally identical types with no duplicate definitions.
+        format!("Query<{name}.Params, {name}.Row, {count}, {}, {name}.QueryError> & QueryColumns<{name}.Row> & {{", js_string(dialect.name())),
         "  readonly source: string;".to_string(),
     ];
     if standard.is_some() {
@@ -545,13 +548,24 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 
     let clean_sql = without_mark(&sql);
     let leading = leading_comment(clean_sql, dialect);
-    let notes_joined = analysis.get("notes").and_then(Value::as_array).map(|arr| {
-        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")
-    });
-    let doc = full_doc_comment(&leading.prose, Some(statement_after(clean_sql, &leading)), notes_joined.as_deref(), "");
+    // Leave advisory EXPLAIN scan notes out of generated files: on empty or freshly migrated
+    // databases planner tie-breakers can vary between runs (`reylo lint` reports missing indexes).
+    // Deterministic notes from the analysis itself (such as nesting-depth caveats) stay.
+    let notes_joined: String = items(&analysis["notes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|n| !reylo_engine::scans::is_note(n))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = full_doc_comment(
+        &leading.prose,
+        Some(statement_after(clean_sql, &leading)),
+        (!notes_joined.is_empty()).then_some(notes_joined.as_str()),
+        "",
+    );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),
@@ -587,7 +601,7 @@ fn write_output(path: &Path, text: &str, name: &str) -> Result<bool, Vec<String>
             if old == text.as_bytes() {
                 return Ok(false);
             }
-            if !old.starts_with(MARK.as_bytes()) && !old.starts_with(OLD_MARK.as_bytes()) {
+            if !old.starts_with(MARK.as_bytes()) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark.as_bytes())) {
                 return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
             }
         }
@@ -859,9 +873,11 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe, b'e', 0, b'x', 0, b'p', 0]).unwrap();
         let err = write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap_err();
         assert!(err[0].contains("exists and reylo generate did not write it"), "{err:?}");
-        // A file written before `-g` was added is still overwritten cleanly.
-        std::fs::write(&path, format!("{OLD_MARK} from a.sql\n")).unwrap();
-        assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
+        // A file an earlier version wrote, under either of its headers, is still overwritten cleanly.
+        for old in OLD_MARKS {
+            std::fs::write(&path, format!("{old} from a.sql\n")).unwrap();
+            assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 }

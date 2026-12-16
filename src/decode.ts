@@ -33,6 +33,7 @@ import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
+import { inSavepoint } from "./savepoint.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
 type AnyClient = Record<string, any>;
@@ -399,11 +400,12 @@ function pairedAnew(fields: readonly Field[], columns: Columns | undefined, rena
  * the declared one (a column a migration retyped or replaced) is read by its type. Postgres gives an
  * array of every rank one oid, so an array's kind is compared without its rank. A row type's oid
  * (`record`, a shared catalog's) says nothing of its fields, and the declaration does; nor does a
- * type the database created, which the declaration names.
+ * type the database created, which the declaration names. A cursor cannot look up those types
+ * while the portal is open, so it requires a known built-in.
  */
-function fits(f: Field, c: Columns[number]): boolean {
+export function fits(f: Field, c: Columns[number], requireBuiltin = false): boolean {
   const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
-  return b === undefined || rankless(b.kind) === rankless(c[1]);
+  return b === undefined ? !requireBuiltin : rankless(b.kind) === rankless(c[1]);
 }
 
 const rankless = (kind: Kind): Kind => {
@@ -517,7 +519,7 @@ function pgTypes(key: object, exact = false) {
 }
 type PgTypes = ReturnType<typeof pgTypes>;
 
-const refuseBinary = () =>
+export const refuseBinary = () =>
   new TypeError(`Reylo cannot read this pg client's results: it was set up with binary: true (or pg.defaults.binary), which pg 8 reads wrong (an int8 comes back as another number). Reylo decodes every value from the server's text; leave binary off.`);
 
 // pg's native client (pg.native, over pg-native) ignores the `types` a query passes, so Reylo's
@@ -634,7 +636,7 @@ async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { di
 }
 
 /** A decoder table that keeps every value its text: the catalog's rows, whatever the app registered. */
-const asText = { getTypeParser: () => (x: string) => x };
+export const asText = { getTypeParser: () => (x: string) => x };
 
 /**
  * Neon's neon(), a function in every version, with transaction(): an object with a query() and a
@@ -798,23 +800,36 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
   // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a
   // query not yet sent is never sent, and one running gets Postgres's cancel request once it is the
-  // connection's head. That request stops whatever the connection runs when it lands, so a statement
-  // another caller already pipelined behind this one can be stopped instead, and on 4.2 so can the
-  // next one sent after it (4.3 holds the connection until the request lands). An earlier version
-  // has the signal checked before the statement is sent alone.
+  // connection's head. That request stops whatever the connection runs when it lands, so on a pool
+  // the statement runs on a connection reserved for it alone: one shared with other callers could
+  // have another caller's statement pipelined behind it, which a request landing late would stop
+  // instead (and on 4.2 the next one sent after it; 4.3 holds the connection until the request
+  // lands). A transaction or a reserved connection has no reserve(), and its statements are its
+  // caller's own. Waiting for the connection ends when the signal aborts. An earlier version has the
+  // signal checked before the statement is sent alone.
   // A Postgres statement is atomic, so one that may write takes it too.
   const signal = typeof pending.signal === "function" && takesOwnParsers(pending) ? take?.(false) : undefined;
-  if (signal !== undefined) pending.signal(signal);
+  if (signal === undefined || typeof c.reserve !== "function") return await postgresJsRows(c, c, signal === undefined ? pending : pending.signal(signal), columns, row, exact);
+  const reserved = await c.reserve().signal(signal);
+  try {
+    return await postgresJsRows(c, reserved, reserved.unsafe(text, params, { prepare: true }).signal(signal), columns, row, exact);
+  } finally {
+    await reserved.release();
+  }
+}
+
+/** The rows of `pending`, a query sent on `on`: the pool itself, or a connection reserved from it, whose loads run there too. `c` is the client the call was given, whose options and cache serve either. */
+async function postgresJsRows(c: AnyClient, on: AnyClient, pending: AnyClient, columns: Columns | undefined, row: RowBuilder | undefined, exact: boolean): Promise<unknown[]> {
   // A query with no columns of its own names its rows from the result, which `transform(false)` would
   // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
   if (columns !== undefined && takesOwnParsers(pending)) {
-    const load: Load = async (sql) => await textRows(c.unsafe(sql));
+    const load: Load = async (sql) => await textRows(on.unsafe(sql));
     return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true, true, exact);
   }
   const raw = await pending.raw();
   // A row transform (`transform: { row }`) runs on `.raw()` rows too, and leaves them not an array of each value's bytes.
   const transformed = `Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row, Reylo's too, so they would not have the types the query declares. Run Reylo's queries on a postgres() instance without transform.row.`;
-  const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
+  const load: Load = async (sql) => ((await on.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
   // A `transform.column` renames the result's columns, and the module's names are matched under it.
   const rename = (c.options as { transform?: { column?: { from?: unknown } } } | undefined)?.transform?.column?.from;
   // A transaction or reserved connection keeps no options, so its renaming, if any, is out of reach.
@@ -1259,30 +1274,29 @@ const slonikTags = new Map<string, SlonikTag>();
 type NodeProcess = { argv?: string[]; cwd(): string; getBuiltinModule?(id: string): { createRequire(from: string): (id: string) => unknown } | undefined };
 
 /**
- * The app's own `slonik`, the package its pool came from, loaded the first time a Slonik client is
- * passed. It is required through Node's `createRequire`, reached with `process.getBuiltinModule`
+ * The app's own driver package, loaded on first use. It is required through Node's
+ * `createRequire`, reached with `process.getBuiltinModule`
  * (Node 20.16 and Bun) rather than an import, so that a bundler finds nothing to resolve or warn
- * about in an app without Slonik; from the app's entry script, then from its working directory.
+ * about in an app without it; from the app's entry script, then from its working directory.
  */
-function loadSlonik(): SlonikModule {
-  if (slonikModule) return slonikModule;
+export function appPackage<T>(name: string, why: string): T {
   const proc = (globalThis as { process?: NodeProcess }).process;
   const createRequire = proc?.getBuiltinModule?.("node:module")?.createRequire;
-  if (!proc || !createRequire) throw new TypeError(`Reylo runs a query on Slonik with a sql tag from the app's own slonik package, which it loads through Node's process.getBuiltinModule, and this runtime has none.`);
+  if (!proc || !createRequire) throw new TypeError(`${why}, which it loads through Node's process.getBuiltinModule, and this runtime has none.`);
   let failure: unknown;
   for (const from of [proc.argv?.[1], `${proc.cwd()}/`]) {
     if (!from) continue;
     try {
-      return (slonikModule = createRequire(from)("slonik") as SlonikModule);
+      return createRequire(from)(name) as T;
     } catch (e) {
       failure = e;
     }
   }
-  throw new TypeError(`Reylo runs a query on Slonik with a sql tag from the app's own slonik package, which it could not load (a server that is bundled keeps slonik external, so that it loads from node_modules at run time): ${(failure as Error).message}`);
+  throw new TypeError(`${why}, which it could not load (a server that is bundled keeps ${name} external, so that it loads from node_modules at run time): ${(failure as Error).message}`);
 }
 
 function slonikTag(c: AnyClient): SlonikTag {
-  const { createSqlTag } = loadSlonik();
+  const { createSqlTag } = (slonikModule ??= appPackage<SlonikModule>("slonik", "Reylo runs a query on Slonik with a sql tag from the app's own slonik package"));
   // The parsers the app made its pool with, which a pool names on `configuration` and its
   // connections, transactions and savepoints on `clientConfiguration` (not in Slonik's types).
   const own = ((c.configuration ?? c.clientConfiguration)?.typeParsers as SlonikTypeParser[] | undefined)?.map((p) => p.name) ?? [];
@@ -1688,6 +1702,7 @@ export const postgres: Runtime<"postgres"> = {
   before: beforePostgres,
   after: postgresRows,
   readError: readPostgresError,
+  savepoint: inSavepoint,
   decoder: postgresDecoder,
   encode: postgresValue,
   rawValue: postgresText,

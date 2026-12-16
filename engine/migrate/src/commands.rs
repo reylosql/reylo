@@ -1655,7 +1655,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
         }
     }
 }
@@ -1729,6 +1729,11 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
 /// The code of the error a SQLite migration's run gives where another run applied migrations since
 /// this one read the history: the deploy reads the database again.
 const RACED: &str = "reylo-raced";
+
+/// The code of the error a migration's run gives where it gave up waiting for another session's
+/// lock, after every try it makes: each dialect says a lock wait by codes of its own, which mean
+/// other things on another, so the run says it once, where it gives up.
+const LOCK_HELD: &str = "reylo-lock-held";
 
 /// Why a migration may not turn foreign keys on, on Turso's engine.
 const TURSO_KEYS_ON: &str = "It turns foreign keys on, which Turso's engine takes inside the migration's transaction, so dropping a table others reference would cascade to their rows: take it out, since Reylo sets them back as they were after each migration.";
@@ -5722,7 +5727,7 @@ async fn sqlite_wait(db: &mut Db, sql: &str) -> Result<(), Error> {
             // Busy with this connection's own statements is no other connection's lock, and never ends by waiting.
             Err(e) if e.waited_for_a_lock() && !e.message.contains("statements in progress") => {
                 if started.elapsed() >= SQLITE_WAIT {
-                    return Err(Error::new(format!("another connection held this database's write lock for ten minutes: {e}")));
+                    return Err(Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("another connection held this database's write lock for ten minutes: {e}")) });
                 }
                 db.sleep(pause).await?;
                 pause = (pause * 2).min(std::time::Duration::from_secs(1));
@@ -6489,8 +6494,17 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
         return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
-    Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }
-        .note("Nothing was recorded, so the next deploy runs it again.")
+    let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
+    // Stopped rather than refused, by a lock another session held (`LOCK_HELD`), or by Postgres
+    // at `statement_timeout` or on a cancel request (`query_canceled`): nothing in its SQL failed, so
+    // what stopped it is what to change, which may still be a limit the file sets itself.
+    if e.code.as_deref() == Some(LOCK_HELD) {
+        return problem.note("Another session held a lock it needed, rather than its SQL failing.").fix("Deploy again once that session's transaction ends", &["reylo migrate deploy"]);
+    }
+    if d == Dialect::Postgres && e.code.as_deref() == Some("57014") {
+        return problem.note("The database stopped it at a time limit or on a cancel request, rather than its SQL failing.").fix("Raise the limit or stop the cancel, then deploy again", &["reylo migrate deploy"]);
+    }
+    problem
         .fix("Fix the file, update the lock, then deploy again", &["reylo migrate dev", "reylo migrate deploy"])
         .fix("If another database already ran it, write a new migration instead", &["reylo migrate new <name>"])
 }
@@ -7096,6 +7110,19 @@ impl Finding {
 #[cfg(feature = "cli")]
 const COUNTED: u64 = 1_000_000;
 
+/// What a dry run says of `pending` where its shadow couldn't try the first of them, for `why`: each
+/// one's locks, drops and the rows it holds to a constraint go unchecked, the ones after because they
+/// run on what the first left. A risk under each, never a migration left out, and none that fails the
+/// dry run: a try that couldn't run is a warning, as a lock try that couldn't is.
+#[cfg(feature = "cli")]
+fn untried(pending: &[Migration], why: &str) -> Vec<(String, Finding)> {
+    let unchecked = "so what it blocks, drops and holds rows to is unchecked";
+    let Some(first) = pending.first() else { return vec![] };
+    let mut out = vec![(first.name.clone(), Finding::said(format!("couldn't be tried on a shadow, {unchecked}: {}", why.lines().next().unwrap_or_default())))];
+    out.extend(pending[1..].iter().map(|m| (m.name.clone(), Finding::said(format!("couldn't be tried on a shadow after {}, {unchecked}", first.name)))));
+    out
+}
+
 /// How long a read of the database's rows may take, in milliseconds, before it is left unsaid.
 #[cfg(feature = "cli")]
 const READ_MS: u32 = 5000;
@@ -7108,8 +7135,10 @@ const READ_MS: u32 = 5000;
 async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration]) -> Result<Vec<(String, Finding)>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(Step::of));
-    if shadows.open(lane).await?.is_err() {
-        return Ok(vec![]);
+    // The check replayed this history already, so a shadow that fails to take it now failed for the
+    // moment: every pending migration is said to be untried, never left out.
+    if let Err((step, why)) = shadows.open(lane).await? {
+        return Ok(untried(pending, &format!("the shadow failed at {step}: {why}")));
     }
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
@@ -7140,7 +7169,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut filled: Vec<(String, String)> = Vec::new();
     let mut timed = false;
     let mut out = Vec::new();
-    for m in pending {
+    for (k, m) in pending.iter().enumerate() {
         let pg_cron = shadows.before(lane, &m.sql).await?;
         let watched = match crate::held::written(&m.sql, d) {
             Ok(()) => match crate::held::readable(shadows.db(lane)).await {
@@ -7155,8 +7184,13 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         };
         let watched = match watched {
             Ok(found) => found,
-            // The check already tried each pending migration: one that fails here says nothing more.
-            Err(_) => break,
+            // The check already ran each pending migration, so one that fails here failed for the
+            // moment (another session's lock, a lost connection): it and the ones after it, which
+            // run on what it left, are said to be untried, never left out.
+            Err(e) => {
+                out.extend(untried(&pending[k..], &e.message));
+                break;
+            }
         };
         if d == Dialect::Mysql {
             crate::locks::mysql_make_tables(&m.sql, &mut made);
@@ -15051,6 +15085,23 @@ mod tests {
     }
 
     #[test]
+    fn a_migration_the_database_stopped_is_not_blamed_on_its_sql() {
+        let m = Migration { name: "20261027110000_b.sql".into(), time: "20261027110000".into(), path: "b.sql".into(), sql: String::new() };
+        let advice = |d: Dialect, code: &str| {
+            let e = Error { code: Some(code.into()), ..Error::new("stopped".into()) };
+            deploy_failure(&m, &e, d, false, true).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
+        };
+        // A lock wait the run gave up on, on every dialect.
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::Sqlserver] {
+            assert_eq!(advice(d, LOCK_HELD), ["Deploy again once that session's transaction ends"], "{d:?}");
+        }
+        // Postgres's statement_timeout, or a cancel request, which gives the same code.
+        assert_eq!(advice(Dialect::Postgres, "57014"), ["Raise the limit or stop the cancel, then deploy again"]);
+        // Any other failure is the file's.
+        assert_eq!(advice(Dialect::Postgres, "42601")[0], "Fix the file, update the lock, then deploy again");
+    }
+
+    #[test]
     fn the_exclude_hint_is_for_a_new_object_the_list_can_leave_out() {
         // A new table, view, trigger or routine: another tool's, maybe.
         assert!(excludable(&lines(&["table public.sync_state"]), &[], Dialect::Postgres));
@@ -15349,6 +15400,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// A dry run whose shadow couldn't try a pending migration says so under it, with why, and under each
+    /// one after it, which run on what it left: none is left out, and none fails the dry run.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_dry_run_says_which_migrations_it_couldnt_try() {
+        let pending: Vec<Migration> = ["20260102000000_a", "20260103000000_b", "20260104000000_c"].iter().map(|name| Migration { name: name.to_string(), time: String::new(), path: PathBuf::new(), sql: String::new() }).collect();
+        let said = |found: Vec<(String, Finding)>| found.into_iter().map(|(name, f)| { assert!(!f.fails); format!("{name}: {}", f.what) }).collect::<Vec<_>>();
+        assert_eq!(
+            said(untried(&pending[1..], "Lock wait timeout exceeded; try restarting transaction\nmore")),
+            [
+                "20260103000000_b: couldn't be tried on a shadow, so what it blocks, drops and holds rows to is unchecked: Lock wait timeout exceeded; try restarting transaction",
+                "20260104000000_c: couldn't be tried on a shadow after 20260103000000_b, so what it blocks, drops and holds rows to is unchecked",
+            ]
+        );
+        assert_eq!(said(untried(&pending[2..], "the shadow failed at 20260101000000_base: connection closed")), ["20260104000000_c: couldn't be tried on a shadow, so what it blocks, drops and holds rows to is unchecked: the shadow failed at 20260101000000_base: connection closed"]);
+        assert!(untried(&[], "nothing").is_empty());
+    }
 
     #[test]
     fn an_owner_s_privilege_reads_as_what_happened_to_it() {

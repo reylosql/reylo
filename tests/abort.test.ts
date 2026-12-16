@@ -44,10 +44,10 @@ test("an aborted signal rejects with its reason and touches nothing: .run() and 
   await assert.rejects(one.run(untouchable, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
 
-test("the options are { signal } alone, and anything else is refused before the statement runs", async () => {
+test("the options are { signal }, and on Postgres { savepoint }, and anything else is refused before the statement runs", async () => {
   const signal = new AbortController().signal;
   await assert.rejects(one.run(untouchable, {}, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got an AbortSignal itself: pass { signal }." });
-  await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal alone; got "sginal".' });
+  await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal and savepoint; got "sginal".' });
   await assert.rejects(one.run(untouchable, {}, { signal: "soon" } as never), { name: "TypeError", message: "The option signal takes an AbortSignal; got string." });
   await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got null." });
   // A signal among the parameters, which a statement that takes none would otherwise ignore.
@@ -189,6 +189,12 @@ test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is canc
     try {
       await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }));
       assert.equal(await one.run(sql), 1);
+      // On a pool, a statement with a signal runs on a connection reserved for it alone, so no other caller's statement is pipelined behind it for a late cancel request to stop.
+      const reserving = sleep.run(sql, { s: 0.3 }, { signal: new AbortController().signal });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(sql.stats.leased, 1);
+      assert.deepEqual(await reserving, [""]);
+      assert.equal(sql.stats.leased, 0);
       // A query waiting for the pool's one connection is cancelled before it is sent, which postgres.js reports as its own 57014.
       const holding = sleep.run(sql, { s: 0.5 });
       await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }), 100);

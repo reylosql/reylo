@@ -15,13 +15,24 @@
 /// server's UUID, which is no part of the fingerprint: it names the replica that answered. With
 /// `signatures`, it reads each one's arguments and result too, from `system.user_defined_functions`:
 /// a table an account may read only by its own grant, so it is asked for only where the first
-/// answer counts such a function.
-pub fn query(signatures: bool) -> String {
+/// answer counts such a function. A server of `version` that names each materialized view's target
+/// ([`names_targets`]) has those hashed too, which the analysis reads a view as; an older one's
+/// analysis leaves a materialized view unread, whatever its target.
+pub fn query(signatures: bool, version: &str) -> String {
     let mut rows = ROWS.to_vec();
+    if names_targets(version) {
+        rows.push("SELECT cityHash64('m', database = currentDatabase(), if(database = currentDatabase(), '', database), name, target_database = currentDatabase(), if(target_database = currentDatabase(), '', target_database), target_table) FROM system.tables WHERE engine = 'MaterializedView' AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')");
+    }
     if signatures {
         rows.push("SELECT cityHash64('x', name, toString(type), return_type, toString(argument_types), toString(argument_names)) FROM system.user_defined_functions");
     }
     format!("SELECT concat(version(), ' ', toString(count()), ' ', toString(sum(x)), ' ', toString(groupBitXor(x))), (SELECT count() FROM system.functions WHERE origin = 'ExecutableUserDefined'), toString(serverUUID()) FROM (\n    {}\n  )", rows.join("\n    UNION ALL "))
+}
+
+/// Whether a server of `version` (`26.8.1.1`) names each materialized view's target in
+/// `system.tables`, which it does from 26.6.
+pub fn names_targets(version: &str) -> bool {
+    at_least(version, (26, 6))
 }
 
 /// Whether a server of `version` (`26.8.1.1`) lists an executable function's signature, which it
@@ -47,20 +58,28 @@ const ROWS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    /// A materialized view's target is hashed where the server names it.
+    #[test]
+    fn a_materialized_views_target_is_hashed_where_the_server_names_it() {
+        assert!(!super::names_targets("26.5.7.64") && super::names_targets("26.6.8.7") && super::names_targets("27.1.1.1"));
+        assert!(!super::query(false, "25.11.2.24").contains("target_table"));
+        assert!(super::query(false, "26.8.1.1").contains("target_table"));
+    }
+
     /// An executable function's signature is read where the server lists it.
     #[test]
     fn an_executable_functions_signature_is_read_where_the_server_lists_it() {
         assert!(!super::lists_signatures("25.11.2.24"));
         assert!(super::lists_signatures("26.2.1.1") && super::lists_signatures("26.8.48.11"));
-        assert!(!super::query(false).contains("system.user_defined_functions"));
-        assert!(super::query(true).contains("system.user_defined_functions"));
+        assert!(!super::query(false, "26.8.1.1").contains("system.user_defined_functions"));
+        assert!(super::query(true, "26.8.1.1").contains("system.user_defined_functions"));
     }
 
     /// Every catalog a query of the engine's reads (`system.…`), the fingerprint reads too, or one
     /// named here with why it need not.
     #[test]
     fn the_schema_fingerprint_reads_everything_the_engine_reads() {
-        const COVERED: &[(&str, &str)] = &[("one", "a constant table of one row")];
+        const COVERED: &[(&str, &str)] = &[("one", "a constant table of one row"), ("table_functions", "the server's own, which its version names")];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missed = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&root).unwrap().flatten() {
@@ -70,7 +89,7 @@ mod tests {
             let source = std::fs::read_to_string(entry.path()).unwrap();
             for (i, _) in source.match_indices("system.") {
                 let catalog: String = source[i + "system.".len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                if !catalog.is_empty() && !super::query(true).contains(&format!("system.{catalog}")) && !COVERED.iter().any(|(c, _)| *c == catalog) {
+                if !catalog.is_empty() && !super::query(true, "26.8.1.1").contains(&format!("system.{catalog}")) && !COVERED.iter().any(|(c, _)| *c == catalog) {
                     missed.insert(catalog);
                 }
             }

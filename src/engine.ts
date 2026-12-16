@@ -5,7 +5,7 @@
 // child process of its own, which answers its requests in turn, so that a server slow to answer
 // holds up no other connection; the requests that need no database go to one child per database
 // (the ping and the lexer), and those that must answer before this thread can go on (the project
-// file's `config`) to `reylo engine <database> call`, which answers the one request on its standard
+// file's `envFiles` and `config`) to `reylo engine <database> call`, which answers the one request on its standard
 // input and exits. A child keeps this process alive only while a request waits on it, as esbuild's
 // service does, so that a build ends when its work does: the child and its pipes are unreferenced
 // once, when it starts, and a timer holds the process while a request waits. Bun keeps a process
@@ -109,6 +109,7 @@ type Replies = {
   lex: Extract<Response, { status: "lexed" }>;
   analyze: Extract<Response, { status: "need" | "analysis" }>;
   config: Extract<Response, { status: "config" | "configError" }>;
+  envFiles: Extract<Response, { status: "envFiles" | "configError" }>;
   emit: { status: "emitted" } & EmittedModule;
   open: { status: "opened"; conn: number; version: string };
   /** `kept`, `after` and `again` are ClickHouse's alone, for a request that names a `label` (`Connection.analyzeFor`). */
@@ -147,6 +148,7 @@ const COMPLETE: { readonly [O in Op]: (reply: Record<string, unknown>) => boolea
   lex: (r) => r.status === "lexed" && isObject(r.lexed),
   analyze: (r) => (r.status === "need" && Array.isArray(r.needs)) || (r.status === "analysis" && isObject(r.analysis)),
   config: (r) => (r.status === "config" && isObject(r.config)) || (r.status === "configError" && isObject(r.error)),
+  envFiles: (r) => (r.status === "envFiles" && (r.env === null || Array.isArray(r.env))) || (r.status === "configError" && isObject(r.error)),
   emit: (r) => r.status === "emitted" && typeof r.code === "string" && Array.isArray(r.imports) && Array.isArray(r.libraries) && Array.isArray(r.pieces),
   open: (r) => r.status === "opened" && typeof r.conn === "number" && typeof r.version === "string",
   run: (r) => r.status === "analysis" && isObject(r.analysis),
@@ -175,7 +177,7 @@ const unexpected = (op: Op, reply: Reply) => `the engine answered ${op} with ${q
  * what came back.
  */
 function coreAnswer(op: unknown, reply: Reply): Response {
-  if (op !== "ping" && op !== "lex" && op !== "analyze" && op !== "config") return { status: "error", message: `reylo asked the engine's core for ${JSON.stringify(op)}, which it does not answer` };
+  if (op !== "ping" && op !== "lex" && op !== "analyze" && op !== "config" && op !== "envFiles") return { status: "error", message: `reylo asked the engine's core for ${JSON.stringify(op)}, which it does not answer` };
   if (complete(op, reply)) return reply;
   if (reply.status === "error" && "message" in reply && typeof reply.message === "string") return { status: "error", message: reply.message };
   return { status: "error", message: unexpected(op, reply) };
@@ -204,7 +206,12 @@ export type Schema = { fingerprint: string; stamp: number | null };
 export interface Connection {
   /** The server's version, as the engine read it when the connection opened: `18.1`, `8.4.11`, and on SQLite the engine's own SQLite's, `3.50.2`. */
   readonly version: string;
-  analyze(sql: string): Promise<Analysis>;
+  /**
+   * A statement's analysis. With `scans: false`, the engine leaves out the plan of the tables the
+   * statement reads every row of, and the notes it gives a hover, which a descriptor has no place
+   * for (engine/native/src/lib.rs, `plans`).
+   */
+  analyze(sql: string, options?: { scans?: boolean }): Promise<Analysis>;
   /**
    * A statement's analysis, and whether `reylo/.cache/` may keep it under `label`, the fingerprint
    * the caller would keep it under: not where its answers came from replicas that did not show that
@@ -226,13 +233,13 @@ export interface Connection {
   close(): Promise<void>;
 }
 
-/** The key a request's answer is kept by, for the requests whose answer is the same for the same request: `config` and `lex`. */
+/** The key a request's answer is kept by, for the requests whose answer is the same for the same request: the project file's, `config` and `envFiles`, and `lex`. */
 function keptKey(request: object): string | undefined {
   const op = (request as { op?: unknown }).op;
-  return op === "config" || op === "lex" ? JSON.stringify(request) : undefined;
+  return op === "config" || op === "envFiles" || op === "lex" ? JSON.stringify(request) : undefined;
 }
 
-/** How many answers to `config` and `lex` are kept: each is the same for the same request, and a type check asks again for each file it transforms. */
+/** How many answers to the project file's requests and `lex` are kept: each is the same for the same request, and a type check asks again for each file it transforms. */
 const KEPT_ANSWERS = 512;
 
 /** One database's engine, as the `reylo` executable serves it. */
@@ -264,7 +271,7 @@ export class Engine extends EngineCore {
   /**
    * The answer to a request that needs no database, while this thread waits: `reylo engine
    * <database> call`, a process of its own, for a caller that cannot wait (the project file's
-   * `config`). The answers to `config` and `lex`, the same for the same request, are kept.
+   * `envFiles` and `config`). Their answers and `lex`'s, the same for the same request, are kept.
    */
   override call(request: object): Response {
     const key = keptKey(request);
@@ -326,7 +333,7 @@ export class Engine extends EngineCore {
     }
     return {
       version,
-      analyze: async (sql) => (await ask({ op: "run", conn, sql })).analysis,
+      analyze: async (sql, options) => (await ask({ op: "run", conn, sql, ...(options?.scans === false && { scans: false }) })).analysis,
       analyzeFor: async (sql, label) => {
         const { analysis, kept, after, again } = await ask({ op: "run", conn, sql, ...(label !== undefined && { label }) });
         return { analysis, kept: kept !== false, ...(typeof after === "string" && { after }), ...(again === false && { again }) };

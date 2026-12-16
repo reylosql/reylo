@@ -30,7 +30,7 @@ distinct_sub.sql: one () -> { o: json { c: int64, g: string?, m: int32? }? }
 e_having_outer_agg.sql: many () -> { o: json? }
 e_where_outer_agg.sql: many () -> { o: json? }
 gc_order_corr_top.sql: one () -> { o: json? }
-group_by_null.sql: one () -> { o: json { c: any, a: any[]? }? }
+group_by_null.sql: one () -> { o: json { c: int64, a: int32[] }? }
 group_by_subquery_key.sql: one () -> { o: json { c: int64, a: int32[] }? }
 group_concat_sub.sql: one () -> { o: json { g: string?, m: string?, gt: string?, n: int64 }? }
 having_sub.sql: one () -> { o: json { t: string, c: int64, a: int32[] }? }

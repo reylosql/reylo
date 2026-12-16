@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -6,9 +6,12 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import turbo from "reylo/turbopack";
 import loader, { rule } from "../src/webpack.ts";
-import { closeSessions } from "./helpers.ts";
+import { closeSessions, workspace } from "./helpers.ts";
 
 const SQL = "select id, email from users where id = :id";
+const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map((name) => [name, process.env[name]]));
+before(() => { for (const name of Object.keys(env)) delete process.env[name]; });
+after(() => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
 
 test("webpack registers exact missing inputs, with a file fallback for loader hosts without addMissingDependency", async () => {
   const { root } = project("id integer primary key, email text");
@@ -30,6 +33,49 @@ test("webpack registers exact missing inputs, with a file fallback for loader ho
       assert.ok(!files.includes(root));
       if (host === turbo) for (const path of [...files, ...missing]) assert.ok(path.startsWith(root + sep), path);
     }
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("webpack checks the build's project inputs after its SQL modules finish", async () => {
+  const { root } = project("id integer primary key, email text");
+  const checks: (() => void)[] = [];
+  const compilation = { errors: [] as Error[], hooks: { finishModules: { tap(_options: { name: string; stage: number }, check: () => void) { checks.push(check); } } } };
+  try {
+    await new Promise<void>((resolve, reject) => loader.call({
+      resourcePath: join(root, "q.sql"), rootContext: root, _compilation: compilation,
+      addDependency() {}, async: () => (error) => error ? reject(error) : resolve(),
+    }, SQL));
+    assert.equal(checks.length, 1);
+    writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+    checks[0]!();
+    assert.match(compilation.errors[0]!.message, /project or package inputs changed during the build/);
+  } finally {
+    await closeSessions();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("webpack rechecks project inputs immediately before emitting assets", async () => {
+  const { root } = project("id integer primary key, email text");
+  const checks: (() => void)[] = [];
+  let shouldEmit: ((item: typeof compilation) => false | undefined) | undefined;
+  const compilation = { errors: [] as Error[], hooks: { finishModules: { tap(_options: { name: string; stage: number }, check: () => void) { checks.push(check); } } } };
+  const compiler = { hooks: { shouldEmit: { tap(options: { name: string; stage: number }, check: (item: typeof compilation) => false | undefined) { assert.equal(options.stage, Number.MIN_SAFE_INTEGER); shouldEmit = check; } } } };
+  try {
+    await new Promise<void>((resolve, reject) => loader.call({
+      resourcePath: join(root, "q.sql"), rootContext: root, _compilation: compilation, _compiler: compiler,
+      addDependency() {}, async: () => (error) => error ? reject(error) : resolve(),
+    }, SQL));
+    checks[0]!();
+    assert.equal(compilation.errors.length, 0);
+    writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+    assert.equal(shouldEmit!(compilation), false);
+    assert.match(compilation.errors[0]!.message, /inputs changed during the build/);
+    assert.equal(shouldEmit!(compilation), false);
+    assert.equal(compilation.errors.length, 1);
   } finally {
     await closeSessions();
     rmSync(root, { recursive: true, force: true });
@@ -149,6 +195,21 @@ test("rule() sends .sql files and reylo's placeholder, in the package and in a c
   assert.equal(use, "reylo/webpack");
   for (const path of ["/app/q.sql", "/app/node_modules/reylo/src/embedded-migrations.js", "/repo/src/embedded-migrations.ts"]) assert.ok(matches.test(path), path);
   for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs", "/app/old-embedded-migrations.js"]) assert.ok(!matches.test(path), path);
+});
+
+// The `project` option reaches the loader through the rule's options, as webpack, Rspack and
+// Turbopack hand a loader its options, and names the project relative to the build's context.
+test("rule(options) hands the loader its project option, which names the project whose migrations the bundle carries", async () => {
+  const { app } = workspace();
+  assert.deepEqual(rule({ project: "../../packages/db" }).use, { loader: "reylo/webpack", options: { project: "../../packages/db" } });
+  assert.throws(() => rule({ dir: "x" } as never), /takes no "dir" option/);
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const load = (options: unknown) => new Promise<string>((done, fail) =>
+    loader.call({ resourcePath: placeholder, rootContext: app, getOptions: () => options, addDependency: () => {}, addContextDependency: () => {}, emitWarning: () => {}, async: () => (error, code) => (error ? fail(error) : done(code!)) }, readFileSync(placeholder, "utf8")),
+  );
+  assert.match(await load({ project: "../../packages/db" }), /init\.sql/);
+  assert.equal(await load({}), "export const embedded = undefined;\nexport const files = undefined;\n");
+  await assert.rejects(load({ project: "." }), /reylo: The project option names .*migrator, and its project has no migrations directory/);
 });
 
 test("Turbopack alone confines SQL and migration watches to its root, without changing what the loader reads", async () => {
