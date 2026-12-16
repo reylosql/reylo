@@ -754,7 +754,7 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
     let tree = Tree::read(lines, &[])?;
     let mut out = Reached::default();
     for i in 0..tree.nodes.len() {
-        let line = fields(tree.nodes[i].1);
+        let line = server_fields(tree.nodes[i].1);
         let text = &*line;
         let kind = text.split_once(" id: ").map(|(kind, _)| kind);
         // The first argument of the call the line begins: the first node of its list, where it is
@@ -819,7 +819,7 @@ const TABLE_SECTIONS: [&str; 5] = ["JOIN TREE", "TABLE EXPRESSION", "LEFT TABLE 
 
 /// A line as far as what it holds may be a field of the server's: a constant's value, which the
 /// server writes in quotes with every quote, backslash and line break in it escaped, left out.
-fn fields(line: &str) -> std::borrow::Cow<'_, str> {
+fn server_fields(line: &str) -> std::borrow::Cow<'_, str> {
     let value = line.trim_start().starts_with("CONSTANT id: ").then(|| Some((line.find("constant_value: ")?, line.rfind(", constant_value_type: ")?))).flatten();
     match value {
         Some((start, end)) if start < end => format!("{}{}", &line[..start], &line[end..]).into(),
@@ -832,7 +832,7 @@ fn fields(line: &str) -> std::borrow::Cow<'_, str> {
 /// break in it may write one on a line of its own.
 pub fn written_calls(lines: &[&str]) -> (Option<Vec<WrittenCall>>, Vec<String>) {
     let mut named = Vec::new();
-    for line in lines.iter().map(|line| fields(line)) {
+    for line in lines.iter().map(|line| server_fields(line)) {
         let line = &*line;
         for (at, field) in line.match_indices("function_name: ") {
             if !line[..at].ends_with("table_") {
