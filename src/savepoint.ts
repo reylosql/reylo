@@ -114,9 +114,9 @@ async function refused(query: QueryModule, error: unknown): Promise<SavepointErr
   return new SavepointError(read?.code === "25P01" ? "{ savepoint: true } needs a transaction, and this client is outside one: pass the client of a transaction, never a pool." : `The savepoint before the statement failed: ${messageOf(error)}`, { cause: error });
 }
 
-/** A rollback to the savepoint that failed after the statement did, which leaves the transaction aborted: the statement's error is its cause, to read as `.try()` would have. */
+/** The rollback to the savepoint, or its release, that failed after the statement did: the statement's error is its cause, to read as `.try()` would have. */
 function undoFailed(error: unknown, failed: unknown): SavepointError {
-  return new SavepointError(`The statement failed, and rolling back to its savepoint failed too, which leaves the transaction aborted: ${messageOf(failed)}`, { cause: error });
+  return new SavepointError(`The statement failed, and cleaning up its savepoint failed too: ${messageOf(failed)}`, { cause: error });
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));

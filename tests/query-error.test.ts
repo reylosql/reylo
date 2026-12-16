@@ -421,7 +421,7 @@ test("the option savepoint is Postgres's alone, takes a boolean, is refused amon
     if (text.startsWith("rollback")) throw new Error("Connection terminated");
     throw check;
   });
-  await assert.rejects(pg.try(failing, {}, { savepoint: true }), (e: any) => e.name === "SavepointError" && /rolling back to its savepoint failed too, which leaves the transaction aborted: Connection terminated/.test(e.message) && e.cause === check);
+  await assert.rejects(pg.try(failing, {}, { savepoint: true }), (e: any) => e.name === "SavepointError" && /The statement failed, and cleaning up its savepoint failed too: Connection terminated/.test(e.message) && e.cause === check);
   assert.deepEqual(sent, ["savepoint", "select", "rollback"]);
   // The function .bindClient() returns takes none.
   await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
