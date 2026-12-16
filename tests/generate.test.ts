@@ -387,6 +387,15 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   assert.equal(partly.status, 1);
   assert.equal(readFileSync(join(root, "names.txt"), "utf8"), "q/get_user.sql");
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  typescript: [reylo, generate:typescript, q, --out, queries.ts]\n  names: [node, gen.mjs]\n");
+  // A query the shared analysis can't type skips the generators that need it, and not the built-ins.
+  writeFileSync(join(root, "broken.sql"), "select nope from users\n");
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  a-names: [node, gen.mjs]\n  typescript: [reylo, generate:typescript, q, --out, queries.ts]\n");
+  rmSync(join(root, "queries.ts"));
+  const broken = reylo(root, ["generate"]);
+  assert.equal(broken.status, 1);
+  assert.equal(existsSync(join(root, "queries.ts")), true);
+  rmSync(join(root, "broken.sql"));
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  typescript: [reylo, generate:typescript, q, --out, queries.ts]\n  names: [node, gen.mjs]\n");
   // Paths given to a run of built-ins alone would scope nothing, so they are refused.
   const scoped = reylo(root, ["generate", "q", "-g", "typescript"]);
   assert.equal(scoped.status, 2);

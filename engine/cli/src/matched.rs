@@ -70,20 +70,6 @@ pub fn elsewhere(args: &[String]) -> Option<i32> {
     }
 }
 
-/// The version of reylo that reads the module a `generators:` entry's `reylo generate:typescript <args>`
-/// writes, run from `dir`, where that is another version than this one: the one `--out`'s JavaScript
-/// project installs. A run's built-ins are this reylo, so such an entry would write a module for a run
-/// time of another version.
-pub fn other_version(args: &[String], dir: &Path) -> Option<String> {
-    if args.first().map(String::as_str) != Some("generate:typescript") {
-        return None;
-    }
-    match resolve_lock(dir, &js_anchor_dir(args, dir)) {
-        Ok(Some((_, version))) if version != VERSION => Some(version),
-        _ => None,
-    }
-}
-
 /// Resolves the version locked by `Cargo.lock` (from `cwd`) and `node_modules/reylo/package.json`
 /// (from `js_anchor`), refusing a mismatch between the two or Yarn Plug'n'Play without `node_modules`.
 fn resolve_lock(cwd: &Path, js_anchor: &Path) -> Result<Option<(PathBuf, String)>, String> {

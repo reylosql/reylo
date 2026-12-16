@@ -316,10 +316,6 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Pat
             return 1;
         }
     };
-    if let Some(version) = crate::matched::other_version(&target.command[1..], target.work_dir) {
-        eprintln!("{} {}: the module it writes is for a package that installs reylo {version}, and this is reylo {}: run reylo generate:typescript from that package, or install one version", paint("bold red", "✗"), target.name.unwrap_or("generator"), env!("CARGO_PKG_VERSION"));
-        return 1;
-    }
     let mut command = Command::new(exe);
     // The child is this reylo, the version the run resolved; a relative REYLO_CONFIG, read from the
     // working directory, is written out in full.
@@ -413,8 +409,8 @@ async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure>
 }
 
 /// Runs the selected generators in order. The analysis the JSON-RPC generators share is made when the
-/// first of them runs, so a built-in before it reads the `.sql` files as the run found them, and one
-/// that fails stops only the generators after it.
+/// first of them runs; if it fails, it is reported once and every JSON-RPC generator is skipped, while
+/// each built-in, which analyzes its own files, still runs.
 #[allow(clippy::too_many_arguments)]
 async fn run_all(
     project: &Project,
@@ -433,20 +429,16 @@ async fn run_all(
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
     let mut failed = false;
-    let mut prepared: Option<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor)> = None;
+    let mut prepared: Option<Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32>> = None;
     for target in selected {
         if builtin(target.command).is_some() {
             failed |= run_builtin(target, builtin_url, project.file.as_deref()) != 0;
             continue;
         }
         if prepared.is_none() {
-            match prepare(project, dialect, url, given, base, sql_paths, scoped).await {
-                Ok(analysis) => prepared = Some(analysis),
-                // The analysis every generator after this one shares failed: none of them runs.
-                Err(code) => return code,
-            }
+            prepared = Some(prepare(project, dialect, url, given, base, sql_paths, scoped).await);
         }
-        let Some((dialect_version, queries, schema)) = &prepared else { unreachable!("the analysis was just made") };
+        let Some(Ok((dialect_version, queries, schema))) = &prepared else { continue };
         let params = GenerateParams {
             version: env!("CARGO_PKG_VERSION"),
             dialect: dialect_version,
@@ -493,7 +485,10 @@ async fn run_all(
             }
         }
     }
-    i32::from(failed)
+    match prepared {
+        Some(Err(code)) => code,
+        _ => i32::from(failed),
+    }
 }
 
 /// The analysis the JSON-RPC generators share: every query, and the schema; or the exit code of the
