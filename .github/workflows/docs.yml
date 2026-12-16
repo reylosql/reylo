@@ -20,6 +20,7 @@ on:
       - site/scripts/check-version-floor.ts
       - .github/workflows/docs.yml
       - .github/scripts/json-schema-validators.sh
+      - .github/scripts/pgdg.sh
   push:
     branches:
       - main
@@ -33,6 +34,7 @@ on:
       - site/scripts/check-version-floor.ts
       - .github/workflows/docs.yml
       - .github/scripts/json-schema-validators.sh
+      - .github/scripts/pgdg.sh
 
 permissions:
   contents: read
@@ -82,7 +84,7 @@ jobs:
       - name: Download Postgres 14, pgvector and PostGIS
         if: steps.debs-cache.outputs.cache-hit != 'true'
         run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           mkdir -p ~/postgres-debs/partial
           sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/postgres-debs" "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" "postgresql-$PG_MAJOR-postgis-3"
           sudo rm -rf ~/postgres-debs/partial ~/postgres-debs/lock
@@ -107,7 +109,7 @@ jobs:
       - name: Build the JSON Schema validators
         if: steps.validators.outputs.cache-hit != 'true'
         run: |
-          [ -f /etc/apt/sources.list.d/pgdg.sources ] || [ -f /etc/apt/sources.list.d/pgdg.list ] || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends "postgresql-server-dev-$PG_MAJOR"
           sh .github/scripts/json-schema-validators.sh ~/json-schema-validators "$RUNNER_TEMP/validators" "$PG_BIN/pg_config"
       - if: steps.validators.outputs.cache-hit != 'true'

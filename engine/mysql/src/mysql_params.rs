@@ -625,7 +625,7 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 /// schema is left out, since the catalog is read from the current one; a write that names one, or
 /// that writes through something that is no table, lists nothing it writes.
 pub(crate) fn tables(statement: &Statement) -> Tables {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     let target = |relation: &TableFactor| match relation {
         TableFactor::Table { name, .. } => table_name(name),
@@ -870,9 +870,12 @@ struct Env {
 }
 
 /// A walk of the statement for the tables of the current schema its FROM items read.
+#[derive(Default)]
 struct Walk {
     /// Each table of the current schema a FROM item reads, as the statement names it.
     tables: Vec<String>,
+    /// Each table a FROM item names by its schema, as the statement names both.
+    qualified: Vec<(String, String)>,
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
@@ -881,9 +884,18 @@ struct Walk {
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
 /// included), which [`tables`] leaves out, or is one its walk doesn't read.
 pub(crate) fn reads_by_schema(statement: &Statement) -> bool {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.by_schema
+}
+
+/// Every table a FROM item of the statement reads, in subqueries and WITH queries too, as it names
+/// it: with its schema where it gives one, else `None` for the current schema's. A WITH query is no
+/// table.
+pub(crate) fn sources(statement: &Statement) -> Vec<(Option<String>, String)> {
+    let mut walk = Walk::default();
+    walk.statement(statement, &Env::default());
+    walk.tables.into_iter().map(|table| (None, table)).chain(walk.qualified.into_iter().map(|(schema, table)| (Some(schema), table))).collect()
 }
 
 impl Walk {
@@ -974,6 +986,9 @@ impl Walk {
                         self.tables.push(name);
                     }
                 }
+                if let (Some(schema), Some(name)) = (table.schema_name.as_deref(), table.table_name.as_deref()) {
+                    self.qualified.push((unquoted(schema), unquoted(name)));
+                }
             }
         }
     }
@@ -1035,6 +1050,9 @@ impl Walk {
                 // one a server may read as a table counts as one.
                 let table = table_name(name);
                 self.by_schema |= table.is_none();
+                if let [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() {
+                    self.qualified.push((schema.value.clone(), table.value.clone()));
+                }
                 if !table.as_ref().is_some_and(|t| matches!(crate::mysql_names::with_query(env.ctes.iter().map(String::as_str), t), Reads::With(_))) {
                     self.tables.extend(table);
                 }

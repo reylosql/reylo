@@ -431,7 +431,10 @@ Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On My
 - **`values row(…)`** of one row returns that row.
 - **A key matches exactly or not at all.** It doesn't count where MySQL compares loosely:
   - under a collation it picks, as beside a `cast(… as char)`
-  - as doubles, as beside a `float`, or a string beside a number
+  - as doubles, such as a string beside a number, or a `float` or number MySQL computes as a double (`'1' + 0`, `cast(… as double)`) beside a `bigint`, a `decimal` over 15 digits or a `bit` over 53 bits
+  - in an outer join's `on`, or a subquery in `from` that MySQL merges onto its nullable side, for a placeholder or a literal like `1e0` beside a `bigint` or a `decimal` over 15 digits
+  - on a `bit` over 53 bits, or a key a subquery in `from` computes (`coalesce(parent_id, id)`), beside a placeholder
+  - on a `datetime(2)` to `datetime(6)` beside a number
   - on a `TIMESTAMP`, which two instants share when clocks go back
   - on a spatial or `JSON` column, which MySQL doesn't convert a value to
   - after a `union`, `intersect` or `except` converts it to the other side's type or collation
@@ -722,7 +725,7 @@ const user = await getUser.run(db, { id: 1 });
 await db.transaction((tx) => getUser.run(tx, { id: 1 }));
 ```
 
-Version 2.0 isn't supported, since it can't bind parameters.
+Use `@planetscale/database` 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
 
 The driver finds the placeholders itself, as `mariadb` does. So a statement whose strings `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` read otherwise is refused where the server Reylo read it on has either. So is an array, which the driver writes as a list of values.
 
