@@ -21,6 +21,7 @@
 //!   the proof through whatever reads the derived table, an outer join included.
 
 use crate::api::MysqlColumn;
+use crate::mysql::Views;
 use syntax::mysql::ast::{Cte, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator, ObjectNamePart, OptimizerHint, OptimizerHintStyle, Query, Select, SelectItem, SetExpr, SetOperator, TableAlias, TableFactor, TableWithJoins, With};
 use std::collections::HashSet;
 
@@ -29,10 +30,10 @@ const MATERIALIZE: &str = " SET_VAR(optimizer_switch = 'derived_merge=off') ";
 
 /// The statement with every derived table, WITH query and view the server would merge
 /// materialized instead, and with no optimizer hint of its own in the query blocks this walks;
-/// `None` for a statement that reads no derived table and no view (`views`, in lower case), has
+/// `None` for a statement that reads no derived table and no view (`views`, each in its schema), has
 /// no WITH query and no outer join, which leaves nothing merged that a flag could be wrong about,
 /// or one whose first query block the hint cannot go in.
-pub fn materialized(q: &Query, views: &HashSet<String>) -> Option<Query> {
+pub(crate) fn materialized(q: &Query, views: &Views) -> Option<Query> {
     let mut copy = q.clone();
     let mut merged = copy.with.is_some();
     each_block(&mut copy, &mut |select| {
@@ -43,7 +44,7 @@ pub fn materialized(q: &Query, views: &HashSet<String>) -> Option<Query> {
         // outer-join another view, merged into it, which the hint materializes.
         let alone = matches!(select.projection.as_slice(), [SelectItem::Wildcard(_)]) && matches!(select.from.as_slice(), [item] if item.joins.is_empty() && matches!(item.relation, TableFactor::Table { .. }));
         if alone {
-            merged |= matches!(&select.from[0].relation, TableFactor::Table { name, .. } if matches!(name.0.last(), Some(ObjectNamePart::Identifier(last)) if views.contains(&last.value.to_ascii_lowercase())));
+            merged |= matches!(&select.from[0].relation, TableFactor::Table { name, .. } if views.names(name));
         } else {
             for item in &mut select.from {
                 merged |= views_through_derived(item, views);
@@ -87,13 +88,13 @@ fn first_block(body: &mut SetExpr) -> Option<&mut Select> {
 
 /// Read each view of a FROM item, inside its nested joins too, through a derived table of its
 /// own, under the name it was read by; whether any was.
-fn views_through_derived(item: &mut TableWithJoins, views: &HashSet<String>) -> bool {
-    fn factor(t: &mut TableFactor, views: &HashSet<String>) -> bool {
+fn views_through_derived(item: &mut TableWithJoins, views: &Views) -> bool {
+    fn factor(t: &mut TableFactor, views: &Views) -> bool {
         match t {
             TableFactor::NestedJoin { table_with_joins, .. } => views_through_derived(table_with_joins, views),
             TableFactor::Table { name, args: None, .. } => {
                 let Some(ObjectNamePart::Identifier(last)) = name.0.last() else { return false };
-                if !views.contains(&last.value.to_ascii_lowercase()) {
+                if !views.names(name) {
                     return false;
                 }
                 let last = last.clone();
@@ -927,8 +928,14 @@ mod tests {
         }
     }
 
+    /// The views of a host whose session's database is `app`, on a server that folds names, by
+    /// their schema and name.
+    fn views(of: &[(&str, &str)]) -> Views {
+        Views::from_rows(&of.iter().map(|(schema, name)| vec![serde_json::json!(schema), serde_json::json!(name), serde_json::json!("app"), serde_json::json!(2)]).collect::<Vec<_>>(), Vec::new())
+    }
+
     fn copy(sql: &str) -> Option<String> {
-        materialized(&query(sql), &HashSet::from(["recent".to_string()])).map(|q| q.to_string())
+        materialized(&query(sql), &views(&[("app", "recent")])).map(|q| q.to_string())
     }
 
     #[test]
@@ -943,7 +950,7 @@ mod tests {
         // The statement's own hints are dropped, in every query block the copy walks.
         let own = copy("select /*+ MERGE(d) */ d.id from (select /*+ NO_MERGE() */ id from users) d").unwrap();
         assert_eq!(own.matches("/*+").count(), 1, "{own}");
-        assert!(is_materialized(&materialized(&query("select d.id from (select id from users) d"), &HashSet::new()).unwrap()));
+        assert!(is_materialized(&materialized(&query("select d.id from (select id from users) d"), &Views::default()).unwrap()));
         // A view is read through a derived table of its own, under the name it was read by, in
         // every block but one that selects it alone.
         assert_eq!(copy("select r.id from recent r").unwrap(), format!("SELECT {hint} r.id FROM (SELECT * FROM recent) r"));
@@ -954,6 +961,18 @@ mod tests {
         for sql in ["select id from users", "select u.id from users u join posts p on p.user_id = u.id", "select (select max(id) from (select id from posts) d) from users"] {
             assert_eq!(copy(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_name_is_a_view_only_in_the_schema_it_is_read_from() {
+        // `sys` has a view `metrics` on every server; the session's own `metrics` is a table.
+        let views = views(&[("sys", "metrics"), ("app", "recent")]);
+        let copy = |sql: &str| materialized(&query(sql), &views).map(|q| q.to_string());
+        assert_eq!(copy("select m.id from users u join metrics m on m.id = u.id"), None);
+        assert_eq!(copy("select m.id from users u join app.metrics m on m.id = u.id"), None);
+        assert!(copy("select m.id from users u join sys.metrics m on m.id = u.id").unwrap().contains("JOIN (SELECT * FROM sys.metrics) m"));
+        assert!(copy("select r.id from users u join APP.Recent r on r.id = u.id").unwrap().contains("JOIN (SELECT * FROM APP.Recent) r"));
+        assert_eq!(copy("select r.id from users u join other.recent r on r.id = u.id"), None);
     }
 
     #[test]

@@ -233,11 +233,6 @@ fn each_object<'a>(key: &str, value: &'a Value, f: &mut dyn FnMut(&str, &'a Map<
     }
 }
 
-fn tree(sql: &str) -> Option<(Value, crate::stack::Parsed)> {
-    let parsed = crate::stack::parse(sql).ok()?;
-    Some((serde_json::to_value(&parsed.protobuf).ok()?, parsed))
-}
-
 fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -255,7 +250,7 @@ fn body_statement(f: &Function) -> Option<String> {
         }
         None => f.source.clone(),
     };
-    let parsed = crate::stack::parse(&text).ok()?;
+    let parsed = crate::stack::view(&text).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         syntax::postgres::protobuf::node::Node::SelectStmt(s) if !crate::analyze::creates_table(s) => crate::stack::deparse(&parsed.protobuf).ok(),
@@ -350,7 +345,8 @@ struct Candidate {
 
 /// Every reference in `text` whose first name is one of `f`'s arguments, or `f`'s own name.
 fn candidates(text: &str, f: &Function) -> Option<Vec<Candidate>> {
-    let (value, _) = tree(text)?;
+    let parsed = crate::stack::view(text).ok()?;
+    let value = parsed.json().ok()?;
     let mut bare_targets: Vec<(u64, String)> = Vec::new();
     each_object("", &value, &mut |key, map| {
         if key == "ResTarget" && map.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
@@ -475,7 +471,8 @@ impl Argument {
     }
 
     fn read(text: &str, nullable: &HashSet<String>) -> Option<Argument> {
-        let (value, _) = tree(&format!("SELECT {text}"))?;
+        let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
+        let value = parsed.json().ok()?;
         let val = at(&value, &["stmts"])?.get(0)?.pointer("/stmt/node/SelectStmt/target_list/0/node/ResTarget/val")?;
         let mut columns = Vec::new();
         let mut subquery = false;
@@ -1073,7 +1070,7 @@ fn inline_text(body: &str, f: &Function, args: &[Argument]) -> Option<String> {
 /// The expression of a body that is `SELECT <expression>` and nothing more, as the planner inlines it.
 fn bare_expression(body: &str) -> Option<String> {
     use syntax::postgres::protobuf::node::Node as N;
-    let parsed = crate::stack::parse(body).ok()?;
+    let parsed = crate::stack::view(body).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     let Some(N::SelectStmt(s)) = stmt.stmt.as_deref()?.node.as_ref() else { return None };
     let simple = s.target_list.len() == 1 && s.from_clause.is_empty() && s.where_clause.is_none() && s.group_clause.is_empty() && s.having_clause.is_none() && s.distinct_clause.is_empty() && s.limit_count.is_none() && s.limit_offset.is_none() && s.with_clause.is_none() && s.larg.is_none() && s.values_lists.is_empty() && s.sort_clause.is_empty() && s.window_clause.is_empty() && s.locking_clause.is_empty();
@@ -1117,7 +1114,8 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
         let relations = analyze::analyze(sql).map(|a| a.read_set).unwrap_or_default();
         let rows = host.query_each(cardinality::COLUMNS_QUERY, relations.iter().map(|r| vec![json!([r]), json!(1)]), Scope::Statement)?;
         let columns: Vec<String> = rows.unwrap_or_default().iter().filter_map(|r| r.get(1).and_then(as_strings)).flatten().collect();
-        let statement = tree(sql).map(|(statement, _)| statement);
+        let parsed = crate::stack::view(sql).ok();
+        let statement = parsed.as_deref().and_then(|parsed| parsed.json().ok());
         for (i, a) in args.iter_mut().enumerate() {
             if let Some(name) = &a.bare {
                 if !columns.contains(name) {
@@ -1144,7 +1142,8 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
 #[allow(clippy::too_many_arguments)]
 fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, next: &mut usize, host: &Host) -> Lazy<Option<Piece>> {
     let Some((mut args, _)) = arguments_of(sql, opaque, call, f, nullable) else { return Some(None) };
-    let Some((value, parsed)) = tree(&body.text) else { return Some(None) };
+    let Ok(parsed) = crate::stack::view(&body.text) else { return Some(None) };
+    let Ok(value) = parsed.json() else { return Some(None) };
     if !clear_of_with(&value, callers_with) {
         return Some(None);
     }
@@ -1248,7 +1247,8 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
                     names.len() == 1 && names[0] == item && map.get("fields").and_then(Value::as_array).is_some_and(|fields| fields.len() == 2)
                 };
                 let (mut bare, mut stars, mut entries) = (false, 0, 0);
-                if let Some((statement, _)) = tree(sql) {
+                let caller = crate::stack::view(sql).ok();
+                if let Some(statement) = caller.as_deref().and_then(|caller| caller.json().ok()) {
                     each_object("", &statement, &mut |key, map| match key {
                         "ColumnRef" => {
                             let names = names_of(map.get("fields"));
@@ -1354,7 +1354,8 @@ fn ask_level(names: &[String], levels: usize, seen: &mut HashSet<String>, host: 
             continue;
         }
         let _ = resolve(f, host);
-        if let Some((value, _)) = body_statement(f).and_then(|b| tree(&b)) {
+        let parsed = body_statement(f).and_then(|b| crate::stack::view(&b).ok());
+        if let Some(value) = parsed.as_deref().and_then(|parsed| parsed.json().ok()) {
             called.extend(called_names(&value));
         }
     }
@@ -1442,7 +1443,8 @@ fn quiet_body(f: &Function, levels: usize, path: &mut Vec<String>, host: &Host) 
     texts.extend(f.defaults.as_ref().map(|defaults| format!("SELECT {defaults}")));
     let mut quiet = Some(true);
     for text in &texts {
-        let Some((value, _)) = tree(text) else { return Some(false) };
+        let Ok(parsed) = crate::stack::view(text) else { return Some(false) };
+        let Ok(value) = parsed.json() else { return Some(false) };
         if samples(&value) {
             return Some(false);
         }
@@ -1521,7 +1523,8 @@ pub fn expand(sql: &str, nullable: &HashSet<String>, host: &Host) -> Lazy<Option
     let mut notes: Vec<String> = Vec::new();
     let mut nullable = nullable.clone();
     for _ in 0..MAX_LEVELS {
-        let Some((value, _)) = tree(&current) else { break };
+        let Ok(parsed) = crate::stack::view(&current) else { break };
+        let Ok(value) = parsed.json() else { break };
         let calls = calls_in(&value);
         if calls.is_empty() {
             break;
@@ -1550,7 +1553,8 @@ pub fn expand(sql: &str, nullable: &HashSet<String>, host: &Host) -> Lazy<Option
             };
             let Some(body) = resolved else { continue };
             // A body that calls itself is read no further than itself.
-            let Some((body_value, _)) = tree(&body.text) else { continue };
+            let Ok(parsed) = crate::stack::view(&body.text) else { continue };
+            let Ok(body_value) = parsed.json() else { continue };
             if called_names(&body_value).contains(&f.name) {
                 continue;
             }
@@ -1659,7 +1663,8 @@ mod tests {
     #[test]
     fn only_a_select_list_that_decides_no_rows_holds_a_call_that_may_be_written() {
         let listed = |sql: &str| {
-            let (value, _) = tree(sql).unwrap();
+            let parsed = crate::stack::view(sql).unwrap();
+            let value = parsed.json().unwrap();
             calls_in(&value).iter().filter(|c| c.in_select_list).map(|c| c.name.clone()).collect::<Vec<_>>()
         };
         assert_eq!(listed("select f(x) from t"), ["f"]);
@@ -1677,7 +1682,7 @@ mod tests {
 
     #[test]
     fn a_name_some_item_may_show_is_no_whole_row_for_certain() {
-        let shows = |sql: &str, name: &str| may_show(&tree(sql).unwrap().0, name);
+        let shows = |sql: &str, name: &str| may_show(crate::stack::view(sql).unwrap().json().unwrap(), name);
         assert!(!shows("select 1 from posts t", "t"));
         assert!(shows("select 1 from (select a as t from b) s, posts t", "t"));
         assert!(shows("select 1 from posts t (a, b)", "t"));

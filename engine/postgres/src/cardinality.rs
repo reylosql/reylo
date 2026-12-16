@@ -278,7 +278,7 @@ fn deparse_select(select: &SelectStmt) -> Option<String> {
 
 /// A statement as text, deparsed by the library that parsed it.
 fn deparse_statement(statement: &NodeEnum) -> Option<String> {
-    let version = crate::stack::parse("SELECT 1").ok()?.protobuf.version;
+    let version = crate::stack::view("SELECT 1").ok()?.protobuf.version;
     let tree = protobuf::ParseResult { version, stmts: vec![protobuf::RawStmt { stmt: Some(Box::new(protobuf::Node { node: Some(statement.clone()) })), stmt_location: 0, stmt_len: 0 }] };
     crate::stack::deparse(&tree).ok()
 }
@@ -658,7 +658,7 @@ struct Answers {
     /// per text ([`view_select`]), and the SELECTs of INSERTs read with the INSERT's WITH clause
     /// ([`inserted_rows`]), one per INSERT, each kept to the end of the run: so no statement a proof
     /// asked about is freed while it runs, and its address names it, and it alone, for the whole run.
-    parsed: HashMap<String, Rc<crate::stack::Parsed>>,
+    parsed: HashMap<String, Rc<crate::stack::Tree>>,
     inserted: HashMap<usize, Rc<SelectStmt>>,
 }
 
@@ -772,10 +772,10 @@ pub fn exactly_one(sql: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog
 }
 
 /// The catalog for a proof that starts from a statement's text, with the columns the statement's
-/// own rows may have; a nested statement's are its enclosing statement's too, which the proof does
-/// not see.
-fn with_fields(s: &SelectStmt, catalog: &Catalog) -> Catalog {
-    let row_fields = (!catalog.nested).then(|| infer::row_fields(&serde_json::to_value(s).unwrap_or_default()));
+/// own rows may have, read from its tree's JSON; a nested statement's are its enclosing statement's
+/// too, which the proof does not see.
+fn with_fields(s: &OneSelect, catalog: &Catalog) -> Catalog {
+    let row_fields = (!catalog.nested).then(|| s.0.json().map(infer::row_fields).unwrap_or_default());
     Catalog { row_fields, ..catalog.clone() }
 }
 
@@ -1720,7 +1720,7 @@ impl<'a> From<'a> {
         if self.natural || !self.using.is_empty() {
             return false;
         }
-        let Ok(parsed) = crate::stack::parse(&format!("SELECT 1 WHERE {predicate}")) else { return false };
+        let Ok(parsed) = crate::stack::view(&format!("SELECT 1 WHERE {predicate}")) else { return false };
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
         let Some(wanted) = select.where_clause.as_deref() else { return false };
         let alias = &self.items[i].alias;
@@ -2405,7 +2405,7 @@ pub(crate) fn expression(part: &str) -> Option<&str> {
 /// read as `alias`: the same parse tree once [`normalized`].
 fn matches_expression(side: &protobuf::Node, part: &str, alias: &str) -> bool {
     let Some(part) = expression(part) else { return false };
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {part}")) else { return false };
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     let Some(expression) = target.val.as_deref() else { return false };
@@ -2416,7 +2416,7 @@ fn matches_expression(side: &protobuf::Node, part: &str, alias: &str) -> bool {
 /// and nothing else: the parse tree of such a part holds no literal, which is all [`normalized`]
 /// reads otherwise than as written, so a statement matches it only where it spells it node for node.
 pub(crate) fn cast_column(part: &str) -> bool {
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {part}")) else { return false };
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     let Some(NodeEnum::TypeCast(cast)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else { return false };
@@ -2581,8 +2581,10 @@ fn with_queries_here(sql: &str) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(tree) = crate::stack::parse(sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()) {
-        walk(&tree, &mut out);
+    if let Ok(parsed) = crate::stack::view(sql) {
+        if let Ok(tree) = parsed.json() {
+            walk(tree, &mut out);
+        }
     }
     out.sort_unstable();
     out.dedup();
@@ -2598,8 +2600,8 @@ pub fn aliases(sql: &str) -> std::collections::HashMap<String, String> {
 
 fn aliases_here(sql: &str) -> std::collections::HashMap<String, String> {
     let mut out: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
-    let Ok(parsed) = crate::stack::parse(sql) else { return Default::default() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Default::default() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Default::default() };
+    let Ok(tree) = parsed.json() else { return Default::default() };
     fn walk(v: &Value, out: &mut std::collections::HashMap<String, Option<String>>) {
         match v {
             Value::Object(map) => {
@@ -3493,7 +3495,7 @@ fn from_ordered(s: &SelectStmt, from: &From, sorted: &HashSet<(usize, String)>, 
 /// that can be read so.
 pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<usize>)> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
         let Some(NodeEnum::SelectStmt(select)) = stmt.stmt.as_deref()?.node.as_ref() else { return None };
         let mut s = (**select).clone();
@@ -3622,7 +3624,7 @@ fn parsed_statement<T>(definition: &str, f: impl FnOnce(&NodeEnum) -> T) -> Opti
     let parsed = match kept {
         Some(Some(parsed)) => parsed,
         running => {
-            let parsed = Rc::new(crate::stack::parse(definition).ok()?);
+            let parsed = crate::stack::view(definition).ok()?;
             if running.is_some() {
                 ANSWERS.with(|answers| {
                     if let Some(answers) = answers.borrow_mut().as_mut() {
@@ -3834,13 +3836,10 @@ pub fn dml(sql: &str, trust: &Trust, catalog: &Catalog) -> Option<Result<Cardina
 }
 
 fn dml_here(sql: &str, trust: &Trust, catalog: &Catalog) -> Option<Result<Cardinality, String>> {
-    let parsed = crate::stack::parse(sql).ok()?;
-    let mut stmts = parsed.protobuf.stmts;
-    if stmts.len() != 1 {
-        return None;
-    }
-    let node = stmts.pop().and_then(|s| s.stmt).and_then(|n| n.node)?;
-    answering(|| dml_node(&node, trust, catalog))
+    let parsed = crate::stack::view(sql).ok()?;
+    let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
+    let node = stmt.stmt.as_deref().and_then(|n| n.node.as_ref())?;
+    answering(|| dml_node(node, trust, catalog))
 }
 
 /// How many rows an INSERT's SELECT returns, read with the INSERT's WITH queries in its scope:
@@ -4251,7 +4250,7 @@ fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
     }
     let Some(checks) = catalog.checks.get(relation).and_then(|c| c.get(column)) else { return false };
     checks.iter().any(|check| {
-        let Ok(parsed) = crate::stack::parse(&format!("SELECT 1 WHERE {check}")) else { return false };
+        let Ok(parsed) = crate::stack::view(&format!("SELECT 1 WHERE {check}")) else { return false };
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
         let Some(condition) = select.where_clause.as_deref() else { return false };
         conjuncts_of(condition).into_iter().any(|conjunct| {
@@ -4366,7 +4365,7 @@ fn view_varies(definition: &str, catalog: &Catalog, depth: usize) -> bool {
     if depth == 0 {
         return true;
     }
-    let Ok(parsed) = crate::stack::parse(definition) else { return true };
+    let Ok(parsed) = crate::stack::view(definition) else { return true };
     match parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()) {
         Some(node) => varies_through_views(node, catalog, depth - 1),
         None => true,
@@ -4484,22 +4483,41 @@ pub fn never_a_row(sql: &str, dialect: Dialect) -> Option<&'static str> {
 }
 
 /// The one `SELECT` a statement is, parsed as the dialect's statements are read.
-fn one_select(sql: &str, dialect: Dialect) -> Result<Box<SelectStmt>, String> {
+fn one_select(sql: &str, dialect: Dialect) -> Result<OneSelect, String> {
     let text = match dialect {
         Dialect::Postgres => sql.to_string(),
         Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse | Dialect::Sqlserver => infer::dollar_placeholders(sql),
     };
-    let parsed = crate::stack::parse(&text).map_err(|_| match dialect {
+    let parsed = crate::stack::view(&text).map_err(|_| match dialect {
         Dialect::Postgres => "the statement does not parse".to_string(),
         Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => format!("the engine reads a {} statement's shape in the SQL it shares with Postgres, and this one uses syntax outside it", dialect.name()),
     })?;
-    let mut stmts = parsed.protobuf.stmts;
-    if stmts.len() != 1 {
+    if parsed.protobuf.stmts.len() != 1 {
         return Err("it is not exactly one statement".into());
     }
-    match stmts.pop().and_then(|s| s.stmt).and_then(|n| n.node) {
-        Some(NodeEnum::SelectStmt(s)) => Ok(s),
-        _ => Err("only a SELECT is proven".into()),
+    if the_select(&parsed).is_none() {
+        return Err("only a SELECT is proven".into());
+    }
+    Ok(OneSelect(parsed))
+}
+
+/// The SELECT a statement's tree is, where it is one statement and that one a SELECT.
+fn the_select(tree: &crate::stack::Tree) -> Option<&SelectStmt> {
+    let [stmt] = tree.protobuf.stmts.as_slice() else { return None };
+    match stmt.stmt.as_deref()?.node.as_ref()? {
+        NodeEnum::SelectStmt(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// The SELECT a statement is ([`one_select`]), read in the tree [`crate::stack::view`] shares.
+struct OneSelect(Rc<crate::stack::Tree>);
+
+impl std::ops::Deref for OneSelect {
+    type Target = SelectStmt;
+
+    fn deref(&self) -> &SelectStmt {
+        the_select(&self.0).expect("one_select keeps a SELECT")
     }
 }
 
