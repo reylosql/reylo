@@ -2444,6 +2444,13 @@ impl<'a> Engine<'a> {
         Some(())
     }
 
+    /// [`own_columns`] over the relations the parse named.
+    fn own_columns(&self, sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe) -> Vec<bool> {
+        let (relations, by_name) = (self.relations.borrow(), self.columns_by_name.borrow());
+        let (width, names) = (|name: &str| table_width(&relations, name), |name: &str| column_names(&by_name, name));
+        own_columns(sql, parsed, raw, &relations, &Tables { width: &width, names: &names })
+    }
+
     /// Per result column that reads a table's column as it is, and per column of `written`, what
     /// its CHECKs say of its values: the strings they keep it to ([`check_values`]; the caller
     /// takes them only where `=` is the built-in one a CHECK resolved to), the JSON Schema they
@@ -2453,13 +2460,6 @@ impl<'a> Engine<'a> {
     /// one. Nothing read through a set operation, whose provenance names the leftmost arm only
     /// ([`own_columns`]). With `checked_only`, only the JSON, string, float, `numeric` and
     /// array columns, the ones a CHECK says something of.
-    /// [`own_columns`] over the relations the parse named.
-    fn own_columns(&self, sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe) -> Vec<bool> {
-        let (relations, by_name) = (self.relations.borrow(), self.columns_by_name.borrow());
-        let (width, names) = (|name: &str| table_width(&relations, name), |name: &str| column_names(&by_name, name));
-        own_columns(sql, parsed, raw, &relations, &Tables { width: &width, names: &names })
-    }
-
     fn checks(&self, sql: &str, raw: &RawDescribe, parsed: Option<&Parsed>, written: &[(u32, i32)], checked_only: bool, trust: &Trust) -> Lazy<Checks> {
         let own = self.own_columns(sql, parsed, raw);
         let json = |oid: u32| {
@@ -3777,11 +3777,6 @@ struct SublinkRows {
     tables: Vec<String>,
 }
 
-/// Per result column of `sql`, whether the provenance the describe reports for it is its own. A
-/// set operation's columns trace to its leftmost arm, so where the statement holds one anywhere,
-/// only a bare reference to a column of a table in its own FROM is sure to be that column,
-/// whatever its WITH queries and subqueries hold: one read through a WITH query, a derived table
-/// or a `*` may come from any arm. A statement the parser cannot read owns none.
 /// [`own_provenance`], and each column a set operation elsewhere in the statement leaves sure
 /// of: one [`aliased_columns`] follows to a reading of the table the describe names it from,
 /// through derived tables and LATERAL subqueries and no set operation, whose provenance is that
@@ -3811,6 +3806,11 @@ fn table_width(relations: &HashMap<u32, (String, HashMap<i32, bool>)>, name: &st
     }
 }
 
+/// Per result column of `sql`, whether the provenance the describe reports for it is its own. A
+/// set operation's columns trace to its leftmost arm, so where the statement holds one anywhere,
+/// only a bare reference to a column of a table in its own FROM is sure to be that column,
+/// whatever its WITH queries and subqueries hold: one read through a WITH query, a derived table
+/// or a `*` may come from any arm. A statement the parser cannot read owns none.
 fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool> {
     match parsed {
         Some(p) if !p.has_set_op => return vec![true; count],
