@@ -133,15 +133,32 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .collect();
     if !roots.is_empty() {
         match host.query(CATALOG, vec![json!(reading.cascades), json!(roots.concat())], Scope::Statement)? {
-            Ok(rows) => unknown |= reached(&rows, reading.ddl, &mut capabilities),
+            Ok(rows) => unknown |= reached(&rows, reading.ddl, writes(&reading), &mut capabilities),
             // A catalog the session may not read says nothing of what the names are.
-            Err(_) => unknown = true,
+            Err(_) => {
+                unknown = true;
+                unseen(writes(&reading), &mut capabilities);
+            }
         }
     }
     if unknown {
         capabilities.unknown_tables();
     }
     Some(Some(capabilities))
+}
+
+/// Whether the batch writes rows of any table.
+fn writes(reading: &crate::reads::Reading) -> bool {
+    reading.named.iter().chain(&reading.called).chain(&reading.temporary).any(|(_, a)| *a == Access::Write) || !reading.made.is_empty()
+}
+
+/// What a catalog the engine cannot read whole may hide: a view's or a function's body, which may
+/// reach past the database, and on a write a trigger, which may do anything.
+fn unseen(writes: bool, capabilities: &mut Capabilities) {
+    capabilities.external = true;
+    if writes {
+        (capabilities.ddl, capabilities.transaction, capabilities.session) = (true, true, true);
+    }
 }
 
 /// A name as an XML attribute's value holds it.
@@ -179,7 +196,7 @@ struct Reached<'a> {
 
 /// The tables the rows name into `capabilities`, and its flags; whether it may also touch tables
 /// they cannot name.
-fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> bool {
+fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capabilities) -> bool {
     fn int(v: Option<&Value>) -> Option<i64> {
         v.and_then(|v| v.as_i64().or_else(|| as_str(v)?.trim().parse().ok()))
     }
@@ -219,6 +236,7 @@ fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> b
         // a name sets off.
         if !row.seen || row.depth >= 16 {
             unknown = true;
+            unseen(writes, capabilities);
         }
         // A database's DDL trigger runs on the DDL the batch does, and its code is not read.
         if row.ddl_triggers > 0 && ddl {
@@ -256,9 +274,12 @@ fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> b
             Some("V" | "FN" | "IF" | "TF") if !read.insert(id) => {}
             Some("V" | "FN" | "IF" | "TF") => match row.definition.map(words) {
                 Some(Some(body)) => {
-                    if body.iter().any(|w| HELD.iter().any(|h| w.eq_ignore_ascii_case(h))) {
+                    // A hint is written in parentheses, after `with` or a table's name: the same
+                    // word elsewhere is a name.
+                    if body.iter().any(|(w, depth)| *depth > 0 && HELD.iter().any(|h| w.eq_ignore_ascii_case(h))) {
                         locking.insert(id);
                     }
+                    let body: Vec<&String> = body.iter().map(|(w, _)| w).collect();
                     // Another server's data, or an extended procedure, the one thing a function may
                     // execute (`execute as` is whom it runs as): either may reach this database
                     // again, and any table.
@@ -315,15 +336,22 @@ fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> b
     unknown
 }
 
-/// Each word of a module's definition outside its comments, strings and quoted names; `None` where
-/// the tokenizer does not read it.
-fn words(definition: &str) -> Option<Vec<String>> {
+/// Each word of a module's definition outside its comments, strings and quoted names, with how
+/// many parentheses it stands in; `None` where the tokenizer does not read it.
+fn words(definition: &str) -> Option<Vec<(String, usize)>> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(&sqlparser::dialect::MsSqlDialect {}, &crate::batch::text(definition)).tokenize().ok()?;
-    Some(tokens.into_iter().filter_map(|t| match t {
-        Token::Word(w) if w.quote_style.is_none() => Some(w.value),
-        _ => None,
-    }).collect())
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for t in tokens {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if w.quote_style.is_none() => out.push((w.value, depth)),
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// An object's name qualified by its schema, each part bare where it is a letter or an underscore
@@ -351,7 +379,7 @@ mod tests {
 
     fn caps(rows: &[Vec<Value>]) -> (Capabilities, bool) {
         let mut c = Capabilities::default();
-        let unknown = reached(rows, false, &mut c);
+        let unknown = reached(rows, false, false, &mut c);
         (c, unknown)
     }
 
@@ -376,9 +404,13 @@ mod tests {
         ];
         let (c, _) = caps(&locking);
         assert_eq!(tables(&c), vec![("dbo.t".to_string(), Access::Readlock), ("dbo.v".to_string(), Access::Read), ("dbo.w".to_string(), Access::Readlock)]);
-        // A word in a comment or a string is no hint.
-        let quiet = [row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some("create view v as select 'updlock' as a, id from t -- xlock")), row(Some(20), Some(10), 0, None, None, Some("U"), Some("t"), None)];
-        assert!(caps(&quiet).0.only_reads());
+        // A word in a comment or a string, or a name outside parentheses, is no hint.
+        for body in ["create view v as select 'updlock' as a, id from t -- xlock", "create view v as select id as updlock from t"] {
+            let quiet = [row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some(body)), row(Some(20), Some(10), 0, None, None, Some("U"), Some("t"), None)];
+            assert!(caps(&quiet).0.only_reads(), "{body}");
+        }
+        let held = [row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some("create view v as select id from t (updlock)")), row(Some(20), Some(10), 0, None, None, Some("U"), Some("t"), None)];
+        assert!(!caps(&held).0.only_reads());
     }
 
     #[test]
@@ -416,7 +448,12 @@ mod tests {
         triggered[15] = json!(1);
         assert!(!caps(std::slice::from_ref(&triggered)).1);
         let mut c = Capabilities::default();
-        assert!(reached(&[triggered], true, &mut c) && c.ddl && c.transaction && c.session && c.external);
+        assert!(reached(&[triggered], true, false, &mut c) && c.ddl && c.transaction && c.session && c.external);
+        // A catalog the session does not see whole may hide a body, and on a write a trigger.
+        let mut hidden = row(Some(10), None, 2, None, Some(("t", 0)), Some("U"), Some("t"), None);
+        hidden[14] = json!(0);
+        let mut c = Capabilities::default();
+        assert!(reached(&[hidden], false, true, &mut c) && c.ddl && c.transaction && c.session && c.external);
     }
 
     #[test]

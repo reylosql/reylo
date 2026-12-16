@@ -139,26 +139,31 @@ impl Walk {
     /// What writing `name` writes, with `factors` the statement's own: the table it names, or what
     /// the alias or the WITH query it names stands for, through others in turn.
     fn written(&self, name: &str, factors: &[&TableFactor], seen: &mut Vec<String>) -> Vec<Named> {
-        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Vec::new();
-        }
-        seen.push(name.to_string());
         let aliased: Vec<&&TableFactor> = factors.iter().filter(|f| alias_of(f).is_some_and(|a| crate::sqlserver::names_cte(std::slice::from_ref(&a.to_string()), name))).collect();
         if !aliased.is_empty() {
             return aliased.into_iter().flat_map(|f| self.under(f, seen)).collect();
         }
-        if let Some(inner) = self.cte(name) {
-            return inner.clone().into_iter().flat_map(|n| if n.called { vec![n] } else { self.written(&n.name, &[], seen) }).collect();
+        self.sources(name, seen)
+    }
+
+    /// What a name of one part stands for where it names a WITH query in scope: the names inside it,
+    /// through the WITH queries those name in turn; else the name itself. A recursive WITH query's
+    /// own name inside it stands for what it reads already.
+    fn sources(&self, name: &str, seen: &mut Vec<String>) -> Vec<Named> {
+        let Some(inner) = self.cte(name) else { return vec![Named { name: name.to_string(), called: false }] };
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            return Vec::new();
         }
-        vec![Named { name: name.to_string(), called: false }]
+        seen.push(name.to_string());
+        inner.clone().into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect()
     }
 
     /// What a table factor a write writes through stands for.
     fn under(&self, factor: &TableFactor, seen: &mut Vec<String>) -> Vec<Named> {
         match factor {
             TableFactor::Table { name, args: Some(_), .. } => vec![Named { name: name.to_string(), called: true }],
-            TableFactor::Table { name, .. } => self.written(&name.to_string(), &[], seen),
-            TableFactor::Derived { subquery, .. } => names_in(subquery).into_iter().flat_map(|n| if n.called { vec![n] } else { self.written(&n.name, &[], seen) }).collect(),
+            TableFactor::Table { name, .. } => self.sources(&name.to_string(), seen),
+            TableFactor::Derived { subquery, .. } => names_in(subquery).into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect(),
             other => names_in_factor(other),
         }
     }
@@ -347,7 +352,7 @@ impl Visitor for Walk {
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
         let TableFactor::Table { name, alias, args, with_hints, .. } = factor else { return ControlFlow::Continue(()) };
-        if self.stand_ins.contains(&(factor as *const TableFactor)) || (name.0.len() == 1 && self.cte(&name.to_string()).is_some()) {
+        if self.stand_ins.contains(&(factor as *const TableFactor)) {
             return ControlFlow::Continue(());
         }
         let function = name.0.last().and_then(|p| p.as_ident()).filter(|i| i.quote_style.is_none() && args.is_some());
@@ -368,6 +373,19 @@ impl Visitor for Walk {
             }))
             .chain(alias.iter().flat_map(|a| &a.columns).map(|c| &c.name));
         let access = if hints.any(held) { Access::Readlock } else { Access::Read };
+        // A WITH query's name is no table: a hint on it holds the locks of what it reads.
+        if name.0.len() == 1 && args.is_none() && self.cte(&name.to_string()).is_some() {
+            if access != Access::Read {
+                for n in self.sources(&name.to_string(), &mut Vec::new()) {
+                    if n.called {
+                        self.call(n.name, access);
+                    } else {
+                        self.touch(n.name, access);
+                    }
+                }
+            }
+            return ControlFlow::Continue(());
+        }
         // A full-text or semantic search reads the table its first argument names.
         if function.is_some_and(|f| SEARCHES.iter().any(|s| f.value.eq_ignore_ascii_case(s))) {
             if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(t)))) = args.iter().flat_map(|a| &a.args).next() {
@@ -594,6 +612,13 @@ mod tests {
             ("with d as (select id, row_number() over (partition by email order by id) as rn from users) delete x from d x where x.rn > 1", &[("users", Write)]),
             // A full-text search reads the table it names.
             ("select k.[key] from containstable(dbo.docs, body, @p_1) k", &[("dbo.docs", Read)]),
+            // An alias spelled as its table's name is the table.
+            ("update jobs set attempts = attempts + 1 from jobs as jobs", &[("jobs", Write)]),
+            ("delete jobs from jobs as jobs where id = 1", &[("jobs", Write)]),
+            // A hint on a WITH query holds the locks of what it reads, through another in turn.
+            ("with q as (select id from dbo.jobs) select id from q with (updlock)", &[("dbo.jobs", Readlock)]),
+            ("with q as (select id from dbo.jobs) select id from q", &[("dbo.jobs", Read)]),
+            ("with p as (select id from dbo.jobs), q as (select id from p) select id from q with (xlock)", &[("dbo.jobs", Readlock)]),
         ];
         for (sql, expected) in cases {
             let r = reading(sql);
