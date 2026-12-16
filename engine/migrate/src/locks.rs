@@ -1292,6 +1292,9 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
             // written), up to the last: a build between would end the file before it.
             let again = |m: usize| unique_made(trees[m].as_ref()).and_then(|t| relations.get(&t)) == Some(&index.table);
             let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m)) else { continue };
+            // A parent's index made `on only` holds its partitions only once each is attached.
+            let made = names_made(trees[j].as_ref());
+            let j = (j + 1..shapes.len()).rfind(|&m| made.iter().any(|n| names_index(trees[m].as_ref(), n))).unwrap_or(j);
             more.extend((k + 1..=j).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
         if more.is_empty() {
@@ -4455,6 +4458,9 @@ mod tests {
         at.relations.insert("p".to_string(), "p".to_string());
         let at = at.with_unique_index("p_k", "p");
         let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_1_k on p_1 (u, s)", "create unique index p_k on p (u, s)"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // Made `on only`, through its partitions' attaches.
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_k on only p (u, s)", "create unique index p_1_k on p_1 (u, s)", "alter index p_k attach partition p_1_k"];
         assert_eq!(lock_safe(&plan(&statements), &at), None);
         let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
         // A unique index replacing one that refused nothing is built concurrently, as a new one is.
