@@ -173,7 +173,7 @@ struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views<'a>) -> Scope<'a> {
-        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, rebound: crate::mysql_derived::rebound(q), left: std::cell::Cell::new(WORK) } }
+        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx::of(q, views, WORK) }
     }
 
     /// Whether a test of `column`, as this SELECT reads it, proves its row ([`tracks`]).
@@ -187,14 +187,23 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// What [`tracks`] reads columns through: the views, the WITH queries MySQL may read otherwise
-/// where they are read, which prove nothing, and how many more columns it may follow for the SELECT, past which a column proves nothing. A statement whose columns each read several
+/// What [`tracks`] reads columns through: the views, the statement or view whose text holds the
+/// names, whose WITH queries MySQL may read otherwise where they are read prove nothing
+/// ([`crate::mysql_derived::rebound`], asked only where one is read), and how many more columns it
+/// may follow for the SELECT, past which a column proves nothing. A statement whose columns each read several
 /// of a table that reads several in turn would otherwise take a time that grows as their count
 /// raised to the depth.
 struct Cx<'a> {
     views: &'a Views<'a>,
-    rebound: crate::mysql_derived::Rebound,
+    text: &'a Query,
+    rebound: std::cell::OnceCell<crate::mysql_derived::Rebound>,
     left: std::cell::Cell<usize>,
+}
+
+impl<'a> Cx<'a> {
+    fn of(text: &'a Query, views: &'a Views<'a>, left: usize) -> Cx<'a> {
+        Cx { views, text, rebound: std::cell::OnceCell::new(), left: std::cell::Cell::new(left) }
+    }
 }
 
 /// How many columns [`tracks`] follows for one SELECT.
@@ -254,12 +263,17 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
                     // One that reads itself is materialized.
                     crate::mysql_names::Reads::With(i) => {
                         let ((cte, recursive), before) = (ctes[i], &ctes[..i]);
-                        !cx.rebound.has(&cte.alias.name.value) && ((recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1))
+                        !cx.rebound.get_or_init(|| crate::mysql_derived::rebound(cx.text)).has(&cte.alias.name.value) && ((recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1))
                     }
                     crate::mysql_names::Reads::Unknown => false,
                     crate::mysql_names::Reads::Table if !cx.views.viewed.names(table) => true,
                     crate::mysql_names::Reads::Table => match cx.views.held(table) {
-                        Some((view, columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
+                        Some((view, columns)) => {
+                            let within = Cx::of(view, cx.views, cx.left.get());
+                            let passed = passed_on(view, columns, name, &[], &within, Reading { outer: false, ..reading }, depth + 1);
+                            cx.left.set(within.left.get());
+                            passed
+                        }
                         None => false,
                     },
                 }
@@ -1529,7 +1543,8 @@ mod tests {
         }
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
-        // A view's own query, as the server stores it, its names qualified with its schema.
+        // A view's own query, as the server stores it, its names qualified with its schema, but for
+        // those of a WITH query it reads again inside another WITH.
         let v = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(2)]], Vec::new());
         let view = |columns: [&str; 2], text: &str| Views {
             viewed: &v,
@@ -1537,6 +1552,8 @@ mod tests {
             definitions: HashMap::from([("v".to_string(), query(text))]),
             columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
         };
+        let rebound = view(["user_id", "m"], "with `z` as (select `posts`.`user_id` AS `user_id`,`posts`.`id` AS `x` from `posts`) select `p`.`user_id` AS `user_id`,`p`.`x` AS `m` from (with `posts` as (select `app`.`users`.`id` AS `user_id`,(1 + 1) AS `id` from `app`.`users`) select `z`.`user_id` AS `user_id`,`z`.`x` AS `x` from `z`) `p`");
+        assert_eq!(tested(&query(&format!("select p.m {join} v p on p.user_id = u.id where p.m is not null")), &rebound), Vec::<usize>::new());
         let constant = view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,(1 + 1) AS `m` from `app`.`posts`");
         let sql = format!("select p.m {join} v p on p.user_id = u.id where p.m is not null");
         assert_eq!(reduce(&query(&sql), &constant), None);

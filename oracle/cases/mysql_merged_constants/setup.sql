@@ -14,6 +14,7 @@ insert into posts (user_id, title) values (1, 'a'), (1, 'b');
 create view labelled as select user_id, concat('post', '!') as label from posts;
 create view counted as select user_id, title, length(title) as size from posts;
 create view listed (user_id, m) as select user_id, 1 + 1 from posts;
+create view rebound as with z as (select user_id, id as x from posts) select z2.user_id, z2.x from (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) z2;
 create view dated as select user_id, ifnull(nullif(title, 'b'), '2020-01-01') as day from posts;
 
 -- generated_157.sql (--generate mysql --seed 49683598565 --case 157): a WHERE that tests a derived table's GREATEST of constants, which the server takes for its value on the row the outer join null-extends.
