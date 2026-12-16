@@ -1,1 +1,1 @@
-select id from scores where rate = '1' + 0
+select id from readings where rate = '1' + 0

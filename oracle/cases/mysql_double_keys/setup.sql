@@ -18,8 +18,8 @@ insert into masks values (1, 9007199254740992), (2, 9007199254740993);
 -- An INT's and a DOUBLE's values are each a double of their own, and a DATETIME(6) converts a constant to its own type.
 create table small (id int primary key, v int not null, unique key v (v) invisible);
 insert into small values (1, 1), (2, 2);
-create table scores (id int primary key, rate double not null, unique key rate (rate) invisible);
-insert into scores values (1, 1), (2, 1.0000000000000002);
+create table readings (id int primary key, rate double not null, unique key rate (rate) invisible);
+insert into readings values (1, 1), (2, 1.0000000000000002);
 create table moments (id int primary key, at datetime(6) not null, unique key at (at) invisible);
 insert into moments values (1, '2020-01-01 00:00:00.000000'), (2, '2020-01-01 00:00:00.000001');
 create table one (id int primary key);
