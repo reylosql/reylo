@@ -3927,14 +3927,14 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 /// exactly with an exact number alone. A FLOAT or DOUBLE key
 /// compared with an exact number converts the number, and its own values stay apart, and so do a
 /// narrow number's beside a number that may be a double. A key column whose class the engine cannot
-/// tell, as a derived table's computed one, compares as it is with a placeholder alone: a wide
-/// number's with a double, or a string's with a number, would not.
+/// tell, as a derived table's computed one (`coalesce(parent_id, id)`), compares as it is with
+/// nothing: the server converts a value to a column's own type, and not to an expression's, so a
+/// placeholder bound as a string or a double beside a BIGINT expression compares as a double.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
-        (Some(Class::Instant | Class::Opaque), _) => false,
+        (None | Some(Class::Instant | Class::Opaque), _) => false,
         (Some(Class::Bits), value) => value == Some(Class::Number),
         (_, None) => true,
-        (None, _) => false,
         (Some(Class::Other | Class::Fine), _) => true,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
         (Some(k), Some(v)) => k == v,
@@ -4356,8 +4356,11 @@ mod tests {
             // A distinct row of an INT and a BIGINT is a BIGINT, which a double does not pin.
             "select * from (select small from posts union select id from posts) s where s.small = ? + 1",
             "select * from (select distinct x from (select small as x from posts union select id from posts) d) u where u.x = ? + 1",
-            // Of a key whose type the engine cannot tell, only a placeholder pins it.
+            // A key whose type the engine cannot tell is an expression, which the server converts
+            // no value to, so nothing pins it: a placeholder bound as a string or a double beside a
+            // BIGINT expression compares as a double.
             "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ? + 1",
+            "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ?",
             "select * from (select distinct x from (select concat(code, '') as x from codes) d) u where u.x = 5",
             "select * from (select code from codes union select label from codes) s where s.code = 'a'",
             // A `*` reads no INVISIBLE column, so the key `k` meets the DOUBLE `y`.

@@ -26,5 +26,9 @@ insert into readings values (1, 1), (2, 1.0000000000000002);
 -- two milliseconds.
 create table moments (id int primary key, at datetime(6) not null, unique key at (at) invisible);
 insert into moments values (1, '2024-02-29 23:59:59.999'), (2, '2024-02-29 23:59:59.9995'), (3, '2024-02-29 23:59:59.999999');
+-- A key a derived table computes is an expression, which the server converts no value to: a
+-- placeholder bound as a string or a double beside a BIGINT or a BIT expression compares as a double.
+create table people (id bigint primary key, parent_id bigint);
+insert into people values (1800000000000000001, null), (1800000000000000002, null);
 create table one (id int primary key);
 insert into one values (1);
