@@ -22,6 +22,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The error a server answers a refused login with.
 const ACCESS_DENIED: u16 = 1045;
 
+/// Why a plan is left unchecked where a table's name came back in a set other than UTF-8, in words
+/// that follow "stopped planning <file>".
+const UNREAD_NAME: &str = "at a table whose name the session sends in a character set other than UTF-8";
+
 /// The connection attribute that carries the token of the host's bridge to a Unix socket.
 const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 
@@ -185,6 +189,11 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
     // invisible one), from each of those databases.
     let tables = crate::scans::mysql_aliases(&rewritten);
+    // A name the session sent in a set other than UTF-8 reads as U+FFFD, under which no index is
+    // found: the plan is left unchecked rather than report a table it couldn't look up.
+    if tables.values().any(|(db, table)| db.contains('\u{FFFD}') || table.contains('\u{FFFD}')) {
+        return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNREAD_NAME.to_string()) });
+    }
     let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
     databases.sort();
     databases.dedup();
@@ -667,17 +676,19 @@ mod tests {
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of café: no index serves its filter on prénom"]);
                 assert_eq!(session.query("select table_name from information_schema.tables where table_schema = database()").await.expect("rows"), [[json!("café")]]);
             }
-            // A session the host sets itself, once the connection is open: the plan answers, and the
-            // setting is the host's after it.
+            // A session the host sets itself, once the connection is open: the plan answers, unchecked
+            // where latin1 sends the table's name as other text, and the setting is the host's after it.
             let mut session = Session::open(&url).await.expect("the test server");
             for set in [None, Some("latin1"), Some("utf8mb3")] {
                 session.query(&format!("set session character_set_results = {}", set.unwrap_or("NULL"))).await.expect("set");
                 for _ in 0..2 {
                     let analysis = session.analyze("select `prénom` from `café` where `prénom` = 'é'").await.expect("analyzed");
                     let planned = session.scans(&analysis).await.expect("planned");
-                    // A name a latin1 session sends in latin1 reads as U+FFFD.
-                    let messages: Vec<String> = planned.scans.iter().map(|scan| scan.message("MySQL").replace('\u{FFFD}', "é")).collect();
-                    assert_eq!(messages, ["MySQL reads every row of café: no index serves its filter on prénom"], "{set:?}");
+                    let messages: Vec<String> = planned.scans.iter().map(|scan| scan.message("MySQL")).collect();
+                    match set {
+                        Some("latin1") => assert_eq!((messages.len(), planned.unchecked.as_deref()), (0, Some(UNREAD_NAME))),
+                        _ => assert_eq!((messages, planned.unchecked), (vec!["MySQL reads every row of café: no index serves its filter on prénom".to_string()], None), "{set:?}"),
+                    }
                     assert_eq!(session.query("select @@session.character_set_results").await.expect("rows"), [[set.map_or(Value::Null, |set| json!(set))]]);
                 }
             }
