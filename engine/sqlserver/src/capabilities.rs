@@ -243,9 +243,10 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
             unknown = true;
             (capabilities.ddl, capabilities.transaction, capabilities.session, capabilities.external) = (true, true, true, true);
         }
+        // A write to a table the catalog does not show may set off its triggers too.
         if row.unread.is_some() {
             unknown = true;
-            unread(capabilities);
+            unseen(row.access == Access::Write, capabilities);
             continue;
         }
         let Some(id) = row.id else {
@@ -435,8 +436,12 @@ mod tests {
             let (c, unknown) = caps(&[row(Some(10), None, 0, None, Some(("dbo.f", 2)), Some("FN"), Some("f"), Some(body))]);
             assert!(c.external && unknown, "{body}");
         }
-        // Code the engine does not read may reach past the database.
-        assert!(caps(&[row(None, None, 0, Some("database"), Some(("other.dbo.t", 0)), None, None, None)]).0.external);
+        // Code the engine does not read may reach past the database, and a write there may set off
+        // a trigger.
+        let (c, _) = caps(&[row(None, None, 0, Some("database"), Some(("other.dbo.t", 0)), None, None, None)]);
+        assert!(c.external && !c.ddl);
+        let (c, _) = caps(&[row(None, None, 2, Some("database"), Some(("other.dbo.t", 0)), None, None, None)]);
+        assert!(c.ddl && c.transaction && c.session && c.external);
         // A catalog the session does not see whole, a walk cut off, a DDL trigger on DDL.
         let mut hidden = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
         hidden[14] = json!(0);
