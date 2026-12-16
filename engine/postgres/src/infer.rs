@@ -3731,9 +3731,9 @@ pub enum ItemRead {
     Table,
     /// One result column: a bare reference to the column of this name of item `item`.
     Column { item: usize, column: String },
-    /// One result column: `coalesce(c, '[]')` of such a reference `c`, which is that column's
-    /// array or an empty one, and never NULL.
-    Defaulted { item: usize, column: String },
+    /// One result column: `coalesce(c, '[]')` or `coalesce(c, '{}')` of such a reference `c`, which
+    /// is that column's array or object, or an empty one of the kind `to` says, and never NULL.
+    Defaulted { item: usize, column: String, to: Empty },
     /// `*`, `item.*` or `(row).*`: every column of each of `items` in turn, by the name it goes by,
     /// as `item.*` shows its item's and a bare `*` every FROM item's, in the FROM's order. `None`
     /// where that is not known: `(row).*`, or a join that merges its sides' columns with USING or
@@ -3956,8 +3956,8 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
         };
         let read = match rt.val.as_deref()?.node.as_ref() {
             Some(NodeEnum::CoalesceExpr(c)) => match c.args.as_slice() {
-                [first, default] if is_empty_array(default) => match first.node.as_ref() {
-                    Some(NodeEnum::ColumnRef(c)) => column_of(c).map_or(ItemRead::Other, |(item, column)| ItemRead::Defaulted { item, column }),
+                [first, default] => match (first.node.as_ref(), Empty::of(default)) {
+                    (Some(NodeEnum::ColumnRef(c)), Some(to)) => column_of(c).map_or(ItemRead::Other, |(item, column)| ItemRead::Defaulted { item, column, to }),
                     _ => ItemRead::Other,
                 },
                 _ => ItemRead::Other,
@@ -3999,6 +3999,38 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
 
 /// `'[]'`, as JSON text or cast to `json` or `jsonb`: the default that keeps an array an array, here
 /// and in [`crate::jsonshape`].
+/// An empty JSON value a `coalesce` defaults a document to: `'[]'` or `'{}'`, alone or cast to
+/// `json` or `jsonb`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Empty {
+    Array,
+    Object,
+}
+
+impl Empty {
+    fn of(node: &Node) -> Option<Empty> {
+        if is_empty_array(node) {
+            Some(Empty::Array)
+        } else if is_empty_object(node) {
+            Some(Empty::Object)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether `node` is an empty JSON object, `'{}'`, alone or cast to `json` or `jsonb`.
+pub(crate) fn is_empty_object(node: &Node) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::AConst(c)) => matches!(&c.val, Some(protobuf::a_const::Val::Sval(s)) if s.sval == "{}"),
+        Some(NodeEnum::TypeCast(t)) => {
+            let json = t.type_name.as_ref().and_then(|n| last_string(&n.names)).is_some_and(|n| n == "json" || n == "jsonb");
+            json && t.arg.as_deref().is_some_and(is_empty_object)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn is_empty_array(node: &Node) -> bool {
     match node.node.as_ref() {
         Some(NodeEnum::AConst(c)) => matches!(&c.val, Some(protobuf::a_const::Val::Sval(s)) if s.sval == "[]"),
@@ -7447,12 +7479,12 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_array_default_of_a_column_read_from_a_with_query_reads_it() {
-        let defaulted = |item: usize, column: &str| ItemRead::Defaulted { item, column: column.into() };
-        let (reads, _) = item_reads("WITH a AS (SELECT jsonb_agg(1) AS xs) SELECT coalesce(a.xs, '[]'), coalesce(xs, '[]'::jsonb) FROM a").unwrap();
-        assert_eq!(reads, vec![defaulted(0, "xs"), defaulted(0, "xs")]);
+    fn an_empty_default_of_a_column_read_from_a_with_query_reads_it() {
+        let defaulted = |item: usize, column: &str, to: Empty| ItemRead::Defaulted { item, column: column.into(), to };
+        let (reads, _) = item_reads("WITH a AS (SELECT jsonb_agg(1) AS xs) SELECT coalesce(a.xs, '[]'), coalesce(xs, '[]'::jsonb), coalesce(xs, '{}'), coalesce(xs, '{}'::json::jsonb) FROM a").unwrap();
+        assert_eq!(reads, vec![defaulted(0, "xs", Empty::Array), defaulted(0, "xs", Empty::Array), defaulted(0, "xs", Empty::Object), defaulted(0, "xs", Empty::Object)]);
         // Any other default, a third argument or an expression is no read of the column.
-        let (reads, _) = item_reads("WITH a AS (SELECT jsonb_agg(1) AS xs) SELECT xs, coalesce(xs, '{}'), coalesce(xs, '[]', '[]'), coalesce(xs || '[]', '[]') FROM a").unwrap();
+        let (reads, _) = item_reads("WITH a AS (SELECT jsonb_agg(1) AS xs) SELECT xs, coalesce(xs, '{}'::text::jsonb), coalesce(xs, '[]', '[]'), coalesce(xs || '[]', '[]') FROM a").unwrap();
         assert_eq!(reads, vec![ItemRead::Column { item: 0, column: "xs".into() }, ItemRead::Other, ItemRead::Other, ItemRead::Other]);
         // A defaulted read is a read of the item.
         assert!(item_reads("WITH a AS (SELECT jsonb_agg(1) AS xs) SELECT coalesce(a.xs, '[]') FROM a").is_some());

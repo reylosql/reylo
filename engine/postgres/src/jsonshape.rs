@@ -342,6 +342,12 @@ pub fn is_list(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if matches!(c.ty.kind, Kind::Array(_)))
 }
 
+/// Whether a type is a JSON object of any keys a statement built (`json_object_agg`), which an
+/// empty object is one of.
+pub fn is_record(ty: &Type) -> bool {
+    matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if matches!(&c.ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some()))
+}
+
 /// Every oid a resolved shape reads, so the host can be asked for the ones the registry lacks.
 pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: &mut Vec<u32>) {
     match shape {
@@ -658,7 +664,7 @@ impl Builder<'_> {
                 match (self.walk(first), &c.args[1..]) {
                     (shape, []) => shape,
                     (shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Record { non_null: true, .. } | Shape::Tuple { non_null: true, .. }), _) => shape,
-                    (Shape::Record { values, .. }, [default]) if is_empty_object(default) => Shape::Record { values, non_null: true },
+                    (Shape::Record { values, .. }, [default]) if crate::infer::is_empty_object(default) => Shape::Record { values, non_null: true },
                     (Shape::Array { items, distinct, .. }, [default]) if crate::infer::is_empty_array(default) || (is_array_agg(first) && is_empty_sql_array(default)) => {
                         // A typed empty array is the type both take, and a cast to it may make two
                         // elements one (`int8` to `float8`); a document or a bare `'{}'` casts nothing.
@@ -1448,16 +1454,6 @@ fn is_constructor(expr: &Node) -> bool {
 /// Whether `expr` is a one-argument `array_agg(…)`, not a window's.
 fn is_array_agg(expr: &Node) -> bool {
     matches!(expr.node.as_ref(), Some(NodeEnum::FuncCall(f)) if func_name(f).is_some_and(|n| n == ARRAY_AGG) && f.args.len() == 1 && !f.agg_star && !f.func_variadic && f.over.is_none())
-}
-
-/// Whether `expr` is an empty JSON object: `'{}'`, alone or cast to `json` or `jsonb`, which an
-/// object aggregate's `coalesce` takes the type of.
-fn is_empty_object(expr: &Node) -> bool {
-    match expr.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => matches!(&c.val, Some(protobuf::a_const::Val::Sval(s)) if s.sval == "{}"),
-        Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|arg| matches!(arg.node.as_ref(), Some(NodeEnum::AConst(_))) && is_empty_object(arg)),
-        _ => false,
-    }
 }
 
 /// Whether `expr` is an empty Postgres array: `'{}'`, under casts.

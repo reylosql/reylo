@@ -16,7 +16,8 @@ pub enum Shape {
     Array { items: Box<Shape>, non_null: bool, distinct: bool },
     /// `json[b]_object_agg(k, v)` and `JSON_OBJECTAGG(k, v)`: an object of any keys, each holding
     /// a value of the shape `values`. An aggregate over no rows is NULL, so `non_null` is true only
-    /// where every group has a row or under a `coalesce(…, '{}')`.
+    /// where it always has a row (a group of a plain GROUP BY, a window frame that holds the current
+    /// row) or under a guard of an empty object (`coalesce(…, '{}')`).
     Record { values: Box<Shape>, non_null: bool },
     /// `json[b]_build_array(a, b, …)` and `JSON_ARRAY(a, b, …)`: an array of exactly these values
     /// in order, a NULL one written as a JSON `null`, or, where `skips_nulls` (`ABSENT ON NULL`,

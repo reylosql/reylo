@@ -1,0 +1,1 @@
+with t as (select bucket, jsonb_object_agg(tag, cost) as totals from items group by bucket), l as (select jsonb_agg(id) as ids, jsonb_build_object('n', count(*)) as summary from items where id > 100) select coalesce(t.totals, '{}') as totals, coalesce(l.ids, '{}') as ids, coalesce(l.summary, '{}') as summary, coalesce(t.totals, '[]') as listed from t, l

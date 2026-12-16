@@ -109,7 +109,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `interval` | `string` | `"P1DT2H3M4S"` |
 | `json`, `jsonb` | `Json` | `{ a: 1 }` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10, y: 20 }` |
-| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | the object or array it builds | `{ total: 12.5 }` |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | the object or array it builds | `{ total: 12.5 }` |
 | `bytea` | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | An array | an array of its element type | `["math", "poetry"]` |
 | An enum | the union of its labels | `"admin"` |
@@ -144,7 +144,7 @@ In Rust, `#[reylo::query]` writes these types:
 | `interval` | sqlx's `PgInterval` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
-| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | sqlx's `Json` of what it builds |
+| JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |
 | `bytea`, PostGIS `geometry`, `geography` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
 | `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
@@ -438,7 +438,7 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, `jsonb_agg` and `jsonb_object_agg` return `null`, so their types include `null`. Write `coalesce(jsonb_agg(…), '[]')` for a non-null array or `coalesce(jsonb_object_agg(…), '{}')` for a non-null object (`'{}'::jsonb` and `'{}'::json` work too). With any other default, the column is `Json`.
+Over no rows, `jsonb_agg` and `jsonb_object_agg` return `null`, so their types include `null`. Write `coalesce(jsonb_agg(…), '[]')` for a non-null array or `coalesce(jsonb_object_agg(…), '{}')` for a non-null object (a cast that matches the aggregate, such as `'{}'::jsonb`, works too). With any other default, the column is `Json`.
 
 <Pairs>
 

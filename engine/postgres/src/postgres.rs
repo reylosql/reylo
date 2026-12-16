@@ -1916,19 +1916,19 @@ impl<'a> Engine<'a> {
             return Some(none);
         }
         let spans = self.star_spans(sql, &reads, &places, trust)?;
-        // Each column read straight from an item: by its name there, and whether `coalesce(…, '[]')` defaults it.
-        // Each column read straight from an item, by its name there, whether `coalesce(…, '[]')`
-        // defaults it, and for one a `*` shows, the name its item goes by.
-        let mut wanted: Vec<(usize, usize, &str, bool, Option<&str>)> = Vec::new();
+        // Each column read straight from an item, by its name there, the empty value `coalesce(…,
+        // '[]')` or `coalesce(…, '{}')` defaults it to, and for one a `*` shows, the name its item
+        // goes by.
+        let mut wanted: Vec<(usize, usize, &str, Option<infer::Empty>, Option<&str>)> = Vec::new();
         for ((read, place), spans) in reads.iter().zip(&places).zip(&spans) {
             match (read, place) {
-                (infer::ItemRead::Column { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), false, None)),
-                (infer::ItemRead::Defaulted { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), true, None)),
+                (infer::ItemRead::Column { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), None, None)),
+                (infer::ItemRead::Defaulted { item, column, to }, Some(place)) => wanted.push((place.start, *item, column.as_str(), Some(*to), None)),
                 // A `*` reads each of an item's columns by the name the result gives it.
                 (infer::ItemRead::Star { items: Some(items) }, _) => {
                     for ((name, _), (item, span)) in items.iter().zip(spans) {
                         let infer::Item::Query(item) = item else { continue };
-                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false, name.as_deref())));
+                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), None, name.as_deref())));
                     }
                 }
                 _ => {}
@@ -1956,9 +1956,12 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Some(found) => {
+                    // An empty default keeps what the item builds only where it is one of that
+                    // kind: `'[]'` an array, `'{}'` an object of any keys.
                     out[at] = found.and_then(|b| match defaulted {
-                        false => Some(b),
-                        true => jsonshape::is_list(&b.ty).then_some(jsonshape::Built { non_null: true, ..b }),
+                        None => Some(b),
+                        Some(infer::Empty::Array) => jsonshape::is_list(&b.ty).then_some(jsonshape::Built { non_null: true, ..b }),
+                        Some(infer::Empty::Object) => jsonshape::is_record(&b.ty).then_some(jsonshape::Built { non_null: true, ..b }),
                     })
                 }
                 None => pending = true,
