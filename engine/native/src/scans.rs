@@ -930,7 +930,7 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
 }
 
 /// Why a MySQL plan in another version of explain's JSON than the first says nothing.
-pub const MYSQL_UNREAD: &str = "in another version of explain's JSON than the first, which isn't read";
+const MYSQL_UNREAD: &str = "in another version of explain's JSON than the first, which isn't read";
 
 /// The scans of a MySQL plan, `explain format=json`'s answer, read in the order the catalog answers
 /// what each needs ([`MysqlPlan`]). MySQL plans with the parameters' values, and reads every row of
@@ -976,8 +976,14 @@ pub struct MysqlPlan {
 }
 
 /// The tables a MySQL statement names ([`mysql_aliases`]): by query block, the number MySQL gives
-/// it (`/* select#N */`, a plan's `select_id`), each name in it and the table and database it names.
-pub type MysqlAliases = HashMap<u64, HashMap<String, (String, String)>>;
+/// it (`/* select#N */`, a plan's `select_id`), each name in it and each table and database it
+/// names there.
+pub type MysqlAliases = HashMap<u64, HashMap<String, Vec<(String, String)>>>;
+
+/// Why a whole read of a table MySQL names as it names another in the same query block says
+/// nothing: a subquery's alias, merged into the outer block as a semijoin, can name its table as
+/// the outer one is named, and the plan names both alike.
+const MYSQL_SHARED: &str = "at a name two of its tables share in one query block, so that table wasn't checked";
 
 /// A table [`MysqlPlan`] holds: the query block that reads it, the name the plan gives it, as the
 /// statement spells it and as the server compares it ([`mysql_name`]), its condition and the
@@ -994,12 +1000,17 @@ impl MysqlWhole {
     /// The table and its database, where `aliases` names it and it is not the server's own: one the
     /// rewritten statement doesn't name (a derived table) has no indexes to read. A name the
     /// statement gives one table is that table; a name it gives several, as a UNION's blocks may,
-    /// is the one its own query block gives it.
-    fn table(&self, aliases: &MysqlAliases) -> Option<(String, String)> {
-        let mut named = aliases.values().filter_map(|names| names.get(&self.name));
-        let first = named.next()?;
-        let table = if named.all(|other| other == first) { first } else { aliases.get(&self.block)?.get(&self.name)? };
-        Some(table.clone()).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str()))
+    /// is the one its own query block gives it, and an error where that block gives it several.
+    fn table(&self, aliases: &MysqlAliases) -> Result<Option<(String, String)>, ()> {
+        let mut named = aliases.values().filter_map(|names| names.get(&self.name)).flatten();
+        let Some(first) = named.next() else { return Ok(None) };
+        let table = match (named.all(|other| other == first), aliases.get(&self.block).and_then(|names| names.get(&self.name)).map(Vec::as_slice)) {
+            (true, _) => first,
+            (false, Some([table])) => table,
+            (false, Some(_)) => return Err(()),
+            (false, None) => return Ok(None),
+        };
+        Ok(Some(table.clone()).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str())))
     }
 }
 
@@ -1012,7 +1023,7 @@ impl MysqlPlan {
     /// The tables read whole, each once, as `aliases` names them: those whose indexes
     /// [`MysqlPlan::planned`] needs.
     pub fn tables(&self, aliases: &MysqlAliases) -> Vec<(String, String)> {
-        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases)).collect();
+        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases).ok().flatten()).collect();
         tables.sort();
         tables.dedup();
         tables
@@ -1022,9 +1033,15 @@ impl MysqlPlan {
     /// a table's indexes to their first column, the table and its database as the server compares
     /// them ([`mysql_name`]).
     pub fn planned(self, aliases: &MysqlAliases, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
-        let fold = self.fold;
+        let (fold, mut unchecked) = (self.fold, self.unchecked);
         let scans = self.whole.into_iter().filter_map(|whole| {
-            let key = whole.table(aliases)?;
+            let key = match whole.table(aliases) {
+                Ok(key) => key?,
+                Err(()) => {
+                    unchecked.get_or_insert_with(|| MYSQL_SHARED.to_string());
+                    return None;
+                }
+            };
             let firsts: Vec<&String> = leading.get(&(mysql_name(&key.0, fold), mysql_name(&key.1, fold))).map(|keys| keys.values().collect()).unwrap_or_default();
             // Served as the condition's AND's and OR's nest ([`mysql_served`]).
             if mysql_served(&whole.condition, &whole.name, &firsts, fold) {
@@ -1037,7 +1054,8 @@ impl MysqlPlan {
             let (table, alias) = if whole.name == mysql_name(&table, fold) { (whole.written, None) } else { (table, Some(whole.written)) };
             Some(Scan { table, alias, join, condition: None, columns })
         });
-        Planned { scans: distinct(scans.collect()), unchecked: self.unchecked }
+        let scans = distinct(scans.collect());
+        Planned { scans, unchecked }
     }
 }
 
@@ -1265,7 +1283,9 @@ pub fn mysql_aliases(rewritten: &str, fold: bool) -> MysqlAliases {
         text.push(c);
     }
     pieces.push((false, text, 0));
-    let mut out = MysqlAliases::new();
+    // Each name an alias gives, and each a table's own name gives, by block; a block's alias wins
+    // over a table's own name there.
+    let (mut aliased, mut tabled): (MysqlAliases, MysqlAliases) = Default::default();
     for i in 1..pieces.len() {
         let at = |k: usize| pieces.get(i + k).map(|(name, text, _)| (*name, text.as_str()));
         let (Some((true, db)), Some((false, dot)), Some((true, table))) = (at(0), at(1), at(2)) else { continue };
@@ -1279,11 +1299,21 @@ pub fn mysql_aliases(rewritten: &str, fold: bool) -> MysqlAliases {
             (Some((false, " ")), Some((true, alias)), next) if !next.is_some_and(|(_, t)| t.starts_with('.')) => alias,
             _ => table,
         };
-        let names = out.entry(pieces[i].2).or_default();
-        names.insert(mysql_name(alias, fold), (db.to_string(), table.to_string()));
-        names.entry(mysql_name(table, fold)).or_insert_with(|| (db.to_string(), table.to_string()));
+        let named = (db.to_string(), table.to_string());
+        for (names, name) in [(&mut aliased, alias), (&mut tabled, table)] {
+            let tables = names.entry(pieces[i].2).or_default().entry(mysql_name(name, fold)).or_default();
+            if !tables.contains(&named) {
+                tables.push(named.clone());
+            }
+        }
     }
-    out
+    for (block, names) in tabled {
+        let block = aliased.entry(block).or_default();
+        for (name, tables) in names {
+            block.entry(name).or_insert(tables);
+        }
+    }
+    aliased
 }
 
 #[cfg(test)]
@@ -1545,7 +1575,7 @@ mod tests {
     /// A MySQL plan read through its stages, `tables` naming what the plan calls each table and
     /// `leading` the indexes of each.
     fn mysql_planned(plan: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
-        mysql(plan, false).planned(&HashMap::from([(1, tables.clone())]), leading)
+        mysql(plan, false).planned(&HashMap::from([(1, tables.iter().map(|(name, table)| (name.clone(), vec![table.clone()])).collect())]), leading)
     }
 
     #[test]
@@ -1583,7 +1613,7 @@ mod tests {
         let aliases: HashMap<String, (String, String)> = [("p", "s", "posts"), ("posts", "s", "posts"), ("c", "archive", "calls"), ("calls", "archive", "calls"), ("tables", "information_schema", "tables"), ("é`x", "s", "café"), ("café", "s", "café")].into_iter().map(|(a, db, t)| (a.to_string(), (db.to_string(), t.to_string()))).collect();
         let read = mysql(&plan, false);
         assert!(read.reads_whole());
-        let blocks = HashMap::from([(1, aliases.clone())]);
+        let blocks = HashMap::from([(1, aliases.iter().map(|(name, table)| (name.clone(), vec![table.clone()])).collect())]);
         let named = read.tables(&blocks);
         assert_eq!(named, [("archive".to_string(), "calls".to_string()), ("s".to_string(), "café".to_string()), ("s".to_string(), "posts".to_string())]);
         // Indexes read for those tables alone plan as every table's do.
@@ -1697,13 +1727,13 @@ mod tests {
     #[test]
     fn mysqls_rewritten_statement_names_each_alias() {
         let aliases = mysql_aliases("/* select#1 */ select `m`.`provider` AS `provider`,count(0) AS `count(*)` from `sample`.`models` `m` join `archive`.`calls` `c` where ((`c`.`model` = `m`.`name`) and (`m`.`provider` = '0')) group by `m`.`provider`", false);
-        assert_eq!(aliases[&1].get("m"), Some(&("sample".to_string(), "models".to_string())));
-        assert_eq!(aliases[&1].get("c"), Some(&("archive".to_string(), "calls".to_string())));
+        assert_eq!(aliases[&1].get("m"), Some(&vec![("sample".to_string(), "models".to_string())]));
+        assert_eq!(aliases[&1].get("c"), Some(&vec![("archive".to_string(), "calls".to_string())]));
         let group = mysql_aliases("/* select#1 */ select `c`.`id` AS `id` from `sample`.`calls` `c` left join (`sample`.`peers` `p` join `sample`.`tailtab` `t`) on(((`t`.`id` = `p`.`id`) and (`p`.`label` = 'active'))) where true", false);
-        assert_eq!(group[&1].get("p"), Some(&("sample".to_string(), "peers".to_string())));
+        assert_eq!(group[&1].get("p"), Some(&vec![("sample".to_string(), "peers".to_string())]));
         let bare = mysql_aliases("/* select#1 */ select `sample`.`calls`.`id` AS `id` from `sample`.`calls` where (`sample`.`calls`.`status` = '0')", false);
         assert_eq!(bare[&1].len(), 1);
-        assert_eq!(bare[&1].get("calls"), Some(&("sample".to_string(), "calls".to_string())));
+        assert_eq!(bare[&1].get("calls"), Some(&vec![("sample".to_string(), "calls".to_string())]));
     }
 
     /// A name a UNION's blocks give two tables is each block's own: a block opens at its
@@ -1712,7 +1742,7 @@ mod tests {
     fn a_mysql_name_two_query_blocks_give_two_tables_is_each_blocks_own() {
         let rewritten = "/* select#1 */ select `p`.`id` AS `id` from `s`.`posts` `p` where (`s`.`p`.`topic` = 'a(`b\\') or') union all /* select#2 */ select `p`.`id` AS `id` from `x`.`posts` `p` where (`x`.`p`.`topic` = 'b')";
         let aliases = mysql_aliases(rewritten, false);
-        assert_eq!((aliases[&1].get("p"), aliases[&2].get("p")), (Some(&("s".to_string(), "posts".to_string())), Some(&("x".to_string(), "posts".to_string()))));
+        assert_eq!((aliases[&1].get("p"), aliases[&2].get("p")), (Some(&vec![("s".to_string(), "posts".to_string())]), Some(&vec![("x".to_string(), "posts".to_string())])));
         let plan = json!({"query_block": {"union_result": {"query_specifications": [
             {"query_block": {"select_id": 1, "table": {"table_name": "p", "access_type": "ALL", "attached_condition": "(`s`.`p`.`topic` = 'a(`b\\') or')"}}},
             {"query_block": {"select_id": 2, "table": {"table_name": "p", "access_type": "ALL", "attached_condition": "(`x`.`p`.`topic` = 'b')"}}}
@@ -1733,6 +1763,18 @@ mod tests {
         let leading = HashMap::from([(("s".to_string(), "archive".to_string()), HashMap::from([("by_n".to_string(), "n".to_string())]))]);
         let planned = mysql(&plan, true).planned(&mysql_aliases(rewritten, true), &leading);
         assert_eq!(planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of Foo: no index serves its filter on n"]);
+        // A subquery merged into the outer block as a semijoin, its alias naming its table as the
+        // outer one is named: the plan names both alike, so neither is held to an index, and the
+        // plan says so. A table the block names once is read as before.
+        let rewritten = "/* select#1 */ select `s`.`foo`.`id` AS `id` from `s`.`foo` semi join (`s`.`archive` `foo`) join `s`.`other` where ((`s`.`foo`.`n` = 1) and (`s`.`other`.`k` = 2))";
+        let plan = json!({"query_block": {"select_id": 1, "nested_loop": [
+            {"table": {"table_name": "Foo", "access_type": "ALL", "attached_condition": "(`s`.`foo`.`n` = 1)"}},
+            {"table": {"table_name": "foo", "access_type": "ALL", "attached_condition": "(`s`.`foo`.`n` = `s`.`foo`.`id`)"}},
+            {"table": {"table_name": "other", "access_type": "ALL", "attached_condition": "(`s`.`other`.`k` = 2)"}}
+        ]}});
+        let planned = mysql(&plan, true).planned(&mysql_aliases(rewritten, true), &leading);
+        assert_eq!(planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of other: no index serves its filter on k"]);
+        assert_eq!(planned.unchecked.as_deref(), Some("at a name two of its tables share in one query block, so that table wasn't checked"));
     }
 
     #[test]

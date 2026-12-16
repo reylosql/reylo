@@ -25,6 +25,10 @@ const ACCESS_DENIED: u16 = 1045;
 /// The error a server answers a setting it doesn't have with.
 const UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
 
+/// Why a statement whose session the plan couldn't set to the first version of explain's JSON, or
+/// couldn't read the settings of, says nothing ([`Connection::scans`]).
+const UNSET: &str = "before explaining it, as its session couldn't be set to the first version of explain's JSON";
+
 /// The connection attribute that carries the token of the host's bridge to a Unix socket.
 const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 
@@ -124,10 +128,15 @@ impl Connection {
         // Those of the session's own settings the plan sets its own over, where the server took them.
         let mut over = own.map_or_else(Settings::default, |own| Settings { lock_wait: own.lock_wait.filter(|&n| n != 1), format: own.format.filter(|&v| v != 1) });
         let took = set(&mut self.conn, over.plan()).await.is_ok();
-        // A session left in another version of explain's JSON isn't explained: its plan wouldn't be
-        // read, and on MySQL 8.3 and 8.4 an explain prepared under that version keeps it for as long
+        // A statement is explained only where the session answers in the first version of explain's
+        // JSON, as the plan set it or found it, or the server has no other: another's plan wouldn't
+        // be read, and on MySQL 8.3 and 8.4 an explain prepared under another keeps it for as long
         // as the driver keeps the statement prepared.
-        let mut planned = if took || over.format.is_none() { plan(&mut self.conn, analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(crate::scans::MYSQL_UNREAD.to_string()) }) };
+        let first = match own {
+            Some(own) => own.format.is_none_or(|v| v == 1) || took,
+            None => !self.formats,
+        };
+        let mut planned = if first { plan(&mut self.conn, analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()) }) };
         if !took {
             over = Settings::default();
         }
@@ -1248,6 +1257,15 @@ mod tests {
                 let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout").await.expect("rows");
                 assert_eq!((number(&own[0][0]), number(&own[0][1])), (version, 8));
             }
+            // A session whose settings the plan can't read, which a `sql_select_limit` of 0 hides, isn't
+            // explained, and so has no explain prepared under another version: once they can be read,
+            // the same statement is planned in the first.
+            let analysis = session.analyze("select id from t where n = :n").await.expect("analyzed");
+            session.query("set session sql_select_limit = 0").await.expect("set");
+            let planned = session.connection.scans(&analysis).await.expect("planned");
+            assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some(UNSET)));
+            session.query("set session sql_select_limit = default").await.expect("set");
+            assert_eq!(session.connection.scans(&analysis).await.expect("planned").scans.len(), 1);
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }
