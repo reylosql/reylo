@@ -402,7 +402,7 @@ export type AbortSignal = {
 };
 
 /** What `.run()` and `.try()` take after the parameters: `savepoint` on Postgres alone. */
-export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : {});
+export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : { readonly savepoint?: never });
 
 /** Postgres's option: an error there aborts its transaction, where every other database's undoes only its own statement. */
 export type SavepointOption = {
@@ -505,7 +505,7 @@ export function optionsOf(options: unknown, dialect: Dialect | undefined): { sig
   if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
   for (const key of Object.keys(options)) {
     if (key === "signal" || (key === "savepoint" && dialect === "postgres")) continue;
-    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone: on ${dialect}, a failed statement undoes only itself and leaves its transaction open.`);
+    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone, and this is a ${dialect} statement.`);
     throw new TypeError(`The options after the parameters take ${dialect === "postgres" ? "signal and savepoint" : "signal alone"}; got ${JSON.stringify(key)}.`);
   }
   const { signal, savepoint } = options as SignalOption & SavepointOption;

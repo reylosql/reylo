@@ -399,10 +399,14 @@ test("the option savepoint is Postgres's alone, takes a boolean, is refused amon
   const my = defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", sql: "select 1", params: [], cardinality: "none" });
   const lite = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "none" });
   const never = pgPool(async () => assert.fail("nothing is sent"));
-  // @ts-expect-error MySQL undoes a failed statement alone and keeps its transaction open.
-  await assert.rejects(my.try({} as MysqlClient, {}, { savepoint: true }), /The option savepoint is Postgres's alone: on mysql, a failed statement undoes only itself and leaves its transaction open\./);
+  // @ts-expect-error Postgres's alone.
+  await assert.rejects(my.try({} as MysqlClient, {}, { savepoint: true }), /The option savepoint is Postgres's alone, and this is a mysql statement\./);
   // @ts-expect-error SQLite too.
   await assert.rejects(lite.run(new DatabaseSync(":memory:"), {}, { savepoint: true }), /The option savepoint is Postgres's alone/);
+  // Options kept in a variable carry no savepoint to another database's query either.
+  const options = { savepoint: true } as const;
+  // @ts-expect-error Postgres's alone.
+  await assert.rejects(my.run({} as MysqlClient, {}, options), /Postgres's alone/);
   // @ts-expect-error A boolean.
   await assert.rejects(pg.try(never, {}, { savepoint: "yes" }), /The option savepoint takes a boolean; got string\./);
   await assert.rejects(pg.run(never, {}, { other: true } as never), /The options after the parameters take signal and savepoint; got "other"\./);
