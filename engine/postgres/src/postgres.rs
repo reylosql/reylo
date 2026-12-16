@@ -1272,6 +1272,19 @@ impl<'a> Engine<'a> {
             let delimiter = registry.delimiter(col.type_oid);
             columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None });
         }
+        // Each parameter's columns by its number, gathered once: those it is written to, and those
+        // it is written to whole and bare.
+        let by_number = |list: &[(i32, u32, i32)]| {
+            let mut out: Vec<Vec<(u32, i32)>> = vec![Vec::new(); lexed.params.len()];
+            for &(n, rel, att) in list {
+                if let Some(columns) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|k| out.get_mut(k)) {
+                    columns.push((rel, att));
+                }
+            }
+            out
+        };
+        let (written_to, bare_written_to) = (by_number(&written), by_number(&bare_written));
+        let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
         let params = lexed
             .params
             .iter()
@@ -1282,18 +1295,18 @@ impl<'a> Engine<'a> {
                 // A parameter written whole to a JSON column a CHECK holds to a JSON Schema takes
                 // the values that schema admits, and those of every such column it fills.
                 let sources = self.written.borrow();
-                let schemas: Vec<(String, Validators)> = written.iter().filter(|(n, _, _)| *n == i as i32 + 1).flat_map(|(_, rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
+                let schemas: Vec<(String, Validators)> = written_to[i].iter().flat_map(|(rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
                 let document = if schemas.is_empty() { None } else { crate::schema_type::checked_type(&schemas) };
                 // A bare parameter written whole to a string column a CHECK keeps to a list of
                 // strings takes those strings alone, as its read does: the CHECK refuses every
                 // other value the write could give the column. A cast one is its cast's type,
                 // which may change the value on the way (`varchar(3)` cuts it short).
                 let kept = self.written_values.borrow();
-                let bare = parsed.as_ref().is_some_and(|p| p.bare.iter().any(|(n, _, _)| *n == i as i32 + 1));
-                let values = written
+                let bare = bare_numbers.contains(&(i as i32 + 1));
+                let values = written_to[i]
                     .iter()
-                    .filter(|(n, _, _)| bare && *n == i as i32 + 1)
-                    .filter_map(|(_, rel, att)| kept.get(&(*rel, *att)))
+                    .filter(|_| bare)
+                    .filter_map(|(rel, att)| kept.get(&(*rel, *att)))
                     .fold(None, |known: Option<Vec<String>>, values| Some(match known {
                         Some(known) => known.into_iter().filter(|v| values.contains(v)).collect(),
                         None => values.clone(),
@@ -1304,7 +1317,7 @@ impl<'a> Engine<'a> {
                 // a longer string, so the column's type is the stricter one, never the looser.
                 let modified = {
                     let types = self.column_types.borrow();
-                    let mut typmods = bare_written.iter().filter(|(n, _, _)| *n == i as i32 + 1).map(|(_, rel, att)| types.get(&(*rel, *att)).filter(|(t, _)| *t == o).map(|(_, m)| *m));
+                    let mut typmods = bare_written_to[i].iter().map(|(rel, att)| types.get(&(*rel, *att)).filter(|(t, _)| *t == o).map(|(_, m)| *m));
                     let first = typmods.next().flatten();
                     first.filter(|m| *m >= 0 && typmods.all(|other| other == Some(*m)))
                 };
@@ -1312,13 +1325,13 @@ impl<'a> Engine<'a> {
                 // A bare parameter written whole to a column the CHECKs hold to bounds, a divisor or a
                 // pattern takes them, as it takes the strings above.
                 let held = self.written_facts.borrow();
-                let facts = written
+                let facts = written_to[i]
                     .iter()
-                    .filter(|(n, _, _)| bare && *n == i as i32 + 1)
-                    .filter_map(|(_, rel, att)| held.get(&(*rel, *att)))
+                    .filter(|_| bare)
+                    .filter_map(|(rel, att)| held.get(&(*rel, *att)))
                     .fold(CheckFacts::default(), |known, facts| known.and(facts.clone()));
                 // A parameter written to columns that share one comment carries it.
-                let mut noted = written.iter().filter(|(n, _, _)| *n == i as i32 + 1).map(|(_, rel, att)| comments.written.get(&(*rel, *att)));
+                let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
                 Param { nullable, comment, delimiter: registry.delimiter(o), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }

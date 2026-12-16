@@ -769,8 +769,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.kind = Some(kind);
     // The statement is sent as it is written, but for a type the server named, which is written
     // by that name, so that the run time reads every parameter's type by the name ClickHouse gives it.
+    // Each name's first placeholder, whose type the parameter is held to.
+    let uses = lex::first_places(lexed.placeholders.iter().map(|p| p.name.as_str()));
     typed.rewritten = lex::rewrite_with(sql, &lexed, Target::Braced, &|name, _| {
-        let k = lexed.placeholders.iter().position(|p| p.name == name).unwrap_or(0);
+        let k = uses.get(name).copied().unwrap_or(0);
         match &resolved[k] {
             Some(_) => format!("{{{name}:{}}}", parameters.types[k]),
             None => format!("{{{name}:{}}}", written_type(sql, &lexed.placeholders[k]).unwrap_or_default()),
@@ -780,7 +782,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         .params
         .iter()
         .map(|name| {
-            let ty = &parameters.types[lexed.placeholders.iter().position(|p| &p.name == name).unwrap_or(0)];
+            let ty = &parameters.types[uses.get(name.as_str()).copied().unwrap_or(0)];
             let slot = types::parameter(ty).expect("a type the parameters were held to");
             Param { nullable: slot.nullable, ..Param::new(name.clone(), slot.ty) }
         })
