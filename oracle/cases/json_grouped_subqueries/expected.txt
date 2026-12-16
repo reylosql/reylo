@@ -42,7 +42,7 @@ left_join_group_nullable_key.sql: one () -> { j: jsonb { k: string?, kk: string?
 left_join_outer.sql: many () -> { j: jsonb { k: int64?, t: string?, c: int64 }? }
 left_join_sub.sql: one () -> { j: jsonb { n: int64, m: string?, a: string?[], aa: int32?[], s: int64?, ba: boolean?, sa: string? }? }
 limit_zero.sql: one () -> { j: jsonb { t: string, a: int64[] }? }
-many_aggregates.sql: one () -> { j: jsonb { s: int64, a: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', mx: string, sa: string, ba: boolean, ev: boolean, aa: string?[], oa: any, pc: number(double) | 'NaN' | 'Infinity' | '-Infinity', mo: string, bo: int32 }? }
+many_aggregates.sql: one () -> { j: jsonb { s: int64, a: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', mx: string, sa: string, ba: boolean, ev: boolean, aa: string?[], oa: { *: int32? }, pc: number(double) | 'NaN' | 'Infinity' | '-Infinity', mo: string, bo: int32 }? }
 nested_agg_mid.sql: one () -> { j: jsonb { m: int64?, k: int32 }? }
 nested_inner_own.sql: one () -> { j: jsonb { t: string, c: int64, m: { x: int32, a: int64[] }? }? }
 nested_mid_level.sql: one () -> { j: jsonb { t: string, m: int64?, a: int64[]? }? }

@@ -1,0 +1,1 @@
+select coalesce(jsonb_object_agg(tag, cost), '[]') as list, coalesce(jsonb_object_agg(tag, cost), '{"a": 1}') as filled, coalesce(jsonb_object_agg(tag, cost), jsonb_build_object()) as built from empty_items
