@@ -1202,7 +1202,7 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
 }
 
 /// Whether an expression calls a window function of its own query: not inside a subquery.
-fn calls_window(e: &Expr) -> bool {
+pub(crate) fn calls_window(e: &Expr) -> bool {
     match e {
         Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),

@@ -1177,7 +1177,7 @@ fn rowless(q: &Query, width: usize, columns: &crate::mysql_shape::Columns, hidde
     (s.projection.iter().enumerate().filter(|(_, i)| item_expr(i).is_some_and(reads)).map(|(i, _)| i).collect(), flagged)
 }
 
-fn item_expr(item: &SelectItem) -> Option<&Expr> {
+pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
@@ -1304,8 +1304,8 @@ pub(crate) fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
 
 /// Whether an expression calls an aggregate that is its query's: one at this level, not under
 /// OVER, or one in the WHERE of a subquery, which can only be an outer query's. An aggregate in a
-/// subquery's own select list is taken for the subquery's. A part the walk does not read counts by
-/// its text, an aggregate's name anywhere in it.
+/// subquery's own select list is taken for the subquery's. Every form MySQL writes is walked; a
+/// part the walk does not read counts by its text, an aggregate's name anywhere in it.
 pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     let hidden = |q: &Query| match q.body.as_ref() {
         SetExpr::Select(s) => s.selection.as_ref().is_some_and(calls_aggregate),
@@ -1319,8 +1319,35 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
                 || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
                 || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. }
+        | Expr::Ceil { expr: inner, .. }
+        | Expr::Floor { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => calls_aggregate(inner),
+        Expr::Prefixed { value, .. } => calls_aggregate(value),
         Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
+        Expr::Position { expr, r#in } => calls_aggregate(expr) || calls_aggregate(r#in),
+        Expr::Like { expr, pattern, escape_char, .. } => calls_aggregate(expr) || calls_aggregate(pattern) || escape_char.as_deref().is_some_and(calls_aggregate),
+        Expr::RLike { expr, pattern, .. } => calls_aggregate(expr) || calls_aggregate(pattern),
+        Expr::InList { expr, list, .. } => calls_aggregate(expr) || list.iter().any(calls_aggregate),
+        Expr::Between { expr, low, high, .. } => calls_aggregate(expr) || calls_aggregate(low) || calls_aggregate(high),
+        Expr::Substring { expr, substring_from, substring_for, .. } => calls_aggregate(expr) || substring_from.as_deref().is_some_and(calls_aggregate) || substring_for.as_deref().is_some_and(calls_aggregate),
+        Expr::Trim { expr, trim_what, trim_characters, .. } => calls_aggregate(expr) || trim_what.as_deref().is_some_and(calls_aggregate) || trim_characters.iter().flatten().any(calls_aggregate),
+        Expr::Interval(i) => calls_aggregate(&i.value),
+        Expr::MemberOf(m) => calls_aggregate(&m.value) || calls_aggregate(&m.array),
+        Expr::Tuple(items) => items.iter().any(calls_aggregate),
+        Expr::MatchAgainst { .. } => false,
         Expr::Case { operand, conditions, else_result, .. } => {
             operand.as_deref().is_some_and(calls_aggregate) || conditions.iter().any(|c| calls_aggregate(&c.condition) || calls_aggregate(&c.result)) || else_result.as_deref().is_some_and(calls_aggregate)
         }
