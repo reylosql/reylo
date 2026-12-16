@@ -393,6 +393,88 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   }
 });
 
+test("Postgres: an object aggregate's values are typed as its value is, under any key, a numeric's exact digits among them, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket text not null, tag text not null, cost numeric(30,12) not null, qty bigint, note text, ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true)`;
+  const own = await postgresDatabase("reylo_json_object_aggregates", setup);
+  const root = project(own.url, "pg");
+  const totals = `select bucket, jsonb_object_agg(tag, cost) as totals, json_object_agg(tag, jsonb_build_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
+  const fallback = `select coalesce(jsonb_object_agg(tag, cost), '{}') as totals from amounts where id > :above::int\n`;
+  const quantities = `select jsonb_object_agg(tag, qty) as quantities from amounts where id > :above::int\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "totals.sql": totals, "fallback.sql": fallback, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["totals.sql"]!).slice(-1), ["export type Row = { bucket: string; totals: { [key: string]: string }; notes: { [key: string]: { note: string | null; paid: boolean | null } } };"]);
+    assert.deepEqual(types(declared["fallback.sql"]!).slice(-1), ["export type Row = { totals: { [key: string]: string } };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: { [key: string]: number | null } | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "totals", totals);
+    const guarded = await built(root, "fallback", fallback);
+    const counted = await built(root, "quantities", quantities);
+    for (const db of [own.sql, client]) {
+      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      assert.deepEqual(rows, [
+        { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: true }, beta: { note: null, paid: false } } },
+        { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: true } } },
+      ]);
+      // A key named `__proto__` is a key like any other, never the object's prototype.
+      assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
+      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: an object aggregate's values are typed as its value is, under any key, a DECIMAL's exact digits among them, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const setup = `create table amounts (id int primary key, bucket varchar(20) not null, tag varchar(30) not null, cost decimal(30,12) not null, qty bigint, note varchar(30), ok boolean);
+    insert into amounts values (1, 'busy', 'alpha', 1234567890123456.123456789012, 9007199254740993, 'warm', true), (2, 'busy', 'beta', 15.000000000001, null, null, false),
+      (3, 'small', '__proto__', 3.15, 3, 'fine', null), (4, 'small', '36/a~7', 1.225, 9, 'steady', true)`;
+  const own = await mysqlDatabase("reylo_json_object_aggregates", setup);
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const totals = `select bucket, json_objectagg(tag, cost) as totals, json_objectagg(tag, json_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
+  const fallback = `select coalesce(json_objectagg(tag, cost), json_object()) as totals from amounts where id > :above\n`;
+  const quantities = `select json_objectagg(tag, qty) as quantities from amounts where id > :above\n`;
+  try {
+    const declared = await declarations(root, { "totals.sql": totals, "fallback.sql": fallback, "quantities.sql": quantities });
+    assert.deepEqual(types(declared["totals.sql"]!).slice(-1), ["export type Row = { bucket: string; totals: { [key: string]: string }; notes: { [key: string]: { note: string | null; paid: number | null } } };"]);
+    assert.deepEqual(types(declared["fallback.sql"]!).slice(-1), ["export type Row = { totals: { [key: string]: string } };"]);
+    assert.deepEqual(types(declared["quantities.sql"]!).slice(-1), ["export type Row = { quantities: { [key: string]: number | null } | null };"]);
+    await closeSessions();
+    const byBucket = await built(root, "totals", totals);
+    const guarded = await built(root, "fallback", fallback);
+    const counted = await built(root, "quantities", quantities);
+    for (const db of [own.db, mariadb]) {
+      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      assert.deepEqual(rows, [
+        { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: 1 }, beta: { note: null, paid: 0 } } },
+        { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: 1 } } },
+      ]);
+      assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
+      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any width, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_bit", "create table flags (id int primary key, b bit(1), b8 bit(8), b16 bit(16)); insert into flags values (1, b'1', 5, 258), (2, b'0', 0, 0), (3, null, null, null)");
   const root = project(own.url, "mysql2");
