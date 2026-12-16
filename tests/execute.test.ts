@@ -1013,6 +1013,26 @@ test("mysql: mariadb's query() gets each statement with its values written in by
   // A stream, which no text can hold, and a query defined by hand without the places of its placeholders are refused.
   await assert.rejects(execute(mariadb as never, ins, { s: Readable.from(["hello"]) }) as Promise<unknown>, /which can't hold a stream\. Pass its bytes\./);
   await assert.rejects(execute(mariadb as never, { dialect: "mysql", sql: "select :n as n", params: ["n"], text: "select ? as n", order: ["n"] }, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
+  // A literal stands apart from a word beside it, as a bound value does, and a string beside another quoted string, which MySQL would join to it, is refused.
+  const at = (text: string): QueryModule<"mysql"> => ({ dialect: "mysql", sql: text, params: ["v"], text, order: ["v"], marks: [[text.indexOf("?"), text.indexOf("?") + 1]] });
+  sent.length = 0;
+  await execute(mariadb as never, at("select ?e1, 1"), { v: 5 });
+  await execute(mariadb as never, at("select ?abc"), { v: "x" });
+  await assert.rejects(execute(mariadb as never, at("select ? 'alias'"), { v: "x" }) as Promise<unknown>, /beside another quoted string, which MySQL would join to it/);
+  assert.deepEqual(sent, ["select 5 e1, 1", "select 'x' abc"]);
+  // On a Pool, a Date takes the driver's literal from a connection the pool hands out: a Pool's own escape() may have none to ask.
+  sent.length = 0;
+  const conn = { escape: (v: unknown) => (v instanceof Date ? "'1970-01-01 00:00:00.000'" : "'?'"), query: async (options: { sql: string }) => (sent.push(options.sql), []), release: async () => void sent.push("released") };
+  const pool = {
+    batch: async () => ({}),
+    escape: () => {
+      throw new Error("Cannot escape value: the pool has no connection");
+    },
+    getConnection: async () => conn,
+    query: async () => Promise.reject(new Error("the pool ran the statement itself")),
+  };
+  await execute(pool as never, ins, { s: new Date(0) });
+  assert.deepEqual(sent, ["insert into t (s) values ('1970-01-01 00:00:00.000')", "released"]);
 });
 
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs a statement whose build read its strings under NO_BACKSLASH_ESCAPES on a session that reads them so, with its value at its own placeholder, where the driver's own scan would write the value into one of its strings", { skip: mariadbLive }, async () => {

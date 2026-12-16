@@ -293,6 +293,9 @@ function mysqlLiteral(v: unknown, m: AnyClient, escapes: boolean): string {
   return stringLiteral(JSON.stringify(v), escapes);
 }
 
+/** Whether a character beside a placeholder could continue the literal written there (`?'a'`, `?e1`), which a space keeps apart. */
+const joins = (c: string | undefined) => c !== undefined && /[\w$'"`.]|[^\x00-\x7f]/.test(c);
+
 /** `text` with the placeholder at each mark replaced by its value's `literal`. */
 function inlineMysql(text: string, marks: Marks, values: unknown[], literal: (v: unknown) => string): string {
   if (marks.length !== values.length) throw new TypeError(`reylo has ${marks.length} placeholders for ${values.length} values in this MySQL statement.`);
@@ -300,7 +303,10 @@ function inlineMysql(text: string, marks: Marks, values: unknown[], literal: (v:
   let at = 0;
   marks.forEach(([start, end], i) => {
     if (text.slice(start, end) !== "?") throw new TypeError(`reylo cannot write a value into this MySQL statement at ${start}, which holds ${JSON.stringify(text.slice(start, end))}, not a placeholder ?.`);
-    out += text.slice(at, start) + literal(values[i]);
+    const written = literal(values[i]);
+    // MySQL joins quoted strings that stand side by side into one, which a bound value never is.
+    if (written.startsWith("'") && (/['"]\s*$/.test(text.slice(0, start)) || /^\s*['"]/.test(text.slice(end)))) throw new TypeError(`reylo cannot write a string into this MySQL statement at ${start}, beside another quoted string, which MySQL would join to it into one. Put AS before a quoted alias.`);
+    out += text.slice(at, start) + (joins(text[start - 1]) ? " " : "") + written + (joins(text[end]) ? " " : "");
     at = end;
   });
   return out + text.slice(at);
@@ -507,14 +513,17 @@ async function mariadbWritten<T>(c: AnyClient, text: string, marks: Marks | unde
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
   const reads = values.length > 0 && (built !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
   const pool = typeof c.getConnection === "function" && typeof c.release !== "function";
+  // A Date and a geometry take the driver's own literal, from escape(), which a Pool gives only from a connection it holds.
+  const escaped = pool && values.some((v) => v instanceof Date || isGeometry(v));
   const written = (conn: AnyClient, escapes: boolean) => (values.length ? inlineMysql(text, marks!, values, (v) => (isGeometry(v) ? conn.escape(v) : mysqlLiteral(v, conn, escapes))) : text);
   const body = async (handed: () => void) => {
     // Where the session needs no read, the statement goes to the driver before anything is awaited,
     // so that a call made on the connection next, its own rollback() too, follows it.
-    if (!reads) return await handing(run(c, written(c, true)), handed);
+    if (!reads && !escaped) return await handing(run(c, written(c, true)), handed);
     const pooled = pool ? await answer<AnyClient>((done) => c.getConnection(done)) : undefined;
     const conn = pooled ?? c;
     try {
+      if (!reads) return await handing(run(conn, written(conn, true)), handed);
       // Where a value holds a character outside ASCII, the read also has the driver write 中, whose
       // bytes show the charset it writes the text in: the session's charset says how the server
       // reads the text, not how the driver writes it, which a server that reports no change of
