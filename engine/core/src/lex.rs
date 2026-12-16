@@ -1712,6 +1712,7 @@ mod tests {
         assert_eq!(names("insert into \"T\" (a) :p::rows(a int)", Dialect::Postgres), ["p"]);
         assert_eq!(names("select json_object('k' value :a), x from t where y between :b and :c order by z limit :d", Dialect::Postgres), ["a", "b", "c", "d"]);
         assert_eq!(names("select substring(x from :a for :b), x at time zone :c from t where x like :d escape :e", Dialect::Postgres), ["a", "b", "c", "d", "e"]);
+        assert_eq!(names("update t set qty = case id when :i0 then :q0 when :i1 then :q1 else qty end where id in (:i0, :i1)", Dialect::Postgres), ["i0", "q0", "i1", "q1"]);
         // A structured parameter before the colon is read as the table or query it expands to.
         assert_eq!(names("insert into t :p::rows(a int, b text default 'x') returning json_object(k :v), :w", Dialect::Postgres), ["p", "w"]);
         // Where the grammar refuses the text before the colon, a name with whitespace after it
