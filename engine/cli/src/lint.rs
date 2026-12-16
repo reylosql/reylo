@@ -144,7 +144,7 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(
         };
         // A plan stopped at another session's lock on a table the statement names checked nothing:
         // its line says so, and the run goes on, as for an analysis that met the lock.
-        let planned = match session.scans(&input.sql, &analysis).await {
+        let planned = match window.scans(session, &input.sql, &analysis).await {
             Ok(planned) => planned,
             Err(Failure::Locked(message) | Failure::Error(message)) => {
                 erring += 1;

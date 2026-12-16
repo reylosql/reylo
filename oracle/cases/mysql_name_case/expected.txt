@@ -30,8 +30,8 @@ update_alias_target.sql: none (v: int32) -> {  }
 update_nullable_cast.sql: none (v: int32?) -> {  }
 update_target.sql: none (v: int32) -> {  }
 view_reads_keyless_twin.sql: many () -> { v: int | bigint? }
-view_twin_table.sql: many () -> { v: int | bigint? }
-view_twin_view_first.sql: many () -> { v: int | bigint? }
+view_twin_table.sql: many () -> { v: int? }
+view_twin_view_first.sql: many () -> { v: int? }
 wildcard_derived_first.sql: many () -> { kid: int }
 wildcard_table_first.sql: many () -> { kid: int }
 with_lower_table_upper.sql: many () -> { v: int? }

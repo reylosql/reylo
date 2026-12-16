@@ -71,6 +71,8 @@ object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }
 object_in_with.sql: many () -> { o: json? }
 object_key_case.sql: many () -> { o: json { ID: int32, id: string } }
+object_key_odbc_date.sql: one () -> { o: json? }
+object_key_odbc_upper_case.sql: one () -> { o: json { 2020-1-1: int64 } }
 object_left_join.sql: many () -> { o: json { user: int32, post: int32?, title: string? } }
 object_nested.sql: many () -> { o: json { user: { id: int32, name: string }, meta: { email: string? } } }
 object_null_literal_field.sql: many () -> { o: json { a: any, b: int64?, c: int32? } }

@@ -63,7 +63,7 @@
 
 use crate::api::{Analysis, Column, Diagnostic, Param, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::tree::{Flow, Item, Operands, Pick};
+use crate::tree::{Flow, Item, Operands, Pick, Tree};
 use crate::types::{self, Arg, Named};
 use reylo_engine_core::analysis::{self, ResultTarget};
 use reylo_engine_core::api::DbError;
@@ -88,10 +88,10 @@ const SETTINGS_READ: [&str; 2] = [INFERS, KEEPS_NULLABLE];
 const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable')";
 
 const DESCRIBE: &str = "DESCRIBE (\n";
-const TREE: &str = "EXPLAIN QUERY TREE\n";
+pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// Asks the tree as the server resolves the statement, before its passes rewrite it: there an `if`
 /// whose condition the server knows still holds both its branches.
-const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
+pub(crate) const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
 const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
@@ -187,15 +187,6 @@ fn type_end(text: &str) -> usize {
     i.min(b.len())
 }
 
-/// The spans a walk over the statement's code steps over whole: its strings, quoted names and
-/// comments, and every placeholder but `but`, whose type may hold parentheses of its own.
-fn skipped(lexed: &Lexed, but: &Placeholder) -> Vec<(usize, usize)> {
-    let mut spans = lexed.opaque.clone();
-    spans.extend(lexed.placeholders.iter().filter(|p| p.start != but.start).map(|p| (p.start, p.end)));
-    spans.sort_unstable();
-    spans
-}
-
 fn is_comment(sql: &str, start: usize) -> bool {
     lex::is_comment(&sql[start..])
 }
@@ -204,28 +195,30 @@ fn is_comment(sql: &str, start: usize) -> bool {
 /// Unicode's spaces.
 const TEXT: Rules = Rules::of(Dialect::Clickhouse);
 
-/// The end of the code before `at`: past the whitespace and comments that stand between.
+/// The end of the code before `at`: past the whitespace and comments that stand between. The
+/// lexer's spans are in order and none overlaps another, so one ends at `at` at most.
 fn code_before(sql: &str, lexed: &Lexed, mut at: usize) -> usize {
     let b = sql.as_bytes();
     loop {
         while let Some(c) = sql[..at].chars().next_back().filter(|c| TEXT.space_at(b, at - c.len_utf8()) == c.len_utf8()) {
             at -= c.len_utf8();
         }
-        match lexed.opaque.iter().find(|&&(start, end)| end == at && is_comment(sql, start)) {
-            Some(&(start, _)) => at = start,
-            None => return at,
+        match lexed.opaque.binary_search_by_key(&at, |&(_, end)| end).map(|k| lexed.opaque[k]) {
+            Ok((start, _)) if is_comment(sql, start) => at = start,
+            _ => return at,
         }
     }
 }
 
-/// The start of the code at or after `at`: past whitespace and comments.
+/// The start of the code at or after `at`: past whitespace and comments. One of the lexer's spans
+/// starts at `at` at most.
 fn code_after(sql: &str, lexed: &Lexed, mut at: usize) -> usize {
     let b = sql.as_bytes();
     loop {
         at = TEXT.skip_spaces(b, at);
-        match lexed.opaque.iter().find(|&&(start, _)| start == at && is_comment(sql, start)) {
-            Some(&(_, end)) => at = end,
-            None => return at,
+        match lexed.opaque.binary_search_by_key(&at, |&(start, _)| start).map(|k| lexed.opaque[k]) {
+            Ok((start, end)) if is_comment(sql, start) => at = end,
+            _ => return at,
         }
     }
 }
@@ -240,64 +233,83 @@ fn word_before(sql: &str, end: usize) -> (String, usize) {
     (sql[start..end].to_ascii_lowercase(), start)
 }
 
-/// Where the placeholder `p` stands, as the words before it say. This is read off the text, not a
-/// tree: it decides how the first question is written, before the server has said anything, and
-/// the one answer that places a parameter without reading it, the tree of a statement as parsed,
-/// is of a SELECT alone. A place it misses, as `FETCH FIRST {n:UInt8} ROWS` is, is found by
-/// asking ([`Position::Constant`]); one it takes for an `IN`, as `position(s IN {p:String})`,
-/// only writes a constant where a column would do.
-fn position(sql: &str, lexed: &Lexed, p: &Placeholder) -> Position {
+/// Where each placeholder of the statement stands, by its index, as the words before it say. This
+/// is read off the text, not a tree: it decides how the first question is written, before the
+/// server has said anything, and the one answer that places a parameter without reading it, the
+/// tree of a statement as parsed, is of a SELECT alone. A place it misses, as
+/// `FETCH FIRST {n:UInt8} ROWS` is, is found by asking ([`Position::Constant`]); one it takes for an
+/// `IN`, as `position(s IN {p:String})`, only writes a constant where a column would do.
+///
+/// A placeholder stands where the words just before it say ([`placed`]), and otherwise where the
+/// parentheses it stands in say, the innermost that decides ([`opened`]). One walk over the code
+/// finds those, as far as the last placeholder: it keeps, for each parenthesis still open, what a
+/// placeholder inside it is. It steps over each string, quoted name, comment and placeholder whole
+/// ([`not_code`]), a placeholder's type holding parentheses of its own; the lexer reads each where
+/// the one before it ends, so they are in order and none overlaps another.
+fn positions(sql: &str, lexed: &Lexed) -> Vec<Position> {
+    let Some(last) = lexed.placeholders.last() else { return Vec::new() };
+    let b = sql.as_bytes();
+    let spans = not_code(lexed);
+    let mut open: Vec<Position> = Vec::new();
+    let mut inside = vec![Position::Value; lexed.placeholders.len()];
+    let (mut i, mut next) = (0, 0);
+    while i < last.end {
+        if let Some(&(start, end)) = spans.get(next).filter(|&&(start, _)| start == i) {
+            if let Ok(k) = lexed.placeholders.binary_search_by_key(&start, |p| p.start) {
+                inside[k] = open.last().copied().unwrap_or(Position::Value);
+            }
+            (i, next) = (end, next + 1);
+            continue;
+        }
+        match b[i] {
+            b'(' => {
+                let around = open.last().copied().unwrap_or(Position::Value);
+                open.push(opened(sql, lexed, i).unwrap_or(around));
+            }
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    lexed.placeholders.iter().zip(inside).map(|(p, inside)| placed(sql, lexed, p).unwrap_or(inside)).collect()
+}
+
+/// Where the words just before the placeholder `p` say it stands, where they do: straight after
+/// `LIMIT` or `OFFSET`, after the comma of `LIMIT offset, count`, or after `IN`, `NOT IN` or their
+/// `GLOBAL` forms, which all end with the word.
+fn placed(sql: &str, lexed: &Lexed, p: &Placeholder) -> Option<Position> {
     let b = sql.as_bytes();
     let before = code_before(sql, lexed, p.start);
     match word_before(sql, before).0.as_str() {
-        "limit" => return Position::Limit,
-        "offset" => return Position::Offset,
-        // `IN`, `NOT IN` and their `GLOBAL` forms all end with the word.
-        "in" => return Position::In,
+        "limit" => return Some(Position::Limit),
+        "offset" => return Some(Position::Offset),
+        "in" => return Some(Position::In),
         _ => {}
     }
     // `LIMIT offset, count`: the count, after a comma that follows the offset's one word.
     if before > 0 && b[before - 1] == b',' {
         let offset_end = code_before(sql, lexed, before - 1);
-        let offset_start = lexed.placeholders.iter().find(|q| q.end == offset_end).map_or_else(|| word_before(sql, offset_end).1, |q| q.start);
+        let offset_start = lexed.placeholders.binary_search_by_key(&offset_end, |q| q.end).map_or_else(|_| word_before(sql, offset_end).1, |k| lexed.placeholders[k].start);
         if offset_start < offset_end && word_before(sql, code_before(sql, lexed, offset_start)).0 == "limit" {
-            return Position::Limit;
+            return Some(Position::Limit);
         }
     }
-    // The parentheses the placeholder stands in, and each around those: the list of an `IN`, as in
-    // `x IN (1, {n:UInt8})`, a tuple or a call inside it too, as in `(a, b) IN ((1, {n:UInt8}))`,
-    // since the whole list is a set of constants as the statement runs; and not the subquery an
-    // `IN` reads, whose parameters are values as anywhere.
-    let skip = skipped(lexed, p);
-    let mut i = p.start;
-    loop {
-        let (mut depth, mut open) = (0usize, None);
-        while i > 0 {
-            if let Some(&(start, _)) = skip.iter().find(|&&(_, end)| end == i) {
-                i = start;
-                continue;
-            }
-            i -= 1;
-            match b[i] {
-                b')' => depth += 1,
-                b'(' if depth == 0 => {
-                    open = Some(i);
-                    break;
-                }
-                b'(' => depth -= 1,
-                _ => {}
-            }
-        }
-        let Some(open) = open else { return Position::Value };
-        let first = code_after(sql, lexed, open + 1);
-        let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
-        if matches!(word.as_str(), "select" | "with" | "from") {
-            return Position::Value;
-        }
-        if word_before(sql, code_before(sql, lexed, open)).0 == "in" {
-            return Position::In;
-        }
+    None
+}
+
+/// What the parenthesis at `open` makes of a placeholder inside it, where it decides: the list of
+/// an `IN`, as in `x IN (1, {n:UInt8})`, a tuple or a call inside it too, as in
+/// `(a, b) IN ((1, {n:UInt8}))`, since the whole list is a set of constants as the statement runs;
+/// and a subquery, an `IN`'s too, whose parameters are values as anywhere.
+fn opened(sql: &str, lexed: &Lexed, open: usize) -> Option<Position> {
+    let first = code_after(sql, lexed, open + 1);
+    let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
+    if matches!(word.as_str(), "select" | "with" | "from") {
+        return Some(Position::Value);
     }
+    (word_before(sql, code_before(sql, lexed, open)).0 == "in").then_some(Position::In)
 }
 
 /// The texts a statement commonly computes with as it reads a string: plain letters first, then
@@ -632,7 +644,7 @@ fn set_clauses(rows: &[Vec<Value>]) -> usize {
 const HIDDEN: &str = "The server's description of this statement leaves out a SETTINGS clause it holds, as it does where one sets limit or offset, so Reylo cannot read what the clause changes: write LIMIT and OFFSET in the statement instead.";
 
 /// The lines of a tree the server answers with, a row a line.
-fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
+pub(crate) fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
     rows.iter().filter_map(|row| row.first().and_then(as_str)).flat_map(str::lines).collect()
 }
 
@@ -707,6 +719,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             None => None,
         });
     }
+    // Each name's first placeholder, whose type the parameter is held to.
+    let uses = lex::first_places(lexed.placeholders.iter().map(|p| p.name.as_str()));
     let mut declared: Vec<Named> = Vec::with_capacity(lexed.placeholders.len());
     let mut refused: Vec<Diagnostic> = Vec::new();
     for (k, p) in lexed.placeholders.iter().enumerate() {
@@ -723,7 +737,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         } else if ty.holds("Variant") {
             // A Variant's text does not say which of its types a value is: 7 reads as a number and as a string.
             refused.push(at(p, format!("{text} is a Variant, whose value's text does not say which of its types it is: declare the parameter with the one type it has."), 10));
-        } else if let Some(first) = lexed.placeholders[..k].iter().position(|q| q.name == p.name).filter(|&first| declared[first] != ty) {
+        } else if let Some(&first) = uses.get(p.name.as_str()).filter(|&&first| first < k && declared[first] != ty) {
             refused.push(at(p, format!("The parameter {} is declared {} here and {} at its first use: declare it with one type.", p.name, ty, declared[first]), 3));
         }
         declared.push(ty);
@@ -731,7 +745,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if !refused.is_empty() {
         return refuse(refused);
     }
-    let mut parameters = Parameters::of(declared, lexed.placeholders.iter().map(|p| position(sql, &lexed, p)).collect());
+    let mut parameters = Parameters::of(declared, positions(sql, &lexed));
     // The statement without what follows it: a `;`, and the whitespace and comments after one.
     let in_text = |i: usize| lexed.opaque.iter().any(|&(start, end)| start <= i && i < end) || lexed.placeholders.iter().any(|p| p.start <= i && i < p.end);
     let body = &sql[..sql.bytes().enumerate().find(|&(i, c)| c == b';' && !in_text(i)).map_or(sql.len(), |(i, _)| i)];
@@ -758,7 +772,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The statement is sent as it is written, but for a type the server named, which is written
     // by that name, so that the run time reads every parameter's type by the name ClickHouse gives it.
     typed.rewritten = lex::rewrite_with(sql, &lexed, Target::Braced, &|name, _| {
-        let k = lexed.placeholders.iter().position(|p| p.name == name).unwrap_or(0);
+        let k = uses.get(name).copied().unwrap_or(0);
         match &resolved[k] {
             Some(_) => format!("{{{name}:{}}}", parameters.types[k]),
             None => format!("{{{name}:{}}}", written_type(sql, &lexed.placeholders[k]).unwrap_or_default()),
@@ -768,7 +782,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         .params
         .iter()
         .map(|name| {
-            let ty = &parameters.types[lexed.placeholders.iter().position(|p| &p.name == name).unwrap_or(0)];
+            let ty = &parameters.types[uses.get(name.as_str()).copied().unwrap_or(0)];
             let slot = types::parameter(ty).expect("a type the parameters were held to");
             Param { nullable: slot.nullable, ..Param::new(name.clone(), slot.ty) }
         })
@@ -829,10 +843,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
-    if crate::tree::setting(&parsed_lines, "additional_table_filters") == Some(true) {
+    let parsed_tree = Tree::read(&parsed_lines, &[]);
+    if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
         return refuse(vec![whole(sql, "The statement sets additional_table_filters, which the type check reads every table as empty with, since a scalar subquery's type follows the rows a table holds: set it in the user's profile instead.", 10, None)]);
     }
-    let tables = crate::tree::tables(&parsed_lines);
+    let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
     let emptied = |names: &[&String]| {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
@@ -847,6 +862,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // rewrites only once a parameter is one shows there, as a tuple compared with a parameter's
     // tuple becomes an `and` of the comparisons of its parts.
     let valued = values.map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
+    // What running it may do, read off the tree of the text the tree above is of, asked with these,
+    // and whether the session or the statement gives every result row a filter, which is SQL too.
+    let session_filter = settings.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.first().and_then(as_str) == Some("additional_result_filter") && row.get(1).and_then(as_str).is_some_and(|value| !value.is_empty())));
+    let filtered = session_filter || crate::tree::setting(&parsed_lines, "additional_result_filter") == Some(true);
+    let capabilities = crate::does::of_select(&tree_text, filtered, host);
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {
@@ -913,16 +933,17 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // A limit a parameter gives is the caller's: the tree shows it folded from the value it was
     // read with, which is no number the statement fixes.
     let lines: Vec<&str> = tree.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
+    let shown = Tree::read(&lines, &[]);
     // What a result in rows cannot carry, or a setting of the statement's own would write otherwise,
     // where the tree shows each SETTINGS clause the statement has.
-    if ast.as_ref().is_ok_and(|ast| crate::tree::clauses(&lines).is_some_and(|shown| shown < set_clauses(ast))) {
+    if ast.as_ref().is_ok_and(|ast| shown.as_ref().is_some_and(|tree| tree.clauses() < set_clauses(ast))) {
         return refuse(vec![whole(sql, HIDDEN, 10, None)]);
     }
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
     // A tree the server doesn't show proves nothing.
-    let proven = crate::tree::rows(&lines).and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
+    let proven = shown.as_ref().map(Tree::rows).unwrap_or_default().and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
     let proven = match valued {
         Some(valued) => proven.and(valued?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows_with_values(&node_lines(&rows)))),
         None => proven,
@@ -947,9 +968,13 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.columns = columns;
     typed.cardinality = cardinality;
     typed.cardinality_reason = reason.map(String::from);
-    typed.read_only = true;
+    // A SELECT writes nothing where it does nothing but read tables: a function it calls, a view it
+    // reads or a table's engine may write, run a command or reach past the database.
+    let capabilities = capabilities?;
+    typed.read_only = crate::does::reads_only(&capabilities);
+    typed.capabilities = Some(capabilities);
     // ClickHouse names a column with no alias by its expression's text, which is no name to rely on.
-    let items = parsed.as_ref().ok().and_then(|rows| crate::tree::items(&node_lines(rows)));
+    let items = parsed_tree.as_ref().and_then(Tree::items);
     let targets = targets(sql, &typed.columns, items);
     analysis::names(sql, Dialect::Clickhouse, &mut typed, Some(&targets), &|_| None);
     // A name ClickHouse makes of an expression holds each constant in it, a parameter's value too,
@@ -1005,13 +1030,8 @@ fn difference(first: (&[Vec<Value>], &str), second: (&[Vec<Value>], &str), typed
 
 /// The parameter at `k` once among those of its name, so that one parameter is asked about once.
 fn once(lexed: &Lexed, indexes: impl Iterator<Item = usize>) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    for k in indexes {
-        if !out.iter().any(|&j| lexed.placeholders[j].name == lexed.placeholders[k].name) {
-            out.push(k);
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    indexes.filter(|&k| seen.insert(lexed.placeholders[k].name.as_str())).collect()
 }
 
 /// The refusal of a parameter the server reads as a constant: `why` says what its value changes,
@@ -1267,6 +1287,21 @@ fn unvalued(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, colum
 /// The rows of an `INSERT … VALUES` that are each checked: a statement of more is checked by its first.
 const ROWS_CHECKED: usize = 32;
 
+/// What the server is asked of a row of VALUES, but for the number in each stand-in's comment
+/// ([`crate::tree::mark`]): the row's text between its placeholders, and each placeholder's type,
+/// where it stands and how long its comment is. The server reads past a comment in a type's name,
+/// so it answers two rows of one shape alike, with each parameter written any one way.
+fn shape<'a>(body: &'a str, lexed: &Lexed, parameters: &'a Parameters, (start, end): (usize, usize)) -> (Vec<(&'a str, &'a Named, Position, usize)>, &'a str) {
+    let mut from = start;
+    let mut held = Vec::new();
+    let first = lexed.placeholders.partition_point(|p| p.start < start);
+    for (k, p) in lexed.placeholders.iter().enumerate().skip(first).take_while(|(_, p)| p.end <= end) {
+        held.push((&body[from..p.start], &parameters.types[k], parameters.positions[k], crate::tree::mark(k).len()));
+        from = p.end;
+    }
+    (held, &body[from..end])
+}
+
 /// Where the refusal of a value a write computes points.
 #[derive(Clone, Copy)]
 enum Spot {
@@ -1370,26 +1405,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if let Some(p) = lexed.placeholders.iter().find(names_partition) {
         return refuse(vec![at(p, format!("Reylo types no parameter as a partition's id, which the server reads from the statement's text where a write is checked. Write the id in the statement in place of {}, or name the partition by its key's value, as IN PARTITION {{day:Date}} does.", &sql[p.start..p.end]), 10)]);
     }
-    // The server's tree of a statement writes each name as it is, and what follows a line break
-    // in one would read as a line of the tree's own. An escape may stand for one, and the engine
-    // reads a name's escapes no further than a backslash's and a quote's.
-    let unread = |&&(start, end): &&(usize, usize)| {
-        let b = body.as_bytes();
-        if !matches!(b.get(start), Some(b'`' | b'"')) || end > b.len() {
-            return false;
-        }
-        let mut i = start + 1;
-        while i + 1 < end {
-            match b[i] {
-                c if c < b' ' => return true,
-                b'\\' if !matches!(b[i + 1], b'\\' | b'`' | b'"' | b'\'') => return true,
-                b'\\' => i += 2,
-                _ => i += 1,
-            }
-        }
-        false
-    };
-    if let Some(&(start, end)) = lexed.opaque.iter().find(unread) {
+    if let Some((start, end)) = crate::does::unreadable_name(body, lexed) {
         return refuse(vec![Diagnostic { message: "This name holds a control character or an escape, and the server's description of the statement writes a name as it is, a line break included, so Reylo cannot read what the statement writes. Write the name without it.".into(), start, length: end - start, code: 10, server_code: None }]);
     }
     let ask = |text: String| host.query(&text, Vec::new(), Scope::Statement);
@@ -1402,6 +1418,22 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let columns = parameters.columns(&first);
     let select = if insert { None } else { as_select(body, lexed, &code, true) };
     let values = written.as_ref().and_then(|w| w.rows.as_ref());
+    // What running it may do: write its table, and run what the SELECT it is checked as reads and
+    // calls, each parameter a column: an INSERT's own SELECT, the values of its VALUES, or the
+    // SELECT of the rows a DELETE or an UPDATE changes.
+    let checked = parameters.text(body, lexed, &columns);
+    let selects: Option<Vec<String>> = match (&written, &select) {
+        (Some(w), _) => match (&w.rows, w.select) {
+            (_, Some(start)) => Some(vec![checked.sql[moved(&checked, start)..].to_string()]),
+            (Some((_, rows)), None) if rows.iter().all(|&(start, end)| reads_as_select(body, lexed, &code, start, end)) => {
+                let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
+                Some(if values.is_empty() { Vec::new() } else { vec![format!("SELECT\n{}", values.join(",\n"))] })
+            }
+            _ => None,
+        },
+        (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
+        (None, None) => None,
+    };
     // What the server is asked of the statement with its parameters written one way: of an
     // INSERT … VALUES, each of `rows` as the SELECT of its values, built into the table, or, where
     // `by_column` says VALUES reads a value by its column's type, described alone, and then the
@@ -1443,7 +1475,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // Whether the text reads as the SELECT it is checked as.
     let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
     // Asked with the rest, where which rows are asked does not wait on the table's columns.
-    let early = values.is_none().then(|| (asked_as(&columns, &[], false), asked_as(&first, &[], false)));
+    let early = values.is_none().then(|| asked_as(&columns, &[], false));
     // The session's settings that change what a conversion gives: asked where one may bear on a value.
     let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
     let parsed = match parsed? {
@@ -1547,6 +1579,12 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if insert && (written.is_none() || target.is_none()) && !lexed.placeholders.is_empty() {
         return refuse(vec![whole(sql, "Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT.", 10, None)]);
     }
+    let to = target.as_ref().map(|target| match target.names.as_slice() {
+        [] if written.as_ref().is_some_and(|w| w.function) => crate::does::Target::Function,
+        [] => crate::does::Target::Unnamed,
+        names => crate::does::Target::Table(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
+    });
+    let capabilities = crate::does::of_write(selects, to, host);
     let described_table: Option<Described> = match table {
         Some(answer) => Some(answer?),
         None => None,
@@ -1605,8 +1643,9 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             Err(_) if !computed.is_empty() && !whole => None,
             Err(_) => return None,
         };
+        let shown = lines.as_ref().and_then(|lines| Tree::read(lines, &placeholder_types));
         // Each stand-in is told by the comment that numbers its placeholder.
-        let told = lines.as_ref().and_then(|lines| crate::tree::flows(lines, &placeholder_types, &held_by_select));
+        let told = shown.as_ref().and_then(|tree| tree.flows(&held_by_select));
         let flows: Vec<Flow> = if computed.is_empty() {
             told?
         } else {
@@ -1617,16 +1656,16 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
                 None => vec![held; rows.len()],
             }
         };
-        let converted = match (whole, &lines) {
-            (true, Some(lines)) => Some(crate::tree::conversions(lines).filter(|converted| converted.len() == rows.len())?),
+        let converted = match (whole, &shown) {
+            (true, Some(tree)) => Some(tree.conversions().filter(|converted| converted.len() == rows.len())?),
             (true, None) => return None,
             (false, _) => None,
         };
-        let chosen = lines.as_ref().map(|lines| crate::tree::choices(lines)).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
-        let computed_from = lines.as_ref().map(|lines| crate::tree::operands(lines, &placeholder_types)).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
+        let chosen = shown.as_ref().map(Tree::choices).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
+        let computed_from = shown.as_ref().map(Tree::operands).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
         // What its SETTINGS set the settings that change what a conversion gives to, where its tree says.
-        let hidden = lines.as_ref().zip(ast.as_ref().ok()).is_some_and(|(lines, ast)| crate::tree::clauses(lines).is_some_and(|shown| shown < set_clauses(ast)));
-        let set = (!hidden).then(|| SETTINGS_READ.map(|name| lines.as_ref().and_then(|lines| crate::tree::setting(lines, name))));
+        let hidden = shown.as_ref().zip(ast.as_ref().ok()).is_some_and(|(tree, ast)| tree.clauses() < set_clauses(ast));
+        let set = (!hidden).then(|| SETTINGS_READ.map(|name| shown.as_ref().map(|tree| tree.setting(name))));
         (flows.len() == rows.len()).then(|| (rows.iter().zip(flows).zip(chosen).zip(computed_from).map(|(((row, flow), choices), operands)| Told { ty: text(row, 1), flow, operands, choices }).collect(), converted, set))
     };
     // Why the server's answer says nothing, where it does not.
@@ -1807,34 +1846,56 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         Some(into) => into.iter().any(|(_, described)| by_type(described)),
         None => of_table.as_ref().is_some_and(|rows| rows.iter().any(|row| by_type(&text(row, 1)))),
     };
-    let rows: Vec<(usize, usize)> = values.map(|(_, rows)| rows.iter().copied().filter(|&(start, end)| reads_as_select(body, lexed, &code, start, end)).take(ROWS_CHECKED).collect()).unwrap_or_default();
-    let (as_columns, as_first) = early.unwrap_or_else(|| (asked_as(&columns, &rows, by_column), asked_as(&first, &rows, by_column)));
-    // Each question is one the server takes with the parameters written one way or the other.
+    let mut rows: Vec<(usize, usize)> = values.map(|(_, rows)| rows.iter().copied().filter(|&(start, end)| reads_as_select(body, lexed, &code, start, end)).take(ROWS_CHECKED).collect()).unwrap_or_default();
+    // Of the rows of one shape, the first is asked for all: the server answers each alike, and
+    // where it refuses them, the first is the one whose refusal is the statement's.
+    let mut shapes = Vec::with_capacity(rows.len());
+    rows.retain(|&row| {
+        let of = shape(body, lexed, parameters, row);
+        let new = !shapes.contains(&of);
+        if new {
+            shapes.push(of);
+        }
+        new
+    });
+    // Each question is one the server takes with the parameters written one way or another: each
+    // where a value goes a column, or, where the server refuses that, each its first constant, or,
+    // where it refuses that too, any later one of every parameter at once, since a value may have
+    // been computed with.
     let mut failed: Vec<(usize, DbError)> = Vec::new();
-    let count = as_columns.len();
-    for (i, (one, other)) in as_columns.into_iter().zip(as_first).enumerate() {
-        if let (Err(e), Err(_)) = (one?, other?) {
+    for (i, answer) in early.unwrap_or_else(|| asked_as(&columns, &rows, by_column)).into_iter().enumerate() {
+        if let Err(e) = answer? {
             failed.push((i, e));
         }
     }
-    if !failed.is_empty() {
-        // A value may have been computed with: each later value of every parameter at once.
-        let later: Vec<Vec<Lazy<Described>>> = (1..most).map(|j| asked_as(&parameters.joint(j), &rows, by_column)).collect();
-        let mut taken = vec![false; count];
-        for answers in later {
-            for (i, answer) in answers.into_iter().enumerate() {
-                taken[i] |= answer?.is_ok();
+    for constants in [0..1, 1..most] {
+        if failed.is_empty() {
+            break;
+        }
+        // Each refused question, asked again with every parameter its constant numbered `j`.
+        let again: Vec<Vec<Lazy<Described>>> = constants
+            .map(|j| {
+                let texts = questions(&parameters.joint(j), &rows, by_column);
+                failed.iter().map(|&(i, _)| ask(texts[i].clone())).collect()
+            })
+            .collect();
+        let mut taken = vec![false; failed.len()];
+        for answers in again {
+            for (t, answer) in answers.into_iter().enumerate() {
+                taken[t] |= answer?.is_ok();
             }
         }
-        if let Some((i, e)) = failed.iter().find(|(i, _)| !taken[*i]) {
-            let message = parameters.authored(sql, lexed, &message_of(e));
-            return refuse(vec![match rows.get(*i) {
-                // A row of VALUES, at the row: its `(` to its `)`.
-                Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
-                None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
-                None => whole(sql, message, 6, e.code.clone()),
-            }]);
-        }
+        let mut taken = taken.into_iter();
+        failed.retain(|_| taken.next() == Some(false));
+    }
+    if let Some((i, e)) = failed.first() {
+        let message = parameters.authored(sql, lexed, &message_of(e));
+        return refuse(vec![match rows.get(*i) {
+            // A row of VALUES, at the row: its `(` to its `)`.
+            Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
+            None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
+            None => whole(sql, message, 6, e.code.clone()),
+        }]);
     }
     // A statement the server takes. A value it writes with a parameter is held by nothing where
     // the text does not say its column,
@@ -1856,6 +1917,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         return refuse(vec![whole(sql, format!("Reylo cannot read the type of a value this statement writes with a parameter{why}, so nothing would hold the value to its column."), 10, None)]);
     }
     typed.cardinality = Cardinality::None;
+    typed.capabilities = Some(capabilities?);
     Some(typed)
 }
 
@@ -2085,6 +2147,8 @@ struct Parse {
     /// The table, by its database's name and its own, each quoted: none where an INSERT's rows go
     /// to a table function, or the parse names none.
     table: Option<String>,
+    /// The same names, unquoted: the database's, where the statement gives one, and the table's.
+    names: Vec<String>,
     /// The columns an INSERT lists.
     listed: Listed,
     /// The column each assignment of an UPDATE names, in its order.
@@ -2137,7 +2201,8 @@ fn target(lines: &[&str]) -> Option<Parse> {
                 None => Listed::Table,
                 Some(&list) => children(list).into_iter().map(name).collect::<Option<Vec<_>>>().map_or(Listed::Unread, Listed::Names),
             };
-            Some(Parse { table: if function { None } else { table(&names[..]) }, listed, assigned: Vec::new(), settings, lightweight: false })
+            let table = if function { None } else { table(&names[..]) };
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed, assigned: Vec::new(), settings, lightweight: false })
         }
         // Its database and its table, its WHERE, its assignments and its settings; or its
         // commands, then its database and its table, and its settings.
@@ -2157,9 +2222,16 @@ fn target(lines: &[&str]) -> Option<Parse> {
                 Some(list) => children(list).into_iter().map(|assignment| text(assignment).strip_prefix("Assignment ").map(unescaped)).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
-            Some(Parse { table: table(&names[..]), listed: Listed::Table, assigned, settings, lightweight })
+            let table = table(&names[..]);
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed: Listed::Table, assigned, settings, lightweight })
         }
-        _ => Some(Parse { table: None, listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false }),
+        // Its WHERE, then its database and its table, and its settings.
+        "DeleteQuery" => {
+            let names: Vec<String> = root.iter().skip(1).filter_map(|&child| name(child)).collect();
+            let table = table(&names[..]);
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false })
+        }
+        _ => Some(Parse { table: None, names: Vec::new(), listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false }),
     }
 }
 
@@ -2681,6 +2753,30 @@ mod tests {
         assert_eq!(a.rewritten.sql, sql);
         assert_eq!(a.rewritten.order, ["id", "since"]);
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_select_is_read_only_where_it_does_nothing_but_read_tables() {
+        let tree = "QUERY id: 0\n  PROJECTION COLUMNS\n    r String\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: side_effect, function_type: ordinary, result_type: String\n  JOIN TREE\n    TABLE id: 3, alias: __table1, table_name: app.t";
+        let row = |values: [&str; 6]| values.iter().map(|value| json!(value)).collect::<Vec<_>>();
+        // The catalog, where the function is of `origin`, and the table that is read or written.
+        let catalog = |origin: &'static str| {
+            move |sent: &str| match sent.split_once("UNION ALL ").map_or(sent, |(first, _)| first) {
+                part if part.starts_with("SELECT 'function'") => Ok(vec![row(["function", "side_effect", origin, "", "", ""]), row(["table", "app", "t", "MergeTree", "", "0"])]),
+                part if part.starts_with("SELECT 'written'") => Ok(vec![row(["written", "app", "t", "MergeTree", "", "0"])]),
+                _ => server(&[("r", "String")], tree)(sent),
+            }
+        };
+        let read = run("SELECT side_effect(name) AS r FROM t", &catalog("System"));
+        assert!(read.read_only && read.diagnostics.is_empty(), "{:?}", read.diagnostics);
+        assert_eq!(read.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": { "app.t": "read" } })));
+        // An executable function runs a command of the server's, which may do anything.
+        let executable = run("SELECT side_effect(name) AS r FROM t", &catalog("ExecutableUserDefined"));
+        assert!(!executable.read_only);
+        assert_eq!(executable.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": "unknown", "ddl": true, "session": true, "external": true })));
+        let written = run("INSERT INTO t (r) VALUES ('a')", &|sent: &str| if sent.starts_with(TREE) { Ok(vec![vec![json!("QUERY id: 0")]]) } else { catalog("System")(sent) });
+        assert!(!written.read_only && written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+        assert_eq!(written.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": { "app.t": "write" } })));
     }
 
     #[test]
@@ -3719,10 +3815,12 @@ mod tests {
         let either = messages("INSERT INTO u (id) SELECT CAST(x AS {n:UInt8})", &constant("CAST", ["UInt8", "UInt16"], true));
         assert_eq!(either.len(), 1, "{either:?}");
         assert!(either[0].starts_with("{n:UInt8} is in a value of the type UInt16 that is written to the column id, of the type UInt8."), "{}", either[0]);
-        // A SELECT with no parameter writes nothing that depends on one, and is asked nothing of its values.
+        // A SELECT with no parameter writes nothing that depends on one, and is asked nothing of its
+        // values: its tree only for what it runs ([`crate::does`]).
         asked.borrow_mut().clear();
         assert!(refused("INSERT INTO u (id, a) SELECT 1000, 2", &[]).is_empty());
-        assert!(!asked.borrow().iter().any(|s| s.starts_with(TREE) || s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
+        assert!(!asked.borrow().iter().any(|s| s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
+        assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(TREE)).cloned().collect::<Vec<_>>(), [format!("{ANALYZED}SELECT 1000, 2")], "{:?}", asked.borrow());
         // An INSERT whose rows the text does not show is refused where it holds a parameter.
         let hidden = refused("INSERT INTO u SETTINGS max_threads = {n:UInt64}", &[]);
         assert_eq!(hidden.iter().map(|(_, message)| message.as_str()).collect::<Vec<_>>(), ["Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT."]);
@@ -3768,6 +3866,134 @@ mod tests {
         let sql = "INSERT INTO t (id, v) VALUES (1, 5), (2, nonexistent + 1)";
         let unknown = run(sql, &variant);
         assert_eq!(unknown.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect::<Vec<_>>(), ["(2, nonexistent + 1)"]);
+    }
+
+    /// A server whose table `t` has the columns `a UInt64` and `b UInt8`, and that refuses each
+    /// question `refuses` names, with an error that names the first stand-in the question holds,
+    /// as a server's names the value it fails on. Each question it is asked is logged in `asked`.
+    fn rows_table<'a>(asked: &'a std::cell::RefCell<Vec<String>>, refuses: &'a dyn Fn(&str) -> bool) -> impl Fn(&str) -> Result<Vec<Vec<Value>>, DbError> + 'a {
+        move |sent| {
+            asked.borrow_mut().push(sent.to_string());
+            match sent {
+                "DESCRIBE TABLE `t`" => Ok(vec![vec![json!("a"), json!("UInt64"), json!("")], vec![json!("b"), json!("UInt8"), json!("")]]),
+                _ if refuses(sent) => {
+                    let at = sent.find("materialize(").or(sent.find("CAST(")).unwrap_or(0);
+                    let stand_in = &sent[at..at + sent[at..].find("*/')").map_or(0, |end| end + 4)];
+                    let stand_in = if stand_in.starts_with("materialize(") { format!("{stand_in})") } else { stand_in.to_string() };
+                    Err(error(&format!("Code: 70. DB::Exception: Cannot convert {stand_in}. (CANNOT_CONVERT_TYPE) (version 26.9)"), "70"))
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_one_shape_are_checked_by_the_first_of_them() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let pipelines = || asked.borrow().iter().filter(|s| s.starts_with(PIPELINE)).cloned().collect::<Vec<_>>();
+        let none = |_: &str| false;
+        let row = |k: usize| format!("materialize(defaultValueOfTypeName('UInt64 /*reylo {k}*/')), materialize(defaultValueOfTypeName('UInt8 /*reylo {}*/'))", k + 1);
+        // Twelve rows of one shape, whatever their parameters are named, are asked two questions: one
+        // for the rows whose comments' numbers have one digit and one for those with two, since a
+        // longer question may run into a limit a shorter one does not. No constant is asked of a
+        // row the server takes with its parameters columns.
+        let rows: Vec<String> = (0..12).map(|i| format!("({{a{i}:UInt64}}, {{b{}:UInt8}})", i % 3)).collect();
+        let sql = format!("INSERT INTO t (a, b) VALUES {}", rows.join(", "));
+        assert!(run(&sql, &rows_table(&asked, &none)).diagnostics.is_empty());
+        assert_eq!(pipelines(), [0, 10].map(|k| format!("{PIPELINE}INSERT INTO t (a, b) SELECT {}", row(k))));
+        // A row's text is its shape's, its spaces and its comments included, a value it computes
+        // too, and so is each parameter's type and where it stands: a repeated parameter is one of
+        // its type like any other.
+        asked.borrow_mut().clear();
+        let sql = "INSERT INTO t (a, b) VALUES ({a:UInt64}, {b:UInt8}), ({g:UInt64}, toUInt8({h:UInt8})), ({i:UInt64}, toUInt8({j:UInt8})), ({a:UInt64}, {b:UInt8}), ({c:UInt64},{d:UInt8} /* d */)";
+        let computes = |sent: &str| match sent.strip_prefix(DESCRIBE).or(sent.strip_prefix(TREE)) {
+            Some(select) if select.starts_with("SELECT\n(") => Ok(written(&[("UInt8", true), ("UInt8", true)], sent).unwrap_or_default()),
+            _ => rows_table(&asked, &none)(sent),
+        };
+        let analysis = run(sql, &computes);
+        assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+        assert_eq!(pipelines().iter().map(|s| s.split("/*reylo ").nth(1).unwrap().split("*/").next().unwrap().to_string()).collect::<Vec<_>>(), ["0", "2", "8"]);
+        // Rows past the first that are checked, of any shape, are checked by nothing: a refusal
+        // in the 32nd row is found, and one in the 33rd is not.
+        let refuses = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("nonexistent");
+        for (bad, found) in [(30, true), (31, true), (32, false)] {
+            let rows: Vec<String> = (0..36).map(|i| if i == bad { format!("({{x{i}:UInt64}}, nonexistent)") } else { format!("({{a{i}:UInt64}}, {{b{i}:UInt8}})") }).collect();
+            let sql = format!("INSERT INTO t (a, b) VALUES {}", rows.join(", "));
+            let analysis = run(&sql, &rows_table(&asked, &refuses));
+            let at: Vec<&str> = analysis.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect();
+            assert_eq!(at, if found { vec![format!("({{x{bad}:UInt64}}, nonexistent)")] } else { Vec::new() }, "row {bad}");
+        }
+    }
+
+    #[test]
+    fn a_question_the_server_refuses_is_asked_again_with_constants_and_no_other() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let pipelines = || asked.borrow().iter().filter(|s| s.starts_with(PIPELINE)).cloned().collect::<Vec<_>>();
+        // The second row, of a shape of its own, is refused with its parameters columns and taken
+        // with their first constants, which no other row is asked with.
+        let column_two = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("materialize(defaultValueOfTypeName('UInt64 /*reylo 2*/'))");
+        let sql = "INSERT INTO t (a, b) VALUES ({a0:UInt64}, {b0:UInt8}), ({a1:UInt64},{b1:UInt8}), ({a2:UInt64}, {b2:UInt8})";
+        assert!(run(sql, &rows_table(&asked, &column_two)).diagnostics.is_empty());
+        let sent = pipelines();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[2], format!("{PIPELINE}INSERT INTO t (a, b) SELECT CAST(1, 'UInt64 /*reylo 2*/'),CAST(1, 'UInt8 /*reylo 3*/')"));
+        // Refused every way, it is asked with each later constant, and refused at the row, with the
+        // server's error to the question of its parameters as columns, in its own parameter's name.
+        asked.borrow_mut().clear();
+        let two = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("/*reylo 2*/");
+        let refused = run(sql, &rows_table(&asked, &two));
+        assert_eq!(refused.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.as_str(), d.code)).collect::<Vec<_>>(), [("({a1:UInt64},{b1:UInt8})", "Cannot convert {a1:UInt64}. (CANNOT_CONVERT_TYPE)", 6)]);
+        let sent = pipelines();
+        assert_eq!(sent.len(), 2 + WHOLE.len(), "{sent:?}");
+        assert!(sent[2..].iter().all(|s| s.contains("/*reylo 2*/") && !s.contains("materialize(")), "{sent:?}");
+        // Of rows of one shape that the server refuses, the first is the statement's error, named by its own parameter.
+        asked.borrow_mut().clear();
+        let sql = "INSERT INTO t (a, b) VALUES ({a0:UInt64}, 1), ({a1:UInt64}, nonexistent), ({a2:UInt64}, nonexistent), ({a3:UInt64}, nonexistent)";
+        let unknown = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("nonexistent");
+        let first = run(sql, &rows_table(&asked, &unknown));
+        assert_eq!(first.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.as_str())).collect::<Vec<_>>(), [("({a1:UInt64}, nonexistent)", "Cannot convert {a1:UInt64}. (CANNOT_CONVERT_TYPE)")]);
+        assert!(pipelines().iter().all(|s| !s.contains("/*reylo 2*/") && !s.contains("/*reylo 3*/")), "{:?}", pipelines());
+        // A statement checked whole is asked with constants only where the server refuses its columns.
+        asked.borrow_mut().clear();
+        let none = |_: &str| false;
+        assert!(run("DELETE FROM t WHERE a = {a:UInt64}", &rows_table(&asked, &none)).diagnostics.is_empty());
+        assert!(!asked.borrow().iter().any(|s| s.contains("CAST(")), "{:?}", asked.borrow());
+        asked.borrow_mut().clear();
+        let columns = |sent: &str| sent.starts_with(DESCRIBE) && sent.contains("materialize(");
+        assert!(run("DELETE FROM t WHERE a = {a:UInt64}", &rows_table(&asked, &columns)).diagnostics.is_empty());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1 FROM t WHERE a = CAST(1, 'UInt64 /*reylo 0*/')\n)"), "{:?}", asked.borrow());
+        // Where VALUES reads a value by its column's type, each shape's row is described alone, and the statement still built whole.
+        asked.borrow_mut().clear();
+        let variant = |sent: &str| {
+            asked.borrow_mut().push(sent.to_string());
+            match sent {
+                "DESCRIBE TABLE `t`" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("v"), json!("Variant(String, UInt64)"), json!("")]]),
+                _ => Ok(Vec::new()),
+            }
+        };
+        let sql = "INSERT INTO t (id, v) VALUES ({i0:UInt8}, 'x'), ({i1:UInt8}, 'x'), ({i2:UInt8}, 'x')";
+        assert!(run(sql, &variant).diagnostics.is_empty());
+        let sent = asked.borrow();
+        assert_eq!(sent.iter().filter(|s| s.starts_with("DESCRIBE (\nSELECT")).collect::<Vec<_>>(), ["DESCRIBE (\nSELECT materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x'\n)"]);
+        assert!(sent.iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, v) VALUES (materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x'), (materialize(defaultValueOfTypeName('UInt8 /*reylo 1*/')), 'x'), (materialize(defaultValueOfTypeName('UInt8 /*reylo 2*/')), 'x')"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_placeholder_stands_where_the_words_and_the_parentheses_before_it_say() {
+        use Position::{In, Limit, Offset, Value};
+        let placed = |sql: &str| positions(sql, &lex::lex(sql, Dialect::Clickhouse).unwrap());
+        // A tuple in an IN list is of the list, and a subquery's parameters are values, an IN's included.
+        assert_eq!(placed("SELECT a IN (1, ({p:UInt8}, 2)), b IN ((SELECT x FROM s WHERE y = {q:UInt8})), c IN (f({r:UInt8}))"), [In, Value, In]);
+        assert_eq!(placed("SELECT x IN (WITH 1 AS a SELECT {p:UInt8}), (FROM t SELECT {q:UInt8}) IN ({r:UInt8})"), [Value, Value, In]);
+        // A LIMIT's count after its offset, a placeholder's or a number, and no list's second item.
+        assert_eq!(placed("SELECT 1 LIMIT {o:UInt64}, {c:UInt64}"), [Limit, Limit]);
+        assert_eq!(placed("SELECT 1 LIMIT 5, {c:UInt64} OFFSET {o:UInt64}"), [Limit, Offset]);
+        assert_eq!(placed("SELECT f(a, {c:UInt8}), x GLOBAL NOT IN {s:Array(UInt8)}"), [Value, In]);
+        // Strings, quoted names, comments and a placeholder's own type hold no parenthesis of the code.
+        assert_eq!(placed("SELECT x IN /* ( */ ( ')' , \"a(b\" , -- )\n {p:UInt8}), y IN ({t:Tuple(UInt8, String)}, {u:UInt8})"), [In, In, In]);
+        // A parenthesis no other closes is open, and one that closes none is no parenthesis.
+        assert_eq!(placed("SELECT ((a) ) ) IN ( {p:UInt8}"), [In]);
+        assert_eq!(placed("SELECT a IN ( b ) ) {p:UInt8}, ) {q:UInt8}"), [Value, Value]);
     }
 
     #[test]

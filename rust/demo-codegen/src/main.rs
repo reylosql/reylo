@@ -1,4 +1,4 @@
-//! Queries written by `reylo generate -g rust-sqlx` into one file (src/queries.rs, from src/queries/),
+//! Queries written by `reylo generate:rust-sqlx` into one file (src/queries.rs, from src/queries/),
 //! and by a build script into OUT_DIR (src/reports/), run. Each `let` names the type the module holds.
 
 mod queries;

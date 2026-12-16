@@ -326,12 +326,12 @@ export function driversOf<D extends Dialect>(query: QueryModule<D>): readonly Dr
  * module unwraps one, whether or not the build found drizzle-orm: one taken for its driver's client
  * would be run by another driver's way (a Drizzle MySQL database has PlanetScale's execute()).
  */
-function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
+export function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
   return query.drivers ? underneath(c) : (query.runtime.wrappers?.underneath(c) ?? c);
 }
 
 /** The rows of `run` on a connection a wrapper lends (a Knex instance), by the drivers that know one, or undefined where `c` is no such wrapper. */
-function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
+export function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
   if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run, signal);
   for (const d of query.drivers) {
     const rows = d.lend?.(c, query.dialect, run, signal);
@@ -376,6 +376,8 @@ export type Runtime<D extends Dialect = Dialect> = {
   readonly clients?: string;
   /** The database's error `error` is, or undefined where it is another (`.try()`). */
   readError(error: unknown): QueryError<D> | undefined | Promise<QueryError<D> | undefined>;
+  /** `run`, the statement, inside a savepoint on `c` (`{ savepoint: true }`): Postgres's alone, where an error aborts its transaction (src/savepoint.ts). */
+  savepoint?(query: QueryModule<D>, c: AnyClient, run: (c: AnyClient) => Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]>;
   /** The same at once, for the synchronous clients (`.trySync()`). */
   readErrorSync?(error: unknown): QueryError<D> | undefined;
   /** A column's raw value as `.run()` gives it, as a Standard Query's `decode` maps it (src/standard-query.ts). */
@@ -399,8 +401,21 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters. */
-export type RunOptions = {
+/** What `.run()` and `.try()` take after the parameters: `savepoint` on Postgres alone. */
+export type RunOptions<D extends Dialect = Dialect> = SignalOption & ([D] extends ["postgres"] ? SavepointOption : { readonly savepoint?: never });
+
+/** Postgres's option: an error there aborts its transaction, where every other database's undoes only its own statement. */
+export type SavepointOption = {
+  /**
+   * Runs the statement in a savepoint of the transaction it is given, and rolls back to it where the
+   * statement fails, so the transaction carries on after an error `.try()` returns or `.run()`
+   * throws. A client outside a transaction, as a pool, is refused.
+   */
+  readonly savepoint?: boolean | undefined;
+};
+
+/** The option every database takes. */
+export type SignalOption = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
@@ -481,12 +496,31 @@ function cancellation(error: unknown, signal: AbortSignal): boolean {
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {
-  if (options === undefined) return undefined;
+  return optionsOf(options, undefined).signal;
+}
+
+/** A call's options (`RunOptions`) for a statement of `dialect`, refused where they are anything else; `savepoint` is Postgres's alone. */
+export function optionsOf(options: unknown, dialect: Dialect | undefined): { signal: AbortSignal | undefined; savepoint: boolean } {
+  if (options === undefined) return { signal: undefined, savepoint: false };
   if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
-  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
-  const { signal } = options as RunOptions;
-  if (signal === undefined || isSignal(signal)) return signal;
-  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  for (const key of Object.keys(options)) {
+    if (key === "signal" || (key === "savepoint" && dialect === "postgres")) continue;
+    if (key === "savepoint" && dialect !== undefined) throw new TypeError(`The option savepoint is Postgres's alone, and this is a ${dialect} statement.`);
+    throw new TypeError(`The options after the parameters take ${dialect === "postgres" ? "signal and savepoint" : "signal alone"}; got ${JSON.stringify(key)}.`);
+  }
+  const { signal, savepoint } = options as SignalOption & SavepointOption;
+  if (signal !== undefined && !isSignal(signal)) throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+  if (savepoint !== undefined && typeof savepoint !== "boolean") throw new TypeError(`The option savepoint takes a boolean; got ${savepoint === null ? "null" : typeof savepoint}.`);
+  return { signal, savepoint: savepoint === true };
+}
+
+/**
+ * An error about the savepoint `{ savepoint: true }` runs a statement in, never the statement's own:
+ * `.try()` throws it, and reads no database's error from it. Where the statement failed and the
+ * rollback to its savepoint failed too, the statement's error is its `cause`.
+ */
+export class SavepointError extends Error {
+  override name = "SavepointError";
 }
 
 export const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
@@ -1361,6 +1395,6 @@ function unsupported(c: unknown, { dialect, runtime, drivers }: QueryModule): Ty
               : "";
   // The drivers' own clients first, then the wrappers over them.
   const labels = drivers && [...drivers.filter((d) => d.run || d.atOnce), ...drivers.filter((d) => !d.run && !d.atOnce)].map((d) => d.label).concat("a Drizzle database over one of them");
-  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
+  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate:typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
   return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. ${takes}${hint}`);
 }

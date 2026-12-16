@@ -85,7 +85,11 @@ impl<C, D> Session<C, D> {
 #[cfg(feature = "postgres")]
 static POSTGRES: Mutex<Option<Session<Driven, reylo_engine::clients::tokio_postgres::Describe>>> = Mutex::new(None);
 #[cfg(feature = "mysql")]
-static MYSQL: Mutex<Option<Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
+static MYSQL: Mutex<Option<Session<Mysql, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
+/// The connection, which runs nothing but analyses and the schema's fingerprint, and the
+/// `character_set_results` those analyses hold from one to the next.
+#[cfg(feature = "mysql")]
+type Mysql = (mysql_async::Conn, reylo_engine::clients::mysql_async::Results);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -168,7 +172,7 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 
 /// [`analyze`], with a relative `REYLO_CONFIG` and every path a message names read from `cwd`, on the
 /// database `url` names in place of the project's, whose own is then never read:
-/// `reylo generate -g rust-sqlx --url`.
+/// `reylo generate:rust-sqlx --url`.
 pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
@@ -257,7 +261,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
         Some(url) => (Some(url.to_string()), "--url".to_string()),
         None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
-    let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
+    let cache = project.home()?.join(".cache");
     let located = Located {
         root: project.root.clone(),
         cache,
@@ -280,7 +284,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
 /// migrations, lock and `schema.sql` are.
 pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    let home = home_of(&project);
+    let home = project.home()?;
     Ok((project.root, home))
 }
 
@@ -288,17 +292,13 @@ pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
 /// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
 pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
+    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.file))
 }
 
 /// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
 /// place of `schema.sql`.
 pub fn declares_schema(dir: &Path) -> Result<bool, String> {
     Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
-}
-
-pub(crate) fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
-    project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
 
 /// Why a project whose files are in `home` (`shown` as its messages write it) can't have its
@@ -336,8 +336,8 @@ fn shell_word(path: &str) -> String {
 /// schema and migrations in the project's `reylo/` directory, each where it exists.
 pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     let Ok(project) = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect()) else { return Vec::new() };
-    let home = home_of(&project);
-    let own = [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")];
+    // A `dir` that names a variable nothing sets has no files of its own yet; its build is refused, and runs again once a file that may set it changes.
+    let own = project.home().map(|home| [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")]).into_iter().flatten();
     project.file.iter().cloned().chain(project.env_files().iter().cloned()).chain(own).filter(|p| p.exists()).collect()
 }
 
@@ -414,7 +414,7 @@ async fn postgres_client<'c>(conn: &'c mut Option<Driven>, url: &str) -> Result<
 }
 
 #[cfg(feature = "mysql")]
-async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, String> {
+async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, String> {
     let statement = statement_key(Dialect::Mysql, sql).expect("the feature builds the engine");
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
@@ -431,12 +431,12 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
         return Ok(hit);
     }
     for tries in 1.. {
-        let conn = match mysql_conn(&mut session.conn, &session.url).await {
+        let (conn, results) = match mysql_conn(&mut session.conn, &session.url).await {
             Ok(conn) => conn,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
             Err(other) => return Err(other.to_string()),
         };
-        let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut session.answers).await;
+        let analysis = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
         if analysis.is_err() {
             // The connection may be what failed: the next statement opens a new one.
             session.conn = None;
@@ -461,7 +461,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
 /// The schema's fingerprint read now, which the session learns, or why the database could not be
 /// reached; the outer error is the build's.
 #[cfg(feature = "mysql")]
-async fn mysql_schema(session: &mut Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<String, String>, String> {
+async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<String, String>, String> {
     let at = SystemTime::now();
     // A kept connection the server has since dropped fails the fingerprint: once more on a new one.
     let kept = session.conn.is_some();
@@ -483,19 +483,19 @@ async fn mysql_schema(session: &mut Session<mysql_async::Conn, reylo_engine::cli
 /// The schema's fingerprint as the loader's engine reads it; the outer error is a database that
 /// cannot be reached.
 #[cfg(feature = "mysql")]
-async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> Result<Result<reylo_engine::Schema, mysql_async::Error>, Failure> {
-    let conn = mysql_conn(conn, url).await?;
+async fn mysql_fingerprint(conn: &mut Option<Mysql>, url: &str) -> Result<Result<reylo_engine::Schema, mysql_async::Error>, Failure> {
+    let (conn, _) = mysql_conn(conn, url).await?;
     Ok(reylo_engine::mysql::schema(conn).await)
 }
 
 /// The session's connection, opened where there is none.
 #[cfg(feature = "mysql")]
-async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> Result<&'c mut mysql_async::Conn, Failure> {
+async fn mysql_conn<'c>(conn: &'c mut Option<Mysql>, url: &str) -> Result<&'c mut Mysql, Failure> {
     if conn.is_none() {
         let mut opened = reylo_engine::mysql::open(url).await?.0;
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::mysql::bound_lock_wait(&mut opened).await;
-        *conn = Some(opened);
+        *conn = Some((opened, Default::default()));
     }
     Ok(conn.as_mut().expect("connected above"))
 }
@@ -750,7 +750,7 @@ fn sha256(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
+    use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
 
     #[test]
@@ -932,6 +932,12 @@ mod tests {
         let (_, analysis) = super::analyze(&dir, "select a from t").unwrap();
         assert_eq!((analysis["columns"][0]["name"].as_str(), analysis["columns"][0]["nullable"].as_bool()), (Some("a"), None));
         assert_eq!(labels(&dir).len(), 2, "both entries are labelled with the fingerprint from before the migration");
+        let sets: Option<(String, u64)> = super::runtime().unwrap().block_on(async {
+            let mut session = super::MYSQL.lock().unwrap();
+            let (conn, _) = session.as_mut().unwrap().conn.as_mut().unwrap();
+            conn.query_first("show session status like 'Com_set_option'").await.unwrap()
+        });
+        assert_eq!(sets.unwrap().1, 2, "lock_wait_timeout and character_set_results, each once for the connection");
         run(&server, &format!("drop database {name}"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -988,5 +994,22 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A build and `reylo::migrate!()` read each key's variables as the command line does, from the
+    /// environment, then the env files, and refuse a key they read that needs one nothing sets.
+    #[test]
+    fn the_project_s_files_and_what_the_migrations_leave_out_read_their_variables() {
+        let root = std::env::temp_dir().join(format!("reylo-build-variables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "REYLO_BUILD_TEST_DIR=db\nREYLO_BUILD_TEST_TABLE=audit_*\n").unwrap();
+        std::fs::write(root.join(".reylo.yaml"), "dir: ${REYLO_BUILD_TEST_DIR}\nmigrate:\n  exclude:\n    tables: [${REYLO_BUILD_TEST_TABLE}]\nshadow_url: ${REYLO_BUILD_TEST_UNSET_SHADOW}\n").unwrap();
+        // A build never reads `shadow_url`, so the variable it needs refuses nothing.
+        assert_eq!(home(&root).unwrap(), (root.clone(), root.join("db")));
+        assert_eq!(exclude(&root).unwrap().0, r#"{"tables":["audit_*"]}"#);
+        std::fs::write(root.join(".env"), "").unwrap();
+        assert_eq!(home(&root).unwrap_err(), ".reylo.yaml: \"dir\" names ${REYLO_BUILD_TEST_DIR}, which neither the environment nor .env.local nor .env sets.");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

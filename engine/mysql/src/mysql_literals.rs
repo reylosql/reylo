@@ -82,10 +82,6 @@ fn expr(e: &Expr) -> Option<Vec<Literal>> {
             })]),
             _ => None,
         },
-        Expr::UnaryOp { op: UnaryOperator::Plus, expr: inner } => match expr(inner)?.as_slice() {
-            [Literal::Number(n)] => Some(vec![Literal::Number(n.clone())]),
-            _ => None,
-        },
         Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => expr(inner),
         Expr::Case { conditions, else_result, .. } => {
             let mut values = Vec::new();

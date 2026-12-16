@@ -21,7 +21,9 @@
 use std::sync::LazyLock;
 
 /// The query. Its one row is the server's settings that change how a statement reads, and how many
-/// lines there are with two sums of parts of their SHA-256s.
+/// lines there are with two sums of parts of their SHA-256s: ASCII, which reads the same whatever
+/// the session's `character_set_results`, so an engine's connection reads it with the setting it holds
+/// for an analysis.
 pub static QUERY: LazyLock<String> = LazyLock::new(query);
 
 /// Whether `schema` is one a statement may read: the session's own, or any but the server's and

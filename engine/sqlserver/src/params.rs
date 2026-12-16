@@ -50,7 +50,7 @@ pub fn columns(statement: &Statement, host: &Host) -> Lazy<Columns> {
 }
 
 /// The parameter a rewritten placeholder names (`@p_2` is the second parameter).
-fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
+pub(crate) fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
     match e {
         Expr::Nested(inner) => param(inner, order),
         Expr::Identifier(i) if i.quote_style.is_none() => {
@@ -70,7 +70,7 @@ pub fn openjson(sql: &str, index: usize) -> bool {
     use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
-    let Ok(mut tokens) = Tokenizer::new(&MsSqlDialect {}, sql).tokenize() else { return false };
+    let Ok(mut tokens) = Tokenizer::new(&MsSqlDialect {}, &crate::batch::text(sql)).tokenize() else { return false };
     tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
     let name = format!("@p_{}", index + 1);
     tokens.iter().enumerate().any(|(i, token)| {
@@ -208,8 +208,9 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
     let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
     let mut at = Location::new(1, 1);
     let mut last = 0;
+    let text = crate::batch::text(&rewritten.sql);
     for token in &rewritten.tokens {
-        for c in rewritten.sql[last..token.start].chars() {
+        for c in text[last..token.start].chars() {
             if c == '\n' {
                 at.line += 1;
                 at.column = 1;

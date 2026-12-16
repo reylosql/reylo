@@ -266,7 +266,7 @@ impl Rows {
 /// The relation a write writes, as [`crate::analyze::relation_name`] names it; `None` for any other
 /// statement.
 pub fn target(sql: &str) -> Option<String> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let relation = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
         NodeEnum::InsertStmt(s) => s.relation.as_ref()?,
         NodeEnum::UpdateStmt(s) => s.relation.as_ref()?,

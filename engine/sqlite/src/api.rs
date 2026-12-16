@@ -41,9 +41,13 @@ impl Database for Sqlite {
         crate::errors::errors(analysis, host)
     }
 
-    /// A SELECT writes nothing on SQLite, which has no writing function and no locking clause.
+    /// A SELECT writes no row of its own on SQLite, which has no locking clause, so the analysis
+    /// holds it read-only unless what it reaches past its rows does more than read
+    /// ([`crate::capabilities::of_statement`]): a PRAGMA read as a table that changes the file
+    /// (`pragma_optimize`), FTS3's `optimize()`, or a function of the host's, whose code the engine
+    /// does not read.
     fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
-        Some(analysis.kind == Some(reylo_engine_core::types::StatementKind::Select))
+        Some(analysis.read_only)
     }
 
     /// What running the statement may do: what the statement says, and what the schema adds to its writes.
