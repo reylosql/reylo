@@ -253,7 +253,20 @@ test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through 
 });
 
 test("on SQL Server, only a batch whose every statement only reads is read-only", { skip: sqlserverLive }, async () => {
-  const db = await sqlserverDatabase("reylo_read_only", "create table t (id int primary key, name nvarchar(50)); create table u (id int); create table v (id int); create sequence s;");
+  const db = await sqlserverDatabase("reylo_read_only", `create table t (id int primary key, name nvarchar(50)); create table u (id int); create table v (id int); create sequence s;
+go
+create view plain_view as select id from t;
+go
+create view locking_view as select id from t with (updlock);
+go
+create view secret_view with encryption as select id from t;
+go
+create synonym people for t;
+go
+create function names_of(@id int) returns table as return (select name from t where id = @id);
+go
+create function counted(@id int) returns int as begin return (select count(*) from t where id = @id); end
+go`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -270,6 +283,14 @@ test("on SQL Server, only a batch whose every statement only reads is read-only"
       ["set nocount on; select id from t", false],
       ["set transaction isolation level serializable; select id from t", false],
       ["select next value for s as id", false],
+      // A view, a synonym and a function read what they read; a view's hint that holds its locks
+      // locks, and a body the server does not show may do anything.
+      ["select id from plain_view", true],
+      ["select id from people", true],
+      ["select name from names_of(1)", true],
+      ["select dbo.counted(1) as n", true],
+      ["select id from locking_view", false],
+      ["select id from secret_view", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {

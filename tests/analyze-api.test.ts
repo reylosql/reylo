@@ -12,7 +12,7 @@ import { descriptor } from "../src/descriptor.ts";
 import { engine, type Analysis } from "../src/engine.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -143,6 +143,159 @@ using fts5(body);
   // A PRAGMA is the one SQLite reads, quoted or not, and a comment gives it no value.
   assert.deepEqual(quoted!.capabilities, { tables: {} });
   assert.deepEqual(commented!.capabilities, { tables: {} });
+});
+
+test("analyze says what a SQL Server batch may do: the tables it reaches, and what it does beyond their rows", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_analyze_api_capabilities", `
+    create table users (id int primary key, email nvarchar(100) not null);
+    create table posts (id int primary key, author_id int not null references users (id) on delete cascade, title nvarchar(100));
+    create table jobs (id int primary key, done bit not null default 0);
+    create table audit (what nvarchar(100));
+    create sequence tickets as int start with 1;
+    create table queue (id int primary key, ticket int not null default (next value for tickets));
+    create table prices (id int primary key, amount int, valid_from datetime2 generated always as row start, valid_to datetime2 generated always as row end, period for system_time (valid_from, valid_to)) with (system_versioning = on (history_table = dbo.prices_history));
+    go
+    create view titles as select p.title, u.email from dbo.posts p join dbo.users u on u.id = p.author_id;
+    go
+    create view locked_jobs as select id from dbo.jobs with (updlock);
+    go
+    create trigger jobs_audit on jobs after update as insert into dbo.audit (what) values ('job');
+    go
+    create synonym people for dbo.users;
+    go
+    create function post_count(@u int) returns int as begin return (select count(*) from dbo.posts where author_id = @u); end
+    go
+    create view secret with encryption as select id from dbo.users;
+    go
+    create view counted with schemabinding as select author_id, count_big(*) as n from dbo.posts group by author_id;
+    go
+    create unique clustered index ix_counted on counted (author_id);
+    go
+    create schema sec;
+    go
+    create function sec.allowed(@id int) returns table with schemabinding as return select 1 as ok from dbo.audit where @id > 0;
+    go
+    create table notes (id int primary key);
+    go
+    create security policy sec.notes_policy add filter predicate sec.allowed(id) on dbo.notes with (state = on);
+    go
+    create table members (id int primary key, email nvarchar(100) null);
+    go
+    create unique index ux_members_email on members (email) where email is not null;
+    go
+    create function member_count() returns int as begin return (select count(*) from dbo.members); end
+    go
+    alter table members add total as dbo.member_count();
+    go
+    create table boxes (id int primary key);
+    go
+    create function box_count() returns int as begin return (select count(*) from dbo.boxes with (updlock)); end
+    go
+    alter table boxes add n as dbo.box_count();
+    go
+    create table spots (id int primary key, g geography);
+    go
+    create view places as select id, g.STDistance(g) as d from dbo.spots;
+    go
+    create table docs (id int primary key, doc xml);
+    go
+    create view doc_ids as select id, doc.value('(/a/@id)[1]', 'int') as aid from dbo.docs;
+    go
+    create function as_owner(@u int) returns int with execute as owner as begin return (select count(*) from dbo.posts where author_id = @u); end
+    go
+    create table person (id int primary key) as node;
+    go
+    create table likes (since int) as edge;
+    go
+    alter table likes add constraint ec_likes connection (person to person) on delete cascade;
+    go
+  `);
+  try {
+    const [read, view, locked, triggered, cascaded, ticket, synonym, called, secret, history, deleted, filtered, set, begin, made, builtIn, otherDatabase, cycle, lockedCycle, methods, xmlMethods, owner, graph, aliased, hinted] = await same(db.url, [
+      "select id, email from users where id = :id",
+      "select title, email from titles",
+      "select id from locked_jobs",
+      "update jobs set done = 1 where id = :id",
+      "delete from users where id = :id",
+      "insert into queue (id) values (:id)",
+      "select id from people",
+      "select dbo.post_count(id) as n from users",
+      "select id from secret",
+      "update prices set amount = 1 where id = :id",
+      "delete from posts where id = :id",
+      "select id from notes",
+      "set nocount on; select id from users",
+      "begin tran; update audit set what = 'x'; commit",
+      "select id into users_copy from users",
+      "select value from string_split('a,b', ',')",
+      "select number from master.dbo.spt_values",
+      "select id, total from members where email = :e",
+      "select id, n from boxes",
+      "select id, d from places",
+      "select id, aid from doc_ids",
+      "select dbo.as_owner(1) as n",
+      "delete from person where $node_id = :n",
+      "update audit set what = :w from audit as audit",
+      "with q as (select id from users) select id from q with (updlock)",
+    ]);
+    const tables = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).map(([n, a]) => [`dbo.${n}`, a]));
+    assert.deepEqual(read!.capabilities, { tables: tables({ users: "read" }) });
+    // A view reads the tables it is made of, and a hint in its body that holds its locks locks them.
+    assert.deepEqual(view!.capabilities, { tables: tables({ posts: "read", titles: "read", users: "read" }) });
+    assert.deepEqual(locked!.capabilities, { tables: tables({ jobs: "readlock", locked_jobs: "read" }) });
+    // A trigger's code is not read: any table, and anything at all.
+    assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, transaction: true, session: true, external: true });
+    // ON DELETE CASCADE deletes from the table that refers, and so keeps up the indexed view over it.
+    assert.deepEqual(cascaded!.capabilities, { tables: tables({ counted: "write", posts: "write", users: "write" }) });
+    // A default that takes a sequence's next value writes the sequence.
+    assert.deepEqual(ticket!.capabilities, { tables: tables({ queue: "write", tickets: "write" }) });
+    assert.deepEqual(synonym!.capabilities, { tables: tables({ users: "read" }) });
+    assert.deepEqual(called!.capabilities, { tables: tables({ posts: "read", users: "read" }) });
+    // A body the server does not show may do anything a view may: read any table, or another server's.
+    assert.deepEqual(secret!.capabilities, { tables: "unknown", external: true });
+    // A system-versioned table keeps its old rows in its history table.
+    assert.deepEqual(history!.capabilities, { tables: tables({ prices: "write", prices_history: "write" }) });
+    // A write keeps up an indexed view over its table, and checks the key its foreign key refers to.
+    assert.deepEqual(deleted!.capabilities, { tables: tables({ counted: "write", posts: "write", users: "read" }) });
+    // A security policy's predicate reads what it reads, on every read of the table it filters.
+    assert.deepEqual(filtered!.capabilities, { tables: tables({ audit: "read", notes: "read" }) });
+    assert.deepEqual(set!.capabilities, { tables: tables({ users: "read" }), session: true });
+    assert.deepEqual(begin!.capabilities, { tables: tables({ audit: "write" }), transaction: true });
+    assert.deepEqual(made!.capabilities, { tables: tables({ users: "read", users_copy: "write" }), ddl: true });
+    assert.deepEqual(builtIn!.capabilities, { tables: {} });
+    assert.deepEqual(otherDatabase!.capabilities, { tables: "unknown", external: true });
+    // A filtered index, and a computed column whose function reads its own table, read it once.
+    assert.deepEqual(cycle!.capabilities, { tables: tables({ members: "read" }) });
+    // A function a computed column calls that locks its own table locks it, through the cycle.
+    assert.deepEqual(lockedCycle!.capabilities, { tables: tables({ boxes: "readlock" }) });
+    // A column's method, which the catalog records as a name, reads nothing.
+    assert.deepEqual(methods!.capabilities, { tables: tables({ places: "read", spots: "read" }) });
+    assert.deepEqual(xmlMethods!.capabilities, { tables: tables({ doc_ids: "read", docs: "read" }) });
+    // `execute as` names whom a function runs as, and executes nothing.
+    assert.deepEqual(owner!.capabilities, { tables: tables({ posts: "read" }) });
+    // A graph edge constraint's ON DELETE CASCADE deletes the edges.
+    assert.deepEqual(graph!.capabilities, { tables: tables({ likes: "write", person: "write" }) });
+    // An alias spelled as its table's name still names the table the statement writes.
+    assert.deepEqual(aliased!.capabilities, { tables: tables({ audit: "write" }) });
+    // A hint on a WITH query's name holds the locks of the tables it reads.
+    assert.deepEqual(hinted!.capabilities, { tables: tables({ users: "readlock" }) });
+    // A login that may not see every definition sees no security policy and no body: any table,
+    // and anything a body may reach.
+    const login = `reylo_reader_${process.pid}`;
+    await db.pool.request().batch(`create login [${login}] with password = 'Pw-Reader-2026x'; create user [${login}] for login [${login}]; grant select on users to [${login}];`);
+    try {
+      const reader = new URL(db.url);
+      reader.username = login;
+      reader.password = "Pw-Reader-2026x";
+      const [unseen] = await same(reader.href, ["select id from users"]);
+      assert.deepEqual(unseen!.capabilities, { tables: "unknown", external: true });
+    } finally {
+      // A session the analysis left open on the login would refuse the drop.
+      await db.pool.request().batch(`declare @k nvarchar(max) = N''; select @k += concat(N'kill ', session_id, N'; ') from sys.dm_exec_sessions where login_name = N'${login}'; exec (@k); drop user [${login}]; drop login [${login}];`);
+    }
+  } finally {
+    await db.drop();
+  }
 });
 
 test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {

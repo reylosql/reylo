@@ -4,6 +4,7 @@
 //! types, or its Rust module for sqlx.
 
 use reylo_engine::project::{self, Project};
+use reylo_engine::scans::Planned;
 use reylo_engine_core::api::{utf16_offset, Analysis};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Cardinality, DialectVersion, Diagnostic, Kind, ResultRows, StatementDescriptor};
@@ -435,7 +436,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
         // nothing, and stops nothing: the next analysis finds a lost connection.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
-            if let Ok(planned) = session.scans(&input.sql, analysis).await {
+            if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
                 }
@@ -521,27 +522,47 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
 }
 
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
-/// a watch never carries pending output across a save. Plans still run one at a time, in file order.
+/// a watch never carries pending output across a save. Postgres's plans still run one at a time,
+/// in file order; SQLite's come with the window, whose statements share a connection to the file
+/// where they can (`reylo_engine::sqlite::Session::analyze_window`).
 #[derive(Default)]
-pub(crate) struct Window(std::vec::IntoIter<Option<Result<Analysis, Failure>>>);
+pub(crate) struct Window {
+    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Planned>), Failure>>>,
+    /// The plan the window made of the statement checked last, which [`Window::scans`] answers with.
+    planned: Option<Planned>,
+}
 
 impl Window {
     pub(crate) async fn check(&mut self, session: &mut Session, target: &Target, at: usize, version: &DialectVersion) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
         let input = &target.inputs[at];
         let database = target.database(input);
-        if self.0.len() == 0 {
-            if let Session::Postgres(pg) = session {
-                let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
-                if sql.len() > 1 {
-                    self.0 = pg.analyze_window(&sql).await.into_iter();
-                }
-            }
+        self.planned = None;
+        if self.slots.len() == 0 {
+            let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+            let slots: Vec<_> = match session {
+                Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
+                Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
+                _ => Vec::new(),
+            };
+            self.slots = slots.into_iter();
         }
-        let result = match self.0.next().flatten() {
-            Some(result) => result,
+        let result = match self.slots.next().flatten() {
+            Some(result) => result.map(|(analysis, planned)| {
+                self.planned = planned;
+                analysis
+            }),
             None => session.analyze(&input.sql).await,
         };
         checked(result, &input.sql, version, database.dialect, &database.project)
+    }
+
+    /// The plan of the statement checked last: the window's, where it made one, else the session's
+    /// of `sql` ([`Session::scans`]).
+    pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
+        match self.planned.take() {
+            Some(planned) => Ok(planned),
+            None => session.scans(sql, analysis).await,
+        }
     }
 }
 
