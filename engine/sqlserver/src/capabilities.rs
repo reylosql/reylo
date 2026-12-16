@@ -133,11 +133,11 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .collect();
     if !roots.is_empty() {
         match host.query(CATALOG, vec![json!(reading.cascades), json!(roots.concat())], Scope::Statement)? {
-            Ok(rows) => unknown |= reached(&rows, reading.ddl, writes(&reading), &mut capabilities),
+            Ok(rows) => unknown |= reached(&rows, reading.ddl, reading.writes(), &mut capabilities),
             // A catalog the session may not read says nothing of what the names are.
             Err(_) => {
                 unknown = true;
-                unseen(writes(&reading), &mut capabilities);
+                unseen(reading.writes(), &mut capabilities);
             }
         }
     }
@@ -145,11 +145,6 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         capabilities.unknown_tables();
     }
     Some(Some(capabilities))
-}
-
-/// Whether the batch writes rows of any table.
-fn writes(reading: &crate::reads::Reading) -> bool {
-    reading.named.iter().chain(&reading.called).chain(&reading.temporary).any(|(_, a)| *a == Access::Write) || !reading.made.is_empty()
 }
 
 /// What a catalog the engine cannot read whole may hide: a view's or a function's body, which may

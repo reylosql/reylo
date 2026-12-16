@@ -63,6 +63,11 @@ impl Reading {
     pub fn only_reads(&self) -> bool {
         self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && self.made.is_empty() && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
     }
+
+    /// Whether it writes rows of any table.
+    pub fn writes(&self) -> bool {
+        self.named.iter().chain(&self.called).chain(&self.temporary).any(|(_, a)| *a == Access::Write) || !self.made.is_empty()
+    }
 }
 
 /// What the batch does.
@@ -198,6 +203,14 @@ impl Walk {
         }
         reading.named = self.named.iter().filter(|(n, _)| !temporary(n) && !n.starts_with('@') && !self.made.contains(n)).map(|(n, a)| (n.clone(), hold(*a))).collect();
         reading.called = self.called.iter().filter(|(n, _)| !temporary(n)).map(|(n, a)| (n.clone(), hold(*a))).collect();
+        // A table no name of the batch's says is one whose code the engine does not see: it may
+        // reach past the database, and on a write its triggers may do anything.
+        if reading.unknown {
+            reading.external = true;
+            if reading.writes() {
+                (reading.ddl, reading.transaction, reading.session) = (true, true, true);
+            }
+        }
         reading
     }
 }
@@ -256,6 +269,11 @@ impl Visitor for Walk {
         match statement {
             Statement::Insert(i) => {
                 if let TableObject::TableName(name) = &i.table {
+                    // `insert openquery(lnk, '…')` writes another server's table, which the parser
+                    // reads as a table named `openquery` with a list of columns.
+                    if name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.quote_style.is_none() && OUTSIDE.iter().any(|o| i.value.eq_ignore_ascii_case(o))) {
+                        (self.external, self.unknown) = (true, true);
+                    }
                     self.write(&name.to_string(), None, &[]);
                 }
                 for t in into(statement) {
@@ -661,7 +679,11 @@ mod tests {
         assert!(reading("select id from lnk.app.dbo.users").named.is_empty());
         assert!(reading("use otherdb; select id from users").unknown);
         assert_eq!(flags(&reading("begin tran; select 1 as a; commit")), (false, true, false, false, false));
-        assert_eq!(flags(&reading("use otherdb; select 1 as a")), (false, false, true, false, false));
+        assert_eq!(flags(&reading("use otherdb; select 1 as a")), (false, false, true, true, false));
+        // A write to a table no name says may set off its triggers.
+        for sql in ["use otherdb; update dbo.jobs set n = 1", "update lnk.app.dbo.jobs set n = 1", "insert into openquery(lnk, 'select n from t') values (1)", "update openquery(lnk, 'select n from t') set n = 1"] {
+            assert_eq!(flags(&reading(sql)), (true, true, true, true, false), "{sql}");
+        }
         assert_eq!(flags(&reading("exec dbo.p")), (true, true, true, true, true));
         assert_eq!(flags(&reading("raiserror('x', 10, 1) with log")), (false, false, false, true, false));
     }
