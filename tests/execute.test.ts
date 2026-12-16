@@ -676,19 +676,25 @@ test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL 
   const pool = { query: async () => [[], []] as [unknown, unknown], execute: async (_options: unknown, values: unknown[]) => (executed.push(values), [[], []] as [unknown, unknown]) };
   const q: QueryModule<"mysql"> = {
     dialect: "mysql",
-    sql: "select id from t where n = :n and u = :u and i = :i and f = :f and b = :b limit :l",
-    params: ["n", "u", "i", "f", "b", "l"],
-    inputs: { n: { type: myType("bigint") }, u: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } }, i: { type: myType("int") }, f: { type: myType("double") }, b: { type: myType("tinyint(1)") }, l: { type: myType("int") } },
+    sql: "select id from t where n = :n and u = :u and i = :i and f = :f and b = :b and y = :y limit :l",
+    params: ["n", "u", "i", "f", "b", "y", "l"],
+    inputs: { n: { type: myType("bigint") }, u: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } }, i: { type: myType("int") }, f: { type: myType("double") }, b: { type: myType("tinyint(1)") }, y: { type: { kind: "integer", bits: 16, label: "year" } }, l: { type: myType("int") } },
   };
-  await execute(pool, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, l: 10 });
-  await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, l: 0 });
-  await execute(pool, q, { n: "9007199254740993", u: 1, i: 2, f: -0, b: false, l: 1 });
-  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 0n], ["9007199254740993", 1n, 2n, -0, false, 1n]]);
+  await execute(pool, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, y: 2026, l: 0 });
+  // A number past 2^53 is the integer the double holds.
+  await execute(pool, q, { n: "9007199254740993", u: 2 ** 60, i: 2, f: -0, b: false, y: 99, l: 1 });
+  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, 2n, -0, false, 99, 1n]]);
+  // Where the server refuses prepared statements, the BigInt's digits go into the text.
+  const sent: string[] = [];
+  const refusing = { escape: String, execute: async () => Promise.reject(Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" })), query: async (options: { sql: string }) => (sent.push(options.sql), [[], []] as [unknown, unknown]) };
+  await execute(refusing, q, { n: 9007199254740993n, u: 5, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  assert.match(sent[0]!, /^select id from t where n = 9007199254740993 and u = 5 and i = 7 and f = 2\.5e0 and b = TRUE and y = 0 limit 10/);
   // mariadb binds a number of an integer as an integer itself, and gets it as it is.
   const bound: unknown[][] = [];
   const mariadb = { query: async () => [], batch: async () => [], execute: async (_sql: string, values: unknown[]) => (bound.push(values), []) };
-  await execute(mariadb, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, l: 10 });
-  assert.deepEqual(bound, [[5, 0, 7, 2.5, true, 10]]);
+  await execute(mariadb, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  assert.deepEqual(bound, [[5, 0, 7, 2.5, true, 0, 10]]);
 });
 
 test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare Hyperdrive does, Reylo writes the values into the text and runs query() from then on", async () => {
