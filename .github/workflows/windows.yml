@@ -100,16 +100,38 @@ jobs:
         run: |
           ln -sfn ../../.. lab/jest/node_modules/reylo
           ls -la lab/jest/node_modules/reylo
-      # Temporary: the watch-mode test alone, looped beside the whole suite, which is the load it failed under.
-      - name: Diagnose the watch-mode test
+      - run: nub run typecheck
+      # The loader's tests: those without a database everywhere, and Postgres's and MySQL's on the
+      # runner's servers.
+      - name: Run the tests
         env:
           REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
           REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
         run: |
-          fsutil behavior query disablelastaccess || true
-          ( while :; do nub run test; done ) > "$RUNNER_TEMP/load.log" 2>&1 &
-          nub .github/scripts/vitest-watch-diagnosis.ts 40 0 > "$RUNNER_TEMP/a.log" 2>&1 & a=$!
-          nub .github/scripts/vitest-watch-diagnosis.ts 40 400 > "$RUNNER_TEMP/b.log" 2>&1 & b=$!
-          wait $a || true; wait $b || true
-          cat "$RUNNER_TEMP/a.log" "$RUNNER_TEMP/b.log"
-          grep -E '^(✖|ℹ (pass|fail))' "$RUNNER_TEMP/load.log" | sort | uniq -c
+          nub run test 2>&1 | tee "$RUNNER_TEMP/test.log"
+          # A test skipped here says why Windows cannot run it, or needs what this runner lacks:
+          # pgvector in its Postgres, the Postgres of the channel binding test, a ClickHouse
+          # server, since ClickHouse has no build for Windows, and a SQL Server, whose image runs
+          # on Linux alone. A skip for any other reason fails the job, as every skip does on Linux.
+          unexplained=$(grep -E 'ms\) # ' "$RUNNER_TEMP/test.log" | grep -v -E '# .*(POSIX shell|Windows|a stand-in engine is a shell script|the test server has no vector|REYLO_TEST_PG_TLS names no server|REYLO_TEST_CLICKHOUSE names no server|REYLO_TEST_SQLSERVER names no server)' || true)
+          if [ -n "$unexplained" ]; then echo "::error::a test was skipped for a reason Windows does not explain"; echo "$unexplained"; exit 1; fi
+      # dist/reylo and dist/engine-win32-x64, around the binary the tests ran.
+      - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
+      - name: Type-check a project through the built packages, on SQLite and Postgres
+        env:
+          REYLO_WINDOWS_PG: postgres://certuser@127.0.0.1:25432/reylo_windows
+          REYLO_WINDOWS_CERTS: ${{ runner.temp }}\certs
+        run: node .github/scripts/windows-check.ts
+      - name: The Node example on Postgres
+        working-directory: examples/node
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:25432/reylo_example
+        run: |
+          set -euo pipefail
+          "$PGBIN/psql" -h 127.0.0.1 -p "$PG_PORT" -U postgres -c "create database reylo_example"
+          nub install
+          nub run setup
+          nub run typecheck
+          nub run test
+      - if: always()
+        run: cat "$RUNNER_TEMP/postgres.log" "$RUNNER_TEMP/mysql.log" || true
