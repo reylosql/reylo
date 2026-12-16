@@ -703,7 +703,7 @@ export default {
 Through `query()`, as there and on `mariadb` 2, Reylo writes each value into the statement itself and hands the finished SQL to the driver. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
 
 - A non-ASCII value where the driver or the session uses a charset other than UTF-8.
-- An array, a stream parameter (pass its bytes instead), or a hand-written query without `marks`.
+- An array, or a hand-written query without `marks`.
 
 ### PlanetScale
 

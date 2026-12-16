@@ -1045,8 +1045,11 @@ test("mysql: mariadb's query() gets each statement with its values written in by
   session = "STRICT_TRANS_TABLES";
   await assert.rejects(execute(mariadb as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, /which the build found as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES, and this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/);
   assert.deepEqual(sent, [SESSION_READ, `select 'a\\', 'x?', 'b\\', '${LEAK}' as n -- '`, SESSION_READ]);
-  // A stream, which no text can hold, and a query defined by hand without the places of its placeholders are refused.
-  await assert.rejects(execute(mariadb as never, ins, { s: Readable.from(["hello"]) }) as Promise<unknown>, /which can't hold a stream\. Pass its bytes\./);
+  // A stream goes as the bytes it gives, which execute() would send as long data.
+  sent.length = 0;
+  await execute(mariadb as never, ins, { s: Readable.from(["hel", Buffer.from("lo")]) });
+  assert.deepEqual(sent, ["insert into t (s) values (_binary X'68656c6c6f')"]);
+  // A query defined by hand without the places of its placeholders is refused.
   await assert.rejects(execute(mariadb as never, { dialect: "mysql", sql: "select :n as n", params: ["n"], text: "select ? as n", order: ["n"] }, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
   // A literal stands apart from a word beside it, as a bound value does, and a string beside another quoted string, which MySQL would join to it, is refused.
   const at = (text: string): QueryModule<"mysql"> => ({ dialect: "mysql", sql: text, params: ["v"], text, order: ["v"], marks: [[text.indexOf("?"), text.indexOf("?") + 1]] });
