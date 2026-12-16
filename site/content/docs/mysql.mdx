@@ -420,6 +420,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **`bit_and`, `bit_or` and `bit_xor`** are never null, even over no rows. Neither are `json_arrayagg` and `json_objectagg` in a group or over a window.
 - **`WITH ROLLUP`** adds summary rows whose grouped columns are `NULL`, so their types include `null`. So does every JSON value the query builds outside an aggregate, and a window reads those rows too, as in `json_arrayagg(id) over ()`.
 - **An aggregate in a subquery that reads only the outer query's columns** aggregates the outer query. An example is `count(u.name)` in `(select count(u.name) from posts)`. The outer query then returns one row even where it reads none.
+- **Testing a constant column from a derived table, `with` query, or view that MySQL merges** doesn't make the outer-joined table non-null. The column keeps its value on unmatched rows in `where` or an inner join's `on`. An example is `where p.m is not null` over `left join (select user_id, 1 + 1 as m from posts) p`. A column counts as constant unless it reads a column of the table's own rows outside `is null`. MySQL materializes tables with `distinct`, `group by`, an aggregate, or `limit`, so tests on them still apply.
 
 To say a value is never null, write `coalesce(x, …)`, `ifnull(x, …)` or `where x is not null`.
 
@@ -492,7 +493,7 @@ How each type comes back:
 
 **Integers**
 
-MySQL reports every integer parameter as a `BIGINT`. So Reylo types it from the column it's compared with or written to. Elsewhere it uses MySQL's type, as for `limit`:
+MySQL reports every integer parameter other than `YEAR` as a `BIGINT`. So Reylo types it from the column it's compared with or written to, and types a `YEAR` parameter as `YEAR` (`number` in TypeScript). Elsewhere it uses MySQL's type, as for `limit`:
 
 <InferenceCard>
 

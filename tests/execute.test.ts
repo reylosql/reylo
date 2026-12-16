@@ -671,6 +671,32 @@ test("mysql: execute() → [rows, fields] on mysql2, a repeated name repeated in
   assert.deepEqual(await execute(pool, my, { id: 1, name: "ada" }), []);
 });
 
+test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL reads exactly where mysql2 before 3.24 would bind a DOUBLE, which LIMIT refuses and a BIGINT reads digits through once a statement has run with one", async () => {
+  const executed: unknown[][] = [];
+  const pool = { query: async () => [[], []] as [unknown, unknown], execute: async (_options: unknown, values: unknown[]) => (executed.push(values), [[], []] as [unknown, unknown]) };
+  const q: QueryModule<"mysql"> = {
+    dialect: "mysql",
+    sql: "select id from t where n = :n and u = :u and i = :i and f = :f and b = :b and y = :y limit :l",
+    params: ["n", "u", "i", "f", "b", "y", "l"],
+    inputs: { n: { type: myType("bigint") }, u: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } }, i: { type: myType("int") }, f: { type: myType("double") }, b: { type: myType("tinyint(1)") }, y: { type: { kind: "integer", bits: 16, label: "year" } }, l: { type: myType("int") } },
+  };
+  await execute(pool, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, y: 2026, l: 0 });
+  // A number past 2^53 is the integer the double holds; one with a fraction stays the DOUBLE it is.
+  await execute(pool, q, { n: "9007199254740993", u: 2 ** 60, i: 2.5, f: -0, b: false, y: 99, l: 1 });
+  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, 2.5, -0, false, 99, 1n]]);
+  // Where the server refuses prepared statements, the BigInt's digits go into the text.
+  const sent: string[] = [];
+  const refusing = { escape: String, execute: async () => Promise.reject(Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" })), query: async (options: { sql: string }) => (sent.push(options.sql), [[], []] as [unknown, unknown]) };
+  await execute(refusing, q, { n: 9007199254740993n, u: 5, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  assert.match(sent[0]!, /^select id from t where n = 9007199254740993 and u = 5 and i = 7 and f = 2\.5e0 and b = TRUE and y = 0 limit 10/);
+  // mariadb binds a number of an integer as an integer itself, and gets it as it is.
+  const bound: unknown[][] = [];
+  const mariadb = { query: async () => [], batch: async () => [], execute: async (_sql: string, values: unknown[]) => (bound.push(values), []) };
+  await execute(mariadb, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });
+  assert.deepEqual(bound, [[5, 0, 7, 2.5, true, 0, 10]]);
+});
+
 test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare Hyperdrive does, Reylo writes the values into the text and runs query() from then on", async () => {
   const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" });
   const sent: string[] = [];
@@ -737,7 +763,8 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 2), n: 1 });
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: true, n: 1 });
   await execute(mariadb, bits64, { b: Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
-  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1], [0, 1], [258, 1], [true, 1], [18446744073709551615n, 1]]);
+  // mysql2 gets the BIGINT as a BigInt, as every integer parameter (mysql2Driver, `integersAsBigInts`).
+  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1n], [0, 1n], [258, 1n], [true, 1n], [18446744073709551615n, 1]]);
   // mysql2's execute() would bind 2^53 as its digits, which MySQL stores in a BIT as text.
   await assert.rejects(async () => execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e instanceof TypeError && e.message.startsWith('Parameter "b" is a BIT holding 2^53 or more, which mysql2\'s execute() binds as its digits'));
   assert.equal(executed.length, 6);
@@ -749,7 +776,7 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   assert.deepEqual(sent, ["select id from t where b = 1 and n = 1", "select id from t where b = 18374686479671623681 and n = 1"]);
   // Leading zero bytes hold no bits; any other past its width, which a session outside strict mode would store as every bit set, is refused.
   await execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(0, 0, 255), n: 1 });
-  assert.deepEqual(executed.at(-1), [255, 1]);
+  assert.deepEqual(executed.at(-1), [255, 1n]);
   await assert.rejects(async () => execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(1, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(8), and its bytes hold more than 8 bits.');
   // Nine significant bytes fit no BIT, whatever width the engine knows, and are refused before any are added up.
   await assert.rejects(async () => execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(64), and its bytes hold more than 64 bits.');
@@ -1554,6 +1581,33 @@ test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb an
     }
   } finally {
     await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: on mysql2, a YEAR parameter of 0 finds and stores 0000 where the engine types it, in an indexed comparison and a schema-qualified insert", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_integers", "create table ev (id int primary key, y year, big bigint, key (y), key (big)); insert into ev values (1, 0, 1), (2, 2000, -9007199254740993), (3, 2026, -9007199254740992)");
+  const u = new URL(MYSQL!);
+  const database = new URL(own.url).pathname.slice(1);
+  const at = { host: "127.0.0.1", port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database };
+  try {
+    // An indexed comparison and a schema-qualified insert, each typed by the engine.
+    const byYear = await builtModule(own.url, "ev_by_year", "select id from ev where y = :y order by id\n");
+    const insert = await builtModule(own.url, "ev_insert", `insert into ${database}.ev (id, y) values (:id, :y)\n`);
+    const byBig = await builtModule(own.url, "ev_by_big", "select id from ev where big = :big\n");
+    const client = await driver("mysql2/promise").createConnection(at);
+    try {
+      assert.deepEqual(plain((await byYear.run(client, { y: 0 })) as object[]), [{ id: 1 }], "the YEAR 0 finds 0000, not 2000");
+      assert.deepEqual(plain((await byYear.run(client, { y: 2000 })) as object[]), [{ id: 2 }]);
+      await insert.run(client, { id: 10, y: 0 });
+      assert.deepEqual(await own.rows("select y + 0 as y from ev where id = 10"), [{ y: 0 }], "the YEAR 0 is stored as 0000");
+      // A BIGINT past 2^53 after a small number in its place.
+      assert.deepEqual(plain((await byBig.run(client, { big: 1 })) as object[]), [{ id: 1 }]);
+      assert.deepEqual(plain((await byBig.run(client, { big: -9007199254740993n })) as object[]), [{ id: 2 }], "the BIGINT past -2^53 finds its own row");
+    } finally {
+      await client.end();
+    }
+  } finally {
     await own.drop();
   }
 });
