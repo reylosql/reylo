@@ -19,7 +19,7 @@
 //! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or stands for one
 //!   ClickHouse keeps ([`stands_for`]), is read; a view is read as its query is, which is read in
 //!   turn, and a materialized view as its target is, which the round after reads (a server that
-//!   names no view's target in `system.tables`, as 25.11 does not, leaves it unread); one that reads other tables its definition chooses ([`forwards`]), whose engines the
+//!   names no view's target in `system.tables`, as those before 26.6 do not, leaves it unread); one that reads other tables its definition chooses ([`forwards`]), whose engines the
 //!   tree does not show, and an `Executable` table, which runs a command, are unread; any other
 //!   reads past ClickHouse: a URL, a file, another database, a queue it consumes.
 //! - A table function, by `system.table_functions`, whose `allow_readonly` is the server's word

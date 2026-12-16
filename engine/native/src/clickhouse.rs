@@ -112,12 +112,12 @@ impl Connection {
         };
         // Where the signatures were read before and can't be now, the base query says whether any is left to read.
         if self.executables.get() {
-            match rows(&fingerprint::query(true)) {
+            match rows(&fingerprint::query(true, &self.version)) {
                 Ok(signed) => return Ok(of(signed)),
                 Err(_) => self.executables.set(false),
             }
         }
-        let base = rows(&fingerprint::query(false))?;
+        let base = rows(&fingerprint::query(false, &self.version))?;
         let executable = base.first().and_then(|row| row.get(1)).and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok())).unwrap_or(0) > 0;
         if !executable {
             return Ok(of(base));
@@ -125,7 +125,7 @@ impl Connection {
         if !fingerprint::lists_signatures(&self.version) {
             return Err(json!({ "status": "error", "message": format!("ClickHouse {} lists no executable function's arguments and result, which 26.2 and later do", self.version) }));
         }
-        let signed = rows(&fingerprint::query(true))?;
+        let signed = rows(&fingerprint::query(true, &self.version))?;
         self.executables.set(true);
         Ok(of(signed))
     }
