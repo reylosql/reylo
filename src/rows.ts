@@ -288,9 +288,9 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
       return fail(`is ${written}, true or false, or 1 or 0; got ${describe(v)}.`);
     }
     if (!(v instanceof Uint8Array)) return fail(`is ${written}, its bits' bytes, a Uint8Array; got ${describe(v)}.`);
-    const bits = bitsInteger(v);
-    const width = type.size?.exact;
-    if (width !== undefined && BigInt(bits) >> BigInt(width) !== BigInt(0)) fail(`is ${written}, at most ${width} bits; got bytes holding ${bits}, which the database would refuse.`);
+    const width = type.size?.exact ?? 64;
+    const bits = bitsInteger(v, width);
+    if (bits === undefined) return fail(`is ${written}, at most ${width} bits; got bytes holding more, which the database would refuse.`);
     return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
   }
   if (type.kind === "uuid") {

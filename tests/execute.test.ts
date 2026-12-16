@@ -750,7 +750,10 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   // Leading zero bytes hold no bits; any other past its width, which a session outside strict mode would store as every bit set, is refused.
   await execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(0, 0, 255), n: 1 });
   assert.deepEqual(executed.at(-1), [255, 1]);
-  await assert.rejects(async () => execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(1, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(8), and its bytes hold 256, which takes more than 8 bits.');
+  await assert.rejects(async () => execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(1, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(8), and its bytes hold more than 8 bits.');
+  // Nine significant bytes fit no BIT, whatever width the engine knows, and are refused before any are added up.
+  await assert.rejects(async () => execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(64), and its bytes hold more than 64 bits.');
+  await assert.rejects(async () => execute(pool, bits64, { b: new Uint8Array(65536).fill(1), n: 1 }), /is a BIT\(64\), and its bytes hold more than 64 bits/);
 });
 
 // A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:

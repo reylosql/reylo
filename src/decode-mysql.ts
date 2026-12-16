@@ -1017,9 +1017,9 @@ function mysqlDecoder(name: string, kind: Kind, _delim: string | undefined, _inJ
 function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): unknown {
   const bits = v instanceof Uint8Array ? membersOf(type).find(isMysqlBits) : undefined;
   if (bits !== undefined) {
-    const n = bitsInteger(v as Uint8Array);
-    const width = bits.kind === "array" ? bits.size?.exact : undefined;
-    if (width !== undefined && BigInt(n) >> BigInt(width) !== BigInt(0)) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold ${n}, which takes more than ${width} bits.`);
+    const width = (bits.kind === "array" ? bits.size?.exact : undefined) ?? 64;
+    const n = bitsInteger(v as Uint8Array, width);
+    if (n === undefined) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold more than ${width} bits.`);
     return n;
   }
   if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);
