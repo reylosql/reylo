@@ -216,6 +216,21 @@ test("a 64-bit integer goes into MySQL's and SQLite's JSON as its digits, past 2
   } finally {
     delete proto.toJSON;
   }
+  // Even one an app gives BigInt while the rows are written, from a value's own toJSON().
+  const late = structured(false, [["v", { kind: "unknown" }, "blob", true, true], ["n", lite("integer"), "integer", true, true]]).rows;
+  const installs = {
+    toJSON: () => {
+      proto.toJSON = function (this: bigint) {
+        return Number(this);
+      };
+      return "x";
+    },
+  };
+  try {
+    assert.equal(prepareRows("r", late, [{ v: installs }, { n: 2n ** 60n + 1n }], "sqlite", false).value, `[{"v":"x"},{"n":1152921504606846977}]`);
+  } finally {
+    delete proto.toJSON;
+  }
 });
 
 test("a pgvector vector member takes an array of finite numbers, written as the text pgvector reads", () => {

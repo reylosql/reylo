@@ -270,14 +270,14 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
   if (range) {
     // A 64-bit integer takes its digits too, as its parameter type says; it, and every SQLite
     // integer, is written as its digits, which JSON reads exactly: on Postgres as text, and
-    // elsewhere as a number where a double holds it exactly, else as a BigInt, which the writer
-    // puts in as its digits (src/values.ts, `writeJson`).
+    // elsewhere as a number where it is one exactly, else as its digits written as they are,
+    // whatever toJSON an app gives BigInt.
     const wide = kind === "int8";
     const n = integer(range, wide, written, v, fail, dialect !== "postgres");
     if (!wide && dialect !== "sqlite") return Number(n);
     if (dialect === "postgres") return n.toString();
     const exact = Number(n);
-    return Number.isSafeInteger(exact) ? exact : n;
+    return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
   }
   if (type.kind === "uuid") {
     if (typeof v === "string" && /^\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i.test(v)) return v;

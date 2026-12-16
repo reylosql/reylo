@@ -288,10 +288,14 @@ export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) 
   const bigintHook = "toJSON" in BigInt.prototype;
   if (rawJson !== undefined && !bigintHook) {
     const holders = new WeakMap<object, readonly [holder: object, key: string]>();
-    // The JSON Pointer of `holder[key]`, after `at`; the outermost holder, JSON.stringify's own wrapper, is kept by none.
+    // The JSON Pointer of `holder[key]`, after `at`: each key up to the outermost holder, JSON.stringify's own wrapper, which none keeps.
     const place = (holder: object, key: string): string => {
-      const up = holders.get(holder);
-      return up === undefined ? at : `${place(up[0], up[1])}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+      const keys: string[] = [];
+      for (let up = holders.get(holder); up !== undefined; up = holders.get(up[0])) {
+        keys.push(key);
+        key = up[1];
+      }
+      return at + keys.reverse().map((k) => `/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`).join("");
     };
     return JSON.stringify(v, function (this: object, key: string, x: unknown) {
       // A primitive JSON.stringify writes as it is, most of a document's values, needs nothing more.
