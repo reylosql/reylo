@@ -1637,6 +1637,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
                     } else if !read && explicit(m).is_some() {
                         format!("{} CHARACTER SET utf8mb4", m.ty)
+                    } else if let Some(width) = bit_width(m, dialect).filter(|width| read && width % 8 != 0) {
+                        // A read's BIT member is declared in whole bytes: MySQL's lookup into a
+                        // materialized BIT column of any other width finds the wrong rows (as a
+                        // derived table's does), and a wider BIT compares as the same integer.
+                        // An insert's is kept as written, so its value is refused past the width.
+                        format!("bit({})", width.div_ceil(8) * 8)
                     } else {
                         m.ty.clone()
                     };
@@ -2788,6 +2794,13 @@ mod tests {
         assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
         let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
         assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
+        // A read declares its JSON_TABLE's BIT column in whole bytes, an insert as written.
+        let sql = "select t.id from t join :p::rows(a bit, b bit(8), c bit(63)) as p on p.a = t.a";
+        let read = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
+        assert!(read.contains("`a` bit(8) PATH") && read.contains("`b` bit(8) PATH") && read.contains("`c` bit(64) PATH"), "{read}");
+        let sql = "insert into t :p::rows(a bit, c bit(63))";
+        let insert = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
+        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH"), "{insert}");
     }
 
     #[test]

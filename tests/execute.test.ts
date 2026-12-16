@@ -1558,6 +1558,31 @@ test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb an
   }
 });
 
+test("mysql: a structured parameter's BIT member finds its rows at a width a byte doesn't divide, which MySQL's lookup into a materialized BIT of that width misses", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_bit_members", "create table flags (id int primary key, b1 bit(1), b3 bit(3)); insert into flags values (1, b'1', 5), (2, b'0', 2), (3, null, null)");
+  const u = new URL(MYSQL!);
+  const at = { host: "127.0.0.1", port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  try {
+    const one = await builtModule(own.url, "flag_by_b1", "select f.id from flags f join :key::row(b1 bit not null) as k on k.b1 = f.b1\n");
+    const many = await builtModule(own.url, "flags_by_b3", "select f.id from flags f join :keys::rows(b3 bit(3) not null) as k on k.b3 = f.b3 order by f.id\n");
+    const within = await builtModule(own.url, "flags_in_b1", "select id from flags where b1 in (select b1 from :keys::rows(b1 bit not null) as k) order by id\n");
+    for (const [name, open] of [["mysql2", () => driver("mysql2/promise").createConnection(at)], ["mariadb", () => driver("mariadb").createConnection(at)]] as const) {
+      const client = await open();
+      try {
+        assert.deepEqual(plain((await one.run(client, { key: { b1: true } })) as object[]), [{ id: 1 }], `${name}: true finds the set bit`);
+        assert.deepEqual(plain((await one.run(client, { key: { b1: false } })) as object[]), [{ id: 2 }], `${name}: false finds the clear bit`);
+        assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(5) }, { b3: Uint8Array.of(2) }] })) as object[]), [{ id: 1 }, { id: 2 }], `${name}: each BIT(3) finds its row`);
+        assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(7) }] })) as object[]), [], `${name}: a BIT(3) no row holds finds none`);
+        assert.deepEqual(plain((await within.run(client, { keys: [{ b1: 1 }] })) as object[]), [{ id: 1 }], `${name}: IN finds the set bit`);
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
+    await own.drop();
+  }
+});
+
 test("postgres: an array of a domain over an array type comes back as whole arrays on pg, postgres.js and PGlite, too deep at either level refused, and goes back in as it came out", { skip: pgLive }, async () => {
   const setup = `create domain ints as int4[]; create table d (id int primary key, x ints[]);
     insert into d values (1, '{"{1,2}",NULL,"{}"}'), (2, '{{"{1,2}"},{"{3,4}"}}'), (3, '{"{{1,2},{3,4}}"}'), (4, null), (5, '{{NULL},{NULL}}');
