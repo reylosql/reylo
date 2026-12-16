@@ -187,16 +187,6 @@ fn type_end(text: &str) -> usize {
     i.min(b.len())
 }
 
-/// The spans a walk over the statement's code steps over whole: its strings, quoted names and
-/// comments, and its placeholders, whose types may hold parentheses of their own. The lexer reads
-/// each where the one before it ends, so they are in order and none overlaps another.
-fn skipped(lexed: &Lexed) -> Vec<(usize, usize)> {
-    let mut spans = lexed.opaque.clone();
-    spans.extend(lexed.placeholders.iter().map(|p| (p.start, p.end)));
-    spans.sort_unstable();
-    spans
-}
-
 fn is_comment(sql: &str, start: usize) -> bool {
     lex::is_comment(&sql[start..])
 }
@@ -252,14 +242,18 @@ fn word_before(sql: &str, end: usize) -> (String, usize) {
 ///
 /// A placeholder stands where the words just before it say ([`placed`]), and otherwise where the
 /// parentheses it stands in say, the innermost that decides ([`opened`]). One walk over the code
-/// finds those: it keeps, for each parenthesis still open, what a placeholder inside it is.
+/// finds those, as far as the last placeholder: it keeps, for each parenthesis still open, what a
+/// placeholder inside it is. It steps over each string, quoted name, comment and placeholder whole
+/// ([`not_code`]), a placeholder's type holding parentheses of its own; the lexer reads each where
+/// the one before it ends, so they are in order and none overlaps another.
 fn positions(sql: &str, lexed: &Lexed) -> Vec<Position> {
+    let Some(last) = lexed.placeholders.last() else { return Vec::new() };
     let b = sql.as_bytes();
-    let spans = skipped(lexed);
+    let spans = not_code(lexed);
     let mut open: Vec<Position> = Vec::new();
     let mut inside = vec![Position::Value; lexed.placeholders.len()];
     let (mut i, mut next) = (0, 0);
-    while i < b.len() {
+    while i < last.end {
         if let Some(&(start, end)) = spans.get(next).filter(|&&(start, _)| start == i) {
             if let Ok(k) = lexed.placeholders.binary_search_by_key(&start, |p| p.start) {
                 inside[k] = open.last().copied().unwrap_or(Position::Value);
