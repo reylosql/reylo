@@ -4705,6 +4705,7 @@ mod tests {
         for value in ["?", "1e0"] {
             for sql in [
                 format!("select r.amount from users u left join (select amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("select r.amount from users u left join (select all amount from money where amount = {value}) r on true where u.id = 1"),
                 format!("with c as (select amount from money where amount = {value}) select c.amount from users u left join c on true where u.id = 1"),
                 format!("select r.amount from users u left join (users v join (select amount from money where amount = {value}) r on true) on true where u.id = 1"),
             ] {

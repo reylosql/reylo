@@ -30,6 +30,7 @@ key_in_one.sql: many () -> { id: int }
 key_tuple.sql: many () -> { id: int }
 left_join_literal.sql: many () -> { id: int? }
 materialized_left_literal.sql: at_most_one () -> { id: int? }
+merged_left_all.sql: many () -> { id: int? }
 merged_left_literal.sql: many () -> { id: int? }
 merged_left_param.sql: many (v: bigint) -> { id: int? }
 narrow_bit_double.sql: at_most_one () -> { id: int }
