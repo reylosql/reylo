@@ -270,7 +270,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
-        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
+        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), crate::mysql_params::by_their_schema(statement).as_deref(), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
     let (raw, (misread, ignore_space), pipes, server, _) = (raw?, misread?, pipes?, server?, current?);
     let misread = misread.or_else(|| pipes.clone().err());
@@ -664,7 +664,18 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
     // them; a statement whose locks the reading could not give takes no clauses.
     let locks = read_does.as_ref().map(|read| read.locks);
-    let does = read_does.map(|read| read.does(kind));
+    // From the tree as the session reads the statement, also where it reads some part of it
+    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
+    let tables = read.as_ref().map(crate::mysql_params::tables);
+    // What it does through the views it reads too, whatever schema each is of, which every read
+    // after the analysis and a host's plan take from here: nothing where one can't be read.
+    let does = match (read_does, &parsed, &tables) {
+        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
+            Some(others) => crate::errors::through_views(read_does.does(kind), tables, &others, host)?,
+            None => None,
+        },
+        _ => None,
+    };
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -693,10 +704,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         capabilities: read.as_ref().filter(|r| crate::mysql_params::reads_by_schema(r)).map(|_| crate::capabilities::by_schema()),
         read_only: false,
         notes,
-        // From the tree as the session reads the statement, also where it reads some part of it
-        // otherwise than the parser (a spaced `count (`): which tables a FROM names does not
-        // turn on that.
-        tables: read.as_ref().map(crate::mysql_params::tables),
+        tables,
         domains: Default::default(),
         does,
         places: Default::default(),
@@ -2720,11 +2728,16 @@ fn opens_without_result_sets(sql: &str) -> bool {
 
 /// Whether a query's rows go into variables or a file (`select … into @n`), so it returns none.
 fn assigns(q: &ast::Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => assigns(q),
-        _ => false,
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => body(&q.body),
+            // A set operation's INTO is its last SELECT's, which takes the rows of the whole.
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
     }
+    body(&q.body)
 }
 
 /// What about a query a query written around it would undo or could not take

@@ -42,6 +42,12 @@ pub type Describe = <Mysql as Database>::Describe;
 /// results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set whose
 /// every character takes two bytes or more as its bytes. The session's own setting is put back
 /// after; a server that refuses the setting is analyzed as before.
+///
+/// MySQL's prepare evaluates what it folds of a statement's constant expressions, a call compared
+/// with an integer column or written in an IN or a scalar subquery among them, so a GET_LOCK there
+/// is taken by the describe itself, on this connection, which the type check keeps open. The
+/// connection takes no named lock of its own, so where the statement, or a view it reads, may take
+/// one ([`reylo_engine_core::api::Analysis::does`]), every named lock it holds is let go of after.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let kept: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.ok();
     let own = kept.is_some() && conn.query_drop("set session character_set_results = NULL").await.is_ok();
@@ -55,6 +61,13 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
             _ => "NULL".to_string(),
         };
         let _ = conn.query_drop(format!("set session character_set_results = {back}")).await;
+    }
+    let locks = match &analysis {
+        Ok(analysis) => analysis.does.as_ref().is_none_or(|does| does.session),
+        Err(_) => !unanswered,
+    };
+    if locks {
+        let _ = conn.query_drop("do release_all_locks()").await;
     }
     analysis
 }

@@ -67,7 +67,17 @@ impl Connection {
     /// as on every round. A type check, whose note the plan is, answers without it rather than wait;
     /// `reylo lint`, whose finding it is, says the statement wasn't checked. The session's own
     /// `lock_wait_timeout` is put back after, by its number.
+    ///
+    /// MySQL's optimizer evaluates what it can of a statement's expressions, and of a view's it
+    /// reads, as it plans, before anything runs: a GET_LOCK there takes its lock, an assignment
+    /// sets its variable, and a LOAD_FILE reads its file, on this session, which the type check
+    /// keeps open. So a statement is planned only where the engine reads everything it and its
+    /// views call, and none of it leaves state on the session or reaches past the database
+    /// ([`unplanned`]); a trigger, a stored function and a loadable one don't run as MySQL plans.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
+        if let Some(why) = unplanned(analysis) {
+            return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
+        }
         let kept: Option<u64> = self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten();
         let bounded = match kept {
             Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
@@ -152,6 +162,18 @@ impl Connection {
                 Err(crate::failed(&e, gone))
             }
         }
+    }
+}
+
+/// Why the statement isn't planned, where it isn't ([`Connection::scans`]), in words that follow
+/// "stopped planning <file>": what it does, itself and through the views it reads
+/// ([`reylo_engine_core::api::Analysis::does`]), calls something that leaves state on the session
+/// or reaches past the database, or the engine can't say what it calls.
+fn unplanned(analysis: &Analysis) -> Option<&'static str> {
+    match &analysis.does {
+        Some(does) if does.unlisted.is_empty() && !does.session && !does.external => None,
+        Some(does) if does.unlisted.is_empty() => Some("before it began: planning runs some of its calls, which would leave a lock or a variable on the session or reach past the database"),
+        _ => Some("before it began: planning runs some of its calls, and the engine can't read them all"),
     }
 }
 

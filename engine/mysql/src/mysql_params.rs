@@ -625,7 +625,7 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 /// schema is left out, since the catalog is read from the current one; a write that names one, or
 /// that writes through something that is no table, lists nothing it writes.
 pub(crate) fn tables(statement: &Statement) -> Tables {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     let target = |relation: &TableFactor| match relation {
         TableFactor::Table { name, .. } => table_name(name),
@@ -718,6 +718,14 @@ fn written_tables(filled: &[(String, String, Target)]) -> Vec<String> {
 fn table_name(name: &ast::ObjectName) -> Option<String> {
     match name.0.as_slice() {
         [ast::ObjectNamePart::Identifier(i)] => Some(i.value.clone()),
+        _ => None,
+    }
+}
+
+/// A table named by its schema (`db.t`), as `(schema, table)`.
+fn schema_and_table(name: &ast::ObjectName) -> Option<(String, String)> {
+    match name.0.as_slice() {
+        [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(table)] => Some((schema.value.clone(), table.value.clone())),
         _ => None,
     }
 }
@@ -870,20 +878,38 @@ struct Env {
 }
 
 /// A walk of the statement for the tables of the current schema its FROM items read.
+#[derive(Default)]
 struct Walk {
     /// Each table of the current schema a FROM item reads, as the statement names it.
     tables: Vec<String>,
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
+    /// Each table the statement names by its schema, a FROM item's or the one an INSERT writes, as
+    /// `(schema, table)`.
+    others: Vec<(String, String)>,
+    /// A FROM item the walk doesn't read, which may reach tables neither `tables` nor `others` name.
+    unread: bool,
 }
 
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
 /// included), which [`tables`] leaves out, or is one its walk doesn't read.
 pub(crate) fn reads_by_schema(statement: &Statement) -> bool {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.by_schema
+}
+
+/// Each table the statement names by its schema (`db.t`), as `(schema, table)`, beside the tables
+/// of the current schema [`tables`] lists, so that the views a statement reads are read whatever
+/// schema they are of: `None` where a FROM item is one the walk doesn't read.
+pub(crate) fn by_their_schema(statement: &Statement) -> Option<Vec<(String, String)>> {
+    let mut walk = Walk::default();
+    walk.statement(statement, &Env::default());
+    let mut others = walk.others;
+    others.sort();
+    others.dedup();
+    (!walk.unread).then_some(others)
 }
 
 impl Walk {
@@ -891,6 +917,9 @@ impl Walk {
         match statement {
             Statement::Query(q) => self.query(q, env),
             Statement::Insert(insert) => {
+                if let ast::TableObject::TableName(name) = &insert.table {
+                    self.others.extend(schema_and_table(name));
+                }
                 if let Some(source) = &insert.source {
                     self.query(source, env);
                 }
@@ -969,6 +998,9 @@ impl Walk {
                     }
                     name.to_string()
                 };
+                if let (Some(schema), Some(name)) = (&table.schema_name, &table.table_name) {
+                    self.others.push((unquoted(schema), unquoted(name)));
+                }
                 if let Some(name) = table.table_name.as_deref().filter(|_| table.schema_name.is_none()).map(unquoted) {
                     if !matches!(crate::mysql_names::with_query(env.ctes.iter().map(String::as_str), &name), Reads::With(_)) {
                         self.tables.push(name);
@@ -1035,6 +1067,12 @@ impl Walk {
                 // one a server may read as a table counts as one.
                 let table = table_name(name);
                 self.by_schema |= table.is_none();
+                if table.is_none() {
+                    match schema_and_table(name) {
+                        Some(other) => self.others.push(other),
+                        None => self.unread = true,
+                    }
+                }
                 if !table.as_ref().is_some_and(|t| matches!(crate::mysql_names::with_query(env.ctes.iter().map(String::as_str), t), Reads::With(_))) {
                     self.tables.extend(table);
                 }
@@ -1045,7 +1083,10 @@ impl Walk {
             TableFactor::TableFunction { expr, .. } => self.expr(expr, env),
             // A FROM item the walk doesn't read may reach tables it can't list, as a table named by
             // its schema does.
-            _ => self.by_schema = true,
+            _ => {
+                self.by_schema = true;
+                self.unread = true;
+            }
         }
     }
 

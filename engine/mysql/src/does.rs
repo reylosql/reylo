@@ -206,6 +206,31 @@ pub(crate) fn temporary(sql: &str, opts: Options) -> bool {
     }
 }
 
+/// Whether a START begins a transaction, rather than starting the server's replication (START
+/// REPLICA, START GROUP_REPLICATION), which the grammar does not read.
+pub(crate) fn begins_transaction(sql: &str, opts: Options) -> bool {
+    command_tree(sql, opts).is_some_and(|(tree, statement)| kind_name(tree.node(statement).kind) == "BeginTransactionStmt")
+}
+
+/// Whether a FLUSH leaves the session holding a lock: FLUSH TABLES … WITH READ LOCK, and a form
+/// the engine does not read, as FLUSH TABLES … FOR EXPORT.
+pub(crate) fn flush_locks(sql: &str, opts: Options) -> bool {
+    match command_tree(sql, opts) {
+        Some((tree, statement)) => {
+            let mut stack = vec![statement];
+            while let Some(id) = stack.pop() {
+                let node = tree.node(id);
+                if kind_name(node.kind) == "WithReadLockOpt" && node.end > node.start {
+                    return true;
+                }
+                stack.extend(tree.children(id).iter().copied());
+            }
+            false
+        }
+        None => true,
+    }
+}
+
 /// The one statement of a tree, under its list.
 fn statement(tree: &Tree) -> Option<NodeId> {
     let mut stack = vec![tree.root];

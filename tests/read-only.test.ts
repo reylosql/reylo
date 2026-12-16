@@ -117,7 +117,10 @@ test("on Postgres, a table a policy reads is read by a write, not written", { sk
 });
 
 test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function but MySQL's own is read-only", { skip: mysqlLive }, async () => {
-  const db = await mysqlDatabase("read_only", "create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create function 2fa_verify(n int) returns int deterministic return n; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t;");
+  // A schema beside the statement's own, whose views and tables a view of this one reads.
+  const elsewhere = await mysqlDatabase("read_only_elsewhere", "create table t (id int primary key); create view locking as select id from t where get_lock('b', 0) = 1;");
+  const other = new URL(elsewhere.url).pathname.slice(1);
+  const db = await mysqlDatabase("read_only", `create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create function 2fa_verify(n int) returns int deterministic return n; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t; create view far_plain as select id from ${other}.t; create view far_locking as select id from ${other}.locking;`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -141,10 +144,17 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function
       ["select id from locking_again", false],
       // A table named by its schema, its own included, is one the catalog's walk does not reach.
       [`select id from ${new URL(db.url).pathname.slice(1)}.locking_view`, false],
+      // A view of another schema's table reads it; one of another schema's view runs what that view calls.
+      ["select id from far_plain", true],
+      ["select id from far_locking", false],
+      [`select id from ${other}.locking`, false],
+      // The INTO of a set operation is its last SELECT's.
+      ["select id from t union select id from t into @a", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {
     await db.drop();
+    await elsewhere.drop();
     await closeSessions();
   }
 });

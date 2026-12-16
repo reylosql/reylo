@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { analyze, type TypeDefs } from "../src/index.ts";
+import { engine } from "../src/engine.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
@@ -305,6 +306,10 @@ test("analyze reads MySQL, its server's version and the server's own error codes
 });
 
 test("analyze says what a MySQL statement may do: the tables it reaches, and what it does beyond their rows", { skip: mysqlLive }, async () => {
+  // A schema beside the statement's own, whose tables a foreign key and a view reach.
+  const elsewhere = await mysqlDatabase("reylo_analyze_api_elsewhere", "create table parents (id bigint primary key); create table ledger (id bigint primary key)");
+  const other = elsewhere.url.split("/").pop()!.split("?")[0]!;
+  const own = `reylo_analyze_api_capabilities_${process.pid}`;
   const db = await mysqlDatabase("reylo_analyze_api_capabilities", `
     create table users (id bigint primary key auto_increment, email varchar(255) not null);
     create table posts (id bigint primary key auto_increment, author_id bigint not null, title text not null, foreign key (author_id) references users (id) on delete cascade);
@@ -315,9 +320,13 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create view claimed as select id, get_lock(concat('job ', id), 0) as got from jobs;
     create function 2fa_verify(n int) returns int deterministic return n;
     create view open_jobs as select id, done from jobs where get_lock('jobs', 0) with check option;
+    create table accounts (id bigint primary key);
+    create table ${other}.entries (id bigint primary key, account_id bigint not null, foreign key (account_id) references ${own}.accounts (id) on delete cascade);
+    create table kids (id bigint primary key, parent_id bigint not null, foreign key (parent_id) references ${other}.parents (id));
+    create view ledger_view as select id from ${other}.ledger;
   `);
   try {
-    const [read, view, deleted, led, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
+    const [read, view, deleted, led, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown, closed, adopted, booked, copied, flushed, done, both] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
@@ -333,6 +342,13 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
       "select 2fa_verify(1) as ok",
       "insert into open_jobs (id, done) values (:id, false)",
       "show tables where get_lock('tables', 0)",
+      "delete from accounts where id = :id",
+      "insert into kids (id, parent_id) values (:id, :parent)",
+      "select id from ledger_view",
+      "create table copied as select get_lock('copied', 0) as l",
+      "flush tables jobs with read lock",
+      "do get_lock('done', 0)",
+      "select id from jobs union select id from posts into @last",
     ]);
     const name = db.url.split("/").pop()!.split("?")[0]!;
     const t = (table: string) => `${name}.${table}`;
@@ -361,7 +377,56 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     // A write through a view runs the view's WHERE, and a SHOW's WHERE runs what it calls.
     assert.equal(opened!.capabilities?.session, true);
     assert.deepEqual(shown!.capabilities, { tables: {}, session: true });
+    // A foreign key or a view that reaches a table of another schema names that schema's table.
+    assert.deepEqual(closed!.capabilities, { tables: { [t("accounts")]: "write", [`${other}.entries`]: "write" } });
+    assert.deepEqual(adopted!.capabilities, { tables: { [t("kids")]: "write", [`${other}.parents`]: "readlock" } });
+    assert.deepEqual(booked!.capabilities, { tables: { [t("ledger_view")]: "read", [`${other}.ledger`]: "read" } });
+    // A command does what its kind does and what its tree calls: the query of a CREATE TABLE … SELECT runs.
+    assert.deepEqual(copied!.capabilities, { tables: "unknown", ddl: true, transaction: true, session: true });
+    // FLUSH … WITH READ LOCK leaves the session holding the lock.
+    assert.deepEqual(flushed!.capabilities, { tables: "unknown", transaction: true, session: true, external: true });
+    assert.deepEqual(done!.capabilities, { tables: {}, session: true });
+    // The INTO of a set operation takes the rows of the whole: it returns none.
+    assert.deepEqual([both!.result.cardinality, both!.capabilities?.session], ["none", true]);
   } finally {
+    await db.db.query("drop table kids");
+    await elsewhere.drop();
+    await db.drop();
+  }
+});
+
+test("the type check of a MySQL statement leaves no named lock or insert id behind, and plans only what planning runs nothing of", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_plan", `
+    create table jobs (id bigint primary key, done bool not null default false, owner varchar(20) not null);
+    create view claimable as select id, done from jobs where get_lock('reylo_plan_view', 0) = 1;
+    create function owner_of(n bigint) returns varchar(20) deterministic return 'x';
+  `);
+  const c = await (await engine("mysql")).open(db.url);
+  try {
+    const holder = async (lock: string) => ((await db.rows(`select is_used_lock('${lock}') as holder`)) as { holder: unknown }[])[0]!.holder;
+    const scanned = (notes: string[] | undefined) => (notes ?? []).some((note) => note.startsWith("MySQL reads every row of jobs"));
+    // MySQL's optimizer evaluates what it can of a statement's expressions, and of a view's it
+    // reads, as it plans, and its prepare what it folds of a comparison with a column or a
+    // subquery: a statement that calls none of what leaves state behind is planned.
+    assert.ok(scanned((await c.analyze("select id from jobs where owner = :owner")).notes));
+    for (const sql of [
+      "select id from jobs where owner = :owner and get_lock('reylo_plan_lock', 0) = 1",
+      "update jobs set done = true where id = get_lock('reylo_plan_update', 0)",
+      "select id from jobs where id in (select get_lock('reylo_plan_subquery', 0))",
+      "select id from jobs where owner = :owner and id = (@planned := 9)",
+      "select id from jobs where owner = :owner and id = last_insert_id(41)",
+      "select id from claimable where done",
+      "select id from jobs where owner = owner_of(1)",
+    ]) {
+      const analysis = await c.analyze(sql);
+      assert.deepEqual(analysis.diagnostics, [], sql);
+      assert.equal(scanned(analysis.notes), false, sql);
+    }
+    for (const lock of ["reylo_plan_lock", "reylo_plan_update", "reylo_plan_subquery", "reylo_plan_view"]) assert.equal(await holder(lock), null, lock);
+    const [[insertId]] = (await c.query("select last_insert_id()", [])) as [[unknown]];
+    assert.equal(Number(insertId), 0);
+  } finally {
+    await c.close();
     await db.drop();
   }
 });
