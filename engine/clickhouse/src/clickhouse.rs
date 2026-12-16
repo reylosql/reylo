@@ -841,10 +841,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
     // are: with no value known, and where that fails, with the values the search the statement's
-    // own are found with finds for the state ([`searched`]), as it runs with them, since a value
-    // lets ClickHouse fold away a branch it otherwise computes, and one that fails as it is
-    // computed (`CAST('a' AS Int64)` after a WHEN no value settles) is then never run; and where
-    // every table read as empty fails so, each table alone read as empty is a state too.
+    // own are found with finds for the state ([`searched`]) and the ones it found with the tables'
+    // rows, as it runs with them, since a value lets ClickHouse fold away a branch it otherwise
+    // computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN no value
+    // settles) is then never run; and where every table read as empty fails so, each table alone
+    // read as empty is a state too.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -863,9 +864,13 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             Err(e) if lexed.placeholders.is_empty() => Some((Vec::new(), Some(e))),
             Err(e) => {
                 let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
-                let (first, second) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)));
+                let (first, second, base) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)), values.as_deref().map(|text| describe(text)));
                 let tried = searched(&lexed, &parameters, first?, second?, &valued)?;
-                Some((tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect(), Some(e)))
+                let mut found: Vec<Rows> = tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect();
+                if let Some(base) = base {
+                    found.extend(base?.ok());
+                }
+                Some((found, Some(e)))
             }
         }
     };

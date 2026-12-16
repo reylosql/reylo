@@ -76,3 +76,5 @@ CREATE TABLE t2_996 (id UInt8) ENGINE = Memory;
 INSERT INTO t2_996 VALUES (1);
 
 -- later_date.sql (review of reylosql/reylo#996): the value the statement describes with fails with every table read as empty, and a later one settles the CASE there to no branch.
+
+-- base_value.sql (review of reylosql/reylo#996): with every table read as empty, the values the search finds alone describe an array, and the value that works with the tables' rows gives no branch.
