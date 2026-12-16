@@ -1434,12 +1434,14 @@ pub(crate) async fn run(db: &mut Db, m: &Migration) -> Result<(), Error> {
     run_undone(db, m, None, None).await.map_err(|f| f.error)
 }
 
-/// How a migration failed: its error, whether nothing of it is known to be in place, and the row
-/// the table already held that broke a constraint, where that is what failed it.
+/// How a migration failed: its error, whether nothing of it is known to be in place, the row the
+/// table already held that broke a constraint, where that is what failed it, and whether it gave up
+/// waiting for a lock on its last try, as the run told it by each dialect's own codes.
 struct Failure {
     error: Error,
     undone: bool,
     breach: Option<Breach>,
+    waited: bool,
 }
 
 /// Migrations run one after another, each recorded, with the fingerprint of the schema they leave
@@ -1644,19 +1646,18 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 return Ok(());
             }
-            Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
-            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
-            Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
+            Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None, waited: false }),
+            Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach), waited: false }),
+            Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None, waited: false }),
             // A statement that gave up waiting for a lock changed nothing: the file runs again, after
             // a pause that grows, until the last try.
             Err(Ran::Waited(_)) if tries < LOCK_TRIES => {
                 if let Err(error) = db.sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await {
-                    return Err(Failure { error, undone, breach: None });
+                    return Err(Failure { error, undone, breach: None, waited: false });
                 }
                 tries += 1;
             }
-            // Its code kept, so that the refusal still says a lock stopped it.
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: e.code.clone(), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: e.code.clone(), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None, waited: true }),
         }
     }
 }
@@ -5787,7 +5788,7 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
                 let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from)).filter(|n| !history.iter().any(|r| r.applied && &r.name == n))).collect();
                 let problem = match if started { None } else { rows_failure(db, opts, m, &f, &ran, &plan.pending).await } {
                     Some(problem) => problem,
-                    None => deploy_failure(m, &f.error, d, started, f.undone),
+                    None => deploy_failure(m, &f, d, started),
                 };
                 print_problems(&[problem], log);
                 code = 1;
@@ -6478,7 +6479,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
 /// Where nothing of it is in place ([`run_undone`]), nor of its row, it is said to have rolled back,
 /// and to be fixed and run again; elsewhere, where its change or its row may be in place, the dry run
 /// says which.
-fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: bool) -> Problem {
+fn deploy_failure(m: &Migration, f: &Failure, d: Dialect, started: bool) -> Problem {
+    let (e, undone) = (&f.error, f.undone);
     let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.message);
     if started {
         return problem
@@ -6491,13 +6493,13 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
     let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
-    // Stopped rather than refused, by a lock another session held or at a limit on its time (which a
-    // cancel request gives Postgres's code of too): nothing in its SQL failed, so what stopped it is
-    // what to change, which may still be a limit the file sets itself.
-    if e.waited_for_a_lock() {
+    // Stopped rather than refused, by a lock another session held, as the run told it, or by Postgres
+    // at `statement_timeout` or on a cancel request (`query_canceled`): nothing in its SQL failed, so
+    // what stopped it is what to change, which may still be a limit the file sets itself.
+    if f.waited {
         return problem.note("Another session held a lock it needed, rather than its SQL failing.").fix("Deploy again once that session's transaction ends", &["reylo migrate deploy"]);
     }
-    if e.timed_out() {
+    if d == Dialect::Postgres && e.code.as_deref() == Some("57014") {
         return problem.note("The database stopped it at a time limit or on a cancel request, rather than its SQL failing.").fix("Raise the limit or stop the cancel, then deploy again", &["reylo migrate deploy"]);
     }
     problem
@@ -15063,18 +15065,17 @@ mod tests {
     #[test]
     fn a_migration_the_database_stopped_is_not_blamed_on_its_sql() {
         let m = Migration { name: "20261027110000_b.sql".into(), time: "20261027110000".into(), path: "b.sql".into(), sql: String::new() };
-        let advice = |code: &str| {
-            let e = Error { code: Some(code.into()), ..Error::new("stopped".into()) };
-            deploy_failure(&m, &e, Dialect::Postgres, false, true).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
+        let advice = |d: Dialect, code: &str, waited: bool| {
+            let f = Failure { error: Error { code: Some(code.into()), ..Error::new("stopped".into()) }, undone: true, breach: None, waited };
+            deploy_failure(&m, &f, d, false).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
         };
-        // A lock wait, as a run that used up its tries gives it too, and a time limit or a cancel.
-        for code in ["55P03", "1205", "SQLITE_BUSY"] {
-            assert_eq!(advice(code), ["Deploy again once that session's transaction ends"], "{code}");
+        // A lock wait that used up its tries, as the run tells it on each dialect, whatever the code.
+        for (d, code) in [(Dialect::Postgres, "55P03"), (Dialect::Sqlite, "SQLITE_BUSY"), (Dialect::Sqlserver, "1222")] {
+            assert_eq!(advice(d, code, true), ["Deploy again once that session's transaction ends"], "{code}");
         }
-        for code in ["57014", "3024"] {
-            assert_eq!(advice(code), ["Raise the limit or stop the cancel, then deploy again"], "{code}");
-        }
-        assert_eq!(advice("42601")[0], "Fix the file, update the lock, then deploy again");
+        // Postgres's statement_timeout, or a cancel request, which gives the same code.
+        assert_eq!(advice(Dialect::Postgres, "57014", false), ["Raise the limit or stop the cancel, then deploy again"]);
+        assert_eq!(advice(Dialect::Postgres, "42601", false)[0], "Fix the file, update the lock, then deploy again");
     }
 
     #[test]
