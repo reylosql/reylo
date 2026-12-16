@@ -636,6 +636,15 @@ Most drivers give the extended code, such as `SQLITE_CONSTRAINT_UNIQUE`. The `sq
 
 When the query fires no trigger, its error type is narrowed. A unique, not-null or `STRICT` violation names only the tables and columns it writes. A `CHECK` isn't narrowed, since SQLite's catalog doesn't name it.
 
+A failed statement leaves its transaction open, but `insert or fail` keeps the rows it wrote before the error. [`{ savepoint: true }`](/docs/typescript#transactions) rolls those back too:
+
+```ts
+db.exec("begin");
+const { error } = importRows.trySync(db, { rows }, { savepoint: true }); // none of its rows stay
+```
+
+Outside a transaction, the query gets a transaction of its own, so anything else sent on that connection meanwhile falls inside it. libSQL's client, which runs each statement on its own outside `client.transaction()`, is refused, and so are D1 and Durable Objects, which refuse savepoints. An `or rollback` conflict ends the whole transaction, savepoint included, and its error comes back as it is.
+
 ## Drivers
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.

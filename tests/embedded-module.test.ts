@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { REYLO_VERSION } from "../src/engine.ts";
 import { nativeBinary } from "../src/native.ts";
-import { embeddedModule, lockChecksum, projectMigrations, readLock, schemaChecksum } from "../src/embedded-module.ts";
+import { embeddedModule, lockChecksum, projectFiles, projectMigrations, readLock, schemaChecksum } from "../src/embedded-module.ts";
 
 // What Reylo's bundler plugins put in place of reylo's placeholder module: the migrations `reylo
 // migrate deploy` runs, in its order, which each Durable Object holds its history against when it
@@ -245,6 +245,23 @@ test("each refusal of the lock and the migrations directory reads as reylo migra
     assert.equal((await projectMigrations(root)).error, quoted(c.refusal.join("\n").replace("{reylo}", REYLO_VERSION)), c.why);
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a dir or migrate.exclude that names a variable nothing sets gives migrate the error, never another directory's migrations", async () => {
+  const root = project();
+  // The default directory holds migrations, which a dir nothing sets must not stand in for.
+  await change(root, "users", "create table users (id integer primary key);\n");
+  const refusal = (key: string, name: string) => `.reylo.yaml: "${key}" names \${${name}}, which neither the environment nor .env.local nor .env sets.`;
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\ndir: ${REYLO_TEST_NO_SUCH_DIR}\n");
+  assert.equal((await projectMigrations(root)).error, refusal("dir", "REYLO_TEST_NO_SUCH_DIR"));
+  // A bundle is built again when an env file that may set it changes.
+  for (const file of [".env", ".env.local"]) assert.ok((await projectMigrations(root)).watched.includes(join(root, file)), file);
+  assert.equal((await projectFiles(root)).error, refusal("dir", "REYLO_TEST_NO_SUCH_DIR"));
+  // The bundle reads no exclude, and carries the migrations; the deploy reads it, and refuses it.
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  exclude:\n    tables: [${REYLO_TEST_NO_SUCH_TABLE}]\n");
+  assert.equal((await projectMigrations(root)).error, undefined);
+  assert.equal((await projectFiles(root)).error, refusal("migrate.exclude.tables", "REYLO_TEST_NO_SUCH_TABLE"));
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("a project with no migrations gives the bundle none, and builds as before", async () => {

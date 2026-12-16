@@ -1,0 +1,21 @@
+[
+  { "case": "a variable is its value", "text": "db-${A}", "vars": { "A": "1" }, "value": "db-1", "read": ["A"], "unset": [] },
+  { "case": "a variable nothing sets is kept as written", "text": "${A}-${MISSING}", "vars": { "A": "1" }, "value": "1-${MISSING}", "read": ["A"], "unset": ["MISSING"] },
+  { "case": "a variable set empty is its value", "text": "x${E}y", "vars": { "E": "" }, "value": "xy", "read": ["E"], "unset": [] },
+  { "case": "a fallback is read where the variable is unset", "text": "${M:-x}", "vars": {}, "value": "x", "read": [], "unset": [] },
+  { "case": "a fallback is read where the variable is empty", "text": "${E:-x}", "vars": { "E": "" }, "value": "x", "read": [], "unset": [] },
+  { "case": "a fallback is not read where the variable is set", "text": "${A:-x}", "vars": { "A": "1" }, "value": "1", "read": ["A"], "unset": [] },
+  { "case": "a fallback may be empty", "text": "${M:-}", "vars": {}, "value": "", "read": [], "unset": [] },
+  { "case": "a fallback may name a variable", "text": "a${M:-${A}}b", "vars": { "A": "1" }, "value": "a1b", "read": ["A"], "unset": [] },
+  { "case": "fallbacks nest", "text": "${M:-${N:-z}}", "vars": {}, "value": "z", "read": [], "unset": [] },
+  { "case": "a fallback that needs a variable nothing sets keeps the whole variable as written", "text": "a${M:-x${N}}b", "vars": {}, "value": "a${M:-x${N}}b", "read": [], "unset": ["N"] },
+  { "case": "a fallback never closed is text", "text": "${M:-unclosed", "vars": {}, "value": "${M:-unclosed", "read": [], "unset": [] },
+  { "case": "a fallback in a value may span lines", "text": "${M:-a\nb} ${N:-c\r\nd} ${O:-e\u0085f} ${P:-g\u2028h} ${Q:-i\u2029j}", "vars": {}, "value": "a\nb c\r\nd e\u0085f g\u2028h i\u2029j", "read": [], "unset": [] },
+  { "case": "a fallback ends at the first brace no variable opens", "text": "${M:-{x}}", "vars": {}, "value": "{x}", "read": [], "unset": [] },
+  { "case": "a name starting with a digit is text", "text": "postgres://pw@h/${1X}", "vars": { "1X": "one" }, "value": "postgres://pw@h/${1X}", "read": [], "unset": [] },
+  { "case": "a dollar and brace that open no name are text", "text": "a${}b${ A}c${A-x}d$", "vars": { "A": "1" }, "value": "a${}b${ A}c${A-x}d$", "read": [], "unset": [] },
+  { "case": "a name is letters, digits and underscores", "text": "${_A1}.${A_}", "vars": { "_A1": "v", "A_": "w" }, "value": "v.w", "read": ["_A1", "A_"], "unset": [] },
+  { "case": "a value is never read for variables again", "text": "${A}", "vars": { "A": "${B}", "B": "x" }, "value": "${B}", "read": ["A"], "unset": [] },
+  { "case": "each read is listed", "text": "${A}${A}", "vars": { "A": "1" }, "value": "11", "read": ["A", "A"], "unset": [] },
+  { "case": "text around a variable keeps its characters", "text": "ü${A}😀", "vars": { "A": "é" }, "value": "üé😀", "read": ["A"], "unset": [] }
+]

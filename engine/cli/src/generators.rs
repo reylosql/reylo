@@ -166,6 +166,14 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             .collect()
     };
 
+    // A generator whose command names a variable nothing sets runs nothing, and neither does any other.
+    for name in selected.iter().filter_map(|target| target.name) {
+        if let Err(message) = project.generator(name) {
+            eprintln!("reylo generate: {message}");
+            return 2;
+        }
+    }
+
     // Resolve the database URL and dialect.
     let given = url.is_some();
     let (url, source) = match url.map(|u| Ok(Some((u, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {

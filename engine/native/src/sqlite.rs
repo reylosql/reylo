@@ -252,7 +252,7 @@ impl Program for Sqlite {
                     Ok(db) => match answers::analyze_with(&db, sql, &mut c.answers, &c.functions) {
                         Ok(mut analysis) => {
                             // A table read whole is a note of the analysis, for the type check's hover.
-                            if analysis.diagnostics.is_empty() {
+                            if analysis.diagnostics.is_empty() && crate::plans(request) {
                                 let scans = sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default();
                                 crate::scans::note(&mut analysis, &scans, "SQLite");
                             }
