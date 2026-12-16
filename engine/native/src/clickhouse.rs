@@ -444,9 +444,28 @@ mod tests {
         (url, serving)
     }
 
-    /// The fingerprint query's answer: the fingerprint, the executable functions, the server's UUID.
+    /// The fingerprint query's answer from a server of 26.8: the fingerprint, the executable functions, the server's UUID.
     fn row(fingerprint: &str, executables: u32, uuid: &str) -> String {
-        format!(r#"{{"meta": [], "data": [["{fingerprint}", {executables}, "{uuid}"]]}}"#)
+        answered("26.8.1.1", fingerprint, executables, uuid)
+    }
+
+    /// The same, from a server of `version`, which the fingerprint opens with.
+    fn answered(version: &str, fingerprint: &str, executables: u32, uuid: &str) -> String {
+        format!(r#"{{"meta": [], "data": [["{version} {fingerprint}", {executables}, "{uuid}"]]}}"#)
+    }
+
+    #[test]
+    fn a_fingerprint_a_replica_of_another_version_answers_is_asked_again_as_written_for_it() {
+        // Opened on 26.5, which names no materialized view's target, and answered by 26.6, which does.
+        let (url, serving) = stand_in(vec![("r", 200, answered("26.6.8.7", "without", 0, "u")), ("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
+        let c = Connection::new(Server::of(&url).unwrap(), "26.5.7.64".to_string());
+        let asked_again = c.fingerprint().unwrap().0;
+        serving.join().unwrap();
+        // Answered by the version the question was written for: asked once.
+        let (url, serving) = stand_in(vec![("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
+        let c = Connection::new(Server::of(&url).unwrap(), "26.6.8.7".to_string());
+        assert_eq!(c.fingerprint().unwrap().0, asked_again);
+        serving.join().unwrap();
     }
 
     #[test]
