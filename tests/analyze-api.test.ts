@@ -409,8 +409,10 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
     assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
     assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
-    // A materialized view is read as the table it writes.
-    assert.deepEqual(fed!.capabilities, { tables: { [t("copies")]: "read", [t("feeds")]: "read" } });
+    // A materialized view is read as the table it writes, where the server names it.
+    const targets = await db.client.query({ query: "select count() as n from system.columns where database = 'system' and table = 'tables' and name = 'target_table'", format: "JSONEachRow" });
+    const named = Number(((await targets.json()) as { n: string | number }[])[0]!.n) > 0;
+    assert.deepEqual(fed!.capabilities, named ? { tables: { [t("copies")]: "read", [t("feeds")]: "read" } } : { tables: "unknown", ddl: true, session: true, external: true });
   } finally {
     await db.drop();
   }
