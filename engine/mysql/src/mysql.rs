@@ -3163,6 +3163,11 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
             (Type::array(Slot::new(ty, !nn)), *non_null)
         }
+        // An object of any keys: a struct of no fields beside them, each value in one slot.
+        Shape::Record { values, non_null } => {
+            let (ty, nn) = resolve(values, outcomes, plan, flows, documents, views, true);
+            (Type::new(TyKind::Struct(crate::types::StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(Slot::new(ty, !nn))) })), *non_null)
+        }
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), c.flags & 1 != 0),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).

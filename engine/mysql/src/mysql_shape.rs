@@ -1,8 +1,9 @@
 //! MySQL's JSON constructors as nested shapes, the way the Postgres engine's `jsonshape` reads Postgres's:
 //! the constructor's value expressions are selected as real columns of a synthesized statement
 //! over the constructor's own `FROM`, and the server's prepare types them, with the join's own
-//! nullability. Recognised: `json_object(k, v, …)`, `json_arrayagg(x)`, `coalesce` / `ifnull`
-//! guarding a `json_arrayagg` with an empty array (`json_array()`, `cast('[]' as json)`),
+//! nullability. Recognised: `json_object(k, v, …)`, `json_arrayagg(x)`, `json_objectagg(k, x)`,
+//! `coalesce` / `ifnull` guarding a `json_arrayagg` with an empty array (`json_array()`,
+//! `cast('[]' as json)`) or a `json_objectagg` with an empty object (`json_object()`, `cast('{}' as json)`),
 //! `cast(… as json)`, and a scalar subquery around any of them. A probe keeps the statement's `?`
 //! where they are: a prepare binds nothing, and the server types a `?` from its context there too.
 //!
@@ -657,9 +658,12 @@ impl Builder<'_> {
                     // frame that always holds the current row, for an aggregate of the statement's
                     // own SELECT, or of a scalar subquery that groups ([`Builder::plain_group`]).
                     // One inside any other subquery may be the outer query's, which says nothing of
-                    // its rows, and the windows are the statement's.
-                    "json_arrayagg" => {
-                        if args.len() != 1 {
+                    // its rows, and the windows are the statement's. `json_objectagg(k, x)` is the
+                    // same of an object, each of its values `x`'s under a key that is the text of
+                    // `k`, which a NULL one makes an error; whose aggregate it is reads both.
+                    "json_arrayagg" | "json_objectagg" => {
+                        let keyed = name(f) == "json_objectagg";
+                        if args.len() != 1 + usize::from(keyed) {
                             return Shape::Unknown;
                         }
                         let has_a_row = match &f.over {
@@ -670,21 +674,26 @@ impl Builder<'_> {
                         let window = usize::from(f.over.is_some());
                         self.in_aggregate += 1;
                         self.in_window += window;
-                        let items = self.walk_as(args[0], Reads::Copy);
+                        let items = self.walk_as(args[usize::from(keyed)], Reads::Copy);
                         self.in_aggregate -= 1;
                         self.in_window -= window;
-                        Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
+                        if keyed {
+                            Shape::Record { values: Box::new(items), non_null: has_a_row }
+                        } else {
+                            Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
+                        }
                     }
                     // The value is the first argument that is not NULL. A constructor that is
                     // never NULL is the value whatever follows it; one that may be NULL keeps its
                     // shape only where every other argument has it too, which the engine knows of
-                    // an empty array alone: `json_array(null)` has an item that is null, a `?` is
-                    // whatever is bound, and `cast('x' as date)` is NULL.
+                    // an empty array or object alone: `json_array(null)` has an item that is null,
+                    // a `?` is whatever is bound, and `cast('x' as date)` is NULL.
                     "coalesce" | "ifnull" => {
                         let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
                         match self.walk(first) {
                             Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. }) => shape,
+                            Shape::Record { values, non_null: false } if args.len() > 1 && args[1..].iter().all(|a| is_empty_object(a)) => Shape::Record { values, non_null: true },
+                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Record { non_null: true, .. }) => shape,
                             shape if args.len() == 1 => shape,
                             _ => Shape::Unknown,
                         }
@@ -967,6 +976,7 @@ fn force_nullable(shape: Shape) -> Shape {
     match shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
+        Shape::Record { values, .. } => Shape::Record { values, non_null: false },
         other => other,
     }
 }
@@ -976,7 +986,7 @@ pub fn is_constructor(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => is_constructor(inner),
         Expr::Function(f) => match name(f).as_str() {
-            "json_object" | "json_arrayagg" => true,
+            "json_object" | "json_arrayagg" | "json_objectagg" => true,
             "coalesce" | "ifnull" => args(f).and_then(|a| a.first().copied()).is_some_and(is_constructor),
             _ => false,
         },
@@ -1221,6 +1231,16 @@ fn is_empty_array(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression is an empty JSON object: `json_object()` or `cast('{}' as json)`.
+fn is_empty_object(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => is_empty_object(inner),
+        Expr::Function(f) => name(f) == "json_object" && args(f).is_some_and(|a| a.is_empty()) && f.over.is_none(),
+        Expr::Cast { expr, data_type: DataType::JSON, .. } => matches!(expr.as_ref(), Expr::Value(v) if matches!(&v.value, Value::SingleQuotedString(s) if s.split_whitespace().collect::<String>() == "{}")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,12 +1373,40 @@ mod tests {
             assert_eq!(shape(&format!("coalesce(json_arrayagg(u.id), {guard})")), None, "{guard}");
         }
         assert_eq!(shape("coalesce((select json_object('id', p.id) from posts p limit 1), json_object())"), None);
+        // An object aggregate under an empty object, as an array aggregate under an empty array.
+        let record = |non_null: bool| Some(Shape::Record { values: Box::new(Shape::Column { probe: 0, index: 0 }), non_null });
+        assert_eq!(shape("json_objectagg(u.name, u.id)"), record(false));
+        for guard in ["json_object()", "cast('{}' as json)", "cast(' { } ' as json)", "json_object(), (json_object())"] {
+            assert_eq!(shape(&format!("coalesce(json_objectagg(u.name, u.id), {guard})")), record(true), "{guard}");
+        }
+        assert_eq!(shape("ifnull(json_objectagg(u.name, u.id), json_object())"), record(true));
+        for guard in ["json_array()", "json_object('a', 1)", "'{}'", "?", "cast('null' as json)", "null, json_object()", "app.json_object()"] {
+            assert_eq!(shape(&format!("coalesce(json_objectagg(u.name, u.id), {guard})")), None, "{guard}");
+        }
+        assert_eq!(shape("coalesce(json_arrayagg(u.id), json_object())"), None);
         // A constructor that is never NULL is the value whatever follows it.
         assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");
         assert_eq!(plan.booleans, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn an_object_aggregate_probes_its_value_alone() {
+        let q = query("select json_objectagg(u.name, json_object('id', u.id, 't', u.id = 1)) as o, u.n from users u group by u.n");
+        let shaped = plan(&q, &Columns::new());
+        // The key is text whatever it reads, so only the value is probed.
+        assert_eq!(shaped.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.id = 1 FROM users u"]);
+        let Some((0, Shape::Record { values, non_null: true })) = shaped.columns.first() else { panic!("{:?}", shaped.columns) };
+        // The object in it reads its comparison itself, before the aggregate copies the document.
+        assert!(matches!(values.as_ref(), Shape::Object { fields, non_null: true } if fields.len() == 2));
+        assert_eq!((shaped.booleans.clone(), shaped.either.clone()), (vec![(0, 1)], vec![]));
+        let plan_of = |sql: &str| plan(&query(sql), &Columns::new());
+        // Over a window it has a row where its frame always holds the current one.
+        assert!(matches!(plan_of("select json_objectagg(u.name, u.id) over (partition by u.n) as o from users u").columns.first(), Some((0, Shape::Record { non_null: true, .. }))));
+        assert!(matches!(plan_of("select json_objectagg(u.name, u.id) over (rows between 1 following and 1 following) as o from users u").columns.first(), Some((0, Shape::Record { non_null: false, .. }))));
+        assert!(matches!(plan_of("select json_objectagg(u.name, u.id) as o from users u group by u.n with rollup").columns.first(), Some((0, Shape::Record { non_null: false, .. }))));
     }
 
     #[test]

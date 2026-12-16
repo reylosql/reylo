@@ -14,6 +14,10 @@ pub enum Shape {
     /// `coalesce(…, '[]'::jsonb)`. `distinct` for `json[b]_agg(DISTINCT x)`, which keeps one of
     /// each set of values its argument's equality finds equal, NULL among them.
     Array { items: Box<Shape>, non_null: bool, distinct: bool },
+    /// `json[b]_object_agg(k, v)` and `JSON_OBJECTAGG(k, v)`: an object of any keys, each holding
+    /// a value of the shape `values`. An aggregate over no rows is NULL, so `non_null` is true only
+    /// where every group has a row or under a `coalesce(…, '{}')`.
+    Record { values: Box<Shape>, non_null: bool },
     /// `json[b]_build_array(a, b, …)` and `JSON_ARRAY(a, b, …)`: an array of exactly these values
     /// in order, a NULL one written as a JSON `null`, or, where `skips_nulls` (`ABSENT ON NULL`,
     /// `JSON_ARRAY`'s default), of the ones that are not NULL. The constructor never returns SQL
