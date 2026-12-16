@@ -254,6 +254,10 @@ test("the run time refuses an integer past 2^53 - 1 where a 64-bit integer stand
   assert.deepEqual(jsonNumbers(checked({ type: "array", items: object({ amount: int8, n: int8, lead: { type: "integer", format: "int32", minimum: -128, maximum: 127 } }) }), "sqlite"), { items: { keys: [["amount", "integer"], ["n", "integer"]] } });
   assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, u: u64 })), "mysql"), { keys: [["big", "integer"], ["u", "unsigned"]] });
   assert.deepEqual(jsonNumbers(checked(object({ huge: { type: "integer", minimum: -(2 ** 127), maximum: 2 ** 127 - 1 } })), "mysql"), { keys: [["huge", "integer"]] });
+  // MySQL's `json_array(id, price, quantity)`: each place by its own type, a decimal's codec included.
+  const entry = checked({ type: "array", prefixItems: [int4, { type: "number", format: "decimal" }, int8], items: false, minItems: 3, maxItems: 3 });
+  assert.deepEqual(jsonNumbers(entry, "mysql"), { items: false, elements: [null, "decimal", "integer"] });
+  assert.deepEqual(jsonNumbers(entry, "mysql", { decimal: "number" }), { items: false, elements: [null, "decimal:number", "integer"] });
   assert.equal(jsonNumbers(checked(object({ big: int8 })), "clickhouse"), undefined);
   // Outside JSON a 64-bit integer is a BigInt already, and a float is a number inside JSON too.
   assert.equal(jsonNumbers(pg("int8")), undefined);

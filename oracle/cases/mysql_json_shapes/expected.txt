@@ -29,7 +29,7 @@ array_agg_truth_object.sql: many () -> { l: json ({ t: boolean })[] }
 array_agg_truth_window.sql: many () -> { l: json (boolean | int64)[] }
 array_agg_window.sql: many () -> { ids: json int32[] }
 cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
-json_array_literal.sql: many () -> { a: json?, none: json? }
+json_array_literal.sql: many () -> { a: json [int32, string, string?], none: json never[] }
 json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, changed: json?, removed: json?, k: json?, q: varchar?, u: varchar? }
 json_objectagg.sql: one () -> { by_name: json? }
 json_table_column.sql: many () -> { a: int?, o: json { a: int32? } }
@@ -46,7 +46,7 @@ nested_object_first.sql: many () -> { id: int, first: json { id: int32, title: s
 nested_two_levels.sql: many () -> { o: json { id: int32, posts: ({ id: int32, author: { name: string }? })[] } }
 object_aggregate_field.sql: one () -> { o: json { n: int64, max: int32?, names: string[]? } }
 object_alias_of_column.sql: many () -> { o: varchar(≤20), name: json { id: int32 } }
-object_array_value.sql: many () -> { o: json { id: int32, pair: any } }
+object_array_value.sql: many () -> { o: json { id: int32, pair: [int32, string] } }
 object_backticked_constructor.sql: many () -> { o: json?, l: json? }
 object_case.sql: many () -> { o: json? }
 object_cast_text.sql: many () -> { o: json { a: any, b: any, c: any, d: boolean } }

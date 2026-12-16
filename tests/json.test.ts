@@ -393,6 +393,43 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   }
 });
 
+test("MySQL: json_array is a tuple of its values, each as inside json_object: a DECIMAL its exact digits and a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_tuples", "create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993), (2, 'delta', -100.000000000001, null), (3, 'echo', 12.34, 7)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const docs = `select json_array(id, tag, price) as doc, json_object('pair', json_array(id = 1, price)) as nested, json_array() as none from entries order by id\n`;
+  const lists = `select json_arrayagg(json_array(tag, price)) as list from entries where id > 1\n`;
+  const counts = `select json_array(quantity) as doc from entries where id = :id\n`;
+  try {
+    const declared = await declarations(root, { "docs.sql": docs, "lists.sql": lists, "counts.sql": counts });
+    assert.deepEqual(types(declared["docs.sql"]!).slice(-1), ["export type Row = { doc: [number, string, string]; nested: { pair: [boolean, string] }; none: [] };"]);
+    assert.deepEqual(types(declared["lists.sql"]!).slice(-1), ["export type Row = { list: [string, string][] | null };"]);
+    assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: [number | null] };"]);
+    await closeSessions();
+    const read = await built(root, "docs", docs);
+    const list = await built(root, "lists", lists);
+    const count = await built(root, "counts", counts);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), [
+        { doc: [1, "bravo", "1234567890123456.123456789012"], nested: { pair: [true, "1234567890123456.123456789012"] }, none: [] },
+        { doc: [2, "delta", "-100.000000000001"], nested: { pair: [false, "-100.000000000001"] }, none: [] },
+        { doc: [3, "echo", "12.340000000000"], nested: { pair: [false, "12.340000000000"] }, none: [] },
+      ]);
+      // json_arrayagg's order is the server's.
+      const { list: items } = (await list.run(db)) as { list: [string, string][] };
+      assert.deepEqual(items.toSorted(([a], [b]) => a.localeCompare(b)), [["delta", "-100.000000000001"], ["echo", "12.340000000000"]]);
+      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: [null] });
+      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: [7] });
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any width, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_bit", "create table flags (id int primary key, b bit(1), b8 bit(8), b16 bit(16)); insert into flags values (1, b'1', 5, 258), (2, b'0', 0, 0), (3, null, null, null)");
   const root = project(own.url, "mysql2");

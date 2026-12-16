@@ -1,0 +1,1 @@
+select (select json_array(e.price > 100)) as doc, (select json_object('k', e.price > 100) from dual) as obj, (select json_array(f.price > 100) from entries f where f.id = 1) as kept, count(*) as n from entries e group by e.price > 100 with rollup
