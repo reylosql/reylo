@@ -173,14 +173,14 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create policy booked on bookings for insert with check ((select remaining > 0 from slots s where s.id = slot_id for update));
     create view document as select table_to_xml('audit', true, false, '') as d;
     create table legacy (id int8 default nextval(('public.tickets'::text)::regclass), note text);
-    create table counters (id int8 primary key, nextval int8);
+    create table counters (id int8 primary key, nextval int8, stamp int8);
     create view open_jobs as select id from jobs where not done for update;
     create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
     create view audited_jobs as select id, audited() as a from jobs;
     create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter, returned] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -214,6 +214,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "select x.pg_terminate_backend from unnest(array[1]) x",
       "insert into legacy (note) values (:note)",
       "select c.nextval, nextval('tickets') as n from counters c",
+      "insert into counters (id, stamp) values (:id, 1) on conflict (id) do update set stamp = excluded.stamp + counters.nextval",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -269,6 +270,8 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(legacy!.capabilities, { tables: "unknown" });
     // A column of the name is no call of the sequence function.
     assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
+    // The row an insert proposes is its table's, whose columns win over a function of their name.
+    assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
   } finally {
     await db.drop();
   }

@@ -288,12 +288,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
-                // The rows before and after the write, which RETURNING reads as `old` and `new`.
-                bound.extend(["old", "new"].map(|name| (name.to_string(), None)));
-            }
-            // The row an INSERT proposes, which ON CONFLICT reads as `excluded`.
-            if node.get("on_conflict_clause").is_some_and(|c| !c.is_null()) {
-                bound.push(("excluded".to_string(), None));
             }
             let Some(relname) = node.get("relation").and_then(|r| r.get("relname")).and_then(|r| r.as_str()) else { return };
             // The relation as the statement writes it, schema and all, as `read_set` and
@@ -301,6 +295,18 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let schema = node.get("relation").and_then(|r| r.get("schemaname")).and_then(|r| r.as_str()).unwrap_or("");
             let relation = relation_name(schema, relname);
             let relation = relation.as_str();
+            // The rows of the relation a write makes go by names of their own: what RETURNING reads
+            // before and after the write, `old` and `new` or what `RETURNING WITH (OLD AS o)` calls
+            // them, and the row an INSERT proposes, which ON CONFLICT reads as `excluded`.
+            let returning = node.get("returning_clause").filter(|c| !c.is_null());
+            if returning.and_then(|c| c.get("exprs")).and_then(Value::as_array).is_some_and(|l| !l.is_empty()) {
+                let options = returning.and_then(|c| c.get("options")).and_then(Value::as_array).into_iter().flatten();
+                let named = options.filter_map(|o| o.pointer("/node/ReturningOption/value").and_then(Value::as_str)).filter(|v| !v.is_empty());
+                bound.extend(["old", "new"].into_iter().chain(named).map(|name| (name.to_string(), Some(relation.to_string()))));
+            }
+            if node.get("on_conflict_clause").is_some_and(|c| !c.is_null()) {
+                bound.push(("excluded".to_string(), Some(relation.to_string())));
+            }
             // The target is a reading of its table as a FROM item is, which the parse holds apart.
             *occurrences.entry(relname.to_string()).or_default() += 1;
             if relnames.iter().any(|r| r == relname) {
@@ -433,8 +439,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 _ => parts.iter().skip(1).for_each(|n| push_name(&mut fields, n)),
             }
         }
-        // What RETURNING calls the row before and after a write, `RETURNING WITH (OLD AS o)`.
-        "ReturningOption" => bound.extend(node.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()).map(|v| (v.to_string(), None))),
         // What a FROM item that is no relation goes by.
         "RangeSubselect" | "RangeFunction" | "RangeTableFunc" | "JsonTable" => {
             bound.extend(node.pointer("/alias/aliasname").and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
@@ -1213,7 +1217,10 @@ mod tests {
         ] {
             assert!(columns(sql).iter().all(|(_, f)| f != "f"), "{sql}: {:?}", columns(sql));
         }
-        // Where no write makes them, `old`, `new` and `excluded` are aliases like any other.
+        // A write's own rows are its relation's, and where no write makes them, `old`, `new` and
+        // `excluded` are aliases like any other.
+        assert_eq!(columns("UPDATE t SET a = 1 RETURNING new.f, old.g"), [pair("t", "f"), pair("t", "g")]);
+        assert_eq!(columns("INSERT INTO app.t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = excluded.f RETURNING WITH (OLD AS o) o.g"), [pair("app.t", "f"), pair("app.t", "g")]);
         assert_eq!(columns("SELECT new.f - old.f FROM v old JOIN v new ON true, v excluded WHERE excluded.f = 1"), [pair("v", "f")]);
     }
 
