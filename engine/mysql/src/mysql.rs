@@ -72,6 +72,12 @@ impl Views {
         self.of.is_empty()
     }
 
+    /// Whether two names of databases or tables are one object's as the server is sure to compare
+    /// them ([`crate::mysql_names::Current::same`]): spelled the same where its rules are not known.
+    pub(crate) fn same(&self, a: &str, b: &str) -> bool {
+        self.own.as_ref().map_or(a == b, |own| own.same(a, b))
+    }
+
     /// Whether two names may be one object's: spelled the same, or the same in lower case on a
     /// server that folds names or one whose folding is not known.
     fn one(&self, a: &str, b: &str) -> bool {

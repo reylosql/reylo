@@ -45,25 +45,20 @@ impl<'a> Views<'a> {
         Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new() }
     }
 
-    /// The query and columns held of the view a name reads: one of [`Views::schema`] by its name,
-    /// or the one name of it in any case where no name is the same. A name of another schema, and
-    /// one two views' names may be, have none.
+    /// The query and columns held of the view a name reads: the one view of [`Views::schema`] the
+    /// name is, as the server compares names ([`crate::mysql::Views::same`]). A name of another
+    /// schema, and one two views' names may be, have none.
     fn held(&self, name: &ast::ObjectName) -> Option<(&Query, &Vec<String>)> {
         let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
         let view = match parts.as_deref()? {
             [view] => *view,
-            [.., schema, view] if self.schema.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(schema)) => *view,
+            [.., schema, view] if self.schema.as_deref().is_some_and(|own| self.viewed.same(own, schema)) => *view,
             _ => return None,
         };
-        let key = match self.definitions.get_key_value(view) {
-            Some((key, _)) => key,
-            None => {
-                let mut alike = self.definitions.keys().filter(|key| key.eq_ignore_ascii_case(view));
-                match (alike.next(), alike.next()) {
-                    (Some(key), None) => key,
-                    _ => return None,
-                }
-            }
+        let mut alike = self.definitions.keys().filter(|key| self.viewed.same(key, view));
+        let key = match (alike.next(), alike.next()) {
+            (Some(key), None) => key,
+            _ => return None,
         };
         Some((self.definitions.get(key)?, self.columns.get(key)?))
     }
@@ -1321,10 +1316,14 @@ mod tests {
         assert_eq!(tested(&query(&sql), &passed), vec![0]);
         // A view whose query the engine does not hold proves nothing; a table proves its row.
         // A view of another schema of the name has none of this one's query.
-        let both = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(0)], vec![serde_json::json!("other"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(0)]], Vec::new());
+        let row = |schema: &str| vec![serde_json::json!(schema), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(0)];
+        let both = crate::mysql::Views::from_rows(&[row("app"), row("other"), row("App")], Vec::new());
         let elsewhere = Views { viewed: &both, ..view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,`app`.`posts`.`title` AS `m` from `app`.`posts`") };
         assert!(reduce(&query(&sql), &elsewhere).is_some());
         assert_eq!(reduce(&query(&format!("select p.m {join} other.v p on p.user_id = u.id where p.m is not null")), &elsewhere), None);
+        // A server that keeps case keeps `App` another schema, whose view of the name is another.
+        assert_eq!(reduce(&query(&format!("select p.m {join} App.v p on p.user_id = u.id where p.m is not null")), &elsewhere), None);
+        assert!(reduce(&query(&format!("select p.m {join} app.v p on p.user_id = u.id where p.m is not null")), &elsewhere).is_some());
         let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
