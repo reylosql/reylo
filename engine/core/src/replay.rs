@@ -28,8 +28,8 @@ pub const ROUNDS: usize = 32;
 
 /// How far the bound on a statement's rounds may grow with what its rounds take from the cache
 /// ([`Replay`]): three quarters of [`ROUNDS`], the rest left for the rounds after the last that took
-/// anything. Of the shares measured, from a half to the whole, it settled the oracle's statements
-/// and longer ones in the fewest analyses.
+/// anything. Of the shares measured, from a half to the whole, it ran the fewest analyses over the
+/// oracle's statements and over wider ones built of dozens of binds, subqueries and WITH queries.
 const TAKES: usize = ROUNDS * 3 / 4;
 
 /// What answers the engine's needs as it is called: a database client that blocks.
@@ -403,6 +403,7 @@ struct Replay<'s, D> {
     /// The statement ([`statement`]) that asks the cache.
     asker: u64,
     answers: Answers<D>,
+    /// The rounds run since the replay began, or since it started again.
     rounds: usize,
     /// The most rounds the replay with nothing taken inside a round would have taken for the
     /// answers so far.
