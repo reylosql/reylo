@@ -1574,6 +1574,8 @@ test("mysql: a structured parameter's BIT member finds its rows at a width a byt
         assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(5) }, { b3: Uint8Array.of(2) }] })) as object[]), [{ id: 1 }, { id: 2 }], `${name}: each BIT(3) finds its row`);
         assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(7) }] })) as object[]), [], `${name}: a BIT(3) no row holds finds none`);
         assert.deepEqual(plain((await within.run(client, { keys: [{ b1: 1 }] })) as object[]), [{ id: 1 }], `${name}: IN finds the set bit`);
+        // The statement itself still refuses a value past the member's width, which the run time refuses before it, and a code generator that checks no width may send.
+        await assert.rejects(client.query(many.text, [JSON.stringify([{ b3: 8 }])]), /out of range/i, `${name}: the statement refuses 8 for a BIT(3)`);
       } finally {
         await client.end();
       }

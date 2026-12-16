@@ -1618,6 +1618,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 Some((charset, collation)) if m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => Some(collation),
                 _ => None,
             };
+            // A read's BIT member whose width a byte doesn't divide is read twice from its JSON: at
+            // its own width, which refuses a value past it, and in whole bytes, which the statement
+            // compares, since MySQL's lookup into a materialized BIT of any other width finds the
+            // wrong rows (as a derived table's does), and a wider BIT compares as the same integer.
+            let whole_bytes = |m: &Member| bit_width(m, dialect).filter(|width| width % 8 != 0).map(|width| width.div_ceil(8) * 8);
+            let in_bytes = |m: &Member| format!("reylo.bytes.{}", m.name);
             let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
@@ -1637,16 +1643,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
                     } else if !read && explicit(m).is_some() {
                         format!("{} CHARACTER SET utf8mb4", m.ty)
-                    } else if let Some(width) = bit_width(m, dialect).filter(|width| read && width % 8 != 0) {
-                        // A read's BIT member is declared in whole bytes: MySQL's lookup into a
-                        // materialized BIT column of any other width finds the wrong rows (as a
-                        // derived table's does), and a wider BIT compares as the same integer.
-                        // An insert's is kept as written, so its value is refused past the width.
-                        format!("bit({})", width.div_ceil(8) * 8)
                     } else {
                         m.ty.clone()
                     };
                     w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
+                    if let Some(bytes) = whole_bytes(m).filter(|_| read) {
+                        w.push(&format!(", {} bit({bytes}) PATH {} ERROR ON ERROR", q(&in_bytes(m)), path(&m.name)));
+                    }
                 }
                 w.push(&format!(")) AS {alias}"));
             };
@@ -1707,6 +1710,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     }
                     let read = match own(m) {
                         Some((_, collation)) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
+                        None if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(m))),
                         None => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
@@ -2794,13 +2798,18 @@ mod tests {
         assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
         let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
         assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
-        // A read declares its JSON_TABLE's BIT column in whole bytes, an insert as written.
-        let sql = "select t.id from t join :p::rows(a bit, b bit(8), c bit(63)) as p on p.a = t.a";
-        let read = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
-        assert!(read.contains("`a` bit(8) PATH") && read.contains("`b` bit(8) PATH") && read.contains("`c` bit(64) PATH"), "{read}");
+        // A read takes a BIT member at its own width, which refuses a value past it, and compares
+        // it in whole bytes; an insert takes it as written.
+        let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
+        assert_eq!(
+            expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql,
+            "select t.id from t join (SELECT `reylo.j`.`reylo.bytes.a` AS `a`, `reylo.j`.`b` AS `b` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`a` bit PATH '$.\"a\"' ERROR ON ERROR, `reylo.bytes.a` bit(8) PATH '$.\"a\"' ERROR ON ERROR, `b` bit(8) PATH '$.\"b\"' ERROR ON ERROR)) AS `reylo.j`) AS p on p.a = t.a"
+        );
+        let sql = "select t.id from t join :p::rows(c bit(63)) as p on p.c = t.c";
+        assert!(expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql.contains("`c` bit(63) PATH '$.\"c\"' ERROR ON ERROR, `reylo.bytes.c` bit(64) PATH"));
         let sql = "insert into t :p::rows(a bit, c bit(63))";
         let insert = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
-        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH"), "{insert}");
+        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH") && !insert.contains("reylo.bytes"), "{insert}");
     }
 
     #[test]
