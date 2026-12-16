@@ -249,6 +249,14 @@ PlanetScale's simulator fails S8 as before. [compare.ts](compare.ts) against the
 
 mariadb 3.4.5 and 3.5.4 now run each statement through `execute()`, which prepares it and binds each value; 2.5.6, which has no `execute()`, keeps `query()`. The mariadb jobs alone ran on Node 26.11.1 against a MySQL 8.4 from Homebrew, root/porg on 127.0.0.1:33406, seeded with [seed/mysql.sql](seed/mysql.sql): 534 rows, 534 pass. [compare.ts](compare.ts) against the RESULTS.md before it: every row has the result it had, and S0 now reports `execute()` on 3.4.5 and 3.5.4.
 
+## Run (2026-12-15): MySQL BITs
+
+The `typed` row has a BIT(8) of `0xc8` and a BIT(64) of `0xff00000000000001`, past 2^53 with its top and bottom bits set, which S10 reads as their bytes and S11 compares with the bytes it read. S11d is new: it writes them into the `bits` table through an insert and an update, reads them back, and finds the row by them. MySQL reads an integer into a BIT the same way in a comparison and a write, and a string by where it stands: a write stores its bytes as the bits, and a comparison reads the number its text spells. The run time bound a BIT's bytes as a string, so on `src/` before the fix mariadb 3.5.4's job failed S11 (neither BIT equal) and S11d (no row found) on each of its seven shapes. It now binds a BIT as the integer its bits make, a number below 2^53 and a BigInt from there. mysql2's `execute()` sends a BigInt as its digits, which a write stores as text, so on mysql2 a statement binding a BIT of 2^53 or more goes into the text through `query()`.
+
+S11 on mariadb and PlanetScale now expects the DOUBLE's -0 to go back in as 0: both write a -0 parameter into the statement as 0, and since 2026-11-29 Reylo leaves the text a driver writes to the driver. The rows recorded before then kept their pass.
+
+The run, on Node 26.13.1 and 24.22.3, Bun 1.4.3 and Miniflare 4.20260730.0, with the containers in colima (MySQL 8.4.13 and 8.0) and a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`): every S10, S11 and S11d row of the MySQL jobs passes but S10 and S11 on mysql2 3.15.3 and 2.3.3, whose TIME fraction fails as recorded, and S11d on PlanetScale 2.0, unsupported as every scenario with parameters is. [compare.ts](compare.ts) against the RESULTS.md before it: 7134 rows over 74 jobs, and the 121 that differ are the 83 new S11d rows and 38 this Mac changed: better-sqlite3 11.10.0 unbuilt (30), Bun 1.4.3's instants before 1 AD on Bun.sql and Drizzle over it (7), and one S12 timeout on Neon 0.9.5's HTTP client. [RESULTS.md](RESULTS.md) has the S11d rows added; every other row is as recorded.
+
 ## Type check
 
 [typecheck/check.ts](typecheck/check.ts) generates [typecheck/cases.ts](typecheck/cases.ts), which declares one value of each client type and passes it to `run` on a Postgres, a MySQL and a SQLite query. It also checks the type `run`, `bindClient(...)(...)` and `runSync` return (a promise from `run` and `with` on every client, the value from `runSync` on a synchronous SQLite client) and that `runSync` rejects every other client, then runs the repository's tsc and maps each diagnostic back to its line. Against the final src (src/execute.ts 332f629f3f63), all 552 cases over 94 client types are as expected: none is wrongly accepted and none is wrongly rejected; with the ten Turso client types of 2026-10-20, all 612 over 104 are. Turso's shape needs `exec()` beside `prepare()`, because postgres.js's TransactionSql has a `prepare(name)` whose result is of any type, which the first try at the type took for Turso's. [typecheck/RESULTS.md](typecheck/RESULTS.md) lists every case.
@@ -284,7 +292,7 @@ These were checked as expected:
 | Path | Contents |
 | --- | --- |
 | [run.sh](run.sh) | The whole matrix |
-| [setup.sh](setup.sh), [seed/](seed/) | Servers and fixtures (tables `people`, `scratch`, `uniq`) |
+| [setup.sh](setup.sh), [seed/](seed/) | Servers and fixtures (tables `people`, `scratch`, `uniq`, `typed`, `bits`) |
 | [runner.ts](runner.ts) | The job list, the process pool (4 at a time, 300 s per job), results.json and RESULTS.md |
 | [lib/harness.ts](lib/harness.ts) | Scenarios, assertions, the return-contract checks, transaction helpers |
 | [lib/tagged.ts](lib/tagged.ts) | The shapes shared by postgres.js and Bun.sql |

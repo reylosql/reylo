@@ -1190,7 +1190,10 @@ export const SCENARIOS: Scenario[] = [
         }
         params.inf = null;
       }
-      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : true])), "each column equal to the value it returned");
+      // mariadb and PlanetScale write a -0 parameter into the statement as 0, and Reylo leaves the
+      // text a driver writes to the driver, so the DOUBLE's -0 goes back in as 0.
+      const signless = d === "mysql" && /^(mariadb|@planetscale\/database|drizzle-orm \(planetscale-serverless\))$/.test(ctx.job.pkg);
+      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : !(signless && c === "zero")])), "each column equal to the value it returned");
       const withNulls = Object.keys(ROUND_TRIP[d]).find((c) => ROUND_TRIP_ARRAYS.has(c) && Array.isArray(row[c]) && (row[c] as unknown[]).includes(null));
       if (withNulls) {
         try {
