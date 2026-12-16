@@ -108,7 +108,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for ReplayError<E
 /// session's answers. Each answer is kept by the text it was asked with, held once however many
 /// answers share it, as every relation a catalog query is asked of does, and by its parameters; it
 /// counts for its parameters and a kibibyte, and each text for its length once among the answers of
-/// a kind that share it.
+/// a kind that share it. An answer whose rows alone are past its pool's bound is not kept.
 pub struct AnswerCache<D> {
     /// The answers by the text they were asked with ([`split`]), then by their parameters.
     entries: HashMap<Arc<str>, HashMap<Arc<str>, Kept<D>>>,
@@ -150,8 +150,32 @@ const OWN: usize = 4 << 20;
 const SCHEMA: usize = 32 << 20;
 
 /// What an answer counts for beside its parameters, for the answer and its place in the cache, which
-/// a describe of a few dozen columns comes to.
+/// a describe of a few dozen columns comes to. A pool's bound is so also a count of answers: what
+/// each holds is not counted, since a table's catalog facts would then crowd out one another before
+/// a second statement asked for them.
 const ANSWER: usize = 1 << 10;
+
+/// What a query's rows hold, as each value's own size and its text, which decides only whether an
+/// answer fits its pool at all ([`AnswerCache::put`]). A describe's payload is the database's own,
+/// which the cache can't weigh.
+fn weight<D>(answer: &Answer<D>) -> usize {
+    let Answer::Rows { rows } = answer else { return 0 };
+    let mut values: Vec<&Value> = rows.iter().flatten().collect();
+    let mut weight = 0;
+    while let Some(value) = values.pop() {
+        weight += std::mem::size_of::<Value>();
+        match value {
+            Value::String(text) => weight += text.len(),
+            Value::Array(items) => values.extend(items),
+            Value::Object(fields) => {
+                weight += fields.keys().map(String::len).sum::<usize>();
+                values.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    weight
+}
 
 /// The hash of a statement's text, which tells an answer another statement asks for from one the
 /// same statement asks for again.
@@ -247,7 +271,7 @@ impl<D> AnswerCache<D> {
     /// The answer kept for `need`, asked for by `statement`: one past its time is none, and the
     /// answer asked for again replaces it ([`AnswerCache::put`]); one its own statement asks for again
     /// is its newest; and one another statement asks for is the schema's, past whose bound the oldest
-    /// are dropped when an answer is next kept, so that none a round is still collecting is.
+    /// are dropped once the round has taken what it found ([`AnswerCache::trim`]).
     fn get(&mut self, need: &Need, statement: u64) -> Option<&Answer<D>> {
         let ttl = match need {
             Need::Query { scope: Scope::Session, .. } => self.session,
@@ -274,7 +298,8 @@ impl<D> AnswerCache<D> {
 
     /// Keeps `answer` for `need`, asked for by `askers`, each a statement ([`statement`]): a failure
     /// never, a session answer as the schema's, and any other as its statement's own unless two
-    /// statements asked for it together. One that alone would be past its bound is not kept.
+    /// statements asked for it together. One that alone would be past its bound, rows and all, is not
+    /// kept.
     fn put(&mut self, need: &Need, answer: &Answer<D>, askers: impl IntoIterator<Item = u64>)
     where
         D: Clone,
@@ -289,7 +314,7 @@ impl<D> AnswerCache<D> {
         let shared = matches!(need, Need::Query { scope: Scope::Session, .. }) || askers.any(|other| Some(other) != first);
         let asker = first.filter(|_| !shared);
         let pool = if asker.is_some() { &mut self.own } else { &mut self.schema };
-        if text.len() + parameters.len() + ANSWER > pool.bound {
+        if text.len() + parameters.len() + ANSWER + weight(answer) > pool.bound {
             return;
         }
         let text: Arc<str> = self.entries.get_key_value(text).map_or_else(|| Arc::from(text), |(text, _)| text.clone());
@@ -300,7 +325,9 @@ impl<D> AnswerCache<D> {
         self.trim();
     }
 
-    /// Drops the oldest answers of each pool past its bound.
+    /// Drops the oldest answers of each pool past its bound: whenever an answer is kept, and once
+    /// each round has taken the answers it found, which an answer another statement asks for moves
+    /// to the schema's pool.
     fn trim(&mut self) {
         while let Some(place) = self.own.over() {
             let (text, parameters) = self.own.leave(place);
@@ -381,6 +408,7 @@ pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A,
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
         let known: Vec<_> = needs.iter().map(|need| cache.get(need, asker).cloned()).collect();
+        cache.trim();
         for (need, known) in needs.into_iter().zip(known) {
             let given = match known {
                 Some(known) => known,
@@ -411,6 +439,7 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
         let known: Vec<_> = needs.iter().map(|need| cache.get(need, asker).cloned()).collect();
+        cache.trim();
         for (need, known) in needs.into_iter().zip(known) {
             let given = match known {
                 Some(known) => known,
@@ -449,6 +478,7 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
                 None => {}
             }
         }
+        cache.trim();
         let asking = asked.iter().map(|need| ask(answerer, need));
         let fresh = join_to_first_error(asking, |error| matches!(error, ReplayError::Host(host) if answerer.ends_session(host))).await;
         for (need, fresh) in asked.iter().zip(fresh) {
@@ -503,6 +533,7 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
                 }
             }
         }
+        cache.trim();
         if results.iter().all(Option::is_some) {
             return results;
         }
@@ -624,6 +655,8 @@ mod tests {
         describes: usize,
         queries: usize,
         lost: bool,
+        /// How long a text each query's one value is, where it is not the version's.
+        wide: usize,
     }
 
     impl Counting {
@@ -639,6 +672,9 @@ mod tests {
             self.queries += 1;
             if self.lost {
                 return Err("connection lost".into());
+            }
+            if self.wide > 0 {
+                return Ok(Ok(vec![vec![json!("x".repeat(self.wide))]]));
             }
             Ok(Ok(vec![vec![json!("18.0")]]))
         }
@@ -1216,6 +1252,54 @@ mod tests {
         assert_eq!(answers(&cache), 4);
         run::<Catalog, _>("nope #0", &mut host, &mut cache).unwrap();
         assert!(!cache.entries.contains_key("describe:nope #0"));
+        consistent(&cache);
+    }
+
+    #[test]
+    fn rows_past_their_pool_are_not_kept_and_push_out_nothing() {
+        // Each table's columns are 40 KiB, which the statements' own pool of 100 KiB keeps.
+        let (mut host, mut cache) = (Counting { wide: 40 << 10, ..Counting::default() }, AnswerCache::new(Duration::MAX, Duration::MAX));
+        cache.own.bound = 100 << 10;
+        for sql in ["t1 #0", "t2 #0"] {
+            run::<Catalog, _>(sql, &mut host, &mut cache).unwrap();
+        }
+        // Columns of 200 KiB are past it: not kept, and none of the others is pushed out for them.
+        host.wide = 200 << 10;
+        let kept = cache.own.order.len();
+        run::<Catalog, _>("t3 #0", &mut host, &mut cache).unwrap();
+        let columns = &cache.entries["query:columns"];
+        assert!(columns.contains_key(r#"|["t1"]"#) && columns.contains_key(r#"|["t2"]"#) && !columns.contains_key(r#"|["t3"]"#));
+        assert_eq!(cache.own.order.len(), kept + 1);
+        consistent(&cache);
+    }
+
+    /// A database that asks for nothing but the columns of each table its text names before a `#`.
+    struct Columns;
+
+    impl Database for Columns {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "columns";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let tables = sql.split('#').next().unwrap_or_default().split_whitespace().map(|table| vec![json!(table)]);
+            let columns = host.query_each("columns", tables, Scope::Statement)?;
+            let said = format!("{} tables", columns.map_or(0, |rows| rows.len()));
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, vec![Diagnostic { message: said, start: 0, length: 0, code: 0, server_code: None }]))
+        }
+    }
+
+    #[test]
+    fn a_statement_the_cache_answers_whole_keeps_it_within_its_bounds() {
+        // The second statement finds the five tables' columns the first asked for, and asks for
+        // nothing: they are the schema's, past whose bound the oldest go once the round has them.
+        let (mut host, mut cache) = (Counting::default(), AnswerCache::new(Duration::MAX, Duration::MAX));
+        cache.schema.bound = 2 * (ANSWER + 32);
+        for sql in ["t0 t1 t2 t3 t4 #0", "t0 t1 t2 t3 t4 #1"] {
+            assert_eq!(said(&run::<Columns, _>(sql, &mut host, &mut cache).unwrap()), "5 tables");
+        }
+        assert_eq!(host.queries, 5);
+        assert_eq!(cache.schema.order.len(), 2);
         consistent(&cache);
     }
 }
