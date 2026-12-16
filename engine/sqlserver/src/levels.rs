@@ -89,7 +89,7 @@ fn qualified_by(f: &Function, names: &[String]) -> bool {
     let mut own = true;
     let _ = sqlparser::ast::visit_expressions(f, |e| {
         own &= match e {
-            Expr::Identifier(i) => i.quote_style.is_none() && i.value.starts_with('@'),
+            Expr::Identifier(i) => crate::reads::variable(i),
             Expr::CompoundIdentifier(parts) => parts.len() == 2 && names.contains(&parts[0].value),
             Expr::Function(f) => f.name.0.len() == 1,
             Expr::Value(v) => !matches!(v.value, sqlparser::ast::Value::Placeholder(_)),

@@ -24,9 +24,14 @@ impl Database for Clickhouse {
         crate::clickhouse::analyze(sql, host)
     }
 
-    /// A SELECT writes nothing on ClickHouse: no function it calls can.
+    /// A SELECT that does nothing but read tables ([`crate::does`]), settled by its analysis.
     fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
         Some(analysis.read_only)
+    }
+
+    /// What the statement may do ([`crate::does`]), settled by its analysis.
+    fn capabilities(analysis: &Analysis, _host: &Host) -> Lazy<Option<reylo_engine_core::types::Capabilities>> {
+        Some(analysis.capabilities.clone())
     }
 }
 

@@ -11,7 +11,12 @@
 //! whether it is hidden and its default; an index with its key columns in order in its one line,
 //! whether each is included, and whether the index is unique, a primary key, filtered (by what) or
 //! disabled, and whether it ignores duplicate keys; a module by a hash of its definition; a synonym by what it
-//! names; a sequence by its type. A name the server made up (an unnamed key's) is left out, and the
+//! names; a sequence by its type; each reference a view, a function, a computed column, a
+//! constraint or a security policy makes, and whether the database it names exists,
+//! by what it names and what that resolves to; a trigger by its table (none for the database's DDL
+//! triggers) and whether it is enabled; a foreign key by its two tables and its actions, and a graph
+//! edge constraint by its edge table, its two node tables and its action; a system-versioned table by its history table;
+//! and a security policy's predicate by its table, its operation and its text. A name the server made up (an unnamed key's) is left out, and the
 //! lines are hashed in their order, so that a database built by the same migrations has the same
 //! fingerprint. The catalog's columns are of several collations, each text read in the database's own.
 
@@ -22,6 +27,12 @@ pub const QUERY: &str = "select concat(@@version, ' ', (select compatibility_lev
     union all select concat_ws(' ', 'm', object_schema_name(m.object_id) collate database_default, object_name(m.object_id) collate database_default, convert(varchar(64), hashbytes('SHA2_256', m.definition), 2)) from sys.sql_modules m join sys.objects o on o.object_id = m.object_id where o.is_ms_shipped = 0
     union all select concat_ws(' ', 's', schema_name(s.schema_id) collate database_default, s.name collate database_default, s.base_object_name collate database_default) from sys.synonyms s
     union all select concat_ws(' ', 'q', schema_name(q.schema_id) collate database_default, q.name collate database_default, type_name(q.user_type_id) collate database_default) from sys.sequences q
+    union all select concat_ws(' ', 'd', object_schema_name(coalesce(nullif(o.parent_object_id, 0), d.referencing_id)) collate database_default, object_name(coalesce(nullif(o.parent_object_id, 0), d.referencing_id)) collate database_default, o.type collate database_default, d.referencing_minor_id, d.referenced_server_name collate database_default, d.referenced_database_name collate database_default, d.referenced_schema_name collate database_default, d.referenced_entity_name collate database_default, object_schema_name(d.referenced_id) collate database_default, object_name(d.referenced_id) collate database_default, case when d.referenced_database_name is not null and db_id(d.referenced_database_name) is null then 'none' end) from sys.sql_expression_dependencies d join sys.objects o on o.object_id = d.referencing_id where o.is_ms_shipped = 0 and d.referencing_class = 1 and o.type in ('V', 'FN', 'IF', 'TF', 'D', 'C', 'U', 'SP')
+    union all select concat_ws(' ', 't', t.parent_class, object_schema_name(t.parent_id) collate database_default, object_name(t.parent_id) collate database_default, t.name collate database_default, t.is_disabled, t.is_instead_of_trigger) from sys.triggers t
+    union all select concat_ws(' ', 'g', object_schema_name(e.parent_object_id) collate database_default, object_name(e.parent_object_id) collate database_default, object_schema_name(c.from_object_id) collate database_default, object_name(c.from_object_id) collate database_default, object_schema_name(c.to_object_id) collate database_default, object_name(c.to_object_id) collate database_default, e.delete_referential_action, e.is_disabled) from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id
+    union all select concat_ws(' ', 'f', object_schema_name(f.parent_object_id) collate database_default, object_name(f.parent_object_id) collate database_default, object_schema_name(f.referenced_object_id) collate database_default, object_name(f.referenced_object_id) collate database_default, f.delete_referential_action, f.update_referential_action, f.is_disabled) from sys.foreign_keys f
+    union all select concat_ws(' ', 'h', schema_name(t.schema_id) collate database_default, t.name collate database_default, t.temporal_type, object_schema_name(t.history_table_id) collate database_default, object_name(t.history_table_id) collate database_default) from sys.tables t where t.history_table_id is not null
+    union all select concat_ws(' ', 'p', object_schema_name(p.object_id) collate database_default, object_name(p.object_id) collate database_default, object_schema_name(p.target_object_id) collate database_default, object_name(p.target_object_id) collate database_default, p.predicate_type, p.operation, p.predicate_definition collate database_default, s.is_enabled) from sys.security_predicates p join sys.security_policies s on s.object_id = p.object_id
   ) t";
 
 #[cfg(test)]

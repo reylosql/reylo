@@ -984,7 +984,7 @@ try {
 await tx.commit();
 ```
 
-Pass `{ savepoint: true }` to run a query in a savepoint of its transaction. When the query fails, Reylo rolls back to the savepoint and the transaction carries on:
+On Postgres, an error aborts its transaction. Pass `{ savepoint: true }` to run a query in a savepoint instead. When the query fails, Reylo rolls back to the savepoint and the transaction carries on:
 
 ```ts twoslash dialect="postgres"
 import postgres from "postgres";
@@ -998,7 +998,7 @@ await db.begin(async (tx) => {
 });
 ```
 
-It takes a transaction's client. A pool is refused, except on SQLite, where the query gets [a transaction of its own](/docs/sqlite#database-errors). `.runSync()` and `.trySync()` take it too, and ClickHouse, which has no transactions, doesn't.
+It takes a transaction's client: a pool is refused.
 
 #### Cancellation [preview]
 
@@ -1205,7 +1205,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
-- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. [`{ savepoint: true }`](#transactions) lets a transaction carry on after one.
+- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [`{ savepoint: true }`](#transactions) lets a transaction carry on after one.
 
 ### `.readOnly`
 

@@ -144,8 +144,7 @@ pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
 
 /// The statement's cardinality, and why it is no tighter where only the engine's reading bounds it.
 /// `columns` is how many columns the server described.
-/// `variables` are the batch's variables declared before the statement, each with its type's name.
-pub fn of(statement: &Statement, keys: Option<&Keys>, columns: usize, variables: &[(String, String)]) -> (Cardinality, Option<String>) {
+pub fn of(statement: &Statement, keys: Option<&Keys>, columns: usize, names: Names) -> (Cardinality, Option<String>) {
     if columns == 0 {
         return (Cardinality::None, None);
     }
@@ -153,14 +152,14 @@ pub fn of(statement: &Statement, keys: Option<&Keys>, columns: usize, variables:
     // A unique index that ignores duplicates drops the row, and its OUTPUT with it.
     let one_insert = || if keys.is_some_and(|k| !k.ignores_duplicates) { Cardinality::One } else { Cardinality::AtMostOne };
     match statement {
-        Statement::Query(q) => query(q, statement, keys, variables),
+        Statement::Query(q) => query(q, statement, keys, names),
         Statement::Insert(i) if returns_output(&i.output) => match i.source.as_deref().map(|s| s.body.as_ref()) {
             None => (one_insert(), None),
             Some(SetExpr::Values(v)) if v.rows.len() == 1 => (one_insert(), None),
             _ => (Cardinality::Many, None),
         },
-        Statement::Update(u) if returns_output(&u.output) => lookup(statement, keys, variables),
-        Statement::Delete(d) if returns_output(&d.output) => lookup(statement, keys, variables),
+        Statement::Update(u) if returns_output(&u.output) => lookup(statement, keys, names),
+        Statement::Delete(d) if returns_output(&d.output) => lookup(statement, keys, names),
         Statement::Merge(m) if returns_output(&m.output) => (Cardinality::Many, None),
         // A write that outputs nothing of its own, yet whose first result set the server described:
         // the rows a trigger on its table returns.
@@ -169,14 +168,14 @@ pub fn of(statement: &Statement, keys: Option<&Keys>, columns: usize, variables:
     }
 }
 
-fn query(q: &Query, statement: &Statement, keys: Option<&Keys>, variables: &[(String, String)]) -> (Cardinality, Option<String>) {
+fn query(q: &Query, statement: &Statement, keys: Option<&Keys>, names: Names) -> (Cardinality, Option<String>) {
     let Some(s) = lone_select(q) else { return (Cardinality::Many, None) };
     if s.into.is_some() {
         return (Cardinality::None, None);
     }
     let (c, reason) = match by_form(s, Level::Statement) {
         Some(c) => (c, None),
-        None => lookup(statement, keys, variables),
+        None => lookup(statement, keys, names),
     };
     (limited(q, s, c), reason)
 }
@@ -258,7 +257,7 @@ fn fetch_one(q: &Query) -> bool {
 }
 
 /// At most one row where the statement's one table is looked up by a whole unique key.
-fn lookup(statement: &Statement, keys: Option<&Keys>, variables: &[(String, String)]) -> (Cardinality, Option<String>) {
+fn lookup(statement: &Statement, keys: Option<&Keys>, names: Names) -> (Cardinality, Option<String>) {
     let Some((TableFactor::Table { name, alias, args: None, .. }, Some(selection))) = lookup_table(statement) else { return (Cardinality::Many, None) };
     let Some(keys) = keys else { return (Cardinality::Many, None) };
     if is_cte(statement, name) {
@@ -269,8 +268,8 @@ fn lookup(statement: &Statement, keys: Option<&Keys>, variables: &[(String, Stri
     pinned(selection, qualifier.as_deref(), &mut equal);
     // An UPDATE that sets a variable changes it row by row, so the WHERE may read it as another value.
     let assigns = matches!(statement, Statement::Update(u) if u.assignments.iter().any(|a| a.target.to_string().starts_with('@')));
-    let variables = if assigns { &[] } else { variables };
-    let found = keys.keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| equal.iter().any(|(name, value)| *name == c.name && keeps_column(c, value, variables))));
+    let names = if assigns { Names { variables: &[], ..names } } else { names };
+    let found = keys.keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| equal.iter().any(|(name, value)| *name == c.name && keeps_column(c, value, names))));
     if found {
         (Cardinality::AtMostOne, None)
     } else {
@@ -308,6 +307,15 @@ fn column_of(e: &Expr, qualifier: Option<&str>) -> Option<String> {
     }
 }
 
+/// The names a statement compares a key column with that hold one value for the whole statement:
+/// its parameters, as the rewrite names them (`@p_1` is the first, [`crate::params::param`]), and
+/// the batch's variables declared before it, each with its type's name.
+#[derive(Clone, Copy)]
+pub struct Names<'a> {
+    pub params: &'a [String],
+    pub variables: &'a [(String, String)],
+}
+
 /// The type of a value a key column is compared with, where it is one value for the whole
 /// statement: a parameter, which SQL Server types from the comparison itself, so as the column; a
 /// variable the batch declared, of its declared type; a literal; or a cast of any of them.
@@ -318,12 +326,12 @@ enum ValueType {
     Named(String),
 }
 
-fn value_type(e: &Expr, variables: &[(String, String)]) -> Option<ValueType> {
+fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
     use sqlparser::ast::Value as V;
     match e {
-        Expr::Nested(inner) => value_type(inner, variables),
-        Expr::Identifier(i) if i.value.starts_with("@p_") => Some(ValueType::Column),
-        Expr::Identifier(i) if i.value.starts_with('@') && !i.value.starts_with("@@") => declared(&i.value, variables).map(|ty| ValueType::Named(ty.to_string())),
+        Expr::Nested(inner) => value_type(inner, names),
+        _ if crate::params::param(e, names.params).is_some() => Some(ValueType::Column),
+        Expr::Identifier(i) if crate::reads::variable(i) => declared(&i.value, names.variables).map(|ty| ValueType::Named(ty.to_string())),
         Expr::Value(v) => Some(ValueType::Named(
             match &v.value {
                 V::SingleQuotedString(_) => "varchar",
@@ -336,11 +344,11 @@ fn value_type(e: &Expr, variables: &[(String, String)]) -> Option<ValueType> {
             }
             .into(),
         )),
-        Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus, expr } => match value_type(expr, variables)? {
+        Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus, expr } => match value_type(expr, names)? {
             ValueType::Named(t) if matches!(t.as_str(), "int" | "numeric" | "float") => Some(ValueType::Named(t)),
             _ => None,
         },
-        Expr::Cast { data_type, expr, .. } if value_type(expr, variables).is_some() => Some(ValueType::Named(data_type.to_string().split('(').next().unwrap_or_default().trim().to_ascii_lowercase())),
+        Expr::Cast { data_type, expr, .. } if value_type(expr, names).is_some() => Some(ValueType::Named(data_type.to_string().split('(').next().unwrap_or_default().trim().to_ascii_lowercase())),
         _ => None,
     }
 }
@@ -377,8 +385,8 @@ fn family(ty: &str) -> &'static str {
 /// Whether comparing the key column with the value keeps the column as it is (the value is
 /// converted to the column's type, or the column widened without two of its values meeting), so
 /// that a unique key still matches one row.
-fn keeps_column(column: &KeyColumn, value: &Expr, variables: &[(String, String)]) -> bool {
-    let Some(value) = value_type(value, variables) else { return false };
+fn keeps_column(column: &KeyColumn, value: &Expr, names: Names) -> bool {
+    let Some(value) = value_type(value, names) else { return false };
     let ValueType::Named(ty) = value else { return true };
     match (family(&column.ty), family(&ty)) {
         ("string", "string") | ("unicode", "string" | "unicode") => true,
@@ -411,7 +419,9 @@ mod tests {
         let s = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
         let keys = Keys { keys: keys.iter().map(|k| k.iter().map(|(c, t)| KeyColumn { name: c.to_string(), ty: t.to_string(), collation: collation.map(String::from) }).collect()).collect(), ignores_duplicates: false };
         let variables: Vec<(String, String)> = variables.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
-        of(&s, Some(&keys), 1, &variables).0
+        // Three parameters, `@p_1` to `@p_3`.
+        let params = ["a".to_string(), "b".into(), "c".into()];
+        of(&s, Some(&keys), 1, Names { params: &params, variables: &variables }).0
     }
 
     /// Keys of int columns.
@@ -508,15 +518,24 @@ mod tests {
         assert_eq!(declared_as("select a from t where id = @m", &[&id], None, &[("@n", "int")]), Cardinality::Many);
         assert_eq!(declared_as("update t set @n = a, a = 1 output inserted.a where id = @n", &[&id], None, &[("@n", "int")]), Cardinality::Many);
         assert_eq!(declared_as("update t set a = 1 output inserted.a where id = @n", &[&id], None, &[("@n", "int")]), Cardinality::AtMostOne);
+        // A variable the batch names like a parameter keeps its own type, and a bracketed name is a column's.
+        assert_eq!(declared_as("select a from t where id = @p_02", &[&id], None, &[("@p_02", "nvarchar")]), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = [@p_1]", &[&id], None, &[]), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = [@n]", &[&id], None, &[("@n", "int")]), Cardinality::Many);
+        // An UPDATE that sets a variable reads none as one value, one named like a parameter included.
+        assert_eq!(declared_as("update t set @n = a, a = 1 output inserted.a where id = @p_02", &[&id], None, &[("@p_02", "int"), ("@n", "int")]), Cardinality::Many);
+        assert_eq!(declared_as("update t set @n = a, a = 1 output inserted.a where id = @p_1", &[&id], None, &[("@n", "int")]), Cardinality::AtMostOne);
+        // A name past the statement's parameters is no parameter of its.
+        assert_eq!(declared_as("select a from t where id = @p_4", &[&id], None, &[]), Cardinality::Many);
     }
 
     #[test]
     fn bounds_writes_by_their_output() {
         let s = Parser::parse_sql(&MsSqlDialect {}, "insert into t (a) values (@p_1)").unwrap().pop().unwrap();
-        assert_eq!(of(&s, None, 0, &[]).0, Cardinality::None);
+        assert_eq!(of(&s, None, 0, Names { params: &[], variables: &[] }).0, Cardinality::None);
         assert_eq!(card("insert into t (a) output inserted.id values (@p_1)", &[]), Cardinality::One);
         let s = Parser::parse_sql(&MsSqlDialect {}, "insert into t (a) output inserted.id values (@p_1)").unwrap().pop().unwrap();
-        assert_eq!(of(&s, Some(&Keys { keys: Vec::new(), ignores_duplicates: true }), 1, &[]).0, Cardinality::AtMostOne);
+        assert_eq!(of(&s, Some(&Keys { keys: Vec::new(), ignores_duplicates: true }), 1, Names { params: &[], variables: &[] }).0, Cardinality::AtMostOne);
         assert_eq!(card("insert into t (a) output inserted.id values (1), (2)", &[]), Cardinality::Many);
         assert_eq!(card("update t set a = 1 output inserted.a where id = @p_1", &[&["id"]]), Cardinality::AtMostOne);
         assert_eq!(card("delete from t output deleted.a where a = @p_1", &[&["id"]]), Cardinality::Many);
@@ -524,6 +543,6 @@ mod tests {
         // described a result.
         assert_eq!(card("delete from t where id = @p_1", &[&["id"]]), Cardinality::Many);
         let s = Parser::parse_sql(&MsSqlDialect {}, "delete from t where id = @p_1").unwrap().pop().unwrap();
-        assert_eq!(of(&s, None, 0, &[]).0, Cardinality::None);
+        assert_eq!(of(&s, None, 0, Names { params: &[], variables: &[] }).0, Cardinality::None);
     }
 }

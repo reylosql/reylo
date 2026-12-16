@@ -32,8 +32,83 @@ pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
 /// named at random and dropped by the one check that made it, so no statement names one, and which
 /// the schema's fingerprint leaves out; the session's own counts, as a dry run's is. Asked once for
 /// a session, by a SELECT, which reads each one materialized ([`crate::mysql_derived`]), and by a
-/// statement that returns an integer column of a table or a view ([`settle`]).
-pub(crate) const VIEWS_QUERY: &str = "select table_name from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
+/// statement that returns an integer column of a table or a view ([`settle`]). Each row is a view's
+/// schema and name, then the session's database and how the server compares names ([`Views`]).
+pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(), @@lower_case_table_names from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
+
+/// The views [`VIEWS_QUERY`] answered with, each by its schema and name as `information_schema`
+/// writes them, and the tables the statement reads. A name is a view's only in its own schema, so a
+/// table the statement reads is no view for a view of its name in another database, as `sys` has
+/// `metrics` and `session` on every server.
+#[derive(Debug, Default)]
+pub(crate) struct Views {
+    of: Vec<(String, String)>,
+    /// The session's database and how the server compares names: none where no view answered, or
+    /// no database is in use.
+    own: Option<crate::mysql_names::Current>,
+    /// The tables the statement reads, each with the schema it names, `None` for the session's
+    /// database ([`crate::mysql_params::sources`]).
+    read: Vec<(Option<String>, String)>,
+}
+
+impl Views {
+    /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
+    pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<(Option<String>, String)>) -> Views {
+        Views {
+            of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
+            own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
+            read,
+        }
+    }
+
+    /// The session's views, asked once for a session, for a statement that reads `read`; `None`
+    /// where the server refused the query.
+    fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
+        let read = read.map(crate::mysql_params::sources).unwrap_or_default();
+        Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
+    /// Whether two names may be one object's: spelled the same, or the same in lower case on a
+    /// server that folds names or one whose folding is not known.
+    fn one(&self, a: &str, b: &str) -> bool {
+        a == b || self.own.as_ref().is_none_or(crate::mysql_names::Current::folds) && a.to_lowercase() == b.to_lowercase()
+    }
+
+    /// Whether a view of `table`'s name is in `schema`, or in any schema where it is `None`.
+    fn viewed(&self, schema: Option<&str>, table: &str) -> bool {
+        self.of.iter().any(|(s, t)| self.one(t, table) && schema.is_none_or(|schema| self.one(s, schema)))
+    }
+
+    /// Whether a table a statement names is a view: one of its name in the schema the name gives,
+    /// or the session's database where it gives none.
+    pub(crate) fn names(&self, name: &ast::ObjectName) -> bool {
+        let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
+        match parts.as_deref() {
+            Some([table]) => self.viewed(self.own.as_ref().map(crate::mysql_names::Current::name), table),
+            Some([.., schema, table]) => self.viewed(Some(*schema), table),
+            _ => false,
+        }
+    }
+
+    /// Whether a result column may be a view's: a view has the name of the table the prepare
+    /// names, unless the statement reads a table of that schema and name, which has no view of it.
+    /// Through a derived table or a WITH query the prepare may name a view another view reads beside
+    /// the outer view's schema, so a table is trusted only where the statement itself reads it,
+    /// matched only as the server is sure to compare names ([`crate::mysql_names::Current::same`]).
+    pub(crate) fn holds(&self, c: &crate::api::MysqlColumn) -> bool {
+        let Some(table) = c.org_table.as_deref().filter(|table| !table.is_empty()) else { return false };
+        let schema = c.schema.as_deref().filter(|schema| !schema.is_empty());
+        let same = |a: &str, b: &str| self.own.as_ref().map_or(a == b, |own| own.same(a, b));
+        let read = schema.is_some_and(|schema| {
+            self.read.iter().any(|(s, t)| same(t, table) && s.as_deref().map_or_else(|| self.own.as_ref().is_some_and(|own| own.is(schema)), |s| same(s, schema)))
+        });
+        self.viewed(if read { schema } else { None }, table)
+    }
+}
 
 /// The built-ins MySQL moved out of the server from the version given: 9.6 moved `md5`, `sha` and
 /// `sha1` into the classic_hashing component, which is not installed by default. There a call of
@@ -489,7 +564,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => {
             // The views of every schema, which the copy reads through derived tables of their
             // own; asked once for a session.
-            let views: HashSet<String> = host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_ascii_lowercase).collect()).unwrap_or_default();
+            let views = Views::asked(host, read.as_ref())?.unwrap_or_default();
             prove(q, Some(&raw), &views, host, &dialect, 0)?
         }
         // An unread query claims no column non-null: the server flags a column of a derived table,
@@ -510,9 +585,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     }
     // A column of a view may be an expression, which the prepare does not tell from a table's:
     // the views are asked for wherever a column names its table.
-    let views: Option<HashSet<String>> = match raw.columns.iter().any(|c| c.org_table.as_ref().is_some_and(|t| !t.is_empty())) {
-        true => host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_ascii_lowercase).collect()),
-        false => Some(HashSet::new()),
+    let views: Option<Views> = match raw.columns.iter().any(|c| c.org_table.as_ref().is_some_and(|t| !t.is_empty())) {
+        true => Views::asked(host, read.as_ref())?,
+        false => Some(Views::default()),
     };
     let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &raw, views.as_ref());
     // An IF or a CASE that returns a BIT's bytes under another type ([`bit_results`]).
@@ -904,7 +979,7 @@ impl Proven {
 /// proves beyond them: what the WHERE proves (`mysql_nulls`), the JSON shapes and the scalar
 /// subqueries (`mysql_shape`), and its derived tables' and WITH queries' own columns
 /// ([`through_derived`]). `depth` is how many derived tables the query is inside.
-fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
+fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
     let written = q;
     let mut pending = false;
     let mut materialized = crate::mysql_derived::materialized(q, views);
@@ -913,7 +988,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     // through the view's schema (`app.v.x`): the copy without that still materializes the derived
     // tables and WITH queries.
     if matches!(outcome, Some(Some(Err(_)))) && !views.is_empty() {
-        let without = crate::mysql_derived::materialized(q, &HashSet::new());
+        let without = crate::mysql_derived::materialized(q, &Views::default());
         if without.as_ref().map(Query::to_string) != materialized.as_ref().map(Query::to_string) {
             outcome = without.as_ref().map(|m| host.describe(&m.to_string()));
             materialized = without;
@@ -1674,7 +1749,7 @@ fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
 /// name or through a wildcard: it holds the BIT's bytes (`max`) or its digits (`coalesce`) by what
 /// computes it there, which the prepare does not say. The prepare names no schema for it, where it
 /// names the table's for a table's own column read the same way.
-fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&HashSet<String>>, host: &Host) -> Lazy<Vec<usize>> {
+fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
     /// Whether `e` reads a column and computes nothing.
     fn reads_column(e: &Expr) -> bool {
@@ -1875,7 +1950,7 @@ fn outer_flags(q: &Query, host: &Host) -> Lazy<Vec<usize>> {
 /// sees it too ([`crate::mysql_derived::wrapper`]). The server then carries the proof through
 /// whatever reads the table, which an outer join, a ROLLUP or an aggregate over no rows may still
 /// make NULL. `count` is how many columns the query has.
-fn through_derived(q: &Query, count: Option<usize>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
+fn through_derived(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     use crate::mysql_derived::{each_target, filler, standalone, wrapper};
     if depth >= MAX_DERIVED_DEPTH || !crate::mysql_derived::is_materialized(q) || crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(Vec::new());
@@ -1960,7 +2035,7 @@ fn through_derived(q: &Query, count: Option<usize>, views: &HashSet<String>, hos
 /// anchors' rows through [`crate::mysql_derived::hypothesis`]. A column some member fails for is
 /// dropped and the members are proven again, until every one holds. `count` is how many columns
 /// the query has.
-fn through_recursive(q: &Query, count: Option<usize>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
+fn through_recursive(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     use crate::mysql_derived::{filler, hypothesis, members, read_through, reads_through};
     let Some(with) = q.with.as_ref().filter(|w| w.recursive) else { return Some(Vec::new()) };
     // Each WITH query is proven by statements of its own, which may prove those it reads again.
@@ -2607,7 +2682,7 @@ impl Flow<'_> {
 /// group by u.id`, and so does the subquery `(select u.id from posts p where p.user_id = u.id group
 /// by p.title with rollup limit 1)`, though the prepare names `users` for both; 8.4.11 answers the
 /// first as an INT.
-fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&Statement>, raw: &MysqlDescribe, views: Option<&HashSet<String>>) -> Vec<Option<Type>> {
+fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&Statement>, raw: &MysqlDescribe, views: Option<&Views>) -> Vec<Option<Type>> {
     let kind = placeholder_kind;
     // The text outside strings, names and comments.
     let mut code = String::with_capacity(sql.len());
@@ -2652,7 +2727,7 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
         _ => vec![all; width],
     };
     let rolled = rolls_up_within(&code);
-    let own = |c: &crate::api::MysqlColumn| c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.contains(&table.to_ascii_lowercase())));
+    let own = |c: &crate::api::MysqlColumn| c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c)));
     raw.columns
         .iter()
         .zip(&reached)
@@ -2852,14 +2927,14 @@ fn flag_width(c: &crate::api::MysqlColumn) -> bool {
 /// table's, of the type its definition says. An expression names no table, and a view's column
 /// may be an expression whose width says nothing, so neither is one; nor is any column where the
 /// views are not known.
-fn table_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn table_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     let named = |s: &Option<String>| s.as_ref().is_some_and(|s| !s.is_empty());
-    named(&c.org_name) && c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.contains(&table.to_ascii_lowercase())))
+    named(&c.org_name) && c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c)))
 }
 
 /// Whether a result column is a table's own TINYINT(1) or BIT(1) column ([`table_column`]): what
 /// an application stores a truth value in.
-fn flag_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn flag_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     flag_width(c) && table_column(c, views)
 }
 
@@ -2880,7 +2955,7 @@ fn written_types(typed: &crate::mysql_params::Typed, host: &Host) -> Lazy<HashMa
         columns.sort_unstable();
     }
     let ident = |name: &str| format!("`{}`", name.replace('`', "``"));
-    let no_views = HashSet::new();
+    let no_views = Views::default();
     let mut read: HashMap<(&str, &str), Type> = HashMap::new();
     let mut pending = false;
     for (table, columns) in &tables {
@@ -2913,13 +2988,13 @@ fn column_type(c: &crate::api::MysqlColumn) -> Type {
 /// own views does (`TABLES.TABLE_COMMENT`) and JSON_TABLE's do. [`VIEWS_QUERY`] does not list those
 /// views, and the columns of them that do name the schema are read from the data dictionary, so the
 /// reported length of neither is known to bound its values.
-fn stored_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn stored_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     table_column(c, views) && c.schema.as_deref().is_some_and(|schema| !schema.is_empty() && !schema.eq_ignore_ascii_case("information_schema"))
 }
 
 /// A result column's type, narrowed by its definition where its values are stored under it
 /// ([`stored_column`], [`crate::mysql_types::declared`]), in the character set its column stores.
-fn defined_type(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>, charset: Option<&str>) -> Type {
+fn defined_type(c: &crate::api::MysqlColumn, views: Option<&Views>, charset: Option<&str>) -> Type {
     let ty = column_type(c);
     if stored_column(c, views) { crate::mysql_types::declared(ty, c, charset) } else { ty }
 }
@@ -3147,7 +3222,7 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// MySQL writes into a document as its bytes is marked so ([`crate::mysql_types::in_encoding`]).
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
+fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
     // A value inside the document, in its slot: nullable where it may be NULL.
     let child = |s: &Shape| {
         let (ty, non_null) = resolve(s, outcomes, plan, flows, documents, views, true);
@@ -5264,13 +5339,58 @@ mod tests {
             for need in host.needs() {
                 let (id, answer) = match need {
                     crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": described })),
-                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["recent"]] })),
+                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                     crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                 };
                 answers.insert(id, serde_json::from_value(answer).unwrap());
             }
         }
         panic!("the analysis never settled")
+    }
+
+    #[test]
+    fn a_tables_column_is_no_views_for_a_view_of_its_name_in_another_schema() {
+        // The session's database is `app`, whose `metrics` is a table; `sys` has a view `metrics` on
+        // every server, and `other` a view `scores`. Each column as the prepare on 8.4.11 reports it.
+        let column = |name: &str, ty: u32, length: u32, schema: &str, table: &str| json!({ "name": name, "type": ty, "flags": 1, "length": length, "schema": schema, "org_table": table, "org_name": name });
+        let types = |sql: &str, columns: Vec<Value>, views: Value| {
+            let mut answers: HashMap<String, crate::api::Answer> = HashMap::new();
+            for _ in 0..8 {
+                let host = Host::new(&answers);
+                if let Some(analysis) = analyze_text(sql, &host) {
+                    return analysis.columns.iter().map(|c| c.ty.short()).collect::<Vec<_>>().join(", ");
+                }
+                for need in host.needs() {
+                    let (id, answer) = match need {
+                        crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": columns.clone(), "params": [] } })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": views.clone() })),
+                        crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
+                    };
+                    answers.insert(id, serde_json::from_value(answer).unwrap());
+                }
+            }
+            panic!("the analysis never settled")
+        };
+        let others = json!([["sys", "metrics", "app", 0], ["sys", "session", "app", 0], ["other", "scores", "app", 0], ["other", "客户", "app", 0]]);
+        let own = |table: &str| vec![column("id", 3, 11, "app", table), column("ok", 1, 1, "app", table)];
+        assert_eq!(types("select id, ok from metrics", own("metrics"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from metrics", own("metrics"), json!([["app", "metrics", "app", 0]])), "int | bigint, tinyint", "the session's own view");
+        assert_eq!(types("select id from scores where rate = '1' + 0", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
+        // A table whose name differs from a view's elsewhere in case alone, or only past ASCII.
+        assert_eq!(types("select id, ok from `Session`", own("Session"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from 订单", own("订单"), others.clone()), "int, tinyint(1)");
+        // A table read by its schema, beside a view of its name elsewhere, its schema's or the session's.
+        assert_eq!(types("select id, ok from warehouse.metrics", vec![column("id", 3, 11, "warehouse", "metrics"), column("ok", 1, 1, "warehouse", "metrics")], others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select s.id from app.scores s join other.scores v on v.id = s.id", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
+        // Read by its schema, the other database's view is one.
+        assert_eq!(types("select id, ok from sys.metrics", vec![column("id", 3, 11, "sys", "metrics"), column("ok", 1, 1, "sys", "metrics")], others), "int | bigint, tinyint");
+        // Through a derived table, a view `app.report` that reads `other.summary` names `other`'s
+        // view beside its own schema; the statement reads no table `summary`, whatever `app` holds.
+        let chained = json!([["other", "summary", "app", 0], ["app", "report", "app", 0]]);
+        assert_eq!(types("select d.id, d.ok from (select id, ok from report) d", own("summary"), chained), "int | bigint, tinyint");
+        // A server that compares names by case keeps a table apart from a view whose name differs in case alone.
+        assert_eq!(types("select id from scores, Scores", vec![column("id", 3, 11, "app", "scores")], json!([["app", "Scores", "app", 0]])), "int");
+        assert_eq!(types("select id from Scores", vec![column("id", 3, 11, "app", "Scores")], json!([["app", "Scores", "app", 0]])), "int | bigint");
     }
 
     #[test]
@@ -5287,7 +5407,7 @@ mod tests {
                 for need in host.needs() {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": columns.clone(), "params": [] } })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["recent"]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                         crate::api::Need::Query { id, sql, .. } if sql == crate::mysql_params::TYPES_QUERY => (id, json!({ "rows": [["users", "body", "text", "text", "", "", "utf8mb4"], ["users", "legacy", "text", "text", "", "", "latin1"]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
@@ -5362,7 +5482,7 @@ mod tests {
         let types = |columns: Value, views: &[&str]| {
             let lexed = lex::lex("select 1", Dialect::Mysql).unwrap();
             let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": columns, "params": [] })).unwrap();
-            let views: HashSet<String> = views.iter().map(|v| v.to_string()).collect();
+            let views = Views::from_rows(&views.iter().map(|v| vec![json!("app"), json!(v), json!("app"), json!(2)]).collect::<Vec<_>>(), Vec::new());
             let settled = settle("select 1", &lexed, &lex::rewrite("select 1", &lexed, Target::Question), None, &raw, Some(&views));
             settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" ")
         };
@@ -5387,7 +5507,7 @@ mod tests {
             let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
             let column = |ty: u32, length: u32| json!({ "name": "c", "type": ty, "flags": 0, "length": length, "org_table": "users" });
             let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": [column(3, 11), column(8, 20), column(253, 80)], "params": [] })).unwrap();
-            let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&HashSet::new()));
+            let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&Views::default()));
             settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(types("select u.id, (select json_object('k', u.id, 'c', count(*)) from posts p where p.user_id = u.id group by p.title with rollup limit 1) from users u group by u.id"), "int | bigint None None");
@@ -5401,7 +5521,7 @@ mod tests {
         let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
         let column = |ty: u32, length: u32| json!({ "name": "c", "type": ty, "flags": 0, "length": length, "org_table": "users" });
         let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": [column(3, 11), column(8, 20), column(253, 80)], "params": [{ "type": 5 }] })).unwrap();
-        let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&HashSet::new()));
+        let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&Views::default()));
         assert_eq!(settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" "), "int | bigint None None");
     }
 
@@ -5548,7 +5668,7 @@ mod tests {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, sql } => (id, describe(&sql)),
                         crate::api::Need::Query { id, sql, .. } if sql == SQL_MODE_QUERY => (id, json!({ "rows": [["ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]] })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["v"]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "v", "app", 0]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
                     answers.insert(id, serde_json::from_value(answer).unwrap());

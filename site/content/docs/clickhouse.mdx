@@ -89,6 +89,7 @@ How Reylo uses your client:
 - Your client's session settings apply to Reylo queries too. Reylo adds only the output format and parameters, which read-only users may send.
 - ClickHouse has no multi-statement transactions, so each query runs on its own.
 - Passing [`{ signal }`](/docs/typescript#cancellation) cancels running `.readOnly` queries by aborting the request and running `KILL QUERY` by query ID. A query that finishes first resolves. Writes check the signal before sending and run to completion, since ClickHouse keeps partial writes.
+- A `SELECT` isn't `.readOnly` when it calls a stateful or executable function (`generateSerialID()`, AI functions, or executable UDFs) or reads outside ClickHouse. That includes `file()`, external table functions like `url()` and `s3()`, external or `Executable` table engines, and views over them.
 
 ## Where types come from [#sources]
 

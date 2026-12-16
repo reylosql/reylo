@@ -55,6 +55,12 @@ Postgres, MySQL, and SQLite merge the wrapper into plain statements so the plann
 </Accordion>
 </Accordions>
 
+In runtimes without a bundler, import the clause helpers from `"reylo/clauses"` to avoid loading the rest of `reylo`:
+
+```ts
+import { where, orderBy, limit, offset, sql, count } from "reylo/clauses";
+```
+
 ### Filters
 
 Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:
@@ -75,12 +81,13 @@ if (since !== undefined) {
 const rows = await posts.run(db, { user_id: 3 });
 ```
 
-Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be plain bindable data:
+Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be bindable data:
 
 | Allowed | Refused |
 | --- | --- |
 | Strings, numbers, bigints, booleans, `null`, and bytes (`Uint8Array`, `Buffer`) | `undefined`, arrays outside Postgres, nested clauses, and queries |
-| Arrays of those values on Postgres (for `= any(${ids}::int[])`) | All objects, including plain objects, `Date`, and class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
+| Values of a [`js.codecs`](/docs/configuration#jscodecs) type (such as `Temporal.Instant`, `Decimal`, `Float32Array`, or `Address4`) on Postgres and MySQL, when the query uses a codec | Codec values on SQLite, on queries with no codec column or parameter, or types the dialect lacks (`Temporal.Instant`, `Temporal.PlainTime`, and IP addresses on MySQL) |
+| Arrays of those values on Postgres (for `= any(${ids}::int[])` or `= any(${days}::date[])`) | Other objects, including plain objects, `Date`, and other class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
 
 Match how the column stores dates: SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, not ISO `T`.
 
