@@ -194,6 +194,16 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3))
 }
 
+/// The answers a program keeps for a connection it opens for its host (`open`), which serves
+/// statements for as long as the host runs, as an editor's type check does: until the host says the
+/// schema changed (`forget`), within the cache's bounds ([`AnswerCache::new`]). A command line's
+/// session, which lives for one run or forgets before each statement, as the language server's does,
+/// keeps every answer ([`AnswerCache::until_cleared`]).
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
+fn lasting<D>() -> AnswerCache<D> {
+    AnswerCache::new(std::time::Duration::MAX, std::time::Duration::MAX)
+}
+
 /// A program's answer for a round that failed with `e` over a connection, `gone` where the
 /// connection is: a lock given up on, which [`Failure::Locked`] reads, a connection lost, by its
 /// message's first line (a catalog query's text is under it), and anything else as an error. Every
