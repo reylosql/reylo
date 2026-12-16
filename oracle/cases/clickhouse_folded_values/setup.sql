@@ -60,3 +60,27 @@ CREATE TABLE t1_1097 (c0 Array(Int32)) ENGINE = Memory;
 CREATE TABLE t2_tuple (c0 UInt8) ENGINE = Memory;
 
 -- server_clock.sql: a condition on now(), which the server computes as it reads the statement, takes the choice to the aggregate in the morning and past it in the afternoon, so the type check can't count on the aggregate's one row.
+
+-- failing_branch.sql (--generate clickhouse --seed 49683598565 --case 2358): with every table read as empty and the parameter a value, a branch that fails as it is computed folds away, and the CASE, with no branch left, comes back as a Nullable(Nothing), which no array holds.
+CREATE TABLE t0_2358 (c0 Nullable(Enum8('a' = 1, 'b' = 2, 'c' = 3))) ENGINE = MergeTree ORDER BY tuple();
+INSERT INTO t0_2358 (c0) VALUES ('a'), ('a'), (NULL);
+
+-- values_apart.sql and table_alone.sql (review of reylosql/reylo#996): every table read as empty fails with the parameter a column, and its first two values settle the CASE apart, one to an array and one to no branch; with two tables, one alone read as empty settles it to NULL where both read so give an array.
+CREATE TABLE t0_996 (id UInt8) ENGINE = Memory;
+CREATE TABLE t1_996 (id UInt8) ENGINE = Memory;
+INSERT INTO t0_996 VALUES (1);
+INSERT INTO t1_996 VALUES (1);
+
+-- later_value.sql (review of reylosql/reylo#996): the parameter's first two values fail as the statement runs, and the value it describes with settles the CASE, with every table read as empty, to no branch.
+CREATE TABLE t2_996 (id UInt8) ENGINE = Memory;
+INSERT INTO t2_996 VALUES (1);
+
+-- later_date.sql (review of reylosql/reylo#996): the value the statement describes with fails with every table read as empty, and a later one settles the CASE there to no branch.
+
+-- base_value.sql (review of reylosql/reylo#996): with every table read as empty, the values the search finds alone describe an array, and the value that works with the tables' rows gives no branch.
+
+-- working_values.sql (review of reylosql/reylo#996): two values work with the tables' rows, and only the second settles the CASE, with every table read as empty, to no branch.
+
+-- values_first.sql (review of reylosql/reylo#996): the server refuses the parameter as a column, so the types are read with a value, and with every table read as empty one value that works gives an array and another no branch.
+
+-- one_value_fails.sql (review of reylosql/reylo#996): with every table read as empty one value that works with the rows gives an array and another fails, and that other gives no branch with t1_996 alone read as empty.

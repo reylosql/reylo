@@ -393,6 +393,10 @@ export function queries(d: Dialect, typed = true) {
     bitsUpdate: q(`update ${t("bits")} set b8 = :b8, b64 = :b64 where tag = :tag`, ["b8", "b64", "tag"], "none", { inputs: { tag: { type: T.text }, b8: { type: MY_BIT(8) }, b64: { type: MY_BIT(64) } } }),
     bitsByTag: q(`select b8, b64 from ${t("bits")} where tag = :tag`, ["tag"], "one", { inputs: { tag: { type: T.text } }, columns: [["b8", "bytes"], ["b64", "bytes"]] }),
     bitsFound: q(`select tag from ${t("bits")} where b8 = :b8 and b64 = :b64 and tag = :tag`, ["b8", "b64", "tag"], "maybeOne", { inputs: { tag: { type: T.text }, b8: { type: MY_BIT(8) }, b64: { type: MY_BIT(64) } }, columns: [["tag", "text"]] }),
+    // MySQL: a LIMIT's placeholder, and a BIGINT and a BIGINT UNSIGNED compared with one, each with the type the engine gives it.
+    limited: q(`select id from ${t("people")} order by id limit :n`, ["n"], "many", { inputs: { n: { type: { kind: "integer", bits: 32 } } }, columns: [["id", "int"]] }),
+    bigBy: q(`select id from ${t("typed")} where big = :big`, ["big"], "many", { inputs: { big: { type: { kind: "integer", bits: 64, label: "bigint" } } }, columns: [["id", "int"]] }),
+    ubigBy: q(`select id from ${t("typed")} where ubig = :ubig`, ["ubig"], "many", { inputs: { ubig: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } } }, columns: [["id", "int"]] }),
     // A row of no type the catalog has, and an array of them, whose oids say nothing of their fields.
     anonymousRows: q(`select s, array[s] as many from (select id, big from ${t("typed")} where id = 1) s`, [], "one", { columns: [["s", ANONYMOUS_ROW], ["many", `${ANONYMOUS_ROW}[]`]] }),
     // The same rows as a subquery's array, which is empty over no rows.
@@ -1272,6 +1276,19 @@ export const SCENARIOS: Scenario[] = [
       await call(ctx, q.bitsUpdate, client, { tag, ...wide });
       typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: wide.b64 }, "the bits past 2^53 an update stored");
       eq(await call(ctx, q.bitsFound, client, { tag, ...wide }), { tag }, "the row the bits past 2^53 are in");
+    },
+  },
+  {
+    id: "S11e integers: a LIMIT takes a number, and a BIGINT and a BIGINT UNSIGNED find their row past 2^53 after their statement ran with a small number",
+    on: "client",
+    dialects: ["mysql"],
+    async run(ctx, client, q) {
+      eq(((await call(ctx, q.limited, client, { n: 2 })) as unknown[]).length, 2, "the rows under LIMIT 2");
+      // Each statement first with a number, which a driver may bind as a DOUBLE, then past 2^53.
+      eq(await call(ctx, q.bigBy, client, { big: 5 }), [], "the rows of the BIGINT 5");
+      eq(await call(ctx, q.bigBy, client, { big: TYPED.mysql.big }), [{ id: 1 }], "the row of the BIGINT past -2^53");
+      eq(await call(ctx, q.ubigBy, client, { ubig: 5 }), [], "the rows of the BIGINT UNSIGNED 5");
+      eq(await call(ctx, q.ubigBy, client, { ubig: TYPED.mysql.ubig }), [{ id: 1 }], "the row of the BIGINT UNSIGNED 2^64 - 1");
     },
   },
   {
