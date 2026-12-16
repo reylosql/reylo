@@ -973,6 +973,9 @@ pub struct MysqlPlan {
     whole: Vec<MysqlWhole>,
     unchecked: Option<String>,
     fold: bool,
+    /// The name of each table the statement writes (an update's, a delete's, an insert's), as the
+    /// server compares it.
+    targets: Vec<String>,
 }
 
 /// The tables a MySQL statement names ([`mysql_aliases`]): by query block, the number MySQL gives
@@ -990,6 +993,8 @@ const MYSQL_SHARED: &str = "at a table named as another is, so that table wasn't
 /// server compares it ([`mysql_name`]), its condition and the columns that reads.
 struct MysqlWhole {
     blocks: Vec<u64>,
+    /// Whether it is the table the statement writes.
+    writes: bool,
     written: String,
     name: String,
     /// Each database the condition names the table's own columns in.
@@ -1016,8 +1021,10 @@ impl MysqlWhole {
     /// condition names it in: no other block's name can be its. An error where that block binds
     /// the name to several tables there, where the condition names it in two databases, or where
     /// none of its blocks binds the name in its database though another does, as where MySQL's
-    /// rewritten statement leaves a merged subquery's table out.
-    fn table(&self, aliases: &MysqlAliases, fold: bool) -> Result<Option<(String, String)>, ()> {
+    /// rewritten statement leaves a merged subquery's table out. That statement's own part binds
+    /// the name of each table it writes, `targets`, to that table, so another table of the plan
+    /// named as one it writes is a table it leaves out too.
+    fn table(&self, aliases: &MysqlAliases, fold: bool, targets: &[String]) -> Result<Option<(String, String)>, ()> {
         if self.dbs.len() > 1 {
             return Err(());
         }
@@ -1025,6 +1032,7 @@ impl MysqlWhole {
         for block in self.blocks.iter().chain([&0]) {
             let mut tables = aliases.get(block).and_then(|names| names.get(&self.name)).into_iter().flatten().filter(fits);
             match (tables.next(), tables.next()) {
+                (Some(_), None) if *block == 0 && !self.writes && targets.contains(&self.name) => return Err(()),
                 (Some(table), None) => return Ok(Some(table.clone()).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str()))),
                 (Some(_), Some(_)) => return Err(()),
                 (None, _) => {}
@@ -1043,7 +1051,7 @@ impl MysqlPlan {
     /// The tables read whole, each once, as `aliases` names them: those whose indexes
     /// [`MysqlPlan::planned`] needs.
     pub fn tables(&self, aliases: &MysqlAliases) -> Vec<(String, String)> {
-        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases, self.fold).ok().flatten()).collect();
+        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases, self.fold, &self.targets).ok().flatten()).collect();
         tables.sort();
         tables.dedup();
         tables
@@ -1053,9 +1061,9 @@ impl MysqlPlan {
     /// a table's indexes to their first column, the table and its database as the server compares
     /// them ([`mysql_name`]).
     pub fn planned(self, aliases: &MysqlAliases, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
-        let (fold, mut unchecked) = (self.fold, self.unchecked);
+        let (fold, mut unchecked, targets) = (self.fold, self.unchecked, self.targets);
         let scans = self.whole.into_iter().filter_map(|whole| {
-            let key = match whole.table(aliases, fold) {
+            let key = match whole.table(aliases, fold, &targets) {
                 Ok(key) => key?,
                 Err(()) => {
                     unchecked.get_or_insert_with(|| MYSQL_SHARED.to_string());
@@ -1099,6 +1107,10 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan, blocks: &[u64]) {
             // A derived table or a WITH query that MySQL materializes is none of the catalog's tables,
             // whatever its name.
             let derived = node.get("materialized_from_subquery").is_some();
+            let writes = ["update", "delete", "insert"].iter().any(|kind| node[*kind] == true);
+            if let (true, Some(name)) = (writes, node["table_name"].as_str()) {
+                read.targets.push(mysql_name(name, read.fold));
+            }
             if let (Some(name), Some("ALL" | "index"), Some(condition), false) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str(), derived) {
                 let (written, name) = (name.to_string(), mysql_name(name, read.fold));
                 let refs = mysql_columns(condition, read.fold);
@@ -1106,7 +1118,7 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan, blocks: &[u64]) {
                     let mut dbs: Vec<String> = refs.iter().filter(|r| r.table == name).filter_map(|r| r.db.clone()).collect();
                     dbs.sort();
                     dbs.dedup();
-                    read.whole.push(MysqlWhole { blocks: blocks.to_vec(), written, name, dbs, condition: condition.to_string(), refs });
+                    read.whole.push(MysqlWhole { blocks: blocks.to_vec(), writes, written, name, dbs, condition: condition.to_string(), refs });
                 }
             }
             fields.values().for_each(|v| mysql_node(v, read, blocks));
@@ -1838,6 +1850,16 @@ mod tests {
             let planned = mysql(&plan, true).planned(&mysql_aliases(rewritten, true), &indexed);
             assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some("at a table named as another is, so that table wasn't checked")), "{rewritten}");
         }
+        // A merged subquery's table aliased as the table an update writes is: the rewritten
+        // statement's one binding of that name is the written table's.
+        let rewritten = "update `s`.`archive` `a` set `a`.`x` = 1 where (`a`.`id` = `s`.`a`.`id`)";
+        let plan = json!({"query_block": {"select_id": 1, "nested_loop": [
+            {"table": {"table_name": "A", "access_type": "ALL", "attached_condition": "(`s`.`a`.`n` = 1)"}},
+            {"table": {"update": true, "table_name": "a", "access_type": "eq_ref"}}
+        ]}});
+        let indexed = HashMap::from([(("s".to_string(), "archive".to_string()), HashMap::from([("by_n".to_string(), "n".to_string())]))]);
+        let planned = mysql(&plan, true).planned(&mysql_aliases(rewritten, true), &indexed);
+        assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some("at a table named as another is, so that table wasn't checked")));
         // The table an insert writes, written before its select's block, shares no block with the
         // table it reads; and an update's own table, with no block of its own in the text, is
         // found by the plan's.
