@@ -171,7 +171,7 @@ thread_local! {
 }
 
 fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
-    let parsed = crate::stack::parse(sql).map_err(|e| match e {
+    let parsed = crate::stack::view(sql).map_err(|e| match e {
         syntax::postgres::Error::TooDeep => AnalyzeError::TooDeep,
         e => AnalyzeError::Parse(clean_parse_error(&e.to_string())),
     })?;
@@ -195,7 +195,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         _ => return Err(AnalyzeError::UnsupportedStatement),
     };
 
-    let tree = serde_json::to_value(&parsed.protobuf).map_err(|e| AnalyzeError::Parse(e.to_string()))?;
+    let tree = parsed.json().map_err(|e| AnalyzeError::Parse(e.to_string()))?;
     let top_select = tree.pointer("/stmts/0/stmt/node/SelectStmt");
     let has_grouping_sets = top_select.is_some_and(groups_by_sets);
     let (surfacing, uncorrelated) = grouped_scopes(&tree);
@@ -628,8 +628,8 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
     let Some(offset) = sql.char_indices().nth(position.saturating_sub(1)).map(|(b, _)| b as i64) else {
         return Vec::new();
     };
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
+    let Ok(tree) = parsed.json() else { return Vec::new() };
     let mut out: Vec<i32> = Vec::new();
     let mut push = |n: Option<i32>| {
         if let Some(n) = n {
@@ -669,8 +669,8 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
 /// does not parse.
 pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
-        let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
+        let tree = parsed.json().ok()?;
         let mut out: Vec<usize> = analyze(sql).map(|a| a.written_at).unwrap_or_default();
         visit(&tree, &mut |key, node| match key {
             "TypeCast" => out.extend(node.get("arg").filter(|a| bare_param_number(a).is_some()).and_then(param_location)),

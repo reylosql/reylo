@@ -940,8 +940,10 @@ fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::P
         }
     }
     let mut out = Vec::new();
-    if let Some(tree) = crate::stack::parse(&rewritten.sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()) {
-        walk(&tree, names, rewritten, &mut out);
+    if let Ok(parsed) = crate::stack::view(&rewritten.sql) {
+        if let Ok(tree) = parsed.json() {
+            walk(tree, names, rewritten, &mut out);
+        }
     }
     out
 }
@@ -987,7 +989,7 @@ fn returns_sql_json(part: &str) -> bool {
             _ => false,
         }
     }
-    crate::stack::parse(&format!("SELECT {part}")).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_none_or(|tree| walk(&tree))
+    crate::stack::view(&format!("SELECT {part}")).map_or(true, |parsed| parsed.json().map_or(true, walk))
 }
 
 /// The rows of the row-count proof's catalog queries, as the host answered them.
@@ -1449,7 +1451,7 @@ impl<'a> Engine<'a> {
         let columns: Vec<Column> = raw.columns.iter().map(|c| Column { delimiter: registry.delimiter(c.oid), ..Column::new(c.name.clone(), registry.render(c.oid), true) }).collect();
         let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), registry.render(o)) }).collect();
         // A CALL returns its OUT parameters' values as one row, and a procedure with none no row.
-        let call = crate::stack::parse(&rewritten.sql)
+        let call = crate::stack::view(&rewritten.sql)
             .is_ok_and(|parsed| matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CallStmt(_))));
         let cardinality = match columns.is_empty() {
             true => Cardinality::None,
@@ -2188,7 +2190,7 @@ impl<'a> Engine<'a> {
     /// Allow the analysis of `sql` the probes the queries it writes may need ([`QUERY_PROBES`],
     /// [`QUERY_PROBE_CALLS`]) beside the fixed ones, before it probes anything.
     fn allow(&self, sql: &str) {
-        let queries = crate::stack::parse(sql).map_or(0, |parsed| parsed.protobuf.nodes().iter().filter(|(node, ..)| matches!(node, syntax::postgres::NodeRef::SelectStmt(_))).count());
+        let queries = crate::stack::view(sql).map_or(0, |parsed| parsed.protobuf.nodes().iter().filter(|(node, ..)| matches!(node, syntax::postgres::NodeRef::SelectStmt(_))).count());
         self.limits.set(Limits { probes: MAX_PROBES + QUERY_PROBES * queries, calls: MAX_PROBE_CALLS + QUERY_PROBE_CALLS * queries });
     }
 
@@ -3077,7 +3079,7 @@ impl<'a> Engine<'a> {
         use infer::ItemRead;
         use syntax::postgres::protobuf::CommonTableExpr;
         let none = vec![None; count];
-        let Ok(parsed) = crate::stack::parse(sql) else { return Some(none) };
+        let Ok(parsed) = crate::stack::view(sql) else { return Some(none) };
         let with = match parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) {
             Some(NodeEnum::SelectStmt(s)) => s.with_clause.clone(),
             _ => None,
@@ -3544,8 +3546,8 @@ struct ConflictTarget {
 /// CONSTRAINT name` names its index, and a target with an expression (`(lower(email))`) is matched
 /// against index expressions the build does not compare: neither is one.
 fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
+    let Ok(tree) = parsed.json() else { return Vec::new() };
     fn walk(v: &Value, out: &mut Vec<ConflictTarget>) {
         match v {
             Value::Object(map) => {
@@ -3594,8 +3596,8 @@ fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
 /// other key. A key that only holds a parameter (`case :sort when 'name' then name end`) is none,
 /// and neither is a grouping set's.
 fn constant_keys(sql: &str) -> Vec<(usize, KeyClause, bool)> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
+    let Ok(tree) = parsed.json() else { return Vec::new() };
     fn param(wrapper: &Value) -> Option<usize> {
         let node = wrapper.get("node")?;
         if let Some(p) = node.get("ParamRef") {
@@ -3705,7 +3707,7 @@ fn unmatched_conflict(target: &ConflictTarget, rows: &[Vec<Value>], catalog: &Ca
 fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<bool> {
     let count = origins.len();
     let none = vec![false; count];
-    let Ok(parsed) = crate::stack::parse(sql) else { return none };
+    let Ok(parsed) = crate::stack::view(sql) else { return none };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return none };
     // (the rows RETURNING can name, the target relation, the RETURNING list)
     let shape = |node: &NodeEnum| -> Option<(Rows, String, Vec<syntax::postgres::protobuf::Node>)> {
@@ -3842,7 +3844,7 @@ fn sublink_rows(sql: &str) -> Option<SublinkRows> {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{Node, SetOperation, SubLinkType};
     use syntax::postgres::NodeRef;
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let (mut tables, mut ctes) = (Vec::new(), Vec::new());
     for (node, _, _, _) in parsed.protobuf.nodes() {
         match node {
@@ -3998,7 +4000,7 @@ enum CheckArg {
 fn check_documents(text: &str, column: &str) -> Vec<(String, Vec<CheckArg>)> {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::Node;
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return Vec::new() };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
     fn uncast<'n>(node: &'n Node, through: &[&str]) -> &'n Node {
@@ -4077,7 +4079,7 @@ pub fn with_values(ty: Type, values: Option<&[String]>, string: bool) -> Type {
 fn refuses_null(text: &str, column: &str) -> bool {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{BoolExprType, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return false };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     fn conjunct(node: &syntax::postgres::protobuf::Node, column: &str) -> bool {
@@ -4111,7 +4113,7 @@ fn refused(column: &str, not_null: bool, checks: Option<&Value>, domains: Option
 fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet<String> {
     use syntax::postgres::protobuf::node::Node as N;
     let strict = |expression: &str| -> Vec<String> {
-        let Ok(parsed) = crate::stack::parse(&format!("SELECT {expression}")) else { return Vec::new() };
+        let Ok(parsed) = crate::stack::view(&format!("SELECT {expression}")) else { return Vec::new() };
         let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
         let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
         let Some(value) = target.val.as_deref() else { return Vec::new() };
@@ -4135,7 +4137,7 @@ fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet
 fn check_items(text: &str, column: &str, casts: bool) -> bool {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{BoolExprType, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return false };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     fn null(node: &syntax::postgres::protobuf::Node, casts: bool) -> bool {
@@ -4176,7 +4178,7 @@ fn check_items(text: &str, column: &str, casts: bool) -> bool {
 fn check_values(text: &str, column: &str, types: (Option<u32>, Option<u32>), trust: &Trust) -> Option<Vec<String>> {
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     /// A cast to a string type that keeps the value whole: one with a length (`varchar(1)`) cuts it,
@@ -4305,7 +4307,7 @@ fn check_json_kinds(text: &str, column: &str, trust: &Trust) -> Vec<&'static str
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{AExprKind, BoolExprType, Node, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return Vec::new() };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
     let names_column = |node: &Node| matches!(node.node.as_ref(), Some(N::ColumnRef(c)) if matches!(c.fields.as_slice(), [f] if matches!(f.node.as_ref(), Some(N::String(s)) if s.sval == column || s.sval == "value")));
@@ -4365,7 +4367,7 @@ pub fn check_array_values(text: &str, column: &str, types: (Option<u32>, Option<
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{AExprKind, BoolExprType, Node, NullTestType};
     let array_type = types.1.filter(|base| [oid::TEXT_ARRAY, oid::VARCHAR_ARRAY].contains(base))?;
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     /// A cast to a string type, as the server prints one around a column of a domain: with no
@@ -4443,7 +4445,7 @@ pub fn check_non_finite(text: &str, column: &str, types: (Option<u32>, Option<u3
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{a_const::Val, AExprKind, BoolExprType, Node, NullTestType};
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     let check = target.val.as_deref()?;
@@ -4604,7 +4606,7 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{a_const::Val, AExprKind, BoolExprType, Node, NullTestType};
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     let check = target.val.as_deref()?;
@@ -5225,7 +5227,7 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
             _ => order.push(None),
         }
     }
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     let Some((targets, from, with)) = jsonshape::top_context(top) else { return Vec::new() };
     // A RETURNING list's old and new rows are the target's, read by its name.
@@ -5335,7 +5337,7 @@ fn shown(relation: &str) -> String {
 /// Each INSERT the statement runs, as [`InsertTarget`] reads it: the top statement, a WITH before it
 /// allowed, and every data-modifying WITH query that is an INSERT.
 fn insert_targets(sql: &str) -> Vec<InsertTarget> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     // A data-modifying WITH query stands only at the top, where it runs whatever reads it.
     let with = match top {
@@ -5430,7 +5432,7 @@ fn unwritten(target: &InsertTarget, rows: &[Vec<Value>]) -> Option<String> {
 /// operation, whose names are the result's, or a write's `RETURNING`. `None` for any other statement,
 /// and for one the parser does not read.
 fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>> {
-    let parsed = crate::stack::parse(&rewritten.sql).ok()?;
+    let parsed = crate::stack::view(&rewritten.sql).ok()?;
     let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
     let items = match top {
         NodeEnum::SelectStmt(s) => {
@@ -5478,7 +5480,7 @@ fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>>
 /// says: the name an alias gives it (`as x`), else a column's own name (the `id` of `mt.id`), else
 /// the target's first word. Nothing from a `*` on, which stands for columns the list does not name.
 fn column_spans(sql: &str, rewritten: &Rewritten) -> Vec<(usize, usize)> {
-    let Ok(parsed) = crate::stack::parse(&rewritten.sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&rewritten.sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     let Some((items, _, _)) = jsonshape::top_context(top) else { return Vec::new() };
     let targets: Vec<&syntax::postgres::protobuf::ResTarget> = items.iter().map_while(|i| match i.node.as_ref() {
@@ -5552,7 +5554,7 @@ fn word_after_as(text: &str, name: &str) -> Option<(usize, usize)> {
 /// Whether the statement is a COPY that streams through the connection (`FROM STDIN`, `TO
 /// STDOUT`), which no driver's query call carries.
 fn copies_through_the_connection(sql: &str) -> bool {
-    let Ok(parsed) = crate::stack::parse(sql) else { return false };
+    let Ok(parsed) = crate::stack::view(sql) else { return false };
     matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CopyStmt(c)) if c.filename.is_empty())
 }
 

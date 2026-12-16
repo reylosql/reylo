@@ -1152,7 +1152,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         Dialect::Postgres => sql.to_string(),
         Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse | Dialect::Sqlserver => dollar_placeholders(sql),
     };
-    let Ok(parsed) = crate::stack::parse(&text) else { return Plan::default() };
+    let Ok(parsed) = crate::stack::view(&text) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
         return Plan::default();
@@ -1190,7 +1190,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     // The old and the new row of a RETURNING, with the relations a bare name is a column of first.
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
-    let fields = row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
+    let fields = parsed.json().map(row_fields).unwrap_or_default();
     let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0 };
     let scope = match top {
         NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => {
@@ -1289,7 +1289,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
 /// as written that no set nulls keeps what its provenance says. Per target, which [`places`] puts
 /// in its column: a `*` may expand to a key, so it is nulled.
 pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return None };
     let keys = GroupingKeys::of(s);
     // A GROUP BY position counts the columns a `*` expands to, which the targets' places do not.
@@ -4125,7 +4125,7 @@ pub fn target_reads(sql: &str) -> Option<Vec<ItemRead>> {
 /// no list of its own gives the columns of: a set operation or a `VALUES`.
 pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
             return None;
@@ -4148,7 +4148,7 @@ pub fn target_places(sql: &str, count: usize) -> Vec<Option<std::ops::Range<usiz
 }
 
 fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let version = parsed.protobuf.version;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
     if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
@@ -4595,7 +4595,7 @@ pub struct Around {
 
 impl Around {
     fn of(version: i32, items: &[Node], with: Option<&protobuf::WithClause>) -> Option<Around> {
-        let target = crate::stack::parse("SELECT reylo_arm.*").ok()?;
+        let target = crate::stack::view("SELECT reylo_arm.*").ok()?;
         let Some(NodeEnum::SelectStmt(select)) = target.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
         let select = SelectStmt { from_clause: items.to_vec(), ..(**select).clone() };
         Some(Around { statement: arm_text(version, &select, with)?, has_items: !items.is_empty() })
@@ -4622,7 +4622,7 @@ impl Around {
 /// statement's FROM; [`places`] puts each in its column. `None` as for [`array_subqueries`].
 pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
         if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
@@ -4656,7 +4656,7 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
 /// sets, which null the keys such a subquery may read, where a probe over the FROM never sees it.
 pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
         if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
@@ -4699,7 +4699,7 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
             _ => false,
         }
     }
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let NodeEnum::SelectStmt(select) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? else { return None };
     if set_kind(select).is_some() || !select.values_lists.is_empty() {
         return None;
@@ -4721,7 +4721,7 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
 /// one a default wrote, may be any; [`places`] puts each in its column. `None` where the list is not
 /// one the rules read.
 pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let targets = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
         NodeEnum::SelectStmt(s) if set_kind(s).is_none() && s.values_lists.is_empty() => s.target_list.clone(),
         NodeEnum::InsertStmt(s) => crate::jsonshape::returning(&s.returning_clause),
@@ -4768,7 +4768,7 @@ pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
 /// it, and whether it is non-null whatever the columns it reads hold (`count(*)`, a literal, a
 /// column its WHERE tests). `None` where the select list is not one the rules read.
 pub fn lateral_columns(sql: &str, trust: &Trust) -> Option<Vec<(String, bool)>> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return None };
     let names: Vec<String> = select
         .target_list
@@ -5304,8 +5304,8 @@ pub fn compares_with_null(sql: &str) -> bool {
             _ => false,
         }
     }
-    let Ok(parsed) = crate::stack::parse(sql) else { return true };
-    walk(&serde_json::to_value(&parsed.protobuf).unwrap_or_default())
+    let Ok(parsed) = crate::stack::view(sql) else { return true };
+    parsed.json().is_ok_and(walk)
 }
 
 /// The columns a predicate at the top level of a WHERE, or of an inner join's ON clause, is strict
@@ -5709,7 +5709,7 @@ pub fn write_narrowing(sql: &str, trust: &Trust, columns: &Columns) -> Option<Wr
 }
 
 fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<WriteNarrowing> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
     let (relation, filter, update, assigned) = match top {
         NodeEnum::UpdateStmt(u) => {
@@ -5891,7 +5891,7 @@ pub fn written_returning(sql: &str, trust: &Trust, columns: &Columns) -> Option<
 
 fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<WrittenReturning> {
     use crate::cardinality::{TRIGGER_ROW_DELETE, TRIGGER_ROW_INSERT, TRIGGER_ROW_UPDATE};
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let version = parsed.protobuf.version;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
     let relation = match top {
@@ -6150,7 +6150,7 @@ fn assignments(list: &[Node]) -> Vec<(String, Option<&Node>)> {
 /// Whether the top SELECT has a `*` in its target list that a test of its WHERE or of an inner
 /// join's ON may narrow a column of, which needs the columns of its relations ([`Level::star`]).
 pub fn narrows_star(sql: &str) -> bool {
-    let Ok(parsed) = crate::stack::parse(sql) else { return false };
+    let Ok(parsed) = crate::stack::view(sql) else { return false };
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let star = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
     let mut quals = Vec::new();
@@ -8021,8 +8021,8 @@ pub fn whole_row_names(sql: &str) -> Option<HashSet<String>> {
         }
     }
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
-        let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
+        let tree = parsed.json().ok()?;
         let (mut bare, mut items) = (HashSet::new(), HashSet::new());
         walk(&tree, &mut bare, &mut items);
         Some(bare.intersection(&items).cloned().collect())

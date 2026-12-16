@@ -15,7 +15,7 @@ use reylo_engine_core::literal::Literal;
 /// Each result column's literals, in order, where the statement's columns are its targets one
 /// for one (no `*`); `None` where it is no statement that returns rows of its own targets.
 pub fn columns(sql: &str) -> Option<Vec<Option<Vec<Literal>>>> {
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         N::SelectStmt(s) => select(s),

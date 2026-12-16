@@ -160,7 +160,7 @@ fn probes_ahead_here(sql: &str) -> Vec<Probe> {
 }
 
 fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahead: bool) -> Plan {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Plan::default() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
         return Plan::default();
@@ -177,7 +177,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => None,
     };
     let withs = vec![Withs::default().with(with.as_ref(), columns)];
-    let fields = crate::infer::row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
+    let fields = parsed.json().map(crate::infer::row_fields).unwrap_or_default();
     // A plain GROUP BY, which a probe of the select list's own expressions can carry.
     let grouping_sets = matches!(top, NodeEnum::SelectStmt(s) if has_grouping_sets(s));
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if !s.group_clause.is_empty() && !grouping_sets);
@@ -1712,7 +1712,7 @@ pub(crate) fn select_text(version: i32, items: &[Node], from: &[Node], filter: O
 /// the target relation's.
 pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
     crate::stack::run(|| {
-        let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+        let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
         let version = parsed.protobuf.version;
         let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
         let Some((targets, from, with)) = top_context(top) else { return Vec::new() };
@@ -1739,7 +1739,7 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
 /// that goes by `name`, as a `*` of the statement shows them ([`crate::infer::ItemRead::Star`]).
 pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         let (_, from, with) = top_context(top)?;
         // A write whose target goes by a WITH query's name: the probe would read the query.
@@ -1754,7 +1754,7 @@ pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
 /// column of the FROM item that goes by `name`, read as the statement reads it.
 pub(crate) fn column_probe(sql: &str, name: &str, column: &str) -> Option<String> {
     crate::stack::run(|| {
-        let parsed = crate::stack::parse(sql).ok()?;
+        let parsed = crate::stack::view(sql).ok()?;
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         let NodeEnum::SelectStmt(select) = top else { return None };
         let (_, from, with) = top_context(top)?;

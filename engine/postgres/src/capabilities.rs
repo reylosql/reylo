@@ -338,7 +338,7 @@ pub fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilitie
         return Some(None);
     }
     let sql = &analysis.rewritten.sql;
-    let Ok(tree) = crate::stack::parse(sql) else { return Some(None) };
+    let Ok(tree) = crate::stack::view(sql) else { return Some(None) };
     let [stmt] = tree.protobuf.stmts.as_slice() else { return Some(None) };
     let Some(node) = stmt.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return Some(None) };
     let mut capabilities = Capabilities::default();
@@ -371,8 +371,8 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
 /// or a column set to its DEFAULT (an UPDATE's or a MERGE's, alone or in a row), in the statement
 /// or one of its WITH queries, as its tree says, read whole; also where it does not parse.
 fn runs_defaults(sql: &str) -> bool {
-    let Ok(tree) = crate::stack::parse(sql) else { return true };
-    let Ok(tree) = serde_json::to_value(&tree.protobuf) else { return true };
+    let Ok(tree) = crate::stack::view(sql) else { return true };
+    let Ok(tree) = tree.json() else { return true };
     fn walk(v: &Value) -> bool {
         match v {
             Value::Object(map) => {
@@ -390,7 +390,7 @@ fn runs_defaults(sql: &str) -> bool {
 /// [`crate::errors::prefetch`] asks the errors' query: asked only once the analysis is done, it
 /// would take a round of its own.
 pub fn prefetch(sql: &str, host: &Host) {
-    let Ok(tree) = crate::stack::parse(sql) else { return };
+    let Ok(tree) = crate::stack::view(sql) else { return };
     let [stmt] = tree.protobuf.stmts.as_slice() else { return };
     let Some(node @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))) = stmt.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return };
     let Ok(parsed) = analyze::analyze(sql) else { return };

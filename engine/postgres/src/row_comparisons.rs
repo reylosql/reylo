@@ -4,7 +4,7 @@
 //! AND b = d`, and `(a, b) <> (c, d)` is `a <> c OR b <> d`, each pair's operator resolved as it
 //! would be written alone (`make_row_comparison_op`); `(a, b) IN ((1, 2), (3, 4))` is those
 //! comparisons joined by `OR`, and `NOT IN` by `AND` (`transformAExprIn`). The parse is read in
-//! that shape, once, where every parse of the engine is made ([`crate::stack::parse`]), so that
+//! that shape, once, where every parse of the engine is made ([`crate::stack::view`]), so that
 //! every rule that reads an equality (a key a filter or a join matches, a column a test is strict
 //! in, a join a WHERE reduces) reads it written either way. A row compared with a subquery's one
 //! row, `(a, b) = (SELECT x, y …)`, is read the same way, each field against that field of the
