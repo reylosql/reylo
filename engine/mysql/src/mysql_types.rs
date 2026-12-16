@@ -118,11 +118,12 @@ pub(crate) fn member_type(written: &str) -> Option<Type> {
 }
 
 /// The labels of an `enum('a', 'b', …)` as a statement writes them: each a string literal with a
-/// quote doubled, its trailing spaces dropped as MySQL drops them from a label. One that holds a
-/// backslash names no label known here, since the session's escape mode decides how MySQL reads it.
+/// quote doubled, its trailing spaces dropped as MySQL drops them from a label; what follows the
+/// list, a character set or a collation, leaves them as they are. One that holds a backslash names
+/// no label known here, since the session's escape mode decides how MySQL reads it.
 fn literal_labels(written: &str) -> Option<Vec<String>> {
     let s = written.trim();
-    if s.len() < 4 || !s[..4].eq_ignore_ascii_case("enum") {
+    if !s.get(..4)?.eq_ignore_ascii_case("enum") {
         return None;
     }
     let rest = s[4..].trim_start().strip_prefix('(')?;
@@ -158,7 +159,7 @@ fn literal_labels(written: &str) -> Option<Vec<String>> {
             _ => return None,
         }
     }
-    (!labels.is_empty() && chars.all(|c| c.is_ascii_whitespace())).then_some(labels)
+    (!labels.is_empty()).then_some(labels)
 }
 
 /// MySQL's `BIT(n)`, a string of `n` bits: exactly `n` where the length is known.
@@ -516,8 +517,9 @@ mod tests {
         }
         assert_eq!(member_type(r#"enum('new', 'it''s', "say ""hi""", 'gone  ')"#), Some(enumeration(Some(vec!["new".into(), "it's".into(), r#"say "hi""#.into(), "gone".into()]))));
         assert_eq!(label(member_type("ENUM('a')")), Some("enum".into()));
+        assert_eq!(member_type("enum('new','done') character set utf8mb4 collate utf8mb4_bin"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
         // A backslash reads one way or another as the session's escape mode says.
-        for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set('a')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')"] {
+        for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set('a')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {
             assert_eq!(member_type(other), None, "{other}");
         }
     }
