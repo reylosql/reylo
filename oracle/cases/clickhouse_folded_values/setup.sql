@@ -74,3 +74,5 @@ INSERT INTO t1_996 VALUES (1);
 -- later_value.sql (review of reylosql/reylo#996): the parameter's first two values fail as the statement runs, and the value it describes with settles the CASE, with every table read as empty, to no branch.
 CREATE TABLE t2_996 (id UInt8) ENGINE = Memory;
 INSERT INTO t2_996 VALUES (1);
+
+-- later_date.sql (review of reylosql/reylo#996): the value the statement describes with fails with every table read as empty, and a later one settles the CASE there to no branch.

@@ -840,11 +840,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
-    // are: with no value known, and where that fails, with each parameter's first value, its
-    // second and the values it describes with, as it runs with them, since a value lets ClickHouse
-    // fold away a branch it otherwise computes, and one that fails as it is computed (`CAST('a' AS
-    // Int64)` after a WHEN no value settles) is then never run; and where every table read as
-    // empty fails so, each table alone read as empty is a state too.
+    // are: with no value known, and where that fails, with the values the search the statement's
+    // own are found with finds for the state ([`searched`]), as it runs with them, since a value
+    // lets ClickHouse fold away a branch it otherwise computes, and one that fails as it is
+    // computed (`CAST('a' AS Int64)` after a WHEN no value settles) is then never run; and where
+    // every table read as empty fails so, each table alone read as empty is a state too.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -852,16 +852,6 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     }
     let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
-    // The texts the statement runs as: each parameter its first value, then its second, and the
-    // values the statement describes with, which a later value gives where those two fail.
-    let mut valued_texts: Vec<String> = Vec::new();
-    if let Some(base) = &values {
-        for valued in (0..2).map(|j| parameters.text(body, &lexed, &parameters.joint(j)).sql).chain([base.clone()]) {
-            if valued != text && !valued_texts.contains(&valued) {
-                valued_texts.push(valued);
-            }
-        }
-    }
     // A state's types, each a describe's that answers, and the error of its describe with no
     // value known where that failed.
     let emptied = |names: &[&String]| -> Lazy<(Vec<Rows>, Option<DbError>)> {
@@ -870,13 +860,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         match describe(&text)? {
             Ok(rows) => Some((vec![rows], None)),
             Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => Some((Vec::new(), Some(e))),
+            Err(e) if lexed.placeholders.is_empty() => Some((Vec::new(), Some(e))),
             Err(e) => {
-                let asked: Vec<_> = valued_texts.iter().map(|valued| describe(valued)).collect();
-                let mut found = Vec::new();
-                for answer in asked {
-                    found.extend(answer?.ok());
-                }
-                Some((found, Some(e)))
+                let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
+                let (first, second) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)));
+                let tried = searched(&lexed, &parameters, first?, second?, &valued)?;
+                Some((tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect(), Some(e)))
             }
         }
     };
@@ -1090,33 +1079,22 @@ struct Ran {
     varying: Vec<bool>,
 }
 
-/// The statement as it runs, or the diagnostics of one that has no one type so. `column` is its
-/// describe with each parameter a column, and `first` and `second` its describes with each
-/// parameter's first constant and its second.
-#[allow(clippy::too_many_arguments)]
-fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &Rewritten, column: &Described, first: Described, second: Described, host: &Host) -> Lazy<Result<Ran, Vec<Diagnostic>>> {
-    let describe = |choice: &Choice| own_columns(host.query(&format!("{DESCRIBE}{}\n)", parameters.text(body, lexed, choice).sql), Vec::new(), Scope::Statement));
+/// Every describe of a statement as it runs that the search for values it describes with asks,
+/// each with the values it was asked with, by `describe`: `first` and `second`, its describes with
+/// each parameter's first constant and its second; where both fail, a value was computed with, so
+/// each later value of every parameter at once, which finds what one kind of text describes; and
+/// where those fail too, one parameter changed at a time, keeping a change the statement fails
+/// otherwise with: a zone here and a date there.
+fn searched(lexed: &Lexed, parameters: &Parameters, first: Described, second: Described, describe: &dyn Fn(&Choice) -> Lazy<Described>) -> Lazy<Vec<(Choice, Described)>> {
     let ones = once(lexed, 0..lexed.placeholders.len());
     let most = parameters.constants.iter().map(Vec::len).max().unwrap_or(1);
-    // The same error with a column and with a constant, each stand-in read back as its parameter,
-    // is the statement's own, whatever its parameters are.
-    if let (Err(as_columns), Err(as_constants)) = (column, &first) {
-        if as_columns.code == as_constants.code && parameters.authored(sql, lexed, &message_of(as_columns)) == parameters.authored(sql, lexed, &message_of(as_constants)) {
-            return Some(Err(vec![server_error(sql, lexed, parameters, asked, DESCRIBE, as_columns)]));
-        }
-    }
-    // Every describe of the statement as it runs, each with the values it was asked with.
     let mut tried: Vec<(Choice, Described)> = vec![(parameters.joint(0), first), (parameters.joint(1), second)];
-    // Where it fails with the first two values of each parameter, a value was computed with: each
-    // later value of every parameter at once, which finds what one kind of text describes.
     if tried.iter().all(|(_, answer)| answer.is_err()) {
         let later: Vec<_> = (2..most).map(|j| parameters.joint(j)).map(|choice| (describe(&choice), choice)).collect();
         for (answer, choice) in later {
             tried.push((choice, answer?));
         }
     }
-    // Then one parameter changed at a time, keeping a change the statement fails otherwise with:
-    // a zone here and a date there.
     if tried.iter().all(|(_, answer)| answer.is_err()) {
         let mut current = parameters.joint(0);
         let mut code = tried[0].1.as_ref().err().and_then(|e| e.code.clone());
@@ -1139,6 +1117,26 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
             }
         }
     }
+    Some(tried)
+}
+
+/// The statement as it runs, or the diagnostics of one that has no one type so. `column` is its
+/// describe with each parameter a column, and `first` and `second` its describes with each
+/// parameter's first constant and its second.
+#[allow(clippy::too_many_arguments)]
+fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &Rewritten, column: &Described, first: Described, second: Described, host: &Host) -> Lazy<Result<Ran, Vec<Diagnostic>>> {
+    let describe = |choice: &Choice| own_columns(host.query(&format!("{DESCRIBE}{}\n)", parameters.text(body, lexed, choice).sql), Vec::new(), Scope::Statement));
+    let ones = once(lexed, 0..lexed.placeholders.len());
+    let most = parameters.constants.iter().map(Vec::len).max().unwrap_or(1);
+    // The same error with a column and with a constant, each stand-in read back as its parameter,
+    // is the statement's own, whatever its parameters are.
+    if let (Err(as_columns), Err(as_constants)) = (column, &first) {
+        if as_columns.code == as_constants.code && parameters.authored(sql, lexed, &message_of(as_columns)) == parameters.authored(sql, lexed, &message_of(as_constants)) {
+            return Some(Err(vec![server_error(sql, lexed, parameters, asked, DESCRIBE, as_columns)]));
+        }
+    }
+    // Every describe of the statement as it runs, each with the values it was asked with.
+    let mut tried = searched(lexed, parameters, first, second, &describe)?;
     let Some((base, rows)) = tried.iter().find_map(|(choice, answer)| answer.as_ref().ok().map(|rows| (choice.clone(), rows.clone()))) else {
         let Err(error) = &tried[0].1 else { unreachable!("no describe answered") };
         return unvalued(sql, lexed, parameters, body, column, error, host).map(Err);
@@ -3390,6 +3388,26 @@ mod tests {
         let l = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:String} = '' THEN [CAST('a' AS Int64)] END AS a FROM t WHERE toInt64({p:String}) > 0", &later);
         assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
         assert_eq!((l.columns[0].ty.kind.name(), l.columns[0].nullable), ("unknown", true));
+        // Where no value that answers with the table's rows answers with none, the state searches
+        // for its own as the statement's types are searched for.
+        let dated = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                return Ok(parsed(&one));
+            }
+            let fails = Err(error("Code: 38. DB::Exception: Cannot parse date. (CANNOT_PARSE_DATE) (version 26.9)", "38"));
+            let date = sent.contains("CAST('2001-02-03',") || sent.contains("CAST('2004-05-06',");
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters") && text.contains("CAST('2004-05-06',") => server(&[("a", "Nullable(Nothing)"), ("n", "Date")], "QUERY id: 0")(sent),
+                Some(text) if text.contains("additional_table_filters") && !text.contains("materialize(") => fails,
+                Some(text) if text.contains("additional_table_filters") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if !date && !text.contains("materialize(") => fails,
+                _ => server(&[("a", "Array(UInt8)"), ("n", "Date")], "QUERY id: 0")(sent),
+            }
+        };
+        let m = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:String} < '2004-01-01' THEN [CAST('a' AS Int64)] END AS a, toDate({p:String}) AS n FROM t", &dated);
+        assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+        assert_eq!((m.columns[0].ty.kind.name(), m.columns[0].nullable), ("unknown", true));
+        assert_eq!(m.columns[1].described.as_deref(), Some("Date"));
     }
 
     #[test]
