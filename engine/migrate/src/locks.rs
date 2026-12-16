@@ -27,7 +27,7 @@ pub struct Existing {
     /// name a statement on the search path writes it with and under its qualified name, to its
     /// qualified name.
     pub tables: BTreeMap<String, String>,
-    /// Each index of those, under both names.
+    /// Each index of those and of partitioned tables, under both names.
     pub indexes: BTreeMap<String, Index>,
     /// The name of every relation, as the server stores it: a temporary name is one none holds.
     pub names: BTreeSet<String>,
@@ -132,7 +132,7 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
               coalesce((select co.contype::text from pg_constraint co where co.conindid = i.indexrelid and co.conrelid = i.indrelid and co.contype in ('p', 'u', 'x')), ' ') as key
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace
               join pg_class t on t.oid = i.indrelid join pg_namespace tn on tn.oid = t.relnamespace
-            where t.relkind in ('r', 'm') and {OWN}"
+            where t.relkind in ('r', 'm', 'p') and {OWN}"
         ))
         .await?;
     let names = db.rows(&format!("select c.relname as stored, c.oid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relkind in ('r', 'm', 'p') as table from pg_class c join pg_namespace n on n.oid = c.relnamespace where {OWN}")).await?;
@@ -558,9 +558,8 @@ struct Build {
 }
 
 enum Built {
-    /// `create [unique] index`, as the plan writes it, and the schema its table is named in
-    /// (`billing.`).
-    Index { statement: String, schema: String, unique: bool },
+    /// `create index`, as the plan writes it, and the schema its table is named in (`billing.`).
+    Index { statement: String, schema: String },
     /// A unique constraint or a primary key: its index, then the constraint added over it.
     Key { rel: String, primary: bool, columns: Vec<String>, including: Vec<String>, nulls_not_distinct: bool, with: String, tablespace: String },
 }
@@ -584,11 +583,6 @@ impl Build {
     /// Whether it is a primary key's.
     fn primary(&self) -> bool {
         matches!(self.what, Built::Key { primary: true, .. })
-    }
-
-    /// Whether it refuses a second row of the same key.
-    fn unique(&self) -> bool {
-        matches!(self.what, Built::Key { .. } | Built::Index { unique: true, .. })
     }
 
     /// Whether it can be built under another name than its own.
@@ -731,9 +725,27 @@ fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, 
                 return kept();
             }
             let schema = if relation.schemaname.is_empty() { String::new() } else { format!("{}.", quote_ident(&relation.schemaname)) };
-            Shape::Built(Build { table: table.clone(), name: i.idxname.clone(), what: Built::Index { statement: statement.to_string(), schema, unique: i.unique } })
+            Shape::Built(Build { table: table.clone(), name: i.idxname.clone(), what: Built::Index { statement: statement.to_string(), schema } })
         }
         _ => kept(),
+    }
+}
+
+/// The table, as the statement names it, on which a statement makes a unique index, a unique
+/// constraint or a primary key.
+fn unique_made(tree: Option<&N>) -> Option<String> {
+    match tree? {
+        N::IndexStmt(i) if i.unique => i.relation.as_ref().map(named),
+        N::AlterTableStmt(a) => {
+            let key = |c: &syntax::postgres::protobuf::Node| match &c.node {
+                Some(N::AlterTableCmd(c)) if is(c.subtype, At::AtAddConstraint) => {
+                    matches!(c.def.as_ref().and_then(|d| d.node.as_ref()), Some(N::Constraint(k)) if is(k.contype, ConstrType::ConstrUnique) || is(k.contype, ConstrType::ConstrPrimary))
+                }
+                _ => false,
+            };
+            a.cmds.iter().any(key).then(|| a.relation.as_ref().map(named)).flatten()
+        }
+        _ => None,
     }
 }
 
@@ -1182,6 +1194,10 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
     // build then blocks writes, which `--blocking` accepts. Each such build leaves the others'
     // waits, which are worked out again without it.
     let drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &tables).map(|i| (k, i))).collect();
+    // Every table's, a partitioned one's included, whose indexes the plan builds partition by
+    // partition before the parent's.
+    let relations: BTreeMap<String, String> = existing.relations.iter().filter(|(_, t)| !made.contains(*t)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let unique_drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &relations).filter(|i| i.unique).map(|i| (k, i))).collect();
     let mut in_place: BTreeSet<usize> = BTreeSet::new();
     let mut waits: BTreeMap<usize, Waits>;
     // The statements that wait for a build, emitted there and not where the plan has them.
@@ -1270,12 +1286,12 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
             }
         }
         let mut more = BTreeSet::new();
-        for (k, index) in drops.iter().filter(|(k, i)| i.unique && !deferred.contains(k)) {
-            // What makes it again, in whatever shape: a key the plan keeps as written (a deferrable
-            // one) still comes after any build between, which would end the file before it. One
-            // that refuses nothing is built as a new index is.
-            let again = |m: usize| names_made(trees[m].as_ref()).contains(&index.name) && !matches!(&shapes[m], Some(Shape::Built(b)) if !b.unique());
-            let Some(j) = (k + 1..shapes.len()).find(|&m| again(m)) else { continue };
+        for (k, index) in unique_drops.iter().filter(|(k, _)| !deferred.contains(k)) {
+            // What makes a unique index or key on its table again, under whatever name (a key
+            // renamed with its column) and in whatever shape (a deferrable key the plan keeps as
+            // written), up to the last: a build between would end the file before it.
+            let again = |m: usize| unique_made(trees[m].as_ref()).and_then(|t| relations.get(&t)) == Some(&index.table);
+            let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m)) else { continue };
             more.extend((k + 1..=j).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
         if more.is_empty() {
@@ -4423,6 +4439,23 @@ mod tests {
         let statements = ["alter table t drop constraint t_k", "alter table t alter column code type bigint", "create index u_x on u (x)", "alter table t add constraint t_k unique (code) deferrable"];
         assert_eq!(lock_safe(&plan(&statements), &at), None);
         assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        // A key renamed with its column, as Postgres names an unnamed one; another table's unique
+        // index after it is still built concurrently.
+        let at = existing(&["t", "u"]).with_index("t_a_key", "t", 'u');
+        let statements = ["alter table t drop constraint t_a_key", "alter table t rename column a to x", "alter table t alter column x type bigint", "create index u_x on u (x)", "alter table t add constraint t_x_key unique (x)", "create unique index u_y on u (y)"];
+        for files in [lock_safe(&plan(&statements), &at), lock_safe_dropping_first(&plan(&statements), &at)] {
+            assert_eq!(files.unwrap(), vec![strings(&statements[..5]), strings(&["create unique index concurrently u_y on u (y)"])]);
+        }
+        // An index of one name in two schemas, each matched on its own table.
+        let at = existing(&["a.jobs", "b.jobs"]).with_unique_index("a.jobs_q", "a.jobs").with_unique_index("b.jobs_q", "b.jobs");
+        let statements = ["drop index a.jobs_q", "drop index b.jobs_q", "alter table a.jobs alter column s type text", "alter table b.jobs alter column s type text", "create unique index jobs_q on a.jobs (u) where (s = 'q')", "create unique index jobs_q on b.jobs (u) where (s = 'q')"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // A partitioned table's, built on each partition before the parent's.
+        let mut at = existing(&["p_1"]);
+        at.relations.insert("p".to_string(), "p".to_string());
+        let at = at.with_unique_index("p_k", "p");
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_1_k on p_1 (u, s)", "create unique index p_k on p (u, s)"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
         let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
         // A unique index replacing one that refused nothing is built concurrently, as a new one is.
         let files = lock_safe(&plan(&["drop index t_b", "alter table t alter column n type text", "create unique index t_b on t (m)"]), &at).unwrap();
