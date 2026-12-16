@@ -297,11 +297,16 @@ export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) 
       }
       return at + keys.reverse().map((k) => `/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`).join("");
     };
+    // A refusal of `holder[key]`, whose message names its place: built only for a value refused.
+    const refuse = (holder: object, key: string) => (message: string): never => {
+      const where = place(holder, key);
+      return fail(where ? `at ${where} ${message}` : message);
+    };
     return JSON.stringify(v, function (this: object, key: string, x: unknown) {
       // A primitive JSON.stringify writes as it is, most of a document's values, needs nothing more.
       if (x === null || (typeof x !== "object" && typeof x !== "function" && typeof x !== "bigint" && !special(x))) return x;
       // A BigInt as its digits, as it stands or as a value's own toJSON() returns it.
-      if (typeof x === "bigint") return rawJson(bigintText(x, place(this, key), dialect, fail));
+      if (typeof x === "bigint") return rawJson(bigintText(x, "", dialect, refuse(this, key)));
       if (typeof x === "object") holders.set(x, [this, key]);
       // JSON.rawJSON takes a primitive's text alone, so a document's is read back: as JSON.parse
       // reads it where JSON.stringify writes that back as the same text, with no toJSON() of an
@@ -314,7 +319,7 @@ export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) 
         return JSON.parse(x.text, (_k, y: unknown, context?: { source?: string }) => ((typeof y === "number" || typeof y === "string") && context?.source !== undefined ? rawJson(context.source) : typeof y === "number" ? rawJson(String(y)) : y));
       }
       const n = x instanceof Number ? Number(x) : x;
-      return special(n) ? rawJson(jsonNumber(n, place(this, key), dialect, fail)) : x;
+      return special(n) ? rawJson(jsonNumber(n, "", dialect, refuse(this, key))) : x;
     });
   }
   // Without JSON.rawJSON, JSON.stringify's own text where no such number is in the value; else the
