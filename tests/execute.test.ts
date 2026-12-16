@@ -721,6 +721,34 @@ test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare 
   await assert.rejects(async () => execute({ ...pool, execute: async () => Promise.reject(other) }, my, { id: 1, name: "ada" }), (e: unknown) => e === other);
 });
 
+test("mysql: a BIT wider than one bit is bound as the integer its bits make, a number below 2^53, and from there a BigInt that mysql2 gets written into the text through query()", async () => {
+  const executed: unknown[][] = [];
+  const sent: string[] = [];
+  const pool = {
+    escape: (v: unknown) => `'${String(v)}'`,
+    execute: async (_options: unknown, values: unknown[]) => (executed.push(values), [[], []] as [unknown, unknown]),
+    query: async (options: { sql: string }) => (sent.push(options.sql), [[], []] as [unknown, unknown]),
+  };
+  const text = "select id from t where b = ? and n = ?";
+  const marks = [...text.matchAll(/\?/g)].map((m): [number, number] => [m.index, m.index + 1]);
+  const by = (type: EngineType): QueryModule<"mysql"> => ({ dialect: "mysql", sql: "select id from t where b = :b and n = :n", params: ["b", "n"], text, order: ["b", "n"], marks, inputs: { b: { type }, n: { type: myType("bigint") } } });
+  const bits64 = by(myType("bit", 64));
+  await execute(pool, bits64, { b: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 200), n: 9007199254740993n });
+  await execute(pool, bits64, { b: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
+  // A BIT the engine knows only as some BIT, beside a truth value, and one of no stated width.
+  await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 2), n: 1 });
+  await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: true, n: 1 });
+  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1], [258, 1], [true, 1]]);
+  assert.deepEqual(sent, []);
+  // From 2^53, which execute() would bind as its digits, a write stores as their text.
+  await execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 1), n: 1 });
+  await execute(pool, bits64, { b: Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
+  assert.deepEqual(sent, ["select id from t where b = 9007199254740993 and n = 1", "select id from t where b = 18446744073709551615 and n = 1"]);
+  assert.equal(executed.length, 4);
+  // A query defined by hand without its placeholders' places can't take the values into its text.
+  await assert.rejects(async () => execute(pool, { ...bits64, marks: undefined }, { b: Uint8Array.of(0x80, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === "reylo cannot run this mysql statement through mysql2 here: a BIT parameter holds 2^53 or more, which no number holds, and mysql2's execute() binds a BigInt as its digits, which MySQL writes into a BIT as text, so Reylo writes the values into the statement, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
+});
+
 // A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:
 // a client's command is a packet with sequence id 0, and COM_STMT_PREPARE (0x16) gets an error
 // packet with Hyperdrive's message. Clients connect without TLS, so the proxy reads their packets.
@@ -1446,6 +1474,66 @@ test("mysql: through a server that refuses prepared statements, a built statemen
     assert.deepEqual({ ...(await cast.run(client, { x: 5, s: "?", doc: { a: "?" } })) }, { x: 5n, s: "?", doc: { a: "?" } });
   } finally {
     await client.end();
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb and through a server that refuses prepared statements: a comparison finds its row, and an insert, an update and a structured parameter store its bits", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_bits", "create table bits (id int primary key, b8 bit(8), b64 bit(64))");
+  const proxy = await refusingPrepares();
+  const u = new URL(MYSQL!);
+  const at = (port: number) => ({ host: "127.0.0.1", port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) });
+  // Each row's BIT(8) and BIT(64): a byte's top bit set, and 2^53 and past it, where a number stops being exact.
+  const values: [number, bigint, bigint][] = [[1, 5n, 5n], [2, 200n, 2n ** 53n], [3, 0n, 2n ** 53n + 1n], [4, 255n, 2n ** 63n], [5, 128n, 2n ** 64n - 1n]];
+  const bytes = (n: bigint, width: number) => Uint8Array.from({ length: width }, (_, i) => Number((n >> BigInt(8 * (width - 1 - i))) & 0xffn));
+  const stored = values.map(([id, b8, b64]) => ({ id, b8: b8.toString(16).toUpperCase(), b64: b64.toString(16).toUpperCase() }));
+  const mysql2 = driver("mysql2/promise");
+  const mariadb = driver("mariadb");
+  const clients: [string, () => Promise<any>][] = [
+    ["mysql2", () => mysql2.createConnection(at(Number(u.port)))],
+    ["a mysql2 pool", async () => mysql2.createPool({ ...at(Number(u.port)), connectionLimit: 1 })],
+    ["mariadb", () => mariadb.createConnection(at(Number(u.port)))],
+    ["mysql2 refused prepared statements", () => mysql2.createConnection(at(proxy.port))],
+    ["mariadb refused prepared statements", () => mariadb.createConnection(at(proxy.port))],
+  ];
+  try {
+    const insert = await builtModule(own.url, "insert_bits", "insert into bits (id, b8, b64) values (:id, :b8, :b64)\n");
+    const update = await builtModule(own.url, "update_bits", "update bits set b8 = :b8, b64 = :b64 where id = :id\n");
+    const rows = await builtModule(own.url, "insert_bit_rows", "insert into bits :r::rows(id int not null, b8 bit(8), b64 bit(64))\n");
+    const read = await builtModule(own.url, "read_bits", "select b8, b64 from bits where id = :id\n");
+    const by8 = await builtModule(own.url, "bits_by_b8", "select id from bits where b8 = :b8\n");
+    const by64 = await builtModule(own.url, "bits_by_b64", "select id from bits where b64 = :b64\n");
+    const joined = await builtModule(own.url, "bits_joined", "select b.id from bits b join :keys::rows(b64 bit(64) not null) k on b.b64 = k.b64 order by b.id\n");
+    const writes: [string, (client: unknown) => Promise<void>][] = [
+      ["an insert", async (client) => { for (const [id, b8, b64] of values) await insert.run(client, { id, b8: bytes(b8, 1), b64: bytes(b64, 8) }); }],
+      ["an update", async (client) => {
+        for (const [id] of values) await own.db.query(`insert into bits (id) values (${id})`);
+        for (const [id, b8, b64] of values) await update.run(client, { id, b8: bytes(b8, 1), b64: bytes(b64, 8) });
+      }],
+      ["a structured insert", async (client) => void (await rows.run(client, { r: values.map(([id, b8, b64]) => ({ id, b8: bytes(b8, 1), b64: bytes(b64, 8) })) }))],
+    ];
+    for (const [name, open] of clients) {
+      const client = await open();
+      try {
+        for (const [what, write] of writes) {
+          await own.db.query("delete from bits");
+          await write(client);
+          assert.deepEqual(await own.rows("select id, hex(b8) as b8, hex(b64) as b64 from bits order by id"), stored, `${name}: ${what} stores the bits`);
+          for (const [id, b8, b64] of values) {
+            const row = (await read.run(client, { id })) as { b8: Uint8Array; b64: Uint8Array };
+            assert.deepEqual([[...row.b8], [...row.b64]], [[...bytes(b8, 1)], [...bytes(b64, 8)]], `${name}: row ${id} comes back as its bytes`);
+            assert.deepEqual(plain((await by8.run(client, { b8: row.b8 })) as object[]), [{ id }], `${name}: the BIT(8) of row ${id} finds it`);
+            assert.deepEqual(plain((await by64.run(client, { b64: row.b64 })) as object[]), [{ id }], `${name}: the BIT(64) of row ${id} finds it`);
+          }
+          const keys = values.map(([, , b64]) => ({ b64: bytes(b64, 8) }));
+          assert.deepEqual(plain((await joined.run(client, { keys })) as object[]), values.map(([id]) => ({ id })), `${name}: a structured parameter's BIT(64) finds each row`);
+        }
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
     await proxy.close();
     await own.drop();
   }

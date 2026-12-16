@@ -6,10 +6,10 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { asList, holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, holdsWholeArrays, isMysqlBits, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./execute.ts";
 import { validate, withDefaults } from "./json-schema.ts";
-import { columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
 
 export { describe, zoned } from "./values.ts";
 
@@ -333,6 +333,14 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
       // Binary data travels as hexadecimal text: Postgres's own `\x` form, and bare digits that
       // MySQL's and SQLite's readers decode with unhex().
       if (!(v instanceof Uint8Array)) return fail(`is ${written}, binary data, a Uint8Array; got ${describe(v)}.`);
+      // A MySQL BIT's bytes go as the integer their bits make, as a parameter's do: JSON_TABLE reads
+      // a BIT column's value as an integer, a string's as the number its text spells.
+      if (dialect === "mysql" && type.kind === "array" && isMysqlBits(type)) {
+        const bits = bitsInteger(v);
+        const width = type.size?.exact;
+        if (width !== undefined && BigInt(bits) >> BigInt(width) !== 0n) fail(`is ${written}, at most ${width} bits; got bytes holding ${bits}, which the database would refuse.`);
+        return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
+      }
       const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
       if (n !== undefined && v.length > Number(n)) fail(`is ${written}, at most ${n} bytes; got ${v.length}, which the database would refuse or cut.`);
       let hex = dialect === "postgres" ? "\\x" : "";
