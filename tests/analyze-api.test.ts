@@ -11,7 +11,6 @@ import { build } from "esbuild";
 import { descriptor } from "../src/descriptor.ts";
 import { engine, type Analysis } from "../src/engine.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
-import { engine } from "../src/engine.ts";
 import { nativeBinary } from "../src/native.ts";
 import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
