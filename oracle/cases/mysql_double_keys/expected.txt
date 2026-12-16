@@ -27,6 +27,8 @@ key_cents.sql: many () -> { id: int }
 key_in_one.sql: many () -> { id: int }
 key_tuple.sql: many () -> { id: int }
 left_join_literal.sql: many () -> { id: int? }
+narrow_bit_double.sql: at_most_one () -> { id: int }
+narrow_decimal_double.sql: at_most_one () -> { id: int }
 nested_join_literal.sql: many () -> { id: int? }
 union_string_sum.sql: many () -> { amount: decimal }
 view_temptable.sql: many () -> { amount: decimal }

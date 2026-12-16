@@ -83,8 +83,15 @@ impl Held {
             return self.clone();
         }
         let class = match (self.class, other.class) {
-            // A BIT beside another type is no BIT, and may be a string.
-            (Some(a), Some(b)) if a.exact() && b.exact() && a != Class::Bits && b != Class::Bits => Some(if a == Class::Wide || b == Class::Wide { Class::Wide } else { Class::Number }),
+            // A wide BIT keeps its class beside another BIT, and beside another number is a BIGINT
+            // or a DECIMAL, which it pins no more than.
+            (Some(a), Some(b)) if a.exact() && b.exact() => Some(if a == Class::Bits || b == Class::Bits {
+                Class::Bits
+            } else if a == Class::Wide || b == Class::Wide {
+                Class::Wide
+            } else {
+                Class::Number
+            }),
             _ => None,
         };
         Held { class, ty: None }
