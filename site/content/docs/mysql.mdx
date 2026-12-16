@@ -492,7 +492,7 @@ How each type comes back:
 
 **Integers**
 
-MySQL reports every integer parameter as a `BIGINT`. So Reylo types it from the column it's compared with or written to. Elsewhere it uses MySQL's type, as for `limit`:
+MySQL reports every integer parameter other than `YEAR` as a `BIGINT`. So Reylo types it from the column it's compared with or written to, and types a `YEAR` parameter as `YEAR` (`number` in TypeScript). Elsewhere it uses MySQL's type, as for `limit`:
 
 <InferenceCard>
 
