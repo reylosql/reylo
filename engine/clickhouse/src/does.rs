@@ -3,7 +3,9 @@
 //! nothing but read tables ([`reads_only`]): ClickHouse runs code a statement calls as it reads,
 //! so a SELECT may write, run a command or reach past the database as surely as a write does.
 //!
-//! The tree is the one the server resolves the statement to (`EXPLAIN QUERY TREE`): each function
+//! The tree is the one the server resolves the statement to, before its passes rewrite it
+//! (`EXPLAIN QUERY TREE passes = 1`), which keeps both branches of a choice a subquery's answer
+//! settles where the rewritten tree keeps only the one the data takes today: each function
 //! it calls, each table it reads and each table function, those of its subqueries and of what the
 //! server folded into a constant included ([`crate::tree::reached`]). Each is what the server says
 //! it is:
@@ -14,15 +16,16 @@
 //!   server's own, those of the category `AI` call a model's provider and [`EXTERNAL`] lists the
 //!   rest that reach past the database. A dictionary function reads the dictionary its first
 //!   argument names, and `joinGet` the Join table.
-//! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or passes on
-//!   those other tables of ClickHouse's keep ([`passes`]), is read; a view is read as its query
-//!   is, which is read in turn; an `Executable` table runs a command; any other reads past
-//!   ClickHouse: a URL, a file, another database, a queue it consumes.
+//! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or stands for one
+//!   ClickHouse keeps ([`stands_for`]), is read; a view is read as its query is, which is read in
+//!   turn; one that reads other tables its definition chooses ([`forwards`]), whose engines the
+//!   tree does not show, and an `Executable` table, which runs a command, are unread; any other
+//!   reads past ClickHouse: a URL, a file, another database, a queue it consumes.
 //! - A table function, by `system.table_functions`, whose `allow_readonly` is the server's word
-//!   that it modifies nothing and reaches no host a statement names. Of those, [`NAMED`] read
-//!   no table the tree does not name, [`UNNAMED`] read tables it does not, and any other, as
-//!   `eval`, which runs a query a text holds, is unread. `executable` runs a command, and any
-//!   other reaches past ClickHouse.
+//!   that it modifies nothing and reaches no host a statement names. Of those, [`NAMED`] read no
+//!   table, and any other is unread: `merge` and `cluster` read tables whose engines the tree does
+//!   not show, and `eval` runs a query a text holds. `executable` runs a command, and any other
+//!   reaches past ClickHouse.
 //!
 //! A write writes the table it names, and the SELECT it is checked as is read as a statement is
 //! ([`of_write`]). It also runs its table's defaults, read the same way, and an INSERT the
@@ -39,8 +42,8 @@
 //! (`additional_result_filter`) is SQL the tree writes as text, which may call anything: what it
 //! runs is unread.
 //!
-//! What a table or a dictionary is made over is taken as ClickHouse's own: the tables one passes
-//! on the rows of, the source a dictionary reads, whether the server loads it ahead or, for a
+//! What a table or a dictionary is made over is taken as ClickHouse's own: the table one stands
+//! for, the source a dictionary reads, whether the server loads it ahead or, for a
 //! direct or cache layout, on a call, and the default it computes as a read where a column was
 //! added after a part's rows were written. Each is made by whoever made the table or the
 //! dictionary, which no statement shows. A
@@ -81,20 +84,23 @@ const JOINS: &[&str] = &["joinGet", "joinGetOrNull"];
 /// makes its rows of its arguments. `view` is none of them: the tree holds its query unread.
 const NAMED: &[&str] = &["numbers", "numbers_mt", "primes", "values", "SQLStandardValues", "null", "generateRandom", "generate_series", "generateSeries", "input", "fuzzJSON", "fuzzQuery"];
 
-/// The table functions a read-only user may call that read tables of ClickHouse's their
-/// arguments name, which the tree does not.
-const UNNAMED: &[&str] = &["merge", "cluster", "clusterAllReplicas"];
-
 /// Whether a table of `engine` keeps its own rows in ClickHouse, or makes or drops them, so that
 /// neither reading it nor writing it reaches another table or past the database.
 fn keeps(engine: &str) -> bool {
     engine.ends_with("MergeTree") || matches!(engine, "Memory" | "Log" | "TinyLog" | "StripeLog" | "Set" | "Join" | "Null" | "EmbeddedRocksDB" | "KeeperMap" | "GenerateRandom")
 }
 
-/// Whether a table of `engine` passes on the rows other tables of ClickHouse's keep: reading it
-/// reads those, and writing it writes them, and whatever they feed.
-fn passes(engine: &str) -> bool {
-    matches!(engine, "Distributed" | "Merge" | "Buffer" | "MaterializedView" | "Alias" | "Dictionary" | "TimeSeries")
+/// Whether a table of `engine` stands for one ClickHouse keeps, read as it: the same table on
+/// each server of a cluster (`Distributed`), a materialized view's target, a dictionary's data, a
+/// time series' tables. Writing it writes those, and whatever they feed.
+fn stands_for(engine: &str) -> bool {
+    matches!(engine, "Distributed" | "MaterializedView" | "Dictionary" | "TimeSeries")
+}
+
+/// Whether a table of `engine` reads other tables of the server's that its definition chooses, by
+/// a pattern or by a name, of any engine: one of them may run a command or reach past the server.
+fn forwards(engine: &str) -> bool {
+    matches!(engine, "Merge" | "Buffer" | "Alias")
 }
 
 /// Whether running a statement that may do `capabilities` reads tables and does nothing else:
@@ -289,7 +295,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             unread(&mut capabilities);
             trees.retain(|(text, _)| readable(text));
         }
-        let answers: Vec<_> = trees.iter().map(|(text, set)| host.query(&format!("{}{text}{}", crate::clickhouse::TREE, if *set { SETTINGS } else { "" }), Vec::new(), Scope::Statement)).collect();
+        let answers: Vec<_> = trees.iter().map(|(text, set)| host.query(&format!("{}{text}{}", crate::clickhouse::ANALYZED, if *set { SETTINGS } else { "" }), Vec::new(), Scope::Statement)).collect();
         let mut reached = Reached::default();
         let mut again = Vec::new();
         for ((text, set), answer) in std::mem::take(&mut trees).into_iter().zip(answers) {
@@ -389,7 +395,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 let (database, table, engine, query) = (row[1], row[2], row[3], row[4]);
                 capabilities.touch(table_name(database, table), Access::Read);
                 match engine {
-                    _ if database == "system" || keeps(engine) || passes(engine) => {}
+                    _ if database == "system" || keeps(engine) || stands_for(engine) => {}
                     // A view's query, read in the next round, once however many times it is read.
                     "View" if query.is_empty() => unread(&mut capabilities),
                     "View" => {
@@ -397,7 +403,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                             trees.push((query.to_string(), false));
                         }
                     }
-                    "Executable" | "ExecutablePool" => unread(&mut capabilities),
+                    engine if forwards(engine) || matches!(engine, "Executable" | "ExecutablePool") => unread(&mut capabilities),
                     _ => capabilities.external = true,
                 }
             }
@@ -410,7 +416,6 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             };
             match (row.get(2).copied(), name.as_str()) {
                 (Some("1"), name) if NAMED.contains(&name) => {}
-                (Some("1"), name) if UNNAMED.contains(&name) => capabilities.unknown_tables(),
                 (Some("1"), _) | (_, "executable") => unread(&mut capabilities),
                 _ => {
                     capabilities.external = true;
@@ -430,7 +435,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 engine if keeps(engine) => {}
                 // The tables it passes its rows on to, and the views they feed, are named nowhere here;
                 // a write to a view is the server's error, and one to an Executable table runs its command.
-                engine if passes(engine) || matches!(engine, "View" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
+                engine if stands_for(engine) || forwards(engine) || matches!(engine, "View" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
                 _ => capabilities.external = true,
             }
             if target.feeds && row[5] != "0" {
@@ -494,7 +499,7 @@ mod tests {
         fn answer(&self, sql: &str) -> Result<Vec<Vec<Value>>, DbError> {
             let missing = || DbError { message: format!("Code: 62. DB::Exception: no answer for {sql}"), code: Some("62".into()), position: None };
             // The tree of a text, or of the text asked with SETTINGS where the server gives no other for that.
-            if let Some(text) = sql.strip_prefix(crate::clickhouse::TREE) {
+            if let Some(text) = sql.strip_prefix(crate::clickhouse::ANALYZED) {
                 let found = |text: &str| self.trees.iter().find(|(asked, _)| asked == text).map(|(_, tree)| tree);
                 let tree = found(text).or_else(|| text.strip_suffix(SETTINGS).and_then(found)).ok_or_else(missing)?;
                 return Ok(tree.lines().map(|line| vec![json!(line)]).collect());
@@ -585,7 +590,7 @@ mod tests {
         assert!(reads_only(&capabilities));
         // A query with no FROM reads `system.one`, which is named for none.
         let server = Server::new().tree("SELECT 1", &query("system.one", &["CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8"]));
-        assert_eq!(run(&server, |host| of_select("SELECT 1", false, host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::TREE)]));
+        assert_eq!(run(&server, |host| of_select("SELECT 1", false, host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::ANALYZED)]));
     }
 
     #[test]
@@ -596,7 +601,7 @@ mod tests {
         server.functions.extend([("__getScalar", "System", "Internal"), ("generateSerialID", "System", "Other")]);
         let (capabilities, asked) = run(&server, |host| of_select(text, false, host));
         assert_eq!(capabilities, Capabilities { external: true, ..Capabilities::default() });
-        assert_eq!(asked[..2], [format!("{}{text}", crate::clickhouse::TREE), format!("{}{text}{SETTINGS}", crate::clickhouse::TREE)]);
+        assert_eq!(asked[..2], [format!("{}{text}", crate::clickhouse::ANALYZED), format!("{}{text}{SETTINGS}", crate::clickhouse::ANALYZED)]);
         // One the tree asked again still leaves out.
         let still = Server { trees: vec![(text.to_string(), hidden)], ..Server::new() };
         assert_eq!(select(&still, text), unread_capabilities());
@@ -832,9 +837,8 @@ mod tests {
         server.table_functions.extend([("numbers", "1"), ("url", "0"), ("merge", "1"), ("executable", "0"), ("eval", "1"), ("view", "1")]);
         assert_eq!(select(&server, "numbers"), Capabilities::default());
         assert_eq!(select(&server, "url"), Capabilities { tables: CapabilityTables::Unknown(Unknown::Unknown), external: true, ..Capabilities::default() });
-        // merge() reads tables its arguments name, which the tree does not: it still only reads.
-        let merged = select(&server, "merge");
-        assert!(merged.tables_unknown() && reads_only(&merged));
+        // merge() reads tables its arguments choose, of any engine.
+        assert_eq!(select(&server, "merge"), unread_capabilities());
         assert_eq!(select(&server, "executable"), unread_capabilities());
         // eval() runs a query a text holds, whatever the server lets a read-only user call, and the
         // tree holds view()'s query unread.

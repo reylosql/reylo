@@ -154,7 +154,8 @@ test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through 
     create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
     create view plain_view as select id, name from t;
     create view remote_view as select a from remote_rows;
-    create view nested_view as select id from plain_view`);
+    create view nested_view as select id from plain_view;
+    create table flags (on UInt8) engine = MergeTree order by tuple()`);
   try {
     const cases: [string, boolean][] = [
       ["select id, upper(name) as n from t", true],
@@ -166,6 +167,10 @@ test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through 
       ["select a from remote_rows", false],
       ["select a from remote_view", false],
       ["select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')", false],
+      // merge() reads tables its arguments choose, a URL's among them.
+      ["select a from merge(currentDatabase(), '^remote_rows$')", false],
+      // A branch the data drops today, where a subquery's answer settles the choice.
+      ["select if((select count() from flags) > 0, file(name), name) as result from t", false],
       ["insert into t (id, name) values (1, 'x')", false],
       ["delete from t where id = 1", false],
     ];

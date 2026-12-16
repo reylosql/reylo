@@ -91,7 +91,7 @@ const DESCRIBE: &str = "DESCRIBE (\n";
 pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// Asks the tree as the server resolves the statement, before its passes rewrite it: there an `if`
 /// whose condition the server knows still holds both its branches.
-const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
+pub(crate) const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
 const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
@@ -3786,7 +3786,7 @@ mod tests {
         asked.borrow_mut().clear();
         assert!(refused("INSERT INTO u (id, a) SELECT 1000, 2", &[]).is_empty());
         assert!(!asked.borrow().iter().any(|s| s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
-        assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(TREE)).cloned().collect::<Vec<_>>(), [format!("{TREE}SELECT 1000, 2")], "{:?}", asked.borrow());
+        assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(TREE)).cloned().collect::<Vec<_>>(), [format!("{ANALYZED}SELECT 1000, 2")], "{:?}", asked.borrow());
         // An INSERT whose rows the text does not show is refused where it holds a parameter.
         let hidden = refused("INSERT INTO u SETTINGS max_threads = {n:UInt64}", &[]);
         assert_eq!(hidden.iter().map(|(_, message)| message.as_str()).collect::<Vec<_>>(), ["Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT."]);

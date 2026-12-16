@@ -401,8 +401,8 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
     assert.deepEqual(remote!.capabilities, { tables: { [t("remote_rows")]: "read" }, external: true });
     assert.deepEqual(fetched!.capabilities, { tables: "unknown", external: true });
     assert.deepEqual(generated!.capabilities, { tables: {} });
-    // merge() reads tables its arguments name, which the server's tree does not.
-    assert.deepEqual(merged!.capabilities, { tables: "unknown" });
+    // merge() reads tables its arguments choose, of any engine, which the server's tree does not show.
+    assert.deepEqual(merged!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(inserted!.capabilities, { tables: { [t("t")]: "write" } });
     // A materialized view's query runs on each insert into its table, and the engine does not read it.
     assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
