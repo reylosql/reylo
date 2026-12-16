@@ -945,7 +945,7 @@ mod tests {
         });
         assert_eq!(sets.unwrap().1, 2, "lock_wait_timeout and character_set_results, each once for the connection");
         // A variable a statement's prepare sets is gone with its session before the next is prepared.
-        super::analyze(&dir, "select a from t where a = (@reylo_build := 7)").unwrap();
+        super::analyze(&dir, "select a from t where a in ((@reylo_build := 7), 3)").unwrap();
         let left: Option<Option<i64>> = super::runtime().unwrap().block_on(async {
             let mut session = super::MYSQL.lock().unwrap();
             let (conn, _) = session.as_mut().unwrap().conn.as_mut().unwrap();
