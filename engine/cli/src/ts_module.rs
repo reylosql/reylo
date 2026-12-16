@@ -947,7 +947,7 @@ pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     lines.push(format!("export const raw = {};", js_string(m.raw)));
     lines.push(format!("export const params = {};", json!(m.params)));
     let names = DefinitionNames { raw: "raw".into(), sql: "sql".into(), params: "params".into(), piece_prefix: "" };
-    lines.push(format!("export default {define}({});", module_definition(m, &names, false)));
+    lines.push(format!("export default /* @__PURE__ */ {define}({});", module_definition(m, &names, false)));
     lines.push(String::new());
     lines.join("\n")
 }
