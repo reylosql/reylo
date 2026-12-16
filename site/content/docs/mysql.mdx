@@ -652,7 +652,7 @@ Reylo runs each query through `mysql2`'s `execute()`, which prepares it first. W
 
 Before `mysql2` 3.23.4, a `TIME` fraction loses its leading zeros, so `12:00:00.05` comes back as `12:00:00.500000`. Use 3.23.4 or later.
 
-Over `execute()`, `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends a `BigInt` as text, MySQL can't read that into a `BIT` accurately (Hyperdrive's `query()` path is exact at any width). For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
+Over `execute()`, `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends such a value as text, MySQL can't read it into a `BIT` accurately. For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
 
 ### `mariadb`
 
