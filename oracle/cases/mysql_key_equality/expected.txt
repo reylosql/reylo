@@ -192,7 +192,7 @@ variable_integer_key.sql: many () -> { id: int }
 variable_quoted_text_key.sql: many () -> { id: int }
 variable_text_key.sql: many () -> { id: int }
 variable_unset.sql: many () -> { id: int }
-year_param.sql: at_most_one (y: int32) -> { y: year(0..2155) }
-year_scan.sql: at_most_one (y: int32) -> { y: year(0..2155) }
+year_param.sql: at_most_one (y: year) -> { y: year(0..2155) }
+year_scan.sql: at_most_one (y: year) -> { y: year(0..2155) }
 year_string.sql: many () -> { y: year(0..2155) }
 year_two_digits.sql: at_most_one () -> { y: year(0..2155) }
