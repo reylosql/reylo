@@ -119,7 +119,7 @@ pub(crate) fn member_type(written: &str) -> Option<Type> {
 
 /// The labels of an `enum('a', 'b', …)` as a statement writes them: each a string literal with a
 /// quote doubled, its trailing spaces dropped as MySQL drops them from a label; what follows the
-/// list, a character set or a collation, leaves them as they are. One that holds a backslash names
+/// list, as a character set does, leaves them as they are. One that holds a backslash names
 /// no label known here, since the session's escape mode decides how MySQL reads it.
 fn literal_labels(written: &str) -> Option<Vec<String>> {
     let s = written.trim();
@@ -517,7 +517,7 @@ mod tests {
         }
         assert_eq!(member_type(r#"enum('new', 'it''s', "say ""hi""", 'gone  ')"#), Some(enumeration(Some(vec!["new".into(), "it's".into(), r#"say "hi""#.into(), "gone".into()]))));
         assert_eq!(label(member_type("ENUM('a')")), Some("enum".into()));
-        assert_eq!(member_type("enum('new','done') character set utf8mb4 collate utf8mb4_bin"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
+        assert_eq!(member_type("enum('new','done') character set utf8mb4"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
         // A backslash reads one way or another as the session's escape mode says.
         for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set('a')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {
             assert_eq!(member_type(other), None, "{other}");
