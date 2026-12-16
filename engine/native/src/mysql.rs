@@ -59,11 +59,26 @@ struct Connection {
     /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
     /// connection first ([`Connection::fresh`]).
     stale: bool,
-    /// The session's `lock_wait_timeout` as the last plan found it and left it ([`Connection::scans`]),
-    /// while nothing else may have set it: nothing the engine runs between plans does, and the
+    /// Whether the server compares table names and aliases without case, `lower_case_table_names` 1
+    /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]).
+    fold: bool,
+    /// The session's settings as the last plan found them and left them ([`Connection::scans`]),
+    /// while nothing else may have set them: nothing the engine runs between plans does, and the
     /// host's own query, the editor's setup, a connection opened again and a plan that couldn't put
-    /// it back each forget it.
+    /// them back each forget them.
+    kept: Kept,
+}
+
+/// What a session runs under that a plan sets for itself and puts back ([`Connection::scans`]), each
+/// where it is known.
+#[derive(Clone, Copy, Default)]
+struct Kept {
+    /// Its `lock_wait_timeout`.
     lock_wait: Option<u64>,
+    /// The version of the JSON its `explain format=json` answers in, which a plan's answer says
+    /// ([`crate::scans::mysql_format`]): `explain_json_format_version`, from MySQL 8.3, whose default
+    /// is 2 from MySQL 9.0, and 1 on a server without it.
+    format: Option<u64>,
 }
 
 impl Connection {
@@ -83,26 +98,31 @@ impl Connection {
     /// The plan runs with no `character_set_results`, as the analysis does ([`Results`], which holds
     /// it already after an analysis), so that every name comes back in its own set, the catalog's
     /// UTF-8, whatever set the host gave the session: in another, a name it can't hold reads as `?`
-    /// and finds no index. The session's own `lock_wait_timeout` is put back after, by its number,
-    /// which the next plan then takes as it is ([`Connection::lock_wait`]); a session at a second
-    /// already is planned as it is.
+    /// and finds no index. It is read in the first version of explain's JSON, which a session that
+    /// answers in another is set to for the plan ([`plan`]). The session's own `lock_wait_timeout`
+    /// and version are put back after, by their numbers, which the next plan then takes as they are
+    /// ([`Connection::kept`]), setting both in one statement and putting both back in another; a
+    /// session at a second and the first version already is planned as it is.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         self.results.hold(&mut self.conn).await;
-        let kept: Option<u64> = match self.lock_wait.take() {
+        let kept = std::mem::take(&mut self.kept);
+        let lock_wait = match kept.lock_wait {
             Some(kept) => Some(kept),
             None => self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten(),
         };
-        let bounded = match kept {
-            Some(1) | None => false,
-            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
-        };
-        let mut planned = plan(&mut self.conn, analysis).await;
-        self.lock_wait = kept;
-        if let (true, Some(kept)) = (bounded, kept) {
-            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
-                self.lock_wait = None;
-                planned = planned.and(Err(answers::failed(e, |m| m)));
-            }
+        // The session's own settings the plan sets its own over, where it could.
+        let mut over = Kept { lock_wait: lock_wait.filter(|&n| n != 1), format: kept.format.filter(|&v| v != 1) };
+        let ours = Kept { lock_wait: over.lock_wait.map(|_| 1), format: over.format.map(|_| 1) };
+        if set(&mut self.conn, ours).await.is_err() {
+            over = Kept::default();
+        }
+        let mut format = Format { own: kept.format, over: over.format.is_some() };
+        let mut planned = plan(&mut self.conn, analysis, &mut format, self.fold).await;
+        let back = Kept { lock_wait: over.lock_wait, format: format.own.filter(|_| format.over) };
+        self.kept = Kept { lock_wait, format: format.own };
+        if let Err(e) = set(&mut self.conn, back).await {
+            self.kept = Kept::default();
+            planned = planned.and(Err(answers::failed(e, |m| m)));
         }
         match planned {
             Ok(planned) => Ok(planned),
@@ -116,7 +136,7 @@ impl Connection {
     /// The rows of a query the host runs itself, under the session's own `character_set_results`,
     /// which it may read text in or set another of. Where that can't be put back, the query isn't run.
     async fn query(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
-        self.lock_wait = None;
+        self.kept = Kept::default();
         self.rows(text, true).await
     }
 
@@ -172,7 +192,7 @@ impl Connection {
         }
         self.conn = conn;
         self.results = Results::default();
-        self.lock_wait = None;
+        self.kept = Kept::default();
         Ok(())
     }
 
@@ -204,9 +224,29 @@ impl Connection {
     }
 }
 
+/// `set session` of each setting `to` names, in one statement, where it names any.
+async fn set(conn: &mut Conn, to: Kept) -> mysql_async::Result<()> {
+    let settings: Vec<String> = [("lock_wait_timeout", to.lock_wait), ("explain_json_format_version", to.format)].into_iter().filter_map(|(name, n)| Some(format!("{name} = {}", n?))).collect();
+    if settings.is_empty() {
+        return Ok(());
+    }
+    conn.query_drop(format!("set session {}", settings.join(", "))).await
+}
+
+/// The version of explain's JSON over one plan ([`plan`]): the session's own, where its answer said,
+/// and whether the plan set the first version over it.
+struct Format {
+    own: Option<u64>,
+    over: bool,
+}
+
 /// The plan of `analysis`'s statement over `conn` ([`Connection::scans`]); a failure that is not
-/// the plan's own is the host's.
-async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Planned, crate::HostError> {
+/// the plan's own is the host's. The plan is read in the first version of explain's JSON, the one
+/// version that plans every statement: the second, the default from MySQL 9.0, has no plan of a
+/// single table's update or delete. A session that answers in another, as `format` says, is set to
+/// the first, and asked again. Where `fold`, the server compares table names without case
+/// ([`crate::scans::mysql_name`]).
+async fn plan(conn: &mut Conn, analysis: &Analysis, format: &mut Format, fold: bool) -> Result<crate::scans::Planned, crate::HostError> {
     // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
     // of its own: two bound to one value would make a range empty and end the plan there. A
     // parameter written twice is one value, a `?` at each use.
@@ -215,19 +255,37 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     // Each read takes bytes: with no `character_set_results`, a literal comes back in its column's
     // own set, which mysql_async ends the process on where it reads it as a `String`.
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
-    let plan = match explained {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(Default::default()),
-        // A lock, or a connection lost: the host's. A statement the server or the driver won't
-        // explain (one whose text the driver reads a `:name` in) has no plan to read.
-        Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
-        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+    // A lock, or a connection lost: the host's.
+    let host = |e: &mysql_async::Error| answers::lock(e).is_some() || matches!(e, mysql_async::Error::Io(_));
+    let plan = loop {
+        let explained: Result<Option<Vec<u8>>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values.clone()).await;
+        let plan = match explained {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(Default::default()),
+            Err(e) if host(&e) => return Err(answers::failed(e, |m| m)),
+            // A statement the server or the driver won't explain (one whose text the driver reads a
+            // `:name` in) has no plan to read.
+            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+        };
+        let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
+        let version = crate::scans::mysql_format(&plan);
+        if !format.over {
+            format.own = version;
+        }
+        if format.over || version.is_none_or(|v| v == 1) {
+            break plan;
+        }
+        // A plan in a version the server won't set the session from, or one that names none it
+        // could be put back to, is read as it is, which says it wasn't checked.
+        match set(conn, Kept { lock_wait: None, format: Some(1) }).await {
+            Ok(()) => format.over = true,
+            Err(e) if host(&e) => return Err(answers::failed(e, |m| m)),
+            Err(_) => break plan,
+        }
     };
-    let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
     // Only a table the plan reads whole by a condition an index could serve needs the catalog: a
     // plan with none, as a key lookup's, is read without it.
-    let read = crate::scans::mysql(&plan);
+    let read = crate::scans::mysql(&plan, fold);
     if !read.reads_whole() {
         return Ok(read.planned(&HashMap::new(), &HashMap::new()));
     }
@@ -239,8 +297,10 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     // column of each of its indexes MySQL can read a comparison through (not a FULLTEXT or SPATIAL
     // index, nor an invisible one), [`TABLES_AT_ONCE`] tables to a query. Each name is sent in
     // hexadecimal, which reads the same in whatever character set the session's client is left in
-    // (a server's `init_connect` may set another), and compared as the UTF-8 it is.
-    let aliases = crate::scans::mysql_aliases(&rewritten);
+    // (a server's `init_connect` may set another), and compared as the UTF-8 it is, and as the
+    // server compares it: where it compares table names without case, the catalog keeps a table's
+    // name as it was made, and the plan writes it in lower case.
+    let aliases = crate::scans::mysql_aliases(&rewritten, fold);
     let hex = |name: &str| name.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
     for some in read.tables(&aliases).chunks(TABLES_AT_ONCE) {
@@ -250,7 +310,8 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
-            leading.entry((text(db), text(table))).or_default().insert(text(index), text(column));
+            let name = |bytes| crate::scans::mysql_name(&text(bytes), fold);
+            leading.entry((name(db), name(table))).or_default().insert(text(index), text(column));
         }
     }
     Ok(read.planned(&aliases, &leading))
@@ -259,7 +320,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
 /// A connection to the MySQL server a URL names, as the program opens one, refused where the
 /// server is MariaDB, and the server's `version()`, which the open asks for that check.
 pub async fn open(url: &str) -> Result<(Conn, String), Failure> {
-    connect(url, None).await.map_err(|answer| Failure::of(&answer))
+    connect(url, None).await.map(|(conn, version, _)| (conn, version)).map_err(|answer| Failure::of(&answer))
 }
 
 /// The statements of one command line's run, analyzed over one connection, which keeps the engine's
@@ -272,9 +333,9 @@ pub struct Session {
 
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
-        let (mut conn, version) = open(url).await?;
+        let (mut conn, version, fold) = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, lock_wait: None }, version })
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, fold, kept: Kept::default() }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -285,7 +346,7 @@ impl Session {
     /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement here runs none of its code.
     pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
         let setup = format!("set session lock_wait_timeout = {seconds}");
-        self.connection.lock_wait = None;
+        self.connection.kept = Kept::default();
         mysql_async::prelude::Queryable::query_drop(&mut self.connection.conn, &setup).await.map_err(|e| e.to_string())?;
         self.connection.setup = Some(setup);
         Ok(())
@@ -363,10 +424,10 @@ impl Program for Mysql {
                 let url = request["url"].as_str().unwrap_or_default();
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
-                    Ok((mut conn, version)) => {
+                    Ok((mut conn, version, fold)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, lock_wait: None });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, fold, kept: Kept::default() });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -461,7 +522,7 @@ fn closed(id: u64) -> Value {
 /// A connection to the MySQL server a URL names, refused where the server is MariaDB. Where the URL
 /// is the host's bridge to a Unix socket (src/host-url.ts), the login carries the bridge's `token`
 /// as a connection attribute, which is how the bridge knows it from any other local process's.
-async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Value> {
+async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String, bool), Value> {
     let mut opts = parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
     if let Some(token) = bridge {
         opts = OptsBuilder::from_opts(opts).connect_attribute(BRIDGE_ATTRIBUTE, token).into();
@@ -471,7 +532,9 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         Ok(Err(e)) => return Err(failure(&e)),
         Ok(Ok(conn)) => conn,
     };
-    let version: Option<String> = conn.query_first("select version()").await.map_err(|e| failure(&e))?;
+    // Its version, which tells MariaDB apart, and whether it compares table names without case
+    // ([`Connection::fold`]).
+    let (version, fold) = conn.query_first::<(Option<String>, u64), _>("select version(), @@lower_case_table_names").await.map_err(|e| failure(&e))?.unwrap_or_default();
     if let Some(server) = mariadb(version.as_deref().unwrap_or_default()) {
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
@@ -486,7 +549,7 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
             let _ = conn.query_drop("set session character_set_results = utf8mb4").await;
         }
     }
-    Ok((conn, version.unwrap_or_default()))
+    Ok((conn, version.unwrap_or_default(), fold != 0))
 }
 
 /// The server a `version()` names where it is MariaDB, as src/connection.ts's `notMysql` reads it.

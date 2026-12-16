@@ -936,10 +936,31 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
 /// serves the condition, so a table is reported only where no index on it starts with a column the
 /// condition compares (held to the catalog, as the module's comment says). A plan MySQL cut short
 /// at a key lookup that found no row says nothing of the tables after it, which `unchecked` says.
-pub fn mysql(plan: &Value) -> MysqlPlan {
-    let mut read = MysqlPlan::default();
-    mysql_node(plan, &mut read);
+/// This is the first version of the JSON ([`mysql_format`]), the one the session is set to for the
+/// plan; a plan in another is no plan of this reader's, and says it wasn't checked. Where `fold`,
+/// the server compares table names without case ([`mysql_name`]).
+pub fn mysql(plan: &Value, fold: bool) -> MysqlPlan {
+    let mut read = MysqlPlan { fold, ..MysqlPlan::default() };
+    match mysql_format(plan) {
+        Some(1) => mysql_node(plan, &mut read),
+        _ => read.unchecked = Some(format!("in version {} of explain's JSON, which isn't read", plan["json_schema_version"].as_str().unwrap_or_default())),
+    }
     read
+}
+
+/// The version of the JSON a MySQL plan is written in, as `explain_json_format_version` chose it:
+/// from the second on, the plan says it in `json_schema_version` (`"2.0"`), and the first says
+/// none. None where it says one that is no number.
+pub fn mysql_format(plan: &Value) -> Option<u64> {
+    plan["json_schema_version"].as_str().map_or(Some(1), |version| version.split('.').next()?.parse().ok())
+}
+
+/// A table's, a database's or an alias's name as the server compares it: where `fold`, a server
+/// whose `lower_case_table_names` is 1 or 2, which compares them without case, in lower case, as it
+/// writes each in a plan's conditions and in its rewritten statement, while the plan's `table_name`
+/// keeps the statement's own spelling and the catalog the one the table was made with.
+pub fn mysql_name(name: &str, fold: bool) -> String {
+    if fold { name.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect() } else { name.to_string() }
 }
 
 /// A MySQL plan's tables read whole by a condition that compares one of their columns as an index
@@ -951,6 +972,7 @@ pub fn mysql(plan: &Value) -> MysqlPlan {
 pub struct MysqlPlan {
     whole: Vec<MysqlWhole>,
     unchecked: Option<String>,
+    fold: bool,
 }
 
 /// A table [`MysqlPlan`] holds: the name the plan gives it, its condition and the columns that reads.
@@ -1012,9 +1034,10 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan) {
                 }
             }
             if let (Some(name), Some("ALL" | "index"), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
+                let name = mysql_name(name, read.fold);
                 let refs = mysql_columns(condition);
-                if refs.iter().any(|(t, _, indexable)| t == name && *indexable) {
-                    read.whole.push(MysqlWhole { name: name.to_string(), condition: condition.to_string(), refs });
+                if refs.iter().any(|(t, _, indexable)| *t == name && *indexable) {
+                    read.whole.push(MysqlWhole { name, condition: condition.to_string(), refs });
                 }
             }
             fields.values().for_each(|v| mysql_node(v, read));
@@ -1155,8 +1178,8 @@ fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
 /// off the statement as MySQL rewrote it (the note `explain` leaves), where each table follows
 /// `from`, `join`, `update`, `into` or a comma (or one of those and the parenthesis that opens a
 /// join group) as `` `database`.`table` ``, and then its alias
-/// where it has one.
-pub fn mysql_aliases(rewritten: &str) -> HashMap<String, (String, String)> {
+/// where it has one; each as the server compares it ([`mysql_name`]).
+pub fn mysql_aliases(rewritten: &str, fold: bool) -> HashMap<String, (String, String)> {
     // The text as names between backquotes and what comes between them.
     let mut pieces: Vec<(bool, String)> = Vec::new();
     let mut chars = rewritten.chars().peekable();
@@ -1193,11 +1216,12 @@ pub fn mysql_aliases(rewritten: &str) -> HashMap<String, (String, String)> {
             continue;
         }
         let alias = match (at(3), at(4), at(5)) {
-            (Some((false, space)), Some((true, alias)), next) if space == " " && !next.is_some_and(|(_, t)| t.starts_with('.')) => alias.clone(),
-            _ => table.clone(),
+            (Some((false, space)), Some((true, alias)), next) if space == " " && !next.is_some_and(|(_, t)| t.starts_with('.')) => alias,
+            _ => table,
         };
-        out.insert(alias, (db.clone(), table.clone()));
-        out.entry(table.clone()).or_insert_with(|| (db.clone(), table.clone()));
+        let (db, table) = (mysql_name(db, fold), mysql_name(table, fold));
+        out.insert(mysql_name(alias, fold), (db.clone(), table.clone()));
+        out.entry(table.clone()).or_insert_with(|| (db, table));
     }
     out
 }
