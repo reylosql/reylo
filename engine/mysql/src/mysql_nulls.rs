@@ -173,7 +173,7 @@ struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views<'a>) -> Scope<'a> {
-        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, left: std::cell::Cell::new(WORK) } }
+        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, rebound: crate::mysql_derived::rebound(q), left: std::cell::Cell::new(WORK) } }
     }
 
     /// Whether a test of `column`, as this SELECT reads it, proves its row ([`tracks`]).
@@ -187,12 +187,13 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// What [`tracks`] reads columns through: the views, and how many more columns it may follow for
-/// the SELECT, past which a column proves nothing. A statement whose columns each read several
+/// What [`tracks`] reads columns through: the views, the WITH queries MySQL may read otherwise
+/// where they are read, which prove nothing, and how many more columns it may follow for the SELECT, past which a column proves nothing. A statement whose columns each read several
 /// of a table that reads several in turn would otherwise take a time that grows as their count
 /// raised to the depth.
 struct Cx<'a> {
     views: &'a Views<'a>,
+    rebound: crate::mysql_derived::Rebound,
     left: std::cell::Cell<usize>,
 }
 
@@ -253,7 +254,7 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
                     // One that reads itself is materialized.
                     crate::mysql_names::Reads::With(i) => {
                         let ((cte, recursive), before) = (ctes[i], &ctes[..i]);
-                        (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1)
+                        !cx.rebound.has(&cte.alias.name.value) && ((recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1))
                     }
                     crate::mysql_names::Reads::Unknown => false,
                     crate::mysql_names::Reads::Table if !cx.views.viewed.names(table) => true,
@@ -1516,6 +1517,9 @@ mod tests {
         ] {
             assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
         }
+        // A WITH query whose names MySQL reads again inside another WITH, as that one's.
+        let rebound = "with z as (select user_id, id as x from posts) select p.x from users u left join (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) p on p.user_id = u.id + 100 where p.x is not null";
+        assert_eq!(tested(&query(rebound), &none()), Vec::<usize>::new());
         // A LATERAL table's own column, qualified, and one beside a subquery of a table hold.
         for sql in [
             "select x.m from users u join lateral (select p.title as m from posts p where p.user_id = u.id) x on true where x.m is not null",
