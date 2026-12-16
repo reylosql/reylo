@@ -449,8 +449,9 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
 }
 
 /** `reylo engine postgres`, driven as a host drives it: `ask` gives the answers to its requests, which it writes in one write, so that the program has every line of them when it reads the first, as it has the requests a type check sends at once whenever they reach it before it reads. */
-function engineProcess() {
-  const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"] });
+function engineProcess(signal: AbortSignal) {
+  // Stopped with the test, so that one that times out leaves no engine waiting.
+  const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"], signal });
   let buffered = "";
   const waiting: { done: (answer: any) => void; failed: (error: Error) => void }[] = [];
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -478,7 +479,7 @@ function engineProcess() {
   };
 }
 
-test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async () => {
+test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
   // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
   const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY%20-c%20lock_timeout%3D1s`);
@@ -502,7 +503,7 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
   };
   const atOnce: Asked = (p, runs) => p.ask(runs);
   const answered = async (asked: Asked, texts = statements, options = {}) => {
-    const p = engineProcess();
+    const p = engineProcess(t.signal);
     try {
       const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
       assert.equal(opened.status, "opened", JSON.stringify(opened));
