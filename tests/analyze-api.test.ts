@@ -211,7 +211,7 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     go
   `);
   try {
-    const [read, view, locked, triggered, cascaded, ticket, synonym, called, secret, history, deleted, filtered, set, begin, made, builtIn, otherDatabase, cycle, lockedCycle, methods, xmlMethods, owner, graph] = await same(db.url, [
+    const [read, view, locked, triggered, cascaded, ticket, synonym, called, secret, history, deleted, filtered, set, begin, made, builtIn, otherDatabase, cycle, lockedCycle, methods, xmlMethods, owner, graph, aliased, hinted] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "select id from locked_jobs",
@@ -235,6 +235,8 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
       "select id, aid from doc_ids",
       "select dbo.as_owner(1) as n",
       "delete from person where $node_id = :n",
+      "update audit set what = :w from audit as audit",
+      "with q as (select id from users) select id from q with (updlock)",
     ]);
     const tables = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).map(([n, a]) => [`dbo.${n}`, a]));
     assert.deepEqual(read!.capabilities, { tables: tables({ users: "read" }) });
@@ -273,7 +275,12 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     assert.deepEqual(owner!.capabilities, { tables: tables({ posts: "read" }) });
     // A graph edge constraint's ON DELETE CASCADE deletes the edges.
     assert.deepEqual(graph!.capabilities, { tables: tables({ likes: "write", person: "write" }) });
-    // A login that may not see every definition sees no security policy: any table.
+    // An alias spelled as its table's name still names the table the statement writes.
+    assert.deepEqual(aliased!.capabilities, { tables: tables({ audit: "write" }) });
+    // A hint on a WITH query's name holds the locks of the tables it reads.
+    assert.deepEqual(hinted!.capabilities, { tables: tables({ users: "readlock" }) });
+    // A login that may not see every definition sees no security policy and no body: any table,
+    // and anything a body may reach.
     const login = `reylo_reader_${process.pid}`;
     await db.pool.request().batch(`create login [${login}] with password = 'Pw-Reader-2026x'; create user [${login}] for login [${login}]; grant select on users to [${login}];`);
     try {
@@ -281,7 +288,7 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
       reader.username = login;
       reader.password = "Pw-Reader-2026x";
       const [unseen] = await same(reader.href, ["select id from users"]);
-      assert.deepEqual(unseen!.capabilities, { tables: "unknown" });
+      assert.deepEqual(unseen!.capabilities, { tables: "unknown", external: true });
     } finally {
       // A session the analysis left open on the login would refuse the drop.
       await db.pool.request().batch(`declare @k nvarchar(max) = N''; select @k += concat(N'kill ', session_id, N'; ') from sys.dm_exec_sessions where login_name = N'${login}'; exec (@k); drop user [${login}]; drop login [${login}];`);
