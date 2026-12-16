@@ -1,1 +1,1 @@
-select id from moments where at = cast(20200101000000.000001 as double)
+select id from moments where at = cast(20240229235959.999 as double)

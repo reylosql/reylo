@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, is_dual, is_variable, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -83,7 +83,8 @@ impl Held {
             return self.clone();
         }
         let class = match (self.class, other.class) {
-            (Some(a), Some(b)) if a.exact() && b.exact() => Some(if a == Class::Wide || b == Class::Wide { Class::Wide } else { Class::Number }),
+            // A BIT beside another type is no BIT, and may be a string.
+            (Some(a), Some(b)) if a.exact() && b.exact() && a != Class::Bits && b != Class::Bits => Some(if a == Class::Wide || b == Class::Wide { Class::Wide } else { Class::Number }),
             _ => None,
         };
         Held { class, ty: None }
@@ -566,17 +567,16 @@ impl<'a> From<'a> {
     fn compares(&self, class: Option<Class>, value: &Expr) -> bool {
         if !reads_column(value) {
             let read = value_class(value);
-            // A DATETIME to a hundredth of a second converts a constant to its own type, and
-            // compares a number read from a placeholder as a double, which its microseconds are lost
-            // in ([`Class::Fine`]): any such value that may be a number. A string, as a cast to one
-            // is, is converted to a DATETIME, and a cast to a date or time compares as one.
+            // A DATETIME to a hundredth of a second compares a number as a double, which its
+            // microseconds are lost in, where it reads it from a placeholder or cannot convert it
+            // ([`Class::Fine`]): only a string, as a cast to one is, and a date or time keep them.
             let mut top = value;
             while let Expr::Nested(inner) = top {
                 top = inner;
             }
-            let temporal = matches!(top, Expr::Cast { data_type, .. } if ["date", "time"].iter().any(|t| data_type.to_string().to_ascii_lowercase().starts_with(t)));
+            let temporal = matches!(top, Expr::TypedString { .. }) || matches!(top, Expr::Cast { data_type, .. } if ["date", "time"].iter().any(|t| data_type.to_string().to_ascii_lowercase().starts_with(t)));
             let string = read == Some(Class::Text) || (matches!(top, Expr::Cast { .. } | Expr::Convert { .. }) && casts_to_text(top));
-            if class == Some(Class::Fine) && read.is_some() && !string && !temporal && has_placeholder(value) {
+            if class == Some(Class::Fine) && read.is_some() && !string && !temporal {
                 return false;
             }
             return deterministic(value) && compares_as_is(class, read);

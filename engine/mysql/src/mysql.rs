@@ -3250,15 +3250,19 @@ pub(crate) enum Class {
     /// An integer or a decimal, which compare exactly: as a column, a TINYINT to an INT or a YEAR,
     /// each of whose values a double holds as well.
     Number,
-    /// A BIGINT, a DECIMAL or a BIT column: exact, but two of its values may be one double, past
-    /// 2^53 or past a double's 15 to 17 digits (`1` and `1.00000000000000000001`).
+    /// A BIGINT, a DECIMAL or a BIT of 53 bits or fewer: exact, but two of its values may be one
+    /// double, past 2^53 or past a double's 15 to 17 digits (`1` and `1.00000000000000000001`).
     Wide,
+    /// A BIT of more than 53 bits: exact beside an exact number, but the server types a placeholder
+    /// beside it as a BIT, which it compares as a double however the driver binds it, as it does
+    /// a binary string, where two of its values past 2^53 are one double.
+    Bits,
     /// A number that may be a DOUBLE, exact by no form ([`exact`]): computed from a placeholder
     /// (`? + 0`, `-?`, `abs(?)`), which the driver may bind as one, as mysql2's `execute()` binds
     /// every number that is no integer of the placeholder's type, or computed as one (`cast(1 as
     /// double)`, `'1' + 0`, `abs('1')`, `1e0`). A key compares with it as a double, which tells a
     /// narrow number's values apart and not a wide one's. A date or time converts a constant one to
-    /// its own type first.
+    /// its own type first, where it is a valid one.
     Computed,
     /// A FLOAT or a DOUBLE column, or a value read from a placeholder through one. An exact
     /// number compared with one compares as a double, where two integers past 2^53 are one value,
@@ -3268,9 +3272,11 @@ pub(crate) enum Class {
     /// is. A double holds each of its values apart, to a tenth of a second.
     Other,
     /// A DATETIME to a hundredth of a second or finer: a date and time, which a constant is
-    /// converted to, but whose values a double holds apart only to about 0.004 seconds, or 0.016
-    /// past the year 7036, so that `.000001` and `.000002` are one double. A number may be read from
-    /// a placeholder (`cast(? as decimal(20, 6))`), which it is compared with as a double.
+    /// converted to where it is a valid one, but whose values a double holds apart only to about
+    /// 0.004 seconds, or 0.016 past the year 7036, so that `.000001` and `.000002` are one double.
+    /// A number the server cannot convert (`20240229235960`, a second past the minute, or a double
+    /// that rounds there) or reads from a placeholder (`cast(? as decimal(20, 6))`) is compared with
+    /// it as a double.
     Fine,
     /// A JSON, spatial or other column a value is compared with as it is, a string or a double,
     /// unconverted: `g = 0` compares a GEOMETRY's bytes as a double, every one of them 0. No
@@ -3286,7 +3292,7 @@ pub(crate) enum Class {
 impl Class {
     /// Whether a column of this class is an exact number, which another compares with exactly.
     pub(crate) fn exact(self) -> bool {
-        matches!(self, Class::Number | Class::Wide)
+        matches!(self, Class::Number | Class::Wide | Class::Bits)
     }
 }
 
@@ -3764,6 +3770,7 @@ fn class_of(column_type: &str) -> Class {
     match data_type {
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" | "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Class::Text,
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "year" => Class::Number,
+        "bit" if digits.is_some_and(|bits| bits > 53) => Class::Bits,
         "bigint" | "decimal" | "numeric" | "bit" => Class::Wide,
         "float" | "double" | "real" => Class::Real,
         "timestamp" => Class::Instant,
@@ -3914,9 +3921,10 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 
 /// Whether a key column of this class compared with a value of this one compares the column as
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
-/// class. A date or time column converts a constant to its own type, and a number read from a
-/// placeholder is no constant: beside a DATETIME to a hundredth of a second it is compared as a
-/// double, which [`crate::mysql_keys`] refuses where it reads the value. A FLOAT or DOUBLE key
+/// class. A date or time column converts a constant to its own type where it is a valid one; a
+/// DATETIME to a hundredth of a second compares any other number as a double, which
+/// [`crate::mysql_keys`] refuses where it reads the value. A BIT of more than 53 bits compares
+/// exactly with an exact number alone. A FLOAT or DOUBLE key
 /// compared with an exact number converts the number, and its own values stay apart, and so do a
 /// narrow number's beside a number that may be a double. A key column whose class the engine cannot
 /// tell, as a derived table's computed one, compares as it is with a placeholder alone: a wide
@@ -3924,6 +3932,7 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
         (Some(Class::Instant | Class::Opaque), _) => false,
+        (Some(Class::Bits), value) => value == Some(Class::Number),
         (_, None) => true,
         (None, _) => false,
         (Some(Class::Other | Class::Fine), _) => true,
@@ -3994,9 +4003,9 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
 }
 
 /// Whether a number is exact by its form, an integer or a DECIMAL, which the server compares an
-/// exact key with exactly: a literal with no exponent, `TRUE` and `FALSE`, `NOT x` and `~x`, a cast
-/// to an integer or a DECIMAL, `DIV`, arithmetic over exact numbers, a rounding built-in of one,
-/// and a length. Anything else may be a DOUBLE: a literal with an exponent, a string in arithmetic
+/// exact key with exactly: a literal with no exponent, `TRUE` and `FALSE`, `NOT x`, a cast to an
+/// integer or a DECIMAL, `DIV`, arithmetic over exact numbers, a rounding built-in of one, and a
+/// length. Anything else may be a DOUBLE: a literal with an exponent, a string in arithmetic
 /// (`'1' + 0`), a cast to a FLOAT or DOUBLE, a placeholder a driver binds as one, a built-in not
 /// listed. The server converts such a constant to a DECIMAL or BIT key's type nowhere, and a bare
 /// literal to an integer's or a DECIMAL's only where it folds the comparison: in a WHERE, and not in
@@ -4009,9 +4018,10 @@ fn exact(e: &Expr) -> bool {
             ast::Value::Number(n, _) => !n.contains(['e', 'E']),
             value => matches!(value, ast::Value::Boolean(_)),
         },
-        Expr::Nested(inner) | Expr::UnaryOp { op: Unary::Minus | Unary::Plus, expr: inner } => exact(inner),
-        // `NOT x` is an INT and `~x` a BIGINT UNSIGNED, and `x DIV y` a BIGINT, whatever `x` is.
-        Expr::UnaryOp { op: Unary::Not | Unary::BangNot | Unary::BitwiseNot, .. } | Expr::BinaryOp { op: MyIntegerDivide, .. } => true,
+        // `~x` is a binary string where `x` is one (`~unhex('ce')`), and a BIGINT UNSIGNED otherwise.
+        Expr::Nested(inner) | Expr::UnaryOp { op: Unary::Minus | Unary::Plus | Unary::BitwiseNot, expr: inner } => exact(inner),
+        // `NOT x` is an INT and `x DIV y` a BIGINT, whatever `x` is.
+        Expr::UnaryOp { op: Unary::Not | Unary::BangNot, .. } | Expr::BinaryOp { op: MyIntegerDivide, .. } => true,
         Expr::BinaryOp { left, op: Plus | Minus | Multiply | Divide | Modulo, right } => exact(left) && exact(right),
         Expr::Cast { data_type, .. } => casts_to(data_type, EXACT_CASTS),
         Expr::Function(f) => {
@@ -4619,7 +4629,7 @@ mod tests {
         // the comparison, so a literal with an exponent may be a double too.
         let doubles = [
             "cast(1 as double)", "cast('1' as float)", "1 + 0e0", "'1' + 0", "-'1'", "abs('1')", "round(1e0)", "abs(cast(1 as real))", "abs(concat('1', ''))",
-            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "1e0", "-1e0",
+            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "1e0", "-1e0", "~unhex('ce') + 0",
         ];
         for value in doubles {
             for sql in [
@@ -4637,15 +4647,14 @@ mod tests {
             ] {
                 assert_eq!(rows(&sql), "many", "{sql}");
             }
-            // An INT's values are each a double of their own, and so are a DOUBLE's; a date or time
-            // converts a constant to its own type.
-            for sql in [format!("select id from users where id = {value}"), format!("select rate from scores where rate = {value}"), format!("select at from events where at = {value}")] {
+            // An INT's values are each a double of their own, and so are a DOUBLE's.
+            for sql in [format!("select id from users where id = {value}"), format!("select rate from scores where rate = {value}")] {
                 assert_eq!(rows(&sql), "at_most_one", "{sql}");
             }
         }
         // An integer or a DECIMAL compares exactly with any exact key, through casts to one,
         // `DIV`, `NOT`, a length and arithmetic or rounding over exact numbers.
-        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "~'1'", "(-(1))", "?"] {
+        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "(-(1))", "?"] {
             for sql in [
                 format!("select amount from money where amount = {value}"),
                 format!("select amount from (select distinct amount from money) q where amount = {value}"),
@@ -4655,9 +4664,17 @@ mod tests {
                 assert_eq!(rows(&sql), "at_most_one", "{sql}");
             }
         }
-        // A number read from a placeholder is no constant a DATETIME(6) converts.
-        assert_eq!(rows("select at from events where at = ? + 0e0"), "many");
-        assert_eq!(rows("select at from events where at = abs(?)"), "many");
+        // A BIT of 64 bits types a placeholder as a BIT, which it compares as a double.
+        assert_eq!(rows("select bits from flags where bits = ?"), "many");
+        assert_eq!(rows("select bits from flags where bits = 9007199254740993"), "at_most_one");
+        // A DATETIME(6) converts a string or a date, and compares a number it cannot convert, or
+        // reads from a placeholder, as a double.
+        for value in ["?", "'2024-02-29 23:59:59.999'", "cast('2024-02-29 23:59:59.999' as datetime(6))", "timestamp '2024-02-29 23:59:59.999'", "cast(? as char)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "at_most_one", "{value}");
+        }
+        for value in ["20240229235960", "20240229235959.9999e0", "cast(20240229235959 as double)", "coalesce(20240229235960, 0)", "? + 0e0", "abs(?)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "many", "{value}");
+        }
     }
 
     #[test]

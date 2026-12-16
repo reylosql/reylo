@@ -2,7 +2,10 @@ bigint_in_range.sql: at_most_one () -> { id: int }
 bigint_past_range.sql: many () -> { id: int }
 bigint_past_range_left.sql: many () -> { id: int? }
 bit_literal.sql: many () -> { id: int }
-datetime_double.sql: at_most_one () -> { id: int }
+bit_param.sql: many (bits: bit(boolean[64])) -> { id: int }
+datetime_double.sql: many () -> { id: int }
+datetime_second_sixty.sql: many () -> { id: int }
+datetime_string.sql: at_most_one () -> { id: int }
 distinct_cast.sql: many () -> { amount: decimal(30,20) }
 distinct_where.sql: many () -> { amount: decimal(30,20) }
 double_string_sum.sql: at_most_one () -> { id: int }
