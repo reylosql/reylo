@@ -163,36 +163,40 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     // parameter written twice is one value, a `?` at each use.
     let order = &analysis.rewritten.order;
     let values: Vec<mysql_async::Value> = order.iter().map(|name| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), order.iter().position(|n| n == name).unwrap_or(0))).collect();
-    let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+    // Each read takes bytes: a session the host has set to another character set, or none, sends a
+    // literal in its column's own set and a name in its own, which mysql_async ends the process on
+    // where it reads them as a `String`.
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let explained: Result<Option<Vec<u8>>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
     let plan = match explained {
-        Ok(Some(text)) => text,
+        Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(Default::default()),
         // A lock, or a connection lost: the host's. A statement the server or the driver won't
         // explain (one whose text the driver reads a `:name` in) has no plan to read.
         Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
         Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
     };
-    let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
+    let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
     let failed = |e: mysql_async::Error| answers::failed(e, |m| m);
     // The statement as MySQL rewrote it, which names each alias's table.
-    let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(failed)?;
-    let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
+    let notes: Vec<(Vec<u8>, u32, Vec<u8>)> = conn.query("show warnings").await.map_err(failed)?;
+    let rewritten = notes.into_iter().find(|(_, code, _)| *code == 1003).map_or_else(String::new, |(_, _, note)| text(note));
     // Each table with its database, as the rewritten statement names it, and the first column of
     // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
     // invisible one), from each of those databases.
-    let tables = crate::scans::mysql_aliases(rewritten);
+    let tables = crate::scans::mysql_aliases(&rewritten);
     let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
     databases.sort();
     databases.dedup();
     let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
     if !databases.is_empty() {
         let marks = vec!["?"; databases.len()].join(", ");
-        let first: Vec<(String, String, String, String)> = conn
+        let first: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
             .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
-            leading.entry((db, table)).or_default().insert(index, column);
+            leading.entry((text(db), text(table))).or_default().insert(text(index), text(column));
         }
     }
     Ok(crate::scans::mysql(&plan, &tables, &leading))
@@ -662,6 +666,20 @@ mod tests {
                 assert_eq!(planned.unchecked, None);
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of café: no index serves its filter on prénom"]);
                 assert_eq!(session.query("select table_name from information_schema.tables where table_schema = database()").await.expect("rows"), [[json!("café")]]);
+            }
+            // A session the host sets itself, once the connection is open: the plan answers, and the
+            // setting is the host's after it.
+            let mut session = Session::open(&url).await.expect("the test server");
+            for set in [None, Some("latin1"), Some("utf8mb3")] {
+                session.query(&format!("set session character_set_results = {}", set.unwrap_or("NULL"))).await.expect("set");
+                for _ in 0..2 {
+                    let analysis = session.analyze("select `prénom` from `café` where `prénom` = 'é'").await.expect("analyzed");
+                    let planned = session.scans(&analysis).await.expect("planned");
+                    // A name a latin1 session sends in latin1 reads as U+FFFD.
+                    let messages: Vec<String> = planned.scans.iter().map(|scan| scan.message("MySQL").replace('\u{FFFD}', "é")).collect();
+                    assert_eq!(messages, ["MySQL reads every row of café: no index serves its filter on prénom"], "{set:?}");
+                    assert_eq!(session.query("select @@session.character_set_results").await.expect("rows"), [[set.map_or(Value::Null, |set| json!(set))]]);
+                }
             }
         })));
         // The server's own `init_connect` back, whatever the checks did, and their failure kept.
