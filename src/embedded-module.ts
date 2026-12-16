@@ -353,7 +353,9 @@ export async function embeddedModule(root: string, named = false): Promise<{ cod
     const raw = await projectFiles(root, undefined, env);
     const value = error !== undefined ? { error } : list;
     const read = { watched: [...new Set([...watched, ...raw.watched])], dirs: [...new Set([...dirs, ...raw.dirs])] };
-    if (named && error === undefined && raw.error === undefined && raw.files === undefined) {
+    // Whether the project has migrations at all is the migrations' reader's answer, which reads
+    // nothing the deploy's files leave out, so an unset variable there can't hide a missing directory.
+    if (named && error === undefined && list === undefined) {
       return { code: "", ...read, error: `The project option names ${root}, and its project has no migrations directory, ${dirs[0]}: name a directory in the project whose migrations the bundle runs.` };
     }
     return {

@@ -364,6 +364,10 @@ test("a named directory gives the bundle its project's migrations, from wherever
   assert.match(none, /^The project option names .*migrator, and its project has no migrations directory/);
   assert.ok(none.includes(join(app, "reylo", "migrations")), none);
   assert.match((await embeddedModule(join(app, "nope"), true)).error ?? "", /^The project option names .*nope, which is not a directory/);
+  // Nor does a variable the deploy's settings name, which nothing sets, hide that there are none.
+  writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  exclude:\n    tables: [\"${UNSET_IN_THIS_TEST}\"]\n");
+  assert.match((await embeddedModule(app, true)).error ?? "", /its project has no migrations directory/);
+  rmSync(join(app, ".reylo.yaml"));
   // An empty migrations directory is a project before its first migration, and builds.
   mkdirSync(join(app, "reylo", "migrations"), { recursive: true });
   assert.equal((await embeddedModule(app, true)).error, undefined);
