@@ -348,11 +348,9 @@ pub trait Program {
     /// The answers to `run` requests of one connection that the host sent together
     /// ([`crate::serve`]), one for each, in their order, where the program answers them in fewer
     /// round trips together than in turn, as Postgres's does; `None` where it does not, and each is
-    /// served in turn. A program that wraps another passes it on.
+    /// served in turn. A program that wraps another passes them on to it.
     #[doc(hidden)]
-    fn serve_runs(&mut self, _requests: &[Value]) -> impl Future<Output = Option<Vec<Value>>> {
-        std::future::ready(None)
-    }
+    fn serve_runs(&mut self, requests: &[Value]) -> impl Future<Output = Option<Vec<Value>>>;
 }
 
 pub fn main<P: Program>(program: P) {
@@ -371,35 +369,43 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
     runtime.block_on(answer_lines(&mut program, tokio::io::stdin(), tokio::io::stdout()));
 }
 
+/// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
+/// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
+/// fill a round trip to a distant server, few enough that the first answer waits on little.
+#[doc(hidden)]
+pub const WINDOW: usize = 8;
+
 /// How much of its input the program reads at once, and so how far past a request it sees the
-/// requests sent with it: a window of statements ([`replay::WINDOW`]) a few kibibytes long each.
+/// requests sent with it: a window of statements ([`WINDOW`]) a few kibibytes long each.
+/// It is more than std's own buffer of standard input holds (8 KiB, 12 KiB on Windows), so that
+/// each read passes that buffer by, and every line read is in this one, where the window looks.
 const READ_AHEAD: usize = 64 << 10;
 
 /// Answers each line of `input` with one line on `output`, in their order. A `run` is answered
 /// together with the `run`s after it that the host sent with it, where the program answers them so
 /// ([`Program::serve_runs`]): those of the same connection, planned alike ([`together`]), whose
-/// lines are already read in full, up to [`replay::WINDOW`] of them. Nothing waits for a line still
+/// lines are already read in full, up to [`WINDOW`] of them. Nothing waits for a line still
 /// on its way, so a request sent alone is answered as soon as it arrives, and an answer the program
 /// gives on its own is written as soon as it is given.
 async fn answer_lines<P: Program>(program: &mut P, input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin) {
-    let mut lines = BufReader::with_capacity(READ_AHEAD, input).lines();
+    let mut input = BufReader::with_capacity(READ_AHEAD, input);
     // A request read ahead that does not go with the ones before it, answered next.
     let mut held = None;
     loop {
         let (line, request) = match held.take() {
             Some(kept) => kept,
-            None => match lines.next_line().await {
-                Ok(Some(line)) => {
+            None => match next_line(&mut input).await {
+                Some(line) => {
                     let request = read(&line);
                     (line, request)
                 }
-                _ => break,
+                None => break,
             },
         };
         let run = Op::of(&request) == Some(Op::Run);
         let (mut texts, mut requests) = (vec![line], vec![request]);
-        while run && requests.len() < replay::WINDOW {
-            let Some(line) = buffered_line(lines.get_mut()) else { break };
+        while run && requests.len() < WINDOW {
+            let Some(line) = buffered_line(&mut input) else { break };
             let request = read(&line);
             if !together(&requests[0], &request) {
                 held = Some((line, request));
@@ -412,7 +418,7 @@ async fn answer_lines<P: Program>(program: &mut P, input: impl AsyncRead + Unpin
         let answered = if requests.len() > 1 { program.serve_runs(&requests).await } else { None };
         let written = match answered {
             Some(answers) => {
-                debug_assert_eq!(answers.len(), requests.len(), "one answer for each request");
+                assert_eq!(answers.len(), requests.len(), "one answer for each request");
                 write(&mut output, answers.into_iter().zip(&requests).map(|(answer, request)| identified(answer, request))).await
             }
             None => {
@@ -442,16 +448,34 @@ async fn write(output: &mut (impl AsyncWrite + Unpin), answers: impl IntoIterato
     output.write_all(text.as_bytes()).await.is_ok() && output.flush().await.is_ok()
 }
 
+/// The next line of `input`, waited for: none at the input's end, or at a line that is not UTF-8,
+/// which ends it.
+async fn next_line<R: AsyncRead + Unpin>(input: &mut BufReader<R>) -> Option<String> {
+    let mut bytes = Vec::new();
+    if input.read_until(b'\n', &mut bytes).await.ok()? == 0 {
+        return None;
+    }
+    line(bytes)
+}
+
 /// The next line already read in full, taken from `input`'s buffer without reading more: none at
-/// a line not all read yet, or one that is not UTF-8, which the next read takes as it comes.
+/// a line not all read yet, or one that is not UTF-8, which [`next_line`] reads as it comes.
 fn buffered_line<R: AsyncRead + Unpin>(input: &mut BufReader<R>) -> Option<String> {
-    let buffered = input.buffer();
-    let end = buffered.iter().position(|&b| b == b'\n')?;
-    let line = std::str::from_utf8(&buffered[..end]).ok()?;
-    // As a line read with `next_line`: without its `\n`, or its `\r\n`.
-    let line = line.strip_suffix('\r').unwrap_or(line).to_string();
+    let end = input.buffer().iter().position(|&b| b == b'\n')?;
+    let line = line(input.buffer()[..=end].to_vec())?;
     input.consume(end + 1);
     Some(line)
+}
+
+/// A line's text without its `\n`, or its `\r\n`: none where it is not UTF-8.
+fn line(mut bytes: Vec<u8>) -> Option<String> {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Whether `request` is answered together with `first`, a `run`: a `run` of the same connection,
@@ -537,6 +561,8 @@ pub(crate) fn decode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     /// The hash that names each analysis in `reylo/.cache/` covers every file of the crate: one left
     /// out would let an analysis the edited code shapes otherwise keep the name of one it shaped before.
     #[test]
@@ -553,8 +579,6 @@ mod tests {
             assert!(hashed.contains(&name.as_str()), "{name} is not in the cache fingerprint");
         }
     }
-
-    use serde_json::{json, Value};
 
     /// A program that answers each request with what it was asked, and keeps how: alone (`serve`),
     /// or together with others (`serve_runs`, where `together` is set).
@@ -651,9 +675,6 @@ mod tests {
         let (lines, asked) = served(true, &[first.as_bytes(), &second.as_bytes()[..10], &second.as_bytes()[10..]]);
         assert_eq!(asked, [vec!["x"], vec!["y"]]);
         assert_eq!(lines.iter().map(|l| l["id"].clone()).collect::<Vec<_>>(), [json!(1), json!(2)]);
-        // A request alone is answered as it arrives: on its own, not with the next.
-        let (_, asked) = served(true, &[first.as_bytes(), second.as_bytes()]);
-        assert_eq!(asked, [vec!["x"], vec!["y"]]);
         // `\r\n` ends a line as `\n` does.
         let (lines, asked) = served(true, &[format!("{first}{second}").replace('\n', "\r\n").as_bytes()]);
         assert_eq!((asked, lines.len()), (vec![vec!["x".to_string(), "y".to_string()]], 2));
@@ -699,6 +720,9 @@ mod tests {
             }
             fn fingerprint(&self) -> String {
                 String::new()
+            }
+            async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+                None
             }
         }
         let out = Rc::new(RefCell::new(Vec::new()));

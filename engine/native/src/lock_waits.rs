@@ -144,10 +144,10 @@ fn every_postgres_request_answers_a_lock_as_one() {
             async { holder.batch_execute("rollback").await.unwrap() },
         )
         .await;
-        // `run`s the host sent together: the one whose describe meets the lock answers `locked`, the
-        // one answered from what the connection learned before answers without its plan's note, and
-        // the one that names another table is analyzed, though its describe was queued behind the
-        // lock on the session the lock retired.
+        // `run`s the host sent together: the one answered from what the connection learned before
+        // answers without its plan's note, the one whose describe meets the lock answers `locked`,
+        // and the one that names another table is analyzed, though its describe was queued behind
+        // the lock on the session the lock retired.
         let mut program = crate::postgres::Postgres::default();
         let conn = opened(&mut program, &url, &table).await;
         holder.batch_execute(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap();

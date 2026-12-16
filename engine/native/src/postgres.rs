@@ -183,7 +183,7 @@ impl Driven {
         let rows = match client.simple_query(&batch).await {
             Ok(rows) => rows,
             Err(e) => {
-                let failed = self.session(&e);
+                let failed = self.session_error(&e);
                 // The batch stopped at its error inside its transaction: on a session that goes on,
                 // end that, then let go of the statement if it was prepared, which a rollback leaves.
                 if !self.retired() && !client.is_closed() {
@@ -209,13 +209,13 @@ impl Driven {
     async fn plan_catalog(&self, relations: &[(String, String)]) -> Result<Result<crate::scans::PgCatalog, String>, HostError> {
         match scan_catalog(&self.client, relations).await {
             Ok(catalog) => Ok(Ok(catalog)),
-            Err(e) => self.session(&e).map_or_else(|| Ok(Err(e.to_string())), Err),
+            Err(e) => self.session_error(&e).map_or_else(|| Ok(Err(e.to_string())), Err),
         }
     }
 
     /// The error of a plan's round where it is the session's, or the connection's, rather than the
     /// plan's own, met as every round meets one ([`Driven::met`]).
-    fn session(&self, e: &tokio_postgres::Error) -> Option<HostError> {
+    fn session_error(&self, e: &tokio_postgres::Error) -> Option<HostError> {
         answers::session_error(e).or_else(|| self.client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string()))).map(|e| self.met(e))
     }
 }
@@ -318,17 +318,12 @@ impl Connection {
         self.round(async |client, _, _| client.describe(sql).await.map_err(ReplayError::Host)).await?.map_err(|e| refused(&e))
     }
 
-    /// The tables the statement reads every row of where an index could narrow the read ([`Connection::plans`]).
-    async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
-        self.plans(&[(sql, analysis)]).await.pop().expect("a plan for the statement")
-    }
-
     /// The tables each statement reads every row of where an index could narrow the read, in their
     /// order: each statement's plan ([`Driven::plan`]) a round of its own, in a transaction of its
     /// own, so that a lock one meets is that statement's alone, then the catalog of every relation
     /// the plans read, read once for them all ([`Driven::plan_catalog`]). Without the catalog no
     /// candidate is confirmed, so none is reported.
-    async fn plans(&mut self, statements: &[(&str, &Analysis)]) -> Vec<Result<crate::scans::Planned, Value>> {
+    async fn scans(&mut self, statements: &[(&str, &Analysis)]) -> Vec<Result<crate::scans::Planned, Value>> {
         let bounded = self.setup.is_some();
         let mut plans = Vec::with_capacity(statements.len());
         for (_, analysis) in statements {
@@ -344,6 +339,7 @@ impl Connection {
                 }
             }
         }
+        // With no relation to read, no round: one would open again a session a plan's lock retired.
         let catalog = if relations.is_empty() { Ok(Ok(Default::default())) } else { self.round(async |client, _, _| client.plan_catalog(&relations).await.map_err(ReplayError::Host)).await };
         plans
             .into_iter()
@@ -362,8 +358,7 @@ impl Connection {
     /// Statements analyzed over the connection with their needs asked together
     /// ([`crate::replay::run_window`]), in their order. A slot is `None` where the window stopped
     /// before the statement's analysis finished, as at a session that ended under it: its caller
-    /// analyzes it on its own ([`Connection::analyze`]), on a session opened again. No plan runs
-    /// until every slot has settled or the session has been retired.
+    /// analyzes it on its own ([`Connection::analyze`]), on a session opened again.
     async fn analyze_window(&mut self, sql: &[&str]) -> Vec<Option<Result<Analysis, Value>>> {
         let mut window: Vec<_> = sql.iter().map(|_| None).collect();
         // A session that cannot be opened again fails the first statement as it would alone, and
@@ -398,21 +393,25 @@ impl Connection {
                 None => None,
             };
         }
+        // What the connection learned is dropped with a session the window retired: a lock on a
+        // table is often a change to its schema under way, which the answers kept before it miss.
+        if client.retired() {
+            self.answers.clear();
+        }
         window
     }
 
-    /// The answers to `run` requests the host sent together, one for each, in their order: each
-    /// statement's analysis, several analyzed together ([`Connection::analyze_window`]), with a note
-    /// for each table its plan reads whole, for the type check's hover, unless the request asks for
-    /// no plan ([`crate::plans`]). A plan that fails, or stops at a lock, says nothing, and fails
-    /// nothing.
-    async fn run(&mut self, requests: &[Value]) -> Vec<Value> {
-        let sql: Vec<&str> = requests.iter().map(|request| request["sql"].as_str().unwrap_or_default()).collect();
-        let mut analyses = Vec::with_capacity(sql.len());
-        match sql[..] {
-            [one] => analyses.push(self.analyze(one).await),
+    /// The analyses of statements the host sent together, in their order, each with a note for each
+    /// table its plan reads whole, for the type check's hover, where its flag asks for the plan
+    /// ([`crate::plans`]). A plan that fails, or stops at a lock, says nothing, and fails nothing.
+    async fn run(&mut self, statements: &[(&str, bool)]) -> Vec<Result<Analysis, Value>> {
+        let mut analyses = Vec::with_capacity(statements.len());
+        match statements {
+            // A statement sent alone is analyzed as it always was.
+            [(one, _)] => analyses.push(self.analyze(one).await),
             _ => {
-                for (slot, text) in self.analyze_window(&sql).await.into_iter().zip(&sql) {
+                let sql: Vec<&str> = statements.iter().map(|(sql, _)| *sql).collect();
+                for (slot, text) in self.analyze_window(&sql).await.into_iter().zip(sql) {
                     analyses.push(match slot {
                         Some(analyzed) => analyzed,
                         None => self.analyze(text).await,
@@ -420,20 +419,22 @@ impl Connection {
                 }
             }
         }
-        let planned: Vec<usize> = (0..sql.len()).filter(|&at| crate::plans(&requests[at]) && analyses[at].as_ref().is_ok_and(|a| a.diagnostics.is_empty())).collect();
-        let plans = self.plans(&planned.iter().filter_map(|&at| Some((sql[at], analyses[at].as_ref().ok()?))).collect::<Vec<_>>()).await;
-        for (at, planned) in planned.into_iter().zip(plans) {
+        let planned: Vec<usize> = (0..statements.len()).filter(|&at| statements[at].1 && analyses[at].as_ref().is_ok_and(|a| a.diagnostics.is_empty())).collect();
+        let scans = self.scans(&planned.iter().filter_map(|&at| Some((statements[at].0, analyses[at].as_ref().ok()?))).collect::<Vec<_>>()).await;
+        for (at, planned) in planned.into_iter().zip(scans) {
             if let (Ok(analysis), Ok(planned)) = (&mut analyses[at], planned) {
                 crate::scans::note(analysis, &planned.scans, "Postgres");
             }
         }
         analyses
-            .into_iter()
-            .map(|analyzed| match analyzed {
-                Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
-                Err(failure) => failure,
-            })
-            .collect()
+    }
+}
+
+/// The program's answer to a `run`: its analysis, or why there is none.
+fn answered(analyzed: Result<Analysis, Value>) -> Value {
+    match analyzed {
+        Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+        Err(failure) => failure,
     }
 }
 
@@ -674,7 +675,7 @@ impl Session {
     /// The tables the statement `sql` reads every row of where an index could narrow the read
     /// ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
+        self.connection.scans(&[(sql, analysis)]).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).
@@ -694,10 +695,9 @@ impl Program for Postgres {
 
     async fn serve_runs(&mut self, requests: &[Value]) -> Option<Vec<Value>> {
         let conn = requests.first()?["conn"].as_u64().unwrap_or(0);
-        Some(match self.connections.get_mut(&conn) {
-            Some(c) => c.run(requests).await,
-            None => requests.iter().map(|_| closed(conn)).collect(),
-        })
+        let Some(c) = self.connections.get_mut(&conn) else { return Some(requests.iter().map(|_| closed(conn)).collect()) };
+        let statements: Vec<(&str, bool)> = requests.iter().map(|request| (request["sql"].as_str().unwrap_or_default(), crate::plans(request))).collect();
+        Some(c.run(&statements).await.into_iter().map(answered).collect())
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -724,7 +724,7 @@ impl Program for Postgres {
                     Err(failure) => failure,
                 }
             }
-            crate::Op::Run => self.connections.get_mut(&conn).expect("open, checked above").run(std::slice::from_ref(request)).await.pop().expect("an answer to the request"),
+            crate::Op::Run => answered(self.connections.get_mut(&conn).expect("open, checked above").run(&[(sql, crate::plans(request))]).await.pop().expect("an analysis of the statement")),
             // A statement described on the connection, as the engine's own describe reads it: for a
             // host that runs the engine's analysis over this connection itself (EngineCore's `analyze`).
             crate::Op::Describe => match self.connections.get_mut(&conn).expect("open, checked above").describe(sql).await {

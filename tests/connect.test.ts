@@ -410,10 +410,11 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
   }
 });
 
-/** A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in it. */
-async function recording(url: string): Promise<{ url: string; count: (text: string) => number; close: () => void }> {
+/** A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in it and the sends that carried them. */
+async function recording(url: string): Promise<{ url: string; count: (text: string) => number; sends: () => number; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
+  let sends = 0;
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     const upstream = connect(Number(port), hostname);
@@ -426,6 +427,7 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
       });
     }
     client.on("data", (bytes: Buffer) => {
+      sends++;
       sent += bytes.toString("latin1");
       upstream.write(bytes);
     });
@@ -438,6 +440,7 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
   return {
     url: at.href,
     count: (text) => sent.split(text).length - 1,
+    sends: () => sends,
     close: () => {
       for (const socket of sockets) socket.destroy();
       server.close();
@@ -445,7 +448,7 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
   };
 }
 
-/** `reylo engine postgres` as a host drives it: `ask` writes its requests in one write, as a type check sends the imports it reads at once, and gives their answers. */
+/** `reylo engine postgres`, driven as a host drives it: `ask` gives the answers to its requests, which it writes in one write, so that the program has every line of them when it reads the first, as it has the requests a type check sends at once whenever they reach it before it reads. */
 function engineProcess() {
   const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"] });
   let buffered = "";
@@ -479,30 +482,34 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     "select at from free",
     "select f.id from free f join held h on h.id = f.n",
     "insert into held (id) values (:id) returning id",
+    // The same statement twice, as two files can hold it.
     "select id from free where n + 1 = :n",
   ];
   const catalog = "x.indkey[0]";
   const plans = "explain (verbose, format json, costs off)";
-  const answered = async (asked: (p: ReturnType<typeof engineProcess>, runs: object[]) => Promise<any[]>, texts = statements) => {
+  type Asked = (p: ReturnType<typeof engineProcess>, runs: object[]) => Promise<any[]>;
+  const oneAtATime: Asked = async (p, runs) => {
+    const answers = [];
+    for (const run of runs) answers.push(...(await p.ask([run])));
+    return answers;
+  };
+  const atOnce: Asked = (p, runs) => p.ask(runs);
+  const answered = async (asked: Asked, texts = statements, options = {}) => {
     const p = engineProcess();
     try {
       const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
       assert.equal(opened.status, "opened", JSON.stringify(opened));
-      const [catalogs, explains] = [proxy.count(catalog), proxy.count(plans)];
-      const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1 })));
+      const [catalogs, explains, sends] = [proxy.count(catalog), proxy.count(plans), proxy.sends()];
+      const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1, ...options })));
       assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
-      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains };
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, sends: proxy.sends() - sends };
     } finally {
       p.end();
     }
   };
   try {
-    const alone = await answered(async (p, runs) => {
-      const answers = [];
-      for (const run of runs) answers.push(...(await p.ask([run])));
-      return answers;
-    });
-    const together = await answered((p, runs) => p.ask(runs));
+    const alone = await answered(oneAtATime);
+    const together = await answered(atOnce);
     assert.deepEqual(together.answers, alone.answers);
     assert.deepEqual(alone.answers.map((answer) => [answer.status, answer.analysis?.diagnostics.length]), [["analysis", 0], ["analysis", 0], ["analysis", 1], ["analysis", 1], ["analysis", 0], ["analysis", 0], ["analysis", 0]]);
     assert.match(alone.answers[1].analysis.notes.join("\n"), /every row/);
@@ -512,13 +519,17 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     assert.equal(alone.explains, 5);
     assert.equal(alone.catalogs, alone.explains);
     assert.equal(together.catalogs, 1);
+    // Without plans, the analyses alone: their needs asked together reach the server in fewer sends than one statement's at a time.
+    const [aloneUnplanned, togetherUnplanned] = [await answered(oneAtATime, statements, { scans: false }), await answered(atOnce, statements, { scans: false })];
+    assert.deepEqual(togetherUnplanned.answers, aloneUnplanned.answers);
+    assert.ok(togetherUnplanned.sends < aloneUnplanned.sends, `${togetherUnplanned.sends} sends together, ${aloneUnplanned.sends} one at a time`);
     // Another session's lock is the statement's own that names its table: the statements queued behind it on the session the lock retired are analyzed on another.
-    const locked = [statements[0], "select id from held", statements[1]];
+    const locked = [statements[0]!, "select id from held", statements[1]!];
     const during = await sql.begin(async (tx: any) => {
       await tx.unsafe("lock table held in access exclusive mode");
-      return answered((p, runs) => p.ask(runs), locked);
+      return answered(atOnce, locked);
     });
-    assert.deepEqual(during.answers.map((answer) => answer.status), ["analysis", "locked", "analysis"]);
+    assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
     assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
   } finally {
     proxy.close();

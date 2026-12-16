@@ -497,17 +497,14 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
     }
 }
 
-/// How many statements a host hands [`run_window`] at once at most: enough that a round's needs
-/// fill a round trip to a distant server, few enough that the first answer waits on little.
-#[doc(hidden)]
-pub const WINDOW: usize = 8;
-
-/// A bounded slice from the native CLI. Each statement keeps its own replay, including its
-/// round limit and any refusals. Only the outstanding requests and successful cache are shared.
-/// A statement goes on through every round the cache answers in full, so one whose answers are
-/// kept finishes without waiting on another's. A session-ending error belongs to the statement that
-/// asked, never to the first open slot: the caller runs unfinished statements individually. The
-/// same fallback keeps a shared failure from spending another statement's round budget on retries.
+/// Statements a host analyzes together, a bounded window of them: the inputs of `reylo analyze` and
+/// `reylo lint`, or the `run`s a type check sends the engine's program at once. Each statement
+/// keeps its own replay, including its round limit and any refusals. Only the outstanding requests
+/// and successful cache are shared. A statement goes on through every round the cache answers in
+/// full, so one whose answers are kept finishes without waiting on another's. A session-ending
+/// error belongs to the statement that asked, never to the first open slot: the caller runs
+/// unfinished statements individually. The same fallback keeps a shared failure from spending
+/// another statement's round budget on retries.
 #[doc(hidden)]
 pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
     let mut answers = vec![Answers::new(); sql.len()];

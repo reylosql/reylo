@@ -531,7 +531,7 @@ impl Window {
         let database = target.database(input);
         if self.0.len() == 0 {
             if let Session::Postgres(pg) = session {
-                let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::replay::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+                let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
                 if sql.len() > 1 {
                     self.0 = pg.analyze_window(&sql).await.into_iter();
                 }
