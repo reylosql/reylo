@@ -1,0 +1,5 @@
+double_string_sum.sql: at_most_one () -> { id: int }
+joined_view_names.sql: many () -> { id: int, ok: tinyint(1)? }
+other_schema_view.sql: many () -> { id: bigint, points: bigint? }
+pascal_case_view_name.sql: at_most_one (id: int32) -> { id: int, ok: tinyint(1) }
+sys_view_name.sql: at_most_one (id: int32) -> { id: int, ok: tinyint(1) }
