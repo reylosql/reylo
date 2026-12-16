@@ -13,9 +13,7 @@ import { execute, type QueryModule } from "./run.ts";
 import { rowSource, type RowBuilder } from "../src/row.ts";
 import { sqlModule } from "../src/loader.ts";
 import type { Columns } from "../src/values.ts";
-import { closeSessions, driver, MODULE, mysqlDatabase, MYSQL, retypedWarnings } from "./helpers.ts";
-
-const mysqlLive = MYSQL ? false : "REYLO_TEST_MYSQL is not set";
+import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, retypedWarnings } from "./helpers.ts";
 
 /** The builder a build step writes for these names, as its source reads, counting its calls. */
 function counted(names: readonly string[]): RowBuilder & { calls: number } {
@@ -154,8 +152,14 @@ test("MySQL: the module's builder and the loop agree on names that are no identi
   }
 });
 
-test("mysql: a built module's rows on mysql2, mariadb and Drizzle, through each migration under select *, are the loop's, its builder taken only where the layout is the module's", { skip: mysqlLive, timeout: 120_000 }, async () => {
+test("mysql: a built module's rows on mysql2, mariadb and Drizzle, through each migration under select *, are the loop's, its builder taken only where the layout is the module's", { skip: mysqlLive, timeout: 120_000 }, async (t) => {
   const own = await mysqlDatabase("reylo_mysql_rows", "create table items (id int primary key, sku varchar(24) not null, qty int, code bigint not null, flag tinyint(1) not null, made datetime(3)); insert into items values (1, 'a', 2, 9007199254740993, 1, '2026-12-15 09:31:00.500'), (2, 'b', null, -3, 0, null)");
+  // What the test opens is closed after it, the last opened first, however far it got.
+  const closers: (() => unknown)[] = [() => own.drop(), () => closeSessions()];
+  t.after(async () => {
+    retypedWarnings.expected = false;
+    for (const close of closers.reverse()) await close();
+  });
   const root = mkdtempSync(join(tmpdir(), "reylo-mysql-rows-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
@@ -182,9 +186,13 @@ test("mysql: a built module's rows on mysql2, mariadb and Drizzle, through each 
   const u = new URL(own.url);
   const connection = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) };
   const mysql2Pool = driver("mysql2/promise").createPool({ ...connection, connectionLimit: 1 });
+  closers.push(() => mysql2Pool.end());
   const mysql2Callback = driver("mysql2").createPool({ ...connection, connectionLimit: 1 });
+  closers.push(() => new Promise((done) => mysql2Callback.end(done)));
   const maria = await driver("mariadb").createConnection({ ...connection, allowPublicKeyRetrieval: true });
+  closers.push(() => maria.end());
   const mariaCallback = driver("mariadb/callback").createConnection({ ...connection, allowPublicKeyRetrieval: true });
+  closers.push(() => new Promise((done) => mariaCallback.end(done)));
   await new Promise<void>((ok, no) => mariaCallback.connect((e: Error | null) => (e ? no(e) : ok())));
   const db = driver("drizzle-orm/mysql2").drizzle({ client: mysql2Pool });
   const clients: [string, unknown][] = [
@@ -214,38 +222,28 @@ test("mysql: a built module's rows on mysql2, mariadb and Drizzle, through each 
     }
     return [built.calls - before, rows];
   };
-  try {
-    // Every layout the module declares, on every client: the builder makes every row.
-    const [calls, rows] = await runAll(Object.keys(statements));
-    assert.equal(calls, rows);
-    const [first] = await modules.names![0].run(maria);
-    assert.equal(Object.getOwnPropertyDescriptor(first, "__proto__")?.value, 1);
-    assert.deepEqual((await modules.shared![0].run(mysql2Pool))[0], { k: "a", n: true });
-    // Each migration under `select *`: the result's own layout, built in a loop, until one leaves the table as the build had it. A
-    // column renamed in place, or retyped, keeps the module's name, as one a driver names otherwise does (`namesInResult`).
-    retypedWarnings.expected = true;
-    const migrations: [string, boolean][] = [
-      ["alter table items add column extra int default 3", false],
-      ["alter table items drop column extra", true],
-      ["alter table items rename column sku to tag", true],
-      ["alter table items add column sku varchar(24)", false],
-      ["alter table items drop column sku", true],
-      ["alter table items rename column tag to sku", true],
-      ["alter table items modify qty bigint", true],
-      ["alter table items drop column flag, add column flag tinyint(1) not null default 1", false],
-    ];
-    for (const [sql, layout] of migrations) {
-      await own.db.query(sql);
-      const [calls, rows] = await runAll(["all"]);
-      assert.equal(calls, layout ? rows : 0, sql);
-    }
-  } finally {
-    retypedWarnings.expected = false;
-    await mysql2Pool.end();
-    await new Promise((done) => mysql2Callback.end(done));
-    await maria.end();
-    await new Promise((done) => mariaCallback.end(done));
-    await closeSessions();
-    await own.drop();
+  // Every layout the module declares, on every client: the builder makes every row.
+  const [calls, rows] = await runAll(Object.keys(statements));
+  assert.equal(calls, rows);
+  const [first] = await modules.names![0].run(maria);
+  assert.equal(Object.getOwnPropertyDescriptor(first, "__proto__")?.value, 1);
+  assert.deepEqual((await modules.shared![0].run(mysql2Pool))[0], { k: "a", n: true });
+  // Each migration under `select *`: the result's own layout, built in a loop, until one leaves the table as the build had it. A
+  // column renamed in place, or retyped, keeps the module's name, as one a driver names otherwise does (`namesInResult`).
+  retypedWarnings.expected = true;
+  const migrations: [string, boolean][] = [
+    ["alter table items add column extra int default 3", false],
+    ["alter table items drop column extra", true],
+    ["alter table items rename column sku to tag", true],
+    ["alter table items add column sku varchar(24)", false],
+    ["alter table items drop column sku", true],
+    ["alter table items rename column tag to sku", true],
+    ["alter table items modify qty bigint", true],
+    ["alter table items drop column flag, add column flag tinyint(1) not null default 1", false],
+  ];
+  for (const [sql, layout] of migrations) {
+    await own.db.query(sql);
+    const [calls, rows] = await runAll(["all"]);
+    assert.equal(calls, layout ? rows : 0, sql);
   }
 });
