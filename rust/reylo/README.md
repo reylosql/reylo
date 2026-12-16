@@ -24,7 +24,7 @@ Add `reylo` and `sqlx` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-reylo = { version = "0.11", features = ["chrono", "uuid"] }
+reylo = { version = "0.13", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
 ```
 
