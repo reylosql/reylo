@@ -410,11 +410,36 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
   }
 });
 
-/** A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in it and the sends that carried them. */
-async function recording(url: string): Promise<{ url: string; count: (text: string) => number; sends: () => number; close: () => void }> {
+/**
+ * Each message of a stream of Postgres's protocol, by its type, as its bytes arrive in pieces of any size. A
+ * client's stream opens with its startup message, which has no type: `each` gets 0 for it.
+ */
+function postgresMessages(client: boolean, each: (type: number) => void): (bytes: Buffer) => void {
+  let buffered = Buffer.alloc(0);
+  let startup = client;
+  return (bytes) => {
+    buffered = Buffer.concat([buffered, bytes]);
+    for (;;) {
+      const at = startup ? 0 : 1;
+      if (buffered.length < at + 4) return;
+      const length = buffered.readInt32BE(at);
+      if (buffered.length < at + length) return;
+      each(startup ? 0 : buffered[0]!);
+      buffered = buffered.subarray(at + length);
+      startup = false;
+    }
+  };
+}
+
+/**
+ * A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in
+ * it, and counts the round trips they waited on: each request sent while the connection had none unanswered.
+ * Every request is answered with one ReadyForQuery: the startup, a simple query and the extended protocol's Sync.
+ */
+async function recording(url: string): Promise<{ url: string; count: (text: string) => number; trips: () => number; close: () => void }> {
   const { hostname, port } = new URL(url);
   let sent = "";
-  let sends = 0;
+  let trips = 0;
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     const upstream = connect(Number(port), hostname);
@@ -426,12 +451,25 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
         upstream.destroy();
       });
     }
+    let unanswered = 0;
+    const asked = postgresMessages(true, (type) => {
+      // The startup, a simple query ('Q') and a Sync ('S') each ask for a ReadyForQuery.
+      if (type !== 0 && type !== 0x51 && type !== 0x53) return;
+      if (unanswered === 0) trips++;
+      unanswered++;
+    });
+    const answered = postgresMessages(false, (type) => {
+      if (type === 0x5a) unanswered--;
+    });
     client.on("data", (bytes: Buffer) => {
-      sends++;
       sent += bytes.toString("latin1");
+      asked(bytes);
       upstream.write(bytes);
     });
-    upstream.pipe(client);
+    upstream.on("data", (bytes: Buffer) => {
+      answered(bytes);
+      client.write(bytes);
+    });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const at = new URL(url);
@@ -440,7 +478,7 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
   return {
     url: at.href,
     count: (text) => sent.split(text).length - 1,
-    sends: () => sends,
+    trips: () => trips,
     close: () => {
       for (const socket of sockets) socket.destroy();
       server.close();
@@ -507,10 +545,10 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     try {
       const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
       assert.equal(opened.status, "opened", JSON.stringify(opened));
-      const [catalogs, explains, sends] = [proxy.count(catalog), proxy.count(plans), proxy.sends()];
+      const [catalogs, explains, trips] = [proxy.count(catalog), proxy.count(plans), proxy.trips()];
       const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1, ...options })));
       assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
-      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, sends: proxy.sends() - sends };
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, trips: proxy.trips() - trips };
     } finally {
       p.end();
     }
@@ -527,10 +565,10 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     assert.equal(alone.explains, 5);
     assert.equal(alone.catalogs, alone.explains);
     assert.equal(together.catalogs, 1);
-    // Without plans, the analyses alone: their needs asked together reach the server in fewer sends than one statement's at a time.
+    // Without plans, the analyses alone: their needs asked together wait on fewer round trips than one statement's at a time.
     const [aloneUnplanned, togetherUnplanned] = [await answered(oneAtATime, statements, { scans: false }), await answered(atOnce, statements, { scans: false })];
     assert.deepEqual(togetherUnplanned.answers, aloneUnplanned.answers);
-    assert.ok(togetherUnplanned.sends < aloneUnplanned.sends, `${togetherUnplanned.sends} sends together, ${aloneUnplanned.sends} one at a time`);
+    assert.ok(togetherUnplanned.trips < aloneUnplanned.trips, `${togetherUnplanned.trips} round trips together, ${aloneUnplanned.trips} one at a time`);
     // Another session's lock is the statement's own that names its table: the statements queued behind it on the session the lock retired are analyzed on another.
     const locked = [statements[0]!, "select id from held", statements[1]!];
     const during = await sql.begin(async (tx: any) => {
