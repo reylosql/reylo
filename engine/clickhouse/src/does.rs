@@ -484,9 +484,12 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             }
         }
     }
-    // Views nested deeper than the engine reads.
+    // Views nested deeper than the engine reads, and the tables and dictionaries their calls name.
     if !trees.is_empty() || !materialized.is_empty() {
         unread(&mut capabilities);
+    }
+    if !named.is_empty() || !dictionary_names.is_empty() {
+        capabilities.unknown_tables();
     }
     Some(capabilities)
 }
@@ -886,6 +889,16 @@ mod tests {
         };
         assert!(reads_only(&nested(DEPTH - 1)));
         assert_eq!(nested(DEPTH), unread_capabilities());
+        // A Join table a call names in the deepest view the engine reads, which no round after asks of.
+        let mut server = Server::new().tree("joined", &query("app.v0", &[])).table("app", "j", "Join");
+        server.functions.push(("joinGet", "System", "Other"));
+        for depth in 0..DEPTH - 1 {
+            let text = format!("SELECT * FROM app.v{}", depth + 1);
+            let inner = if depth + 2 == DEPTH { query("system.one", &["FUNCTION id: 2, function_name: joinGet, function_type: ordinary, result_type: String\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            CONSTANT id: 4, constant_value: 'j', constant_value_type: String"]) } else { query(&format!("app.v{}", depth + 1), &[]) };
+            server = server.view(Box::leak(format!("v{depth}").into_boxed_str()), &text).tree(&text, &inner);
+        }
+        let joined = select(&server, "joined");
+        assert!(joined.tables_unknown() && reads_only(&joined), "{joined:?}");
     }
 
     #[test]
