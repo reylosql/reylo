@@ -280,6 +280,15 @@ test("reylo/vite takes the migrations of the project its project option names, a
   const own = reylo();
   own.configResolved({ root: app });
   assert.equal((await load(own))?.code, "export const embedded = undefined;\nexport const files = undefined;\n");
+  // Rolldown run outside Vite reads the path from its own working directory, which a workspace
+  // build sets to the package it builds; Vite's root, where there is one, wins over it.
+  const rolldown = reylo({ project: "../../packages/db" });
+  rolldown.options({ cwd: app });
+  assert.match((await load(rolldown))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  const vite = reylo({ project: "../../packages/db" });
+  vite.configResolved({ root: app });
+  vite.options({ cwd: db });
+  assert.match((await load(vite))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
   const none = reylo({ project: "." });
   none.configResolved({ root: app });
   await assert.rejects(load(none), /^Error: reylo: The project option names .*migrator, and its project has no migrations directory/);

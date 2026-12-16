@@ -360,7 +360,9 @@ test("a named directory gives the bundle its project's migrations, from wherever
     else process.env.REYLO_CONFIG = before;
   }
   // A project with no migrations, or a directory that isn't there, fails the build, rather than a deploy that finds none.
-  assert.match((await embeddedModule(app, true)).error ?? "", /^The project option names .*migrator, and its project has no migrations directory, .*migrator\/reylo\/migrations/);
+  const none = (await embeddedModule(app, true)).error ?? "";
+  assert.match(none, /^The project option names .*migrator, and its project has no migrations directory/);
+  assert.ok(none.includes(join(app, "reylo", "migrations")), none);
   assert.match((await embeddedModule(join(app, "nope"), true)).error ?? "", /^The project option names .*nope, which is not a directory/);
   // An empty migrations directory is a project before its first migration, and builds.
   mkdirSync(join(app, "reylo", "migrations"), { recursive: true });

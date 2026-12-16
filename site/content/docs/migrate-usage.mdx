@@ -160,6 +160,7 @@ import { defineConfig } from "tsdown";
 
 export default defineConfig({
   entry: ["src/index.ts"],
+  deps: { alwaysBundle: ["reylo", "@acme/db"] }, // tsdown leaves dependencies out by default
   plugins: [reylo({ project: "../../packages/db" })], // relative to the build's root
 });
 ```
