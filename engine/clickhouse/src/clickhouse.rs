@@ -800,12 +800,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
     let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
-    let (rows, tree, varying, typed_with, tree_text, values) = match run {
+    let (rows, tree, varying, typed_with, tree_text, values, worked) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
             Ok(rows) => {
                 let varying = vec![false; rows.len()];
-                (rows, tree, varying, parameters.columns(&first), asked.sql.clone(), None)
+                (rows, tree, varying, parameters.columns(&first), asked.sql.clone(), None, Vec::new())
             }
             Err(e) => return refuse(vec![server_error(sql, &lexed, &parameters, &asked, DESCRIBE, &e)]),
         },
@@ -826,7 +826,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
             let text = parameters.text(body, &lexed, &parameters.columns(&ran.base));
             let tree = if text.sql == asked.sql { tree } else { host.query(&format!("{TREE}{}", text.sql), Vec::new(), Scope::Statement)? };
-            (ran.rows, tree, ran.varying, ran.typed_with, text.sql, Some(parameters.text(body, &lexed, &ran.base).sql))
+            let worked: Vec<String> = ran.worked.iter().map(|choice| parameters.text(body, &lexed, choice).sql).collect();
+            (ran.rows, tree, ran.varying, ran.typed_with, text.sql, Some(parameters.text(body, &lexed, &ran.base).sql), worked)
         }
     };
     // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
@@ -841,11 +842,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
     // are: with no value known, and where that fails, with the values the search the statement's
-    // own are found with finds for the state ([`searched`]) and the ones it found with the tables'
-    // rows, as it runs with them, since a value lets ClickHouse fold away a branch it otherwise
-    // computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN no value
-    // settles) is then never run; and where every table read as empty fails so, each table alone
-    // read as empty is a state too.
+    // own are found with finds for the state ([`searched`]) and every set of them it found with the
+    // tables' rows, as it runs with them, since a value lets ClickHouse fold away a branch it
+    // otherwise computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN
+    // no value settles) is then never run; and where every table read as empty fails so, each
+    // table alone read as empty is a state too.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -864,11 +865,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             Err(e) if lexed.placeholders.is_empty() => Some((Vec::new(), Some(e))),
             Err(e) => {
                 let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
-                let (first, second, base) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)), values.as_deref().map(|text| describe(text)));
+                let (first, second) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)));
+                let known: Vec<_> = worked.iter().map(|text| describe(text)).collect();
                 let tried = searched(&lexed, &parameters, first?, second?, &valued)?;
                 let mut found: Vec<Rows> = tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect();
-                if let Some(base) = base {
-                    found.extend(base?.ok());
+                for answer in known {
+                    found.extend(answer?.ok());
                 }
                 Some((found, Some(e)))
             }
@@ -1076,6 +1078,8 @@ struct Ran {
     rows: Rows,
     /// The values the statement describes with: each parameter's constant.
     base: Choice,
+    /// Every set of values the statement described with, `base` first.
+    worked: Vec<Choice>,
     /// How each parameter is written in the describe the types are of.
     typed_with: Choice,
     /// The parameters the server reads as constants, each by the index of its first placeholder.
@@ -1287,7 +1291,13 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
             row
         })
         .collect();
-    Some(Ok(Ran { rows, base, typed_with, constants, varying }))
+    let mut worked = vec![base.clone()];
+    for (choice, answer) in &tried {
+        if answer.is_ok() && !worked.contains(choice) {
+            worked.push(choice.clone());
+        }
+    }
+    Some(Ok(Ran { rows, base, worked, typed_with, constants, varying }))
 }
 
 /// Why the statement describes with no value tried for its parameters: the diagnostics of each
