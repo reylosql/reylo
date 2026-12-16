@@ -497,39 +497,57 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
     }
 }
 
-/// A bounded slice from the native CLI. Each statement keeps its own replay, including its
-/// round limit and any refusals. Only the outstanding requests and successful cache are shared.
-/// A session-ending error belongs to the statement that asked, never to the first open slot:
-/// the caller runs unfinished statements individually. The same fallback keeps a shared failure
-/// from spending another statement's round budget on retries.
+/// Statements a host analyzes together, a bounded window of them: the inputs of `reylo analyze` and
+/// `reylo lint`, or the `run`s a type check sends the engine's program at once. Each statement
+/// keeps its own replay, including its round limit and any refusals. Only the outstanding requests
+/// and successful cache are shared. A statement goes on through every round the cache answers in
+/// full, so one whose answers are kept finishes without waiting on another's. A session-ending
+/// error belongs to the statement that asked, never to the first open slot: the caller runs
+/// unfinished statements individually. The same fallback keeps a shared failure from spending
+/// another statement's round budget on retries.
 #[doc(hidden)]
 pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
     let mut answers = vec![Answers::new(); sql.len()];
     let askers: Vec<u64> = sql.iter().map(|text| statement(text)).collect();
     let mut results: Vec<_> = sql.iter().map(|_| None).collect();
+    let mut rounds = vec![0; sql.len()];
     let stops = |error: &ReplayError<A::Error>| matches!(error, ReplayError::Host(host) if answerer.ends_session(host));
-    for _ in 0..ROUNDS {
+    loop {
         let mut pending = Vec::new();
         let mut owners = HashMap::<String, Vec<usize>>::new();
         for (at, &statement) in sql.iter().enumerate() {
-            if results[at].is_some() {
-                continue;
-            }
-            match round::<Db>(statement, &mut answers[at]) {
-                Ok(Round::Done(analysis)) => results[at] = Some(Ok(*analysis)),
-                Err(message) => results[at] = Some(Err(ReplayError::Engine(message))),
-                Ok(Round::Needs(needs)) => {
-                    for need in needs {
-                        if let Some(known) = cache.get(&need, askers[at]) {
-                            answers[at].insert(id(&need).to_string(), known.clone());
-                        } else {
-                            let waiting = owners.entry(id(&need).to_string()).or_default();
-                            if waiting.is_empty() {
-                                pending.push(need);
-                            }
-                            waiting.push(at);
-                        }
+            while results[at].is_none() {
+                if rounds[at] == ROUNDS {
+                    results[at] = Some(Err(ReplayError::Unsettled));
+                    break;
+                }
+                rounds[at] += 1;
+                let needs = match round::<Db>(statement, &mut answers[at]) {
+                    Ok(Round::Done(analysis)) => {
+                        results[at] = Some(Ok(*analysis));
+                        break;
                     }
+                    Err(message) => {
+                        results[at] = Some(Err(ReplayError::Engine(message)));
+                        break;
+                    }
+                    Ok(Round::Needs(needs)) => needs,
+                };
+                let mut asks = false;
+                for need in needs {
+                    if let Some(known) = cache.get(&need, askers[at]) {
+                        answers[at].insert(id(&need).to_string(), known.clone());
+                    } else {
+                        let waiting = owners.entry(id(&need).to_string()).or_default();
+                        if waiting.is_empty() {
+                            pending.push(need);
+                        }
+                        waiting.push(at);
+                        asks = true;
+                    }
+                }
+                if asks {
+                    break;
                 }
             }
         }
@@ -567,10 +585,6 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
             return results;
         }
     }
-    for slot in &mut results {
-        slot.get_or_insert(Err(ReplayError::Unsettled));
-    }
-    results
 }
 
 /// Poll together, leaving open requests in their own slots if an error ends the session.
@@ -1001,6 +1015,29 @@ mod tests {
         let mut counting = Counting::default();
         run::<Toy, _>("same", &mut counting, &mut cache).unwrap();
         assert_eq!((counting.describes, counting.queries), (1, 0));
+    }
+
+    /// A statement whose answers the cache keeps finishes in a window though another statement's
+    /// need ends the session, as it would alone: it waits on no round of another's.
+    #[test]
+    fn a_statement_the_cache_answers_finishes_whatever_ends_the_others() {
+        // Two rounds: the describe, then the version once the describe is answered.
+        struct Twice;
+        impl Database for Twice {
+            const DIALECT: Dialect = Dialect::Postgres;
+            const FINGERPRINT: &'static str = "twice";
+            type Describe = String;
+
+            fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+                let _described = host.describe(sql)?;
+                Toy::analyze(sql, host)
+            }
+        }
+        let mut cache = AnswerCache::until_cleared();
+        ready(run_async::<Twice, _>("kept", &mut Counting::default(), &mut cache)).unwrap();
+        let results = settled(run_window::<Twice, _>(&["kept", "new"], &Lost { on_describe: true }, &mut cache));
+        assert_eq!(said(results[0].as_ref().unwrap().as_ref().unwrap()), "described kept | \"18.0\"");
+        assert!(matches!(&results[1], Some(Err(ReplayError::Host(e))) if e == "connection lost"));
     }
 
     #[test]

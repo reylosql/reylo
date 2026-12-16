@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { REYLO_VERSION } from "../src/engine.ts";
 import { nativeBinary } from "../src/native.ts";
 import { embeddedModule, lockChecksum, projectFiles, projectMigrations, readLock, schemaChecksum } from "../src/embedded-module.ts";
+import { workspace } from "./helpers.ts";
 
 // What Reylo's bundler plugins put in place of reylo's placeholder module: the migrations `reylo
 // migrate deploy` runs, in its order, which each Durable Object holds its history against when it
@@ -332,4 +333,42 @@ test("no module reads reylo's placeholder with `in`, on which webpack and Rspack
     }
   }
   assert.ok(readers > 0);
+});
+
+// A bundler plugin's `project` option names the project whose migrations the bundle carries,
+// where the build runs in another package: an app, or the tests of one, that runs the migrations
+// a database package owns.
+test("a named directory gives the bundle its project's migrations, from wherever the build runs, and fails the build where there are none", async () => {
+  const { db, app } = workspace();
+  const want = `export const embedded = [{"name":"init.sql","sql":"create table users (id integer primary key);\\n"}];\nexport const files = {"files":[["init.sql","create table users (id integer primary key);\\n"]]};\n`;
+  // The build's own project has none.
+  assert.equal((await embeddedModule(app)).code, "export const embedded = undefined;\nexport const files = undefined;\n");
+  // The project's directory, or any directory in it.
+  for (const dir of [db, join(db, "reylo", "migrations")]) {
+    const named = await embeddedModule(dir, true);
+    assert.equal(named.error, undefined);
+    assert.equal(named.code, want);
+    assert.ok(named.dirs.includes(join(db, "reylo", "migrations")));
+  }
+  // The option names the project for this build alone, whatever REYLO_CONFIG names for the process.
+  const before = process.env.REYLO_CONFIG;
+  process.env.REYLO_CONFIG = join(app, ".reylo.yaml");
+  try {
+    assert.equal((await embeddedModule(db, true)).code, want);
+  } finally {
+    if (before === undefined) delete process.env.REYLO_CONFIG;
+    else process.env.REYLO_CONFIG = before;
+  }
+  // A project with no migrations, or a directory that isn't there, fails the build, rather than a deploy that finds none.
+  const none = (await embeddedModule(app, true)).error ?? "";
+  assert.match(none, /^The project option names .*migrator, and its project has no migrations directory/);
+  assert.ok(none.includes(join(app, "reylo", "migrations")), none);
+  assert.match((await embeddedModule(join(app, "nope"), true)).error ?? "", /^The project option names .*nope, which is not a directory/);
+  // Nor does a variable the deploy's settings name, which nothing sets, hide that there are none.
+  writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  exclude:\n    tables: [\"${UNSET_IN_THIS_TEST}\"]\n");
+  assert.match((await embeddedModule(app, true)).error ?? "", /its project has no migrations directory/);
+  rmSync(join(app, ".reylo.yaml"));
+  // An empty migrations directory is a project before its first migration, and builds.
+  mkdirSync(join(app, "reylo", "migrations"), { recursive: true });
+  assert.equal((await embeddedModule(app, true)).error, undefined);
 });

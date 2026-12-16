@@ -1,0 +1,1 @@
+select c.id, l.s, k.m from customers c cross join lateral (select sum(v.x + c.id) as s from (values (1), (2)) v (x)) l cross join lateral (select max(v.x) as m from (values (10)) v (x) where v.x < c.tier) k

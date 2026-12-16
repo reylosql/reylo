@@ -360,11 +360,11 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 }
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false, unprepared = false): Promise<unknown[]> {
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
-  if (unprepared || refusesPrepares.has(preparesKey(m))) {
+  if (refusesPrepares.has(preparesKey(m))) {
     answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
   } else {
     try {
@@ -631,7 +631,7 @@ const geometryColumns = new WeakMap<Columns, boolean>();
  * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
  * (asWritten).
  */
-export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false, unprepared = false): Promise<unknown[]> {
+export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
   // A statement whose documents hold a decimal reads every JSON value from its text, with its numbers' texts, where mariadb's own JSON.parse would round them.
   const geometry = columns !== undefined && holdsGeometry(columns);
@@ -662,7 +662,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
   // where it has the statement prepared already, so one run could overtake another: each run on a
   // connection waits for the one before it to answer, and keeps its turn through a retry on query().
   const result: unknown =
-    typeof c.execute === "function" && !refusesPrepares.has(key) && !unprepared
+    typeof c.execute === "function" && !refusesPrepares.has(key)
       ? await inTurn(pool ? undefined : c, true, async (handed) => {
           try {
             // A run before this one may have found that the server refuses prepared statements.
@@ -945,7 +945,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, readsExactJson(query.nonFinite), query.unprepared);
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
   },
 };
 
@@ -958,7 +958,7 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite), query.unprepared) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
   },
 };
 

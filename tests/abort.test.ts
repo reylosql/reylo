@@ -46,29 +46,27 @@ test("an aborted signal rejects with its reason and touches nothing: .run() and 
 
 test("the options are { signal }, and on Postgres { savepoint }, and anything else is refused before the statement runs", async () => {
   const signal = new AbortController().signal;
-  await assert.rejects(one.run(untouchable, {}, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal, savepoint }; got an AbortSignal itself: pass { signal }." });
+  await assert.rejects(one.run(untouchable, {}, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got an AbortSignal itself: pass { signal }." });
   await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal and savepoint; got "sginal".' });
   await assert.rejects(one.run(untouchable, {}, { signal: "soon" } as never), { name: "TypeError", message: "The option signal takes an AbortSignal; got string." });
-  await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal, savepoint }; got null." });
+  await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got null." });
   // A signal among the parameters, which a statement that takes none would otherwise ignore.
   await assert.rejects(one.run(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, {}, { signal })." });
   await assert.rejects(sleep.run(untouchable, { s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, { ... }, { signal })." });
 });
 
-test(".runSync() and .trySync() take { savepoint } alone, the function .bindClient() returns no options, and each refuses a signal before the statement runs", async () => {
+test(".runSync(), .trySync() and the function .bindClient() returns take no options, and refuse a signal before the statement runs", async () => {
   const signal = new AbortController().signal;
-  for (const method of [".runSync()", ".trySync()"] as const) {
-    const run = (...args: unknown[]) => ((method === ".runSync()" ? one.runSync : one.trySync) as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
+  for (const options of [{ signal }, signal, {}, null, { sginal: signal }]) {
+    const run = (...args: unknown[]) => (one.runSync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
+    const tryRun = (...args: unknown[]) => (one.trySync as (...a: unknown[]) => unknown)(untouchable, {}, ...args);
+    assert.throws(() => run(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .runSync() takes the parameters alone." });
     // Thrown, never returned as the database's error.
-    assert.throws(() => run({ signal }), { name: "TypeError", message: `${method} takes no signal: only .run() and .try() do.` });
-    assert.throws(() => run(signal), { name: "TypeError", message: `The options after the parameters are an object, { savepoint }; got an AbortSignal: ${method} takes no signal, only .run() and .try() do.` });
-    assert.throws(() => run(null), { name: "TypeError", message: "The options after the parameters are an object, { savepoint }; got null." });
-    assert.throws(() => run({ sginal: signal }), { name: "TypeError", message: 'The options after the parameters take savepoint alone; got "sginal".' });
-    assert.throws(() => run({}, {}), { name: "TypeError", message: `${method} takes the parameters and its options, { savepoint }, alone.` });
+    assert.throws(() => tryRun(options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: .trySync() takes the parameters alone." });
   }
   // The function .bindClient() returns is a callback too, so only an argument that carries a signal is refused.
   for (const options of [{ signal }, signal]) {
-    await assert.rejects((one.bindClient(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "Only .run(), .try(), .runSync() and .trySync() take options after the parameters: the function .bindClient() returns takes the parameters alone." });
+    await assert.rejects((one.bindClient(untouchable) as (...a: unknown[]) => Promise<unknown>)({}, options), { name: "TypeError", message: "Only .run() and .try() take options after the parameters: the function .bindClient() returns takes the parameters alone." });
   }
   // Its index and array, as Array.prototype.map passes them, go through.
   const db = new DatabaseSync(":memory:");

@@ -1,6 +1,6 @@
 //! The `.sql` files a command names: a file, a directory searched for `.sql` files, or a glob in
 //! quotes, which Reylo expands itself so that `'src/**/*.sql'` reads the same in every shell.
-//! `reylo analyze` and `reylo generate` read their paths with it, and `reylo generate typescript`
+//! `reylo analyze` and `reylo generate` read their paths with it, and `reylo generate:typescript`
 //! reads them the same way (src/generate.ts): both are held to file-cases.json.
 
 use std::path::{Component, Path, PathBuf};
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(sql_files("nowhere", &dir).unwrap_err(), "nowhere does not exist");
     }
 
-    /// Every case of file-cases.json, which `reylo generate typescript` is held to as well
+    /// Every case of file-cases.json, which `reylo generate:typescript` is held to as well
     /// (tests/generate.test.ts): the files the paths name, or the messages that say why there are none.
     #[test]
     fn the_paths_read_as_file_cases_says() {

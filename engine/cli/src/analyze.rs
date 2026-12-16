@@ -34,7 +34,7 @@ Formats:
   yaml                      The type descriptor, a YAML document per statement
   typescript                Its parameters and what .run() resolves to, as
                             TypeScript types
-  rust                      Its module for sqlx, as reylo generate -g rust-sqlx
+  rust                      Its module for sqlx, as reylo generate:rust-sqlx
                             writes it
 
 The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
@@ -56,7 +56,7 @@ enum Format {
     Yaml,
     /// Its parameters and what `.run()` resolves to ([`crate::typescript`]).
     TypeScript,
-    /// Its module for sqlx, as `reylo generate -g rust-sqlx` writes it.
+    /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
 }
 
@@ -228,7 +228,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// What a command that reads statements reads: each statement, and the project it is read with and
 /// the database that project names, as `reylo analyze` and `reylo lint` find them. A file's project
-/// is its own directory's, as the type check, a build and `reylo generate typescript` find it, so a
+/// is its own directory's, as the type check, a build and `reylo generate:typescript` find it, so a
 /// workspace's package is read with its own from the workspace's root too; a statement of no file
 /// takes the working directory's.
 pub(crate) struct Target {
@@ -531,7 +531,7 @@ impl Window {
         let database = target.database(input);
         if self.0.len() == 0 {
             if let Session::Postgres(pg) = session {
-                let sql: Vec<_> = target.inputs[at..].iter().take(8).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+                let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
                 if sql.len() > 1 {
                     self.0 = pg.analyze_window(&sql).await.into_iter();
                 }

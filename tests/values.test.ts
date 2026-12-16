@@ -936,6 +936,21 @@ test("a value goes into a document as JSON.stringify writes it, but for NaN, the
   // A value written as it is, and a BigInt, which JSON.stringify throws on, as its digits.
   assert.equal(writeJson({ big: new RawJson("12345678901234567890") }, "sqlite", fail), `{"big":12345678901234567890}`);
   assert.equal(writeJson({ z: -0, big: 1n }, "postgres", fail), `{"z":-0,"big":1}`);
+  // A document written as it is keeps every number and string as its text says, a key that names
+  // an index first as in any object.
+  const documents = { plain: new RawJson(`{"1":1,"b":[true,null,"x",2.5e-7]}`), kept: new RawJson(String.raw`{"z":-0e0,"n":123456789012345678901,"s":"a","1":2,"a":[1.0,9e999]}`) };
+  assert.equal(writeJson(documents, "sqlite", fail), String.raw`{"plain":{"1":1,"b":[true,null,"x",2.5e-7]},"kept":{"1":2,"z":-0e0,"n":123456789012345678901,"s":"a","a":[1.0,9e999]}}`);
+});
+
+test("a value refused inside a document is named by its JSON Pointer, however deep, past a shared object or a toJSON()", () => {
+  const fail = (message: string): never => {
+    throw new TypeError(message);
+  };
+  assert.throws(() => writeJson({ x: [{ "a/b": { "~": NaN } }] }, "mysql", fail, "/root"), /^TypeError: at \/root\/x\/0\/a~1b\/~0 is NaN, which MySQL holds no value for/);
+  assert.throws(() => writeJson({ list: [1, { n: 2n ** 63n }] }, "sqlite", fail), /^TypeError: at \/list\/1\/n is the BigInt 9223372036854775808, which SQLite reads from JSON as a float/);
+  const shared = { ok: 1 };
+  assert.throws(() => writeJson({ a: shared, b: [shared, { c: shared, bad: [Infinity] }] }, "postgres", fail), /^TypeError: at \/b\/1\/bad\/0 is Infinity, which JSON holds no number for/);
+  assert.throws(() => writeJson({ doc: { toJSON: () => ({ inner: [1, { "x~y": -Infinity }] }) } }, "mysql", fail), /^TypeError: at \/doc\/inner\/1\/x~0y is -Infinity, which MySQL holds no value for/);
 });
 
 test("a row converts each name's last column by that column's own mask, by position beside the columns", () => {

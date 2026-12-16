@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import turbo from "reylo/turbopack";
 import loader, { rule } from "../src/webpack.ts";
-import { closeSessions } from "./helpers.ts";
+import { closeSessions, workspace } from "./helpers.ts";
 
 const SQL = "select id, email from users where id = :id";
 const env = Object.fromEntries(["DATABASE_URL", "REYLO_ANALYSIS_URL", "REYLO_CONFIG"].map((name) => [name, process.env[name]]));
@@ -195,6 +195,21 @@ test("rule() sends .sql files and reylo's placeholder, in the package and in a c
   assert.equal(use, "reylo/webpack");
   for (const path of ["/app/q.sql", "/app/node_modules/reylo/src/embedded-migrations.js", "/repo/src/embedded-migrations.ts"]) assert.ok(matches.test(path), path);
   for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs", "/app/old-embedded-migrations.js"]) assert.ok(!matches.test(path), path);
+});
+
+// The `project` option reaches the loader through the rule's options, as webpack, Rspack and
+// Turbopack hand a loader its options, and names the project relative to the build's context.
+test("rule(options) hands the loader its project option, which names the project whose migrations the bundle carries", async () => {
+  const { app } = workspace();
+  assert.deepEqual(rule({ project: "../../packages/db" }).use, { loader: "reylo/webpack", options: { project: "../../packages/db" } });
+  assert.throws(() => rule({ dir: "x" } as never), /takes no "dir" option/);
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const load = (options: unknown) => new Promise<string>((done, fail) =>
+    loader.call({ resourcePath: placeholder, rootContext: app, getOptions: () => options, addDependency: () => {}, addContextDependency: () => {}, emitWarning: () => {}, async: () => (error, code) => (error ? fail(error) : done(code!)) }, readFileSync(placeholder, "utf8")),
+  );
+  assert.match(await load({ project: "../../packages/db" }), /init\.sql/);
+  assert.equal(await load({}), "export const embedded = undefined;\nexport const files = undefined;\n");
+  await assert.rejects(load({ project: "." }), /reylo: The project option names .*migrator, and its project has no migrations directory/);
 });
 
 test("Turbopack alone confines SQL and migration watches to its root, without changing what the loader reads", async () => {

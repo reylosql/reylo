@@ -1127,7 +1127,7 @@ test("Postgres: the DateStyle error is no part of another style's entry, so it g
   }
 });
 
-test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type check write one entry, and each reads the other's as its own", { skip: live }, async () => {
+test("Postgres: under another DateStyle, reylo generate:rust-sqlx and the type check write one entry, and each reads the other's as its own", { skip: live }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_datestyle_rust", "create table orders (id int primary key, ships_on date not null)");
   const statement = "select id, ships_on from orders where id = :id\n";
   // A crate whose reylo reads dates as chrono's, and a package, in one directory, which share reylo/.cache/.
@@ -1142,7 +1142,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     return root;
   };
   const generated = (root: string) => {
-    const run = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
+    const run = spawnSync(nativeBinary(), ["generate:rust-sqlx", "q.sql", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr + run.stdout);
     return readFileSync(join(root, "queries.rs"), "utf8");
   };
@@ -1193,7 +1193,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     assert.equal(a.analyzedAt, b.previous.at);
     assert.equal(a.previous.schema, b.schema);
     await sql.unsafe("alter table orders alter ships_on drop not null");
-    const ts = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "typescript", "--out", "queries.ts"], { cwd: shared, encoding: "utf8" });
+    const ts = spawnSync(nativeBinary(), ["generate:typescript", "q.sql", "--out", "queries.ts"], { cwd: shared, encoding: "utf8" });
     assert.equal(ts.status, 0, ts.stderr + ts.stdout);
     assert.equal(JSON.parse(entry(shared).text).analyzedAt, b.at);
     await sql.unsafe("alter table orders alter ships_on set not null");
@@ -1891,10 +1891,11 @@ test("a MySQL server is not refused: the type check goes on to read its schema",
     const schema = await session.schema();
     assert.ok(!schema.fatal);
     assert.match(schema.value ?? "", /^[0-9a-f]{16}$/);
-    // The version, the bound on waiting for a table's lock, then the schema's fingerprint.
+    // The version, the results' character set, the bound on waiting for a table's lock, then the schema's fingerprint.
     assert.equal(server.queries[0], "select version()");
-    assert.equal(server.queries[1], "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
-    assert.equal(server.queries.length, 3);
+    assert.equal(server.queries[1], "select @@session.character_set_results");
+    assert.equal(server.queries[2], "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
+    assert.equal(server.queries.length, 4);
   } finally {
     await session.close();
     await server.close();
