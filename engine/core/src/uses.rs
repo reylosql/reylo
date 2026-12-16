@@ -59,7 +59,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typ
         Typing::Shared(at) => {
             let rewritten = crate::lex::rewrite(sql, &lexed, dialect.binds());
             match at(&rewritten.sql) {
-                Some(at) => rewritten.spans.iter().map(|&(_, _, start, _)| at.contains(&start)).collect(),
+                Some(at) => {
+                    let at: HashSet<usize> = at.into_iter().collect();
+                    rewritten.spans.iter().map(|&(_, _, start, _)| at.contains(&start)).collect()
+                }
                 None => vec![true; lexed.placeholders.len()],
             }
         }

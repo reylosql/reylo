@@ -470,6 +470,12 @@ impl MysqlText {
         let set = |name: &str| mode.split(',').any(|m| m.trim().eq_ignore_ascii_case(name));
         MysqlText { backslash_escapes: !set("NO_BACKSLASH_ESCAPES"), ansi_quotes: set("ANSI_QUOTES") }
     }
+
+    /// Whether the readings may read `sql` apart: they differ only on a backslash and a double
+    /// quote, so a statement with neither is read alike by every one.
+    pub fn may_differ(sql: &str) -> bool {
+        sql.contains(['\\', '"'])
+    }
 }
 
 /// From the quote at `i`, the offset one past the closing one, or `None` if the text ends first.

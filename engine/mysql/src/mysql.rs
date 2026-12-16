@@ -196,7 +196,7 @@ pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
 fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let read = |text| lex::lex_mysql(sql, lex::Named::Dialect, text);
     let first = read(MysqlText::default());
-    let alike = MysqlText::ALL.iter().all(|&text| read(text) == first);
+    let alike = !MysqlText::may_differ(sql) || MysqlText::ALL.iter().all(|&text| text == MysqlText::default() || read(text) == first);
     let quoted = first.as_ref().is_ok_and(|l| {
         l.opaque.iter().any(|&(start, end)| {
             let span = &sql[start..end];
@@ -210,6 +210,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
         rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(MysqlText::of_mode))
     };
     let lexed = match text {
+        Some(text) if text == MysqlText::default() => first,
         Some(text) => read(text),
         None if alike => first,
         None => {
@@ -281,10 +282,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
-    // Each name's first `?`, which carries the server's type for it, and its first placeholder.
+    // Each name's first `?`, which carries the server's type for it. Each placeholder is a `?` of
+    // its own, in text order, so it is also the name's first placeholder.
     let places = lex::first_places(rewritten.order.iter().map(String::as_str));
-    let uses = lex::first_places(lexed.placeholders.iter().map(|p| p.name.as_str()));
-    let first_use = |name: &str| uses.get(name).map(|&k| &lexed.placeholders[k]);
+    let first_use = |name: &str| places.get(name).map(|&k| &lexed.placeholders[k]);
     // A parameter alone as a sort key inside an aggregate or a parenthesized query refuses the
     // statement before the prepare, which may send no definition for it ([`unprepared_keys`]). It is
     // the error any parameter as a whole sort key is ([`constant_keys`]), with nothing typed.
