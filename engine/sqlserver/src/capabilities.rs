@@ -22,7 +22,7 @@ use crate::host::Host;
 use crate::reads::{HELD, OUTSIDE};
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::host::{as_str, Lazy};
-use reylo_engine_core::types::{Access, Capabilities};
+use reylo_engine_core::types::{Access, Capabilities, CapabilityTables};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -336,6 +336,12 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
     for (name, access) in named {
         capabilities.touch(name, access);
     }
+    // A batch that writes rows names a table it writes: one that names none lost what it writes
+    // on the way, which may be any table, with its triggers.
+    if writes && !unknown && !matches!(&capabilities.tables, CapabilityTables::Named(t) if t.values().any(|a| *a == Access::Write)) {
+        unknown = true;
+        unseen(true, capabilities);
+    }
     unknown
 }
 
@@ -372,7 +378,6 @@ pub fn qualified(schema: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reylo_engine_core::types::CapabilityTables;
 
     /// A row of [`CATALOG`]: the object, the one it was reached through, the access, why it is
     /// unread, the root and its kind, the object's type, schema, name and body.
@@ -451,6 +456,13 @@ mod tests {
         }
         let (c, unknown) = caps(&[row(None, None, 0, None, Some(("missing", 0)), None, None, None)]);
         assert!(unknown && !c.ddl && !c.external);
+        // A batch that writes, of whose names the catalog shows none written, lost its write.
+        let mut c = Capabilities::default();
+        assert!(reached(&[row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None)], false, true, &mut c));
+        assert!(c.ddl && c.transaction && c.session && c.external);
+        let mut c = Capabilities::default();
+        assert!(!reached(&[row(Some(10), None, 2, None, Some(("t", 0)), Some("U"), Some("t"), None)], false, true, &mut c));
+        assert_eq!(tables(&c), [("dbo.t".to_string(), Access::Write)]);
         // A catalog the session does not see whole, a walk cut off, a DDL trigger on DDL.
         let mut hidden = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
         hidden[14] = json!(0);
