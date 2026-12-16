@@ -59,6 +59,11 @@ struct Connection {
     /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
     /// connection first ([`Connection::fresh`]).
     stale: bool,
+    /// The session's `lock_wait_timeout` as the last plan found it and left it ([`Connection::scans`]),
+    /// while nothing else may have set it: nothing the engine runs between plans does, and the
+    /// host's own query, the editor's setup, a connection opened again and a plan that couldn't put
+    /// it back each forget it.
+    lock_wait: Option<u64>,
 }
 
 impl Connection {
@@ -78,17 +83,24 @@ impl Connection {
     /// The plan runs with no `character_set_results`, as the analysis does ([`Results`], which holds
     /// it already after an analysis), so that every name comes back in its own set, the catalog's
     /// UTF-8, whatever set the host gave the session: in another, a name it can't hold reads as `?`
-    /// and finds no index. The session's own `lock_wait_timeout` is put back after, by its number.
+    /// and finds no index. The session's own `lock_wait_timeout` is put back after, by its number,
+    /// which the next plan then takes as it is ([`Connection::lock_wait`]); a session at a second
+    /// already is planned as it is.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         self.results.hold(&mut self.conn).await;
-        let kept: Option<u64> = self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten();
+        let kept: Option<u64> = match self.lock_wait.take() {
+            Some(kept) => Some(kept),
+            None => self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten(),
+        };
         let bounded = match kept {
+            Some(1) | None => false,
             Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
-            None => false,
         };
         let mut planned = plan(&mut self.conn, analysis).await;
+        self.lock_wait = kept;
         if let (true, Some(kept)) = (bounded, kept) {
             if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
+                self.lock_wait = None;
                 planned = planned.and(Err(answers::failed(e, |m| m)));
             }
         }
@@ -104,6 +116,7 @@ impl Connection {
     /// The rows of a query the host runs itself, under the session's own `character_set_results`,
     /// which it may read text in or set another of. Where that can't be put back, the query isn't run.
     async fn query(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
+        self.lock_wait = None;
         self.rows(text, true).await
     }
 
@@ -159,6 +172,7 @@ impl Connection {
         }
         self.conn = conn;
         self.results = Results::default();
+        self.lock_wait = None;
         Ok(())
     }
 
@@ -257,7 +271,7 @@ impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false }, version })
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, lock_wait: None }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -268,6 +282,7 @@ impl Session {
     /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement here runs none of its code.
     pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
         let setup = format!("set session lock_wait_timeout = {seconds}");
+        self.connection.lock_wait = None;
         mysql_async::prelude::Queryable::query_drop(&mut self.connection.conn, &setup).await.map_err(|e| e.to_string())?;
         self.connection.setup = Some(setup);
         Ok(())
@@ -348,7 +363,7 @@ impl Program for Mysql {
                     Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, lock_wait: None });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -1007,6 +1022,73 @@ mod tests {
             for db in [&name, &other] {
                 admin.query_drop(format!("drop database {db}")).await.unwrap();
             }
+        });
+    }
+
+    /// A plan of `analysis` on `connection`, and the statements its session ran for it, as
+    /// performance_schema records them, which `admin` reads. A statement the session runs after the
+    /// plan, which the server starts only once those before it are recorded, closes the list.
+    async fn planned_with(admin: &mut Conn, connection: &mut Connection, analysis: &Analysis) -> (Result<crate::scans::Planned, Value>, Vec<String>) {
+        let history = "select h.event_id, h.sql_text from performance_schema.events_statements_history h join performance_schema.threads t using (thread_id) where t.processlist_id = ? and h.event_name like 'statement/sql/%' order by h.event_id";
+        let session = connection.conn.id();
+        connection.conn.query_drop("do 0").await.unwrap();
+        let before: Vec<(u64, Option<String>)> = admin.exec(history, (session,)).await.unwrap();
+        let since = before.iter().map(|(id, _)| *id).max().unwrap_or(0);
+        let planned = connection.scans(analysis).await;
+        connection.conn.query_drop("do 0").await.unwrap();
+        let after: Vec<(u64, Option<String>)> = admin.exec(history, (session,)).await.unwrap();
+        (planned, after.into_iter().filter(|(id, _)| *id > since).filter_map(|(_, text)| text).filter(|text| text != "do 0").collect())
+    }
+
+    /// A plan waits on a lock a second at most and puts the session's `lock_wait_timeout` back,
+    /// asking the server what it is only where something other than a plan may have set it since:
+    /// the host's query, a connection opened again, or a plan that couldn't put it back. A session
+    /// waiting a second already is planned as it is.
+    #[test]
+    fn a_plan_asks_the_sessions_lock_wait_timeout_only_where_something_else_may_have_set_it() {
+        live(|base| async move {
+            let name = format!("reylo_plan_lock_wait_{}", std::process::id());
+            let url = format!("{}/{name}", base.trim_end_matches('/'));
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            for sql in [format!("drop database if exists {name}"), format!("create database {name}"), format!("create table {name}.t (id int primary key, n varchar(20))"), format!("insert into {name}.t values (1, 'a'), (2, 'b')")] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let asked = "select @@session.lock_wait_timeout";
+            let set = |n: u64| format!("set session lock_wait_timeout = {n}");
+            let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
+            let mut connection = Session::open(&url).await.expect("the test server").connection;
+            let analysis = connection.analyze("select id from t where n = :n").await.expect("analyzed");
+            // What the host sets before the plan, whether the plan asks, and what it sets.
+            for (host, asks, writes) in [(None, true, vec![set(1), set(10)]), (None, false, vec![set(1), set(10)]), (Some(7), true, vec![set(1), set(7)]), (None, false, vec![set(1), set(7)]), (Some(1), true, vec![]), (None, false, vec![])] {
+                if let Some(n) = host {
+                    connection.query(set(n)).await.expect("set");
+                }
+                let (planned, ran) = planned_with(&mut admin, &mut connection, &analysis).await;
+                assert_eq!(planned.expect("planned").scans.len(), 1, "{host:?}");
+                assert_eq!(ran.iter().any(|s| s == asked), asks, "{host:?}: {ran:?}");
+                assert_eq!(ran.iter().filter(|s| s.starts_with("set ")).cloned().collect::<Vec<_>>(), writes, "{host:?}: {ran:?}");
+            }
+            assert_eq!(number(&connection.query(asked.to_string()).await.expect("rows")[0][0]), 1);
+            // A connection opened again, by an analysis that needs the server, has its own setting.
+            connection.query(set(6)).await.expect("set");
+            planned_with(&mut admin, &mut connection, &analysis).await.0.expect("planned");
+            admin.query_drop(format!("kill {}", connection.conn.id())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let analysis = connection.analyze("select n from t where n = :n").await.expect("analyzed on a connection opened again");
+            let (planned, ran) = planned_with(&mut admin, &mut connection, &analysis).await;
+            assert_eq!(planned.expect("planned").scans.len(), 1);
+            assert!(ran.iter().any(|s| s == asked), "{ran:?}");
+            assert_eq!(ran.iter().filter(|s| s.starts_with("set ")).cloned().collect::<Vec<_>>(), [set(1), set(10)], "{ran:?}");
+            // A setting the server won't put back fails the plan, which leaves it at a second, and
+            // the next plan asks again.
+            let mut refused = Session::open(&relay(&base, Some("lock_wait_timeout = 10"), None).await).await.expect("the test server").connection;
+            let analysis = refused.analyze(&format!("select id from {name}.t where n = :n")).await.expect("analyzed");
+            let (planned, ran) = planned_with(&mut admin, &mut refused, &analysis).await;
+            assert!(planned.is_err() && ran.iter().any(|s| s == asked), "{planned:?}: {ran:?}");
+            let (planned, ran) = planned_with(&mut admin, &mut refused, &analysis).await;
+            assert_eq!(planned.expect("planned").scans.len(), 1);
+            assert!(ran.iter().any(|s| s == asked) && !ran.iter().any(|s| s.starts_with("set ")), "{ran:?}");
+            admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }
 
