@@ -56,16 +56,16 @@ pub struct Analysis {
     pub named: Vec<String>,
     /// Function names called anywhere in the statement.
     pub functions: Vec<String>,
-    /// The names a field selection writes, but those of [`Analysis::columns`]: each after a qualified
-    /// column's first (`f` of `t.f`, and `c` and `f` of `t.c.f`), and each an indirection selects (`f`
-    /// of `(x).f`). Postgres calls a function of the name on the row or the value where it has no
+    /// The names a field selection writes, but those of [`Analysis::columns`]: a qualified column's
+    /// last (`f` of `t.f` and of `s.t.f`, the rest naming its relation), and each an indirection
+    /// selects (`f` of `(x).f`). Postgres calls a function of the name on the row or the value where it has no
     /// column or field of the name (`transformColumnRef`, `ParseFuncOrColumn`), so each is a name the
     /// statement may call, beside [`Analysis::functions`], where one argument can call a function of
     /// it ([`crate::errors::calls`]).
     pub fields: Vec<String>,
     /// Each `t.f` whose `t` is a relation, as `(t, f)`, the relation as the statement writes it:
     /// every FROM item and write target the statement calls `t` is that relation, and nothing else
-    /// goes by the name. Where the relation has a column `f`, `t.f` is that column; else a call, as
+    /// goes by the name; and each `s.t.f`, which names its relation by schema and name. Where the relation has a column `f`, `t.f` is that column; else a call, as
     /// [`Analysis::fields`] are.
     pub columns: Vec<(String, String)>,
     /// Operator names written anywhere in the statement (`=`, `~~` for LIKE, an `ANY`'s and an
@@ -216,6 +216,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut fields: Vec<String> = Vec::new();
     // Each `t.f` as `(t, f)`, and what each FROM item and write target goes by: the relation where it is one.
     let mut qualified: Vec<(String, String)> = Vec::new();
+    let mut named_columns: Vec<(String, String)> = Vec::new();
     let mut bound: Vec<(String, Option<String>)> = Vec::new();
     let mut operators: Vec<String> = Vec::new();
     let mut types: Vec<String> = Vec::new();
@@ -434,14 +435,14 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         }
         "ColumnRef" => {
             let parts = node.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            // Only the last name may be a call: `a.b.c` is a schema's relation's column, never a
+            // column's field, which takes `(a.b).c`.
             match parts.iter().map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect::<Vec<_>>().as_slice() {
                 [Some(t), Some(f)] => qualified.push((t.to_string(), f.to_string())),
-                // `s.t.f`, a relation named with its schema, which no alias renames.
-                [Some(s), Some(t), Some(f)] => {
-                    push_name(&mut fields, &parts[1]);
-                    qualified.push((relation_name(s, t), f.to_string()));
-                }
-                _ => parts.iter().skip(1).for_each(|n| push_name(&mut fields, n)),
+                // `s.t.f` names its relation, by schema and name, as Postgres looks it up.
+                [.., Some(s), Some(t), Some(f)] => named_columns.push((relation_name(s, t), f.to_string())),
+                [_, .., _] => parts.last().into_iter().for_each(|n| push_name(&mut fields, n)),
+                _ => {}
             }
         }
         // What a FROM item that is no relation goes by.
@@ -552,7 +553,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     bound.extend(relations_bound);
     // A name a function in FROM goes by where it has no alias is the function's: never a relation.
     bound.extend(functions.iter().map(|f| (f.clone(), None)));
-    let mut columns: Vec<(String, String)> = Vec::new();
+    let mut columns: Vec<(String, String)> = named_columns;
     for (t, f) in qualified {
         let mut by = bound.iter().filter(|(name, _)| *name == t).map(|(_, relation)| relation.as_ref());
         match by.next().flatten().filter(|first| by.all(|other| other == Some(*first))) {
@@ -854,12 +855,7 @@ fn relations(tree: &Value) -> Relations {
                     // A WITH query's rows are no relation's, and an alias that names columns renames them.
                     let renamed = val.pointer("/alias/colnames").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
                     let relation = (!renamed && !(schema.is_empty() && found.all_ctes.iter().any(|cte| cte == relname))).then(|| relation_name(schema, relname));
-                    let alias = val.pointer("/alias/aliasname").and_then(Value::as_str);
-                    // A relation named with its schema and no alias goes by that name too (`s.t.f`).
-                    if alias.is_none() && !schema.is_empty() {
-                        found.all.bound.push((relation_name(schema, relname), relation.clone()));
-                    }
-                    found.all.bound.push((alias.unwrap_or(relname).to_string(), relation));
+                    found.all.bound.push((val.pointer("/alias/aliasname").and_then(Value::as_str).unwrap_or(relname).to_string(), relation));
                     found.read.push((schema.to_string(), relname.to_string()));
                     if !(schema.is_empty() && scope.iter().any(|cte| cte == relname)) {
                         found.all.named.push(relation_name(schema, relname));
@@ -1196,7 +1192,7 @@ mod tests {
         assert_eq!(fields("SELECT (t).touch FROM t"), ["touch"]);
         assert_eq!(fields("SELECT x.nextval FROM to_regclass('s') x"), ["nextval"]);
         assert_eq!(fields("SELECT (p.home).stamp FROM people p"), ["stamp"]);
-        assert_eq!(fields("SELECT p.home.stamp FROM people p"), ["home", "stamp"]);
+        assert!(fields("SELECT app.people.stamp FROM app.people").is_empty());
         assert_eq!(fields("SELECT ('s'::regclass).nextval"), ["nextval"]);
         assert!(fields("SELECT t.*, id, (t.a)[1] FROM t").is_empty());
         // What a write sets is a column, and a function never.
@@ -1208,7 +1204,7 @@ mod tests {
         let columns = |sql: &str| analyze(sql).unwrap().columns;
         let pair = |t: &str, f: &str| (t.to_string(), f.to_string());
         assert_eq!(columns("SELECT t.name, u.path FROM t JOIN app.pages u ON true WHERE (t).x = 1"), [pair("app.pages", "path"), pair("t", "name")]);
-        assert_eq!(columns("SELECT app.pages.path, pages.id FROM app.pages"), [pair("app.pages", "id"), pair("app.pages", "path")]);
+        assert_eq!(columns("SELECT app.pages.path, pages.id, x.app.pages.v FROM app.pages"), [pair("app.pages", "id"), pair("app.pages", "path"), pair("app.pages", "v")]);
         assert_eq!(columns("UPDATE t AS w SET a = 1 FROM u WHERE w.name = u.name RETURNING w.path"), [pair("t", "name"), pair("t", "path"), pair("u", "name")]);
         // A FROM item that is no relation, a WITH query, a function, a join's alias, and a name two
         // FROM items share with different relations.
