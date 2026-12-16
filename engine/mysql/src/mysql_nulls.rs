@@ -138,19 +138,31 @@ struct Scope<'a> {
     from: &'a [TableWithJoins],
     names: Vec<String>,
     ctes: Vec<With<'a>>,
-    views: &'a Views,
+    cx: Cx<'a>,
 }
 
 impl<'a> Scope<'a> {
     fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views) -> Scope<'a> {
-        Scope { from, names: from_names(from), ctes: declared(q).collect(), views }
+        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, left: std::cell::Cell::new(WORK) } }
     }
 
     /// Whether a test of `column`, as this SELECT reads it, proves its row ([`tracks`]).
     fn tracks(&self, column: &[String]) -> bool {
-        tracks(column, self.from, &self.ctes, self.views, false, 0)
+        tracks(column, self.from, &self.ctes, &self.cx, false, false, 0)
     }
 }
+
+/// What [`tracks`] reads columns through: the views, and how many more columns it may follow for
+/// the SELECT, past which a column proves nothing. A statement whose columns each read several
+/// of a table that reads several in turn would otherwise take a time that grows as their count
+/// raised to the depth.
+struct Cx<'a> {
+    views: &'a Views,
+    left: std::cell::Cell<usize>,
+}
+
+/// How many columns [`tracks`] follows for one SELECT.
+const WORK: usize = 4096;
 
 /// How many derived tables, WITH queries and views deep [`tracks`] follows a column, past which
 /// it proves nothing.
@@ -160,18 +172,21 @@ const DEEPEST: usize = 16;
 /// the column of a table, of a table function, or of a derived table, a WITH query or a view
 /// that MySQL materializes ([`materialized`]); or one that such a table MySQL merges passes on
 /// ([`passed_on`]). `extended` says whether an outer join around may null-extend the row the
-/// column is read from, as one here does each item on the side it nulls. A bare name is tested
-/// as each FROM item that may hold it, and a view whose query the engine does not hold proves
-/// nothing.
-fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], views: &Views, extended: bool, depth: usize) -> bool {
+/// column is read from, as one here does each item on the side it nulls, and `outer` whether a
+/// bare name may be a column of an enclosing query, as it may anywhere inside a LATERAL table. A
+/// bare name is tested as each FROM item that may hold it; a name of a WITH query that the
+/// server's case rules leave open ([`crate::mysql_names::with_query`]), and a view whose query
+/// the engine does not hold, prove nothing.
+fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, extended: bool, outer: bool, depth: usize) -> bool {
     let (qualifier, name) = match column {
         [] => return true,
         [name] => (None, name),
         [.., qualifier, name] => (Some(qualifier), name),
     };
-    if depth > DEEPEST {
+    if depth > DEEPEST || cx.left.get() == 0 {
         return false;
     }
+    cx.left.set(cx.left.get() - 1);
     let nulled = nulled(from);
     let mut factors = Vec::new();
     for item in from {
@@ -184,23 +199,29 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], views: &Vie
         let extended = extended || names(f).iter().any(|n| nulled.contains(n));
         let bare = qualifier.is_none();
         match f {
-            TableFactor::Derived { subquery, alias, lateral, .. } => passed_on(subquery, &renamed(alias.as_ref()), name, ctes, views, Reading { extended, lateral: *lateral, bare }, depth + 1),
+            TableFactor::Derived { subquery, alias, lateral, .. } => passed_on(subquery, &renamed(alias.as_ref()), name, ctes, cx, Reading { extended, outer: outer || *lateral, bare }, depth + 1),
             TableFactor::Table { name: table, args: None, .. } => {
                 let Some(ast::ObjectNamePart::Identifier(last)) = table.0.last() else { return false };
-                let last = last.value.to_ascii_lowercase();
-                // A WITH query hides a view of its name, and the one declared last one before it;
-                // one that reads itself is materialized.
-                let reading = Reading { extended, lateral: false, bare };
-                match ctes.iter().rev().position(|(c, _)| table.0.len() == 1 && c.alias.name.value.eq_ignore_ascii_case(&last)) {
-                    Some(i) => {
-                        let ((cte, recursive), before) = (ctes[ctes.len() - 1 - i], &ctes[..ctes.len() - 1 - i]);
-                        (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, views, reading, depth + 1)
+                let reading = Reading { extended, outer, bare };
+                let read = match table.0.len() {
+                    1 => crate::mysql_names::with_query(ctes.iter().map(|(c, _)| c.alias.name.value.as_str()), &last.value),
+                    _ => crate::mysql_names::Reads::Table,
+                };
+                match read {
+                    // One that reads itself is materialized.
+                    crate::mysql_names::Reads::With(i) => {
+                        let ((cte, recursive), before) = (ctes[i], &ctes[..i]);
+                        (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1)
                     }
-                    None if views.names.contains(&last) => match (views.definitions.get(&last), views.columns.get(&last)) {
-                        (Some(view), Some(columns)) => passed_on(view, columns, name, &[], views, reading, depth + 1),
-                        _ => false,
-                    },
-                    None => true,
+                    crate::mysql_names::Reads::Unknown => false,
+                    crate::mysql_names::Reads::Table => {
+                        let last = last.value.to_ascii_lowercase();
+                        match (cx.views.names.contains(&last), cx.views.definitions.get(&last), cx.views.columns.get(&last)) {
+                            (false, ..) => true,
+                            (true, Some(view), Some(columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
+                            _ => false,
+                        }
+                    }
                 }
             }
             _ => true,
@@ -209,12 +230,12 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], views: &Vie
 }
 
 /// How [`passed_on`] reads a column: whether an outer join around may null-extend its row, whether
-/// the table is LATERAL, where a bare name may be a column of the query around it, and whether the
-/// column was named bare, which a table that has no column of the name does not hold.
+/// a bare name may be a column of an enclosing query ([`tracks`]'s `outer`), and whether the column
+/// was named bare, which a table that has no column of the name does not hold.
 #[derive(Clone, Copy)]
 struct Reading {
     extended: bool,
-    lateral: bool,
+    outer: bool,
     bare: bool,
 }
 
@@ -227,13 +248,14 @@ struct Reading {
 /// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
 /// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
 /// that is never NULL (`Item_func_isnull`). `1 + 1`, `2`, a parameter, a subquery and a column of
-/// the query around it read none.
-fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], views: &Views, reading: Reading, depth: usize) -> bool {
+/// the query around it read none. A column named bare that the query may hold under a name no
+/// item writes (`1 + 1`, named by its text) is not known to be another item's.
+fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
     let mut scope = ctes.to_vec();
     scope.extend(declared(q));
     let s = match q.body.as_ref() {
         SetExpr::Select(s) => s,
-        SetExpr::Query(inner) => return q.limit_clause.is_some() || passed_on(inner, renames, name, &scope, views, reading, depth),
+        SetExpr::Query(inner) => return q.limit_clause.is_some() || passed_on(inner, renames, name, &scope, cx, reading, depth),
         _ => return true,
     };
     if materialized(q, s) {
@@ -245,14 +267,18 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], views: &V
         None => return reading.bare,
     };
     // A wildcard holds the column where a FROM item of the query has it.
-    let mut held = false;
+    let (mut held, mut unnamed) = (false, false);
     for (i, item) in s.projection.iter().enumerate() {
         let e = match item {
             SelectItem::ExprWithAlias { expr, alias } if place.map_or(alias.value.eq_ignore_ascii_case(name), |p| p == i) => expr,
             SelectItem::UnnamedExpr(expr) if place.map_or(parts(expr).is_some_and(|c| c.last().is_some_and(|last| last == name)), |p| p == i) => expr,
+            SelectItem::UnnamedExpr(expr) => {
+                unnamed |= parts(expr).is_none();
+                continue;
+            }
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if place.is_some() => return false,
             SelectItem::Wildcard(_) => {
-                if !tracks(&[name.to_string()], &s.from, &scope, views, reading.extended, depth) {
+                if !tracks(&[name.to_string()], &s.from, &scope, cx, reading.extended, reading.outer, depth) {
                     return false;
                 }
                 held = true;
@@ -260,7 +286,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], views: &V
             }
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(item), _) => {
                 let Some(ast::ObjectNamePart::Identifier(q)) = item.0.last() else { return false };
-                if !tracks(&[q.value.to_ascii_lowercase(), name.to_string()], &s.from, &scope, views, reading.extended, depth) {
+                if !tracks(&[q.value.to_ascii_lowercase(), name.to_string()], &s.from, &scope, cx, reading.extended, reading.outer, depth) {
                     return false;
                 }
                 held = true;
@@ -270,21 +296,25 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], views: &V
         };
         let own = from_names(&s.from);
         let mine = |c: &[String]| match c {
-            [_] => !reading.lateral,
+            [_] => !reading.outer,
             [.., q, _] => own.contains(q),
             [] => false,
         };
         if let Some(c) = parts(e).filter(|c| mine(c)) {
-            return tracks(&c, &s.from, &scope, views, reading.extended, depth);
+            return tracks(&c, &s.from, &scope, cx, reading.extended, reading.outer, depth);
         }
         let mut read = Read::default();
         if !walk(e, &mut read) {
             return false;
         }
-        let holds = read.columns.iter().all(|c| !mine(c) || tracks(c, &s.from, &scope, views, false, depth));
-        return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, views, true, depth)));
+        for columns in [&mut read.columns, &mut read.rows] {
+            columns.sort_unstable();
+            columns.dedup();
+        }
+        let holds = read.columns.iter().all(|c| !mine(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
-    held || reading.bare
+    held || (reading.bare && !unnamed)
 }
 
 /// Whether MySQL materializes a SELECT `s` of the query `q` that a FROM item is, rather than merge
@@ -1197,6 +1227,21 @@ mod tests {
         ] {
             assert!(reduced(&sql).is_some(), "{sql}");
         }
+        // Inside a LATERAL table a bare name may be the enclosing query's, through the queries
+        // nested in it too; a WITH query's name a server that keeps case may read as another's,
+        // and a bare name of a column the table names by its text, prove nothing.
+        for sql in [
+            format!("select p.m {join} lateral (select user_id, x.m from (select user_id, name as m from posts) x) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} lateral (with x as (select user_id, name as m from posts) select user_id, x.m from x) p on p.user_id = u.id where p.m is not null"),
+            format!("with P as (select user_id, 1 + 1 as m from posts), p as (select user_id, id as m from posts) select x.m {join} P x on x.user_id = u.id where x.m is not null"),
+        ] {
+            assert_eq!(reduced(&sql), None, "{sql}");
+        }
+        assert_eq!(tested(&query(&format!("select u.id, `1 + 1` as m {join} (select user_id, 1 + 1 from posts) p on p.user_id = u.id where `1 + 1` is not null")), &Views::default()), Vec::<usize>::new());
+        // Columns that each read two of the table below, at every level, take bounded work: past
+        // it they prove nothing.
+        let nested = (0..20).fold("select user_id as a, user_id as b from posts".to_string(), |inner, _| format!("select a + b as a, a - b as b from ({inner}) x"));
+        assert_eq!(reduced(&format!("select p.a {join} ({nested}) p on p.a = u.id where p.b is not null")), None);
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &Views::default()), vec![0]);
         // A view's own query, as the server stores it, its names qualified with its schema.

@@ -8,6 +8,8 @@ is_null_folded.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 isnull_call.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 joined_inside.sql: many () -> { id: int, m: bigint | int? }
 lateral_bare.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
+lateral_nested.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
+lateral_with.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
@@ -15,9 +17,11 @@ parameter.sql: many (m: int32) -> { id: int, user_id: int?, m: bigint? }
 parenthesized.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 passed_through.sql: many () -> { id: int, user_id: int, m: text(≤65535) }
 subquery.sql: many () -> { id: int, user_id: int?, m: bigint? }
+unnamed_column.sql: many () -> { id: int, m: bigint | int? }
 view.sql: many () -> { id: int, user_id: int | bigint?, label: varchar? }
 view_column_list.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
 view_column_list_bare.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
 view_reads_rows.sql: many () -> { id: int, user_id: int | bigint, size: bigint }
+with_case.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_query.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_shadows_table.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
