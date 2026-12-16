@@ -188,10 +188,11 @@ fn type_end(text: &str) -> usize {
 }
 
 /// The spans a walk over the statement's code steps over whole: its strings, quoted names and
-/// comments, and every placeholder but `but`, whose type may hold parentheses of its own.
-fn skipped(lexed: &Lexed, but: &Placeholder) -> Vec<(usize, usize)> {
+/// comments, and its placeholders, whose types may hold parentheses of their own. The lexer reads
+/// each where the one before it ends, so they are in order and none overlaps another.
+fn skipped(lexed: &Lexed) -> Vec<(usize, usize)> {
     let mut spans = lexed.opaque.clone();
-    spans.extend(lexed.placeholders.iter().filter(|p| p.start != but.start).map(|p| (p.start, p.end)));
+    spans.extend(lexed.placeholders.iter().map(|p| (p.start, p.end)));
     spans.sort_unstable();
     spans
 }
@@ -204,28 +205,30 @@ fn is_comment(sql: &str, start: usize) -> bool {
 /// Unicode's spaces.
 const TEXT: Rules = Rules::of(Dialect::Clickhouse);
 
-/// The end of the code before `at`: past the whitespace and comments that stand between.
+/// The end of the code before `at`: past the whitespace and comments that stand between. The
+/// lexer's spans are in order and none overlaps another, so one ends at `at` at most.
 fn code_before(sql: &str, lexed: &Lexed, mut at: usize) -> usize {
     let b = sql.as_bytes();
     loop {
         while let Some(c) = sql[..at].chars().next_back().filter(|c| TEXT.space_at(b, at - c.len_utf8()) == c.len_utf8()) {
             at -= c.len_utf8();
         }
-        match lexed.opaque.iter().find(|&&(start, end)| end == at && is_comment(sql, start)) {
-            Some(&(start, _)) => at = start,
-            None => return at,
+        match lexed.opaque.binary_search_by_key(&at, |&(_, end)| end).map(|k| lexed.opaque[k]) {
+            Ok((start, _)) if is_comment(sql, start) => at = start,
+            _ => return at,
         }
     }
 }
 
-/// The start of the code at or after `at`: past whitespace and comments.
+/// The start of the code at or after `at`: past whitespace and comments. One of the lexer's spans
+/// starts at `at` at most.
 fn code_after(sql: &str, lexed: &Lexed, mut at: usize) -> usize {
     let b = sql.as_bytes();
     loop {
         at = TEXT.skip_spaces(b, at);
-        match lexed.opaque.iter().find(|&&(start, _)| start == at && is_comment(sql, start)) {
-            Some(&(_, end)) => at = end,
-            None => return at,
+        match lexed.opaque.binary_search_by_key(&at, |&(start, _)| start).map(|k| lexed.opaque[k]) {
+            Ok((start, end)) if is_comment(sql, start) => at = end,
+            _ => return at,
         }
     }
 }
@@ -240,64 +243,79 @@ fn word_before(sql: &str, end: usize) -> (String, usize) {
     (sql[start..end].to_ascii_lowercase(), start)
 }
 
-/// Where the placeholder `p` stands, as the words before it say. This is read off the text, not a
-/// tree: it decides how the first question is written, before the server has said anything, and
-/// the one answer that places a parameter without reading it, the tree of a statement as parsed,
-/// is of a SELECT alone. A place it misses, as `FETCH FIRST {n:UInt8} ROWS` is, is found by
-/// asking ([`Position::Constant`]); one it takes for an `IN`, as `position(s IN {p:String})`,
-/// only writes a constant where a column would do.
-fn position(sql: &str, lexed: &Lexed, p: &Placeholder) -> Position {
+/// Where each placeholder of the statement stands, by its index, as the words before it say. This
+/// is read off the text, not a tree: it decides how the first question is written, before the
+/// server has said anything, and the one answer that places a parameter without reading it, the
+/// tree of a statement as parsed, is of a SELECT alone. A place it misses, as
+/// `FETCH FIRST {n:UInt8} ROWS` is, is found by asking ([`Position::Constant`]); one it takes for an
+/// `IN`, as `position(s IN {p:String})`, only writes a constant where a column would do.
+///
+/// A placeholder stands where the words just before it say ([`placed`]), and otherwise where the
+/// parentheses it stands in say, the innermost that decides ([`opened`]). One walk over the code
+/// finds those: it keeps, for each parenthesis still open, what a placeholder inside it is.
+fn positions(sql: &str, lexed: &Lexed) -> Vec<Position> {
+    let b = sql.as_bytes();
+    let spans = skipped(lexed);
+    let mut open: Vec<Position> = Vec::new();
+    let mut inside = vec![Position::Value; lexed.placeholders.len()];
+    let (mut i, mut next) = (0, 0);
+    while i < b.len() {
+        if let Some(&(start, end)) = spans.get(next).filter(|&&(start, _)| start == i) {
+            if let Ok(k) = lexed.placeholders.binary_search_by_key(&start, |p| p.start) {
+                inside[k] = open.last().copied().unwrap_or(Position::Value);
+            }
+            (i, next) = (end, next + 1);
+            continue;
+        }
+        match b[i] {
+            b'(' => {
+                let around = open.last().copied().unwrap_or(Position::Value);
+                open.push(opened(sql, lexed, i).unwrap_or(around));
+            }
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    lexed.placeholders.iter().zip(inside).map(|(p, inside)| placed(sql, lexed, p).unwrap_or(inside)).collect()
+}
+
+/// Where the words just before the placeholder `p` say it stands, where they do: straight after
+/// `LIMIT` or `OFFSET`, after the comma of `LIMIT offset, count`, or after `IN`, `NOT IN` or their
+/// `GLOBAL` forms, which all end with the word.
+fn placed(sql: &str, lexed: &Lexed, p: &Placeholder) -> Option<Position> {
     let b = sql.as_bytes();
     let before = code_before(sql, lexed, p.start);
     match word_before(sql, before).0.as_str() {
-        "limit" => return Position::Limit,
-        "offset" => return Position::Offset,
-        // `IN`, `NOT IN` and their `GLOBAL` forms all end with the word.
-        "in" => return Position::In,
+        "limit" => return Some(Position::Limit),
+        "offset" => return Some(Position::Offset),
+        "in" => return Some(Position::In),
         _ => {}
     }
     // `LIMIT offset, count`: the count, after a comma that follows the offset's one word.
     if before > 0 && b[before - 1] == b',' {
         let offset_end = code_before(sql, lexed, before - 1);
-        let offset_start = lexed.placeholders.iter().find(|q| q.end == offset_end).map_or_else(|| word_before(sql, offset_end).1, |q| q.start);
+        let offset_start = lexed.placeholders.binary_search_by_key(&offset_end, |q| q.end).map_or_else(|_| word_before(sql, offset_end).1, |k| lexed.placeholders[k].start);
         if offset_start < offset_end && word_before(sql, code_before(sql, lexed, offset_start)).0 == "limit" {
-            return Position::Limit;
+            return Some(Position::Limit);
         }
     }
-    // The parentheses the placeholder stands in, and each around those: the list of an `IN`, as in
-    // `x IN (1, {n:UInt8})`, a tuple or a call inside it too, as in `(a, b) IN ((1, {n:UInt8}))`,
-    // since the whole list is a set of constants as the statement runs; and not the subquery an
-    // `IN` reads, whose parameters are values as anywhere.
-    let skip = skipped(lexed, p);
-    let mut i = p.start;
-    loop {
-        let (mut depth, mut open) = (0usize, None);
-        while i > 0 {
-            if let Some(&(start, _)) = skip.iter().find(|&&(_, end)| end == i) {
-                i = start;
-                continue;
-            }
-            i -= 1;
-            match b[i] {
-                b')' => depth += 1,
-                b'(' if depth == 0 => {
-                    open = Some(i);
-                    break;
-                }
-                b'(' => depth -= 1,
-                _ => {}
-            }
-        }
-        let Some(open) = open else { return Position::Value };
-        let first = code_after(sql, lexed, open + 1);
-        let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
-        if matches!(word.as_str(), "select" | "with" | "from") {
-            return Position::Value;
-        }
-        if word_before(sql, code_before(sql, lexed, open)).0 == "in" {
-            return Position::In;
-        }
+    None
+}
+
+/// What the parenthesis at `open` makes of a placeholder inside it, where it decides: the list of
+/// an `IN`, as in `x IN (1, {n:UInt8})`, a tuple or a call inside it too, as in
+/// `(a, b) IN ((1, {n:UInt8}))`, since the whole list is a set of constants as the statement runs;
+/// and a subquery, an `IN`'s too, whose parameters are values as anywhere.
+fn opened(sql: &str, lexed: &Lexed, open: usize) -> Option<Position> {
+    let first = code_after(sql, lexed, open + 1);
+    let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
+    if matches!(word.as_str(), "select" | "with" | "from") {
+        return Some(Position::Value);
     }
+    (word_before(sql, code_before(sql, lexed, open)).0 == "in").then_some(Position::In)
 }
 
 /// The texts a statement commonly computes with as it reads a string: plain letters first, then
@@ -731,7 +749,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if !refused.is_empty() {
         return refuse(refused);
     }
-    let mut parameters = Parameters::of(declared, lexed.placeholders.iter().map(|p| position(sql, &lexed, p)).collect());
+    let mut parameters = Parameters::of(declared, positions(sql, &lexed));
     // The statement without what follows it: a `;`, and the whitespace and comments after one.
     let in_text = |i: usize| lexed.opaque.iter().any(|&(start, end)| start <= i && i < end) || lexed.placeholders.iter().any(|p| p.start <= i && i < p.end);
     let body = &sql[..sql.bytes().enumerate().find(|&(i, c)| c == b';' && !in_text(i)).map_or(sql.len(), |(i, _)| i)];
@@ -3768,6 +3786,24 @@ mod tests {
         let sql = "INSERT INTO t (id, v) VALUES (1, 5), (2, nonexistent + 1)";
         let unknown = run(sql, &variant);
         assert_eq!(unknown.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect::<Vec<_>>(), ["(2, nonexistent + 1)"]);
+    }
+
+    #[test]
+    fn a_placeholder_stands_where_the_words_and_the_parentheses_before_it_say() {
+        use Position::{In, Limit, Offset, Value};
+        let placed = |sql: &str| positions(sql, &lex::lex(sql, Dialect::Clickhouse).unwrap());
+        // A tuple in an IN list is of the list, and a subquery's parameters are values, an IN's included.
+        assert_eq!(placed("SELECT a IN (1, ({p:UInt8}, 2)), b IN ((SELECT x FROM s WHERE y = {q:UInt8})), c IN (f({r:UInt8}))"), [In, Value, In]);
+        assert_eq!(placed("SELECT x IN (WITH 1 AS a SELECT {p:UInt8}), (FROM t SELECT {q:UInt8}) IN ({r:UInt8})"), [Value, Value, In]);
+        // A LIMIT's count after its offset, a placeholder's or a number, and no list's second item.
+        assert_eq!(placed("SELECT 1 LIMIT {o:UInt64}, {c:UInt64}"), [Limit, Limit]);
+        assert_eq!(placed("SELECT 1 LIMIT 5, {c:UInt64} OFFSET {o:UInt64}"), [Limit, Offset]);
+        assert_eq!(placed("SELECT f(a, {c:UInt8}), x GLOBAL NOT IN {s:Array(UInt8)}"), [Value, In]);
+        // Strings, quoted names, comments and a placeholder's own type hold no parenthesis of the code.
+        assert_eq!(placed("SELECT x IN /* ( */ ( ')' , \"a(b\" , -- )\n {p:UInt8}), y IN ({t:Tuple(UInt8, String)}, {u:UInt8})"), [In, In, In]);
+        // A parenthesis no other closes is open, and one that closes none is no parenthesis.
+        assert_eq!(placed("SELECT ((a) ) ) IN ( {p:UInt8}"), [In]);
+        assert_eq!(placed("SELECT a IN ( b ) ) {p:UInt8}, ) {q:UInt8}"), [Value, Value]);
     }
 
     #[test]
