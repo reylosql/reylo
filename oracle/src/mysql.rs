@@ -795,7 +795,15 @@ fn admitted(ty: &Value) -> Vec<Js> {
             Text("2001-02-03"),
         ],
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
-        Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
+        Some((Kind::Bytes(_), _)) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
+        // A BIT's bytes, which the run time binds as the integer their bits make (`bitsInteger` in
+        // src/values.ts): a number for each of `a`, `A`, none, NUL, `a` and NUL, 0xff and 1, those
+        // the BIT's width holds, since the run time refuses bytes holding more. One of 2^53 or more
+        // goes as a BigInt, which mysql2's `execute()` refuses.
+        Some((Kind::Array(array), Some("bit"))) => {
+            let width = array.size.as_ref().and_then(|size| size.exact).unwrap_or(64);
+            [97.0, 65.0, 0.0, 24832.0, 255.0, 1.0, 900000.0].into_iter().filter(|n| width >= 64 || *n < 2f64.powi(width as i32)).map(Number).collect()
+        }
         Some((Kind::Geometry(geometry), _)) => geometries(geometry),
         Some((Kind::String(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
@@ -1693,6 +1701,14 @@ mod tests {
         let all = bindings(&int, Some((8, false)));
         assert!(all.iter().any(|b| b.value == My::Int(1)) && all.iter().any(|b| b.value == My::Double(1.0)), "{all:?}");
         assert_eq!(bindings(&json!({ "kind": "string", "label": "varchar" }), Some((253, false)))[0], Bound { value: My::Bytes(b"a".to_vec()), literal: "'a'".into(), shown: "'a'".into() });
+        // A BIT's bytes go as the integer their bits make, which mysql2 sends as a DOUBLE beside a BIT, a type it adopts no integer for.
+        let bit = json!({ "kind": "array", "size": { "exact": 8 }, "element": { "type": { "kind": "boolean" } }, "label": "bit" });
+        assert_eq!(bindings(&bit, Some((16, true)))[0], Bound { value: My::Double(97.0), literal: "97".into(), shown: "97.0 as a double".into() });
+        // Only the integers its width holds, which are all the run time sends.
+        let numbers = |ty: &Value| admitted(ty).into_iter().map(|js| if let Js::Number(n) = js { n } else { f64::NAN }).collect::<Vec<_>>();
+        assert_eq!(numbers(&bit), [97.0, 65.0, 0.0, 255.0, 1.0]);
+        assert_eq!(numbers(&json!({ "kind": "array", "size": { "exact": 1 }, "element": { "type": { "kind": "boolean" } }, "label": "bit" })), [0.0, 1.0]);
+        assert_eq!(numbers(&json!({ "kind": "array", "size": { "exact": 64 }, "element": { "type": { "kind": "boolean" } }, "label": "bit" })).len(), 7);
         // What a driver that binds nothing writes into the text.
         let literal = |js: Js| bound(&js, None, true).literal;
         assert_eq!(literal(Js::Number(1.0)), "1");

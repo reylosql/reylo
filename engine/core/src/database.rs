@@ -17,7 +17,10 @@ pub trait Database {
     type Describe: Describe;
 
     /// The analysis of the statement as its author wrote it, from what the host has answered so
-    /// far, or `None` with the missing needs recorded on `host`.
+    /// far, or `None` with the missing needs recorded on `host`. An analysis it returns reads
+    /// nothing through a lookup left unanswered (a prefetch drops what it asks for), so whether the
+    /// host answered that lookup, as one that keeps answers may already have ([`crate::replay`]),
+    /// changes nothing.
     fn analyze(sql: &str, host: &Host<'_, Self::Describe>) -> Lazy<Analysis>;
 
     /// The names each error the statement may raise can carry ([`crate::errors`]): `Some(None)`
@@ -38,12 +41,11 @@ pub trait Database {
         Some(None)
     }
 
-    /// One request's round: the analysis, and then what it reads once the rest is settled. Postgres
-    /// overrides it to settle what a server-side extension offers first.
-    fn round(sql: &str, answers: &Answers<Self::Describe>) -> Response {
-        let host = Host::new(answers);
-        match Self::analyze(sql, &host) {
-            Some(analysis) => with_facts::<Self>(analysis, &host),
+    /// One request's round over what `host` answers: the analysis, and then what it reads once the
+    /// rest is settled. Postgres overrides it to settle what a server-side extension offers first.
+    fn round(sql: &str, host: &Host<'_, Self::Describe>) -> Response {
+        match Self::analyze(sql, host) {
+            Some(analysis) => with_facts::<Self>(analysis, host),
             None => Response::Need { needs: host.needs() },
         }
     }
