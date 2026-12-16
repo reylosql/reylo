@@ -1319,42 +1319,61 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
                 || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
                 || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
-        Expr::Nested(inner)
-        | Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::Convert { expr: inner, .. }
-        | Expr::Extract { expr: inner, .. }
-        | Expr::Ceil { expr: inner, .. }
-        | Expr::Floor { expr: inner, .. }
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
-        | Expr::IsTrue(inner)
-        | Expr::IsNotTrue(inner)
-        | Expr::IsFalse(inner)
-        | Expr::IsNotFalse(inner)
-        | Expr::IsUnknown(inner)
-        | Expr::IsNotUnknown(inner) => calls_aggregate(inner),
-        Expr::Prefixed { value, .. } => calls_aggregate(value),
-        Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
-        Expr::Position { expr, r#in } => calls_aggregate(expr) || calls_aggregate(r#in),
-        Expr::Like { expr, pattern, escape_char, .. } => calls_aggregate(expr) || calls_aggregate(pattern) || escape_char.as_deref().is_some_and(calls_aggregate),
-        Expr::RLike { expr, pattern, .. } => calls_aggregate(expr) || calls_aggregate(pattern),
-        Expr::InList { expr, list, .. } => calls_aggregate(expr) || list.iter().any(calls_aggregate),
-        Expr::Between { expr, low, high, .. } => calls_aggregate(expr) || calls_aggregate(low) || calls_aggregate(high),
-        Expr::Substring { expr, substring_from, substring_for, .. } => calls_aggregate(expr) || substring_from.as_deref().is_some_and(calls_aggregate) || substring_for.as_deref().is_some_and(calls_aggregate),
-        Expr::Trim { expr, trim_what, trim_characters, .. } => calls_aggregate(expr) || trim_what.as_deref().is_some_and(calls_aggregate) || trim_characters.iter().flatten().any(calls_aggregate),
-        Expr::Interval(i) => calls_aggregate(&i.value),
-        Expr::MemberOf(m) => calls_aggregate(&m.value) || calls_aggregate(&m.array),
-        Expr::Tuple(items) => items.iter().any(calls_aggregate),
         Expr::MatchAgainst { .. } => false,
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(calls_aggregate) || conditions.iter().any(|c| calls_aggregate(&c.condition) || calls_aggregate(&c.result)) || else_result.as_deref().is_some_and(calls_aggregate)
-        }
         Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => hidden(q),
         Expr::InSubquery { expr, subquery, .. } => calls_aggregate(expr) || hidden(subquery),
-        _ => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        _ => match operands(e) {
+            Some(operands) => operands.into_iter().any(calls_aggregate),
+            None => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        },
     }
+}
+
+/// Whether an expression calls a window function anywhere in its own query block.
+pub(crate) fn calls_window_anywhere(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.over.is_some() || call_args(f).0.into_iter().any(calls_window_anywhere),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_window_anywhere)),
+    }
+}
+
+/// The expressions an expression computes its value from in its own query block, a subquery's
+/// own select list aside, for every form that has some but a call, a subquery and CASE's
+/// arms: `None` for a form this does not read. Every walk of a query block's expressions reads
+/// them here, so that none misses a form another reads.
+pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
+    Some(match e {
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::Convert { expr: x, .. }
+        | Expr::Extract { expr: x, .. }
+        | Expr::Ceil { expr: x, .. }
+        | Expr::Floor { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x)
+        | Expr::IsTrue(x)
+        | Expr::IsNotTrue(x)
+        | Expr::IsFalse(x)
+        | Expr::IsNotFalse(x)
+        | Expr::IsUnknown(x)
+        | Expr::IsNotUnknown(x)
+        | Expr::Prefixed { value: x, .. } => vec![x],
+        Expr::Interval(i) => vec![&i.value],
+        Expr::BinaryOp { left, right, .. } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => vec![left, right],
+        Expr::Position { expr, r#in } => vec![expr, r#in],
+        Expr::Like { expr, pattern, escape_char, .. } => [&**expr, &**pattern].into_iter().chain(escape_char.as_deref()).collect(),
+        Expr::RLike { expr, pattern, .. } => vec![expr, pattern],
+        Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+        Expr::Between { expr, low, high, .. } => vec![expr, low, high],
+        Expr::Substring { expr, substring_from, substring_for, .. } => std::iter::once(&**expr).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect(),
+        Expr::Trim { expr, trim_what, trim_characters, .. } => std::iter::once(&**expr).chain(trim_what.as_deref()).chain(trim_characters.iter().flatten()).collect(),
+        Expr::MemberOf(m) => vec![&m.value, &m.array],
+        Expr::Tuple(items) => items.iter().collect(),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect(),
+        _ => return None,
+    })
 }
 
 /// Whether a SELECT with no GROUP BY is an aggregate by a call written in a query nested in its

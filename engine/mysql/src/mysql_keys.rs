@@ -909,7 +909,7 @@ pub(crate) fn materialized(q: &Query) -> bool {
         SetExpr::Query(inner) => materialized(inner),
         SetExpr::Select(s) => {
             let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
-            s.from.is_empty() || matches!(s.distinct, Some(Distinct::Distinct)) || grouped || s.having.is_some() || crate::mysql::lone_aggregate(s) || s.projection.iter().filter_map(crate::mysql::item_expr).any(crate::mysql_shape::calls_window)
+            s.from.is_empty() || matches!(s.distinct, Some(Distinct::Distinct)) || grouped || s.having.is_some() || crate::mysql::lone_aggregate(s) || s.projection.iter().filter_map(crate::mysql::item_expr).any(crate::mysql::calls_window_anywhere)
         }
         _ => true,
     }
