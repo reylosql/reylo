@@ -370,7 +370,9 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
         }
         "JoinExpr" => {
-            bound.extend(node.pointer("/alias/aliasname").and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
+            for alias in ["/alias/aliasname", "/join_using_alias/aliasname"] {
+                bound.extend(node.pointer(alias).and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
+            }
             if let Some(jt) = node.get("jointype").and_then(|j| j.as_i64()) {
                 let jt = jt as i32;
                 if outer_joins.contains(&jt) {
@@ -425,6 +427,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 _ => parts.iter().skip(1).for_each(|n| push_name(&mut fields, n)),
             }
         }
+        // What RETURNING calls the row before and after a write, `RETURNING WITH (OLD AS o)`.
+        "ReturningOption" => bound.extend(node.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()).map(|v| (v.to_string(), None))),
         // What a FROM item that is no relation goes by.
         "RangeSubselect" | "RangeFunction" | "RangeTableFunc" | "JsonTable" => {
             bound.extend(node.pointer("/alias/aliasname").and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
@@ -531,8 +535,9 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 
     let Relations { read: read_set, written: write_set, named, bound: relations_bound } = relations(&tree);
     bound.extend(relations_bound);
-    // A name a function in FROM goes by where it has no alias is the function's: never a relation.
-    bound.extend(functions.iter().map(|f| (f.clone(), None)));
+    // A name a function in FROM goes by where it has no alias is the function's, and an ON CONFLICT's
+    // `excluded` and RETURNING's `old` and `new` are rows a write makes: never a relation.
+    bound.extend(functions.iter().cloned().chain(["excluded", "old", "new"].map(String::from)).map(|name| (name, None)));
     let mut columns: Vec<(String, String)> = Vec::new();
     for (t, f) in qualified {
         let mut by = bound.iter().filter(|(name, _)| *name == t).map(|(_, relation)| relation.as_ref());
@@ -1194,6 +1199,10 @@ mod tests {
             "SELECT unnest.f FROM unnest(ARRAY[1])",
             "SELECT j.f FROM (t JOIN u USING (id)) j",
             "SELECT x.f FROM t AS x (a, b)",
+            "SELECT (SELECT q.f FROM t JOIN u USING (id) AS q) FROM v q",
+            "INSERT INTO t AS x (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = (SELECT excluded.f FROM v excluded)",
+            "UPDATE t SET a = 1 RETURNING WITH (OLD AS o) (SELECT o.f FROM v o)",
+            "DELETE FROM t RETURNING (SELECT old.f FROM v old)",
             "SELECT x.f FROM t x WHERE EXISTS (SELECT 1 FROM u x)",
             "SELECT t.f FROM t, (SELECT 1 AS f) t2 WHERE t2.f = 1 UNION SELECT t.f FROM (SELECT 1 AS f) t",
         ] {

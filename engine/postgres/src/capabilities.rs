@@ -71,7 +71,9 @@ macro_rules! harmless_function {
 /// column to its default; `$7` a `text[]` of the sequences its calls to `nextval` and `setval` name
 /// in constants, read as `regclass` reads them, and `$8` how many. One row `(name, access,
 /// foreign)` for each relation the statement reaches, qualified by its schema, with the most it may
-/// do to its rows (2 writes, 1 locks, 0 reads) and whether it is a foreign table.
+/// do to its rows (2 writes, 1 locks, 0 reads) and whether it is a foreign table; and a row with no
+/// name where a default the statement may run calls `nextval` or `setval` and records no sequence,
+/// since it names one only as it runs (`nextval(('s'::text)::regclass)`, as old dumps write it).
 ///
 /// A write reaches the written relations, their partitions and inheritance children, a view's base
 /// relations, the tables a foreign key's action writes in turn where `$3`, and the sequences the
@@ -137,7 +139,16 @@ pub const TABLES_QUERY: &str = concat!(
     SELECT ", qualified!(), ", \
       pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
     FROM reached a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.oid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
-    GROUP BY 1, 3"
+    GROUP BY 1, 3 \
+    UNION ALL SELECT NULL::pg_catalog.text, 2, false WHERE EXISTS (SELECT 1 FROM defaults x \
+      CROSS JOIN LATERAL (SELECT ad.adbin::pg_catalog.text FROM pg_catalog.pg_attrdef ad WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND ad.oid OPERATOR(pg_catalog.=) x.objid \
+        UNION ALL SELECT t.typdefaultbin::pg_catalog.text FROM pg_catalog.pg_type t WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_type"), " AND t.oid OPERATOR(pg_catalog.=) x.objid) AS e(tree) \
+      CROSS JOIN LATERAL pg_catalog.regexp_matches(e.tree, ':funcid ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found) \
+      JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid \
+      WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND p.proname OPERATOR(pg_catalog.=) ANY ('{nextval,setval}'::pg_catalog.name[]) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class s ON s.oid OPERATOR(pg_catalog.=) d.refobjid \
+          WHERE d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
+            AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\"))"
 );
 
 /// `$1` to `$4` are `text[]` of what [`crate::errors::ERRORS_QUERY`] found the statement sets off
@@ -345,10 +356,8 @@ pub fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilitie
 /// to `nextval` or `setval` names its sequence in a constant.
 fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec<Value>, bool) {
     // Each sequence a call to `nextval` or `setval` names as a constant is written: one named any
-    // other way is unknown, as is one a field selection calls (`('s'::regclass).nextval`).
+    // other way is unknown.
     let (sequences, named_sequences) = sequences_named(node);
-    let sequence = |f: &str| SEQUENCE_WRITES.contains(&f) || SEQUENCE_READS.contains(&f);
-    let named_sequences = named_sequences && !parsed.fields.iter().chain(parsed.columns.iter().map(|(_, f)| f)).any(|f| sequence(f));
     let written: Vec<&str> = parsed.write_set.iter().map(String::as_str).collect();
     // Every relation the statement names, wherever it stands, is read as far as the catalog finds
     // it, one a WITH query's name shares included (`with users as (select * from users) …`).
@@ -413,6 +422,11 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
     // one of a view or a policy it reaches.
     let locks = parsed.has_locking || opened.iter().any(|row| row.first().and_then(Value::as_str) == Some("locks"));
     for row in &tables {
+        // A default a write runs that writes a sequence it names other than as a constant.
+        if row.first().is_some_and(Value::is_null) {
+            capabilities.unknown_tables();
+            continue;
+        }
         let (Some(name), Some(access)) = (row.first().and_then(Value::as_str), row.get(1).and_then(Value::as_i64)) else { continue };
         let access = match access {
             2 => Access::Write,
@@ -426,6 +440,10 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
             capabilities.external = true;
         }
     }
+    // A sequence's function a field selection calls (`('s'::regclass).nextval`) names its sequence
+    // by a value, never a constant.
+    let by_field = |f: &str| parsed.fields.iter().chain(parsed.columns.iter().map(|(_, c)| c)).any(|c| c == f);
+    let named_sequences = named_sequences && !calls.iter().any(|f| (SEQUENCE_WRITES.contains(&f.as_str()) || SEQUENCE_READS.contains(&f.as_str())) && by_field(f));
     let mut called: HashSet<&str> = calls.iter().map(String::as_str).collect();
     // A function a view, a policy or an argument's default calls, read from its stored expression:
     // a user's volatile one is code the engine does not read.
