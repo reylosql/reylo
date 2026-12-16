@@ -452,18 +452,25 @@ async function recording(url: string): Promise<{ url: string; count: (text: stri
 function engineProcess() {
   const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"] });
   let buffered = "";
-  const waiting: ((line: string) => void)[] = [];
+  const waiting: { done: (answer: any) => void; failed: (error: Error) => void }[] = [];
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     buffered += chunk;
     for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
       const line = buffered.slice(0, end);
       buffered = buffered.slice(end + 1);
-      waiting.shift()?.(line);
+      waiting.shift()?.done(JSON.parse(line));
     }
   });
+  // An engine that stops fails what it has not answered, rather than leave the test waiting on it.
+  const stopped = (why: string) => {
+    for (const request of waiting.splice(0)) request.failed(new Error(`the engine ${why} with a request unanswered`));
+  };
+  child.on("error", (e) => stopped(`could not start: ${e.message}`));
+  child.on("close", (code, signal) => stopped(`stopped (${code ?? signal})`));
+  child.stdin.on("error", () => {});
   return {
     ask: (requests: object[]): Promise<any[]> => {
-      const answers = requests.map(() => new Promise<any>((done) => waiting.push((line) => done(JSON.parse(line)))));
+      const answers = requests.map(() => new Promise<any>((done, failed) => waiting.push({ done, failed })));
       child.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
       return Promise.all(answers);
     },
@@ -471,7 +478,7 @@ function engineProcess() {
   };
 }
 
-test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive }, async () => {
+test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
   // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
   const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY%20-c%20lock_timeout%3D1s`);
