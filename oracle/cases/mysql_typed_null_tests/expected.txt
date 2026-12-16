@@ -1,4 +1,6 @@
 case_of_double.sql: many () -> { id: int, n: int? }
+derived_double.sql: many () -> { id: int, score: double? }
+derived_if_double.sql: many () -> { top: double? }
 double_column.sql: many () -> { id: int, score: double }
 double_compared.sql: many () -> { id: int, n: int }
 extract_of_real.sql: many () -> { id: int, n: int? }
