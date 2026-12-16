@@ -460,12 +460,13 @@ mod tests {
         let (url, serving) = stand_in(vec![("r", 200, answered("26.6.8.7", "without", 0, "u")), ("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
         let c = Connection::new(Server::of(&url).unwrap(), "26.5.7.64".to_string());
         let asked_again = c.fingerprint().unwrap().0;
-        serving.join().unwrap();
-        // Answered by the version the question was written for: asked once.
-        let (url, serving) = stand_in(vec![("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
-        let c = Connection::new(Server::of(&url).unwrap(), "26.6.8.7".to_string());
+        // Answered by the version the question was written for: asked once. Compared before either
+        // stand-in is joined, which waits for every answer to be asked for.
+        let (once_url, once) = stand_in(vec![("r", 200, answered("26.6.8.7", "with", 0, "u"))]);
+        let c = Connection::new(Server::of(&once_url).unwrap(), "26.6.8.7".to_string());
         assert_eq!(c.fingerprint().unwrap().0, asked_again);
         serving.join().unwrap();
+        once.join().unwrap();
     }
 
     #[test]
