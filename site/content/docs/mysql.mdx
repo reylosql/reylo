@@ -86,7 +86,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TIME` | `string` | `"10:00:00"` |
 | `JSON` | `Json` | `{ a: 1 }` |
 | `JSON` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10 }` |
-| `json_object(…)`, `json_arrayagg(…)` | the object or array it builds | `{ total: 12.5 }` |
+| `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | the object or array it builds | `{ total: 12.5 }` |
 | `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | `GEOMETRY` | `unknown` | its bytes, a `Uint8Array` |
 | `VECTOR` | `number[]` | `[1, 2.5, -3]` |
@@ -112,7 +112,7 @@ In Rust, `#[reylo::query]` writes these types:
 | `TIME` | sqlx's `MySqlTime` |
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
-| `json_object(…)`, `json_arrayagg(…)` | sqlx's `Json` of what it builds |
+| `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
@@ -275,7 +275,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds with `json_object` and `json_arrayagg` is typed from what you put in it:
+JSON your query builds with `json_object`, `json_arrayagg`, and `json_objectagg` is typed from what you put in it:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./my_order_summaries.sql";
@@ -368,9 +368,9 @@ from events
 
 </InferenceCard>
 
-**An empty array as a default**
+**An empty array or object as a default**
 
-Over no rows, `json_arrayagg` returns `NULL`. A default of an empty array keeps the array's type:
+Over no rows, `json_arrayagg` and `json_objectagg` return `NULL`. With `coalesce` or `ifnull`, a default of `json_object()` or `cast('{}' as json)` keeps an object's type (any other default leaves it `Json`), and `json_array()` keeps an array's type:
 
 <InferenceCard>
 

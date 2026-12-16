@@ -311,7 +311,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array` and `agg` functions, and `to_jsonb` of a whole row:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_jsonb` of a whole row:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./pg_order_summaries.sql";
@@ -438,12 +438,13 @@ group by u.id
 
 **Aggregates over no rows**
 
-Over no rows, `jsonb_agg` returns `null`, and its type includes `null`. Write `coalesce(jsonb_agg(…), '[]')` to always get an array. With any other default, the column is `Json`.
+Over no rows, `jsonb_agg` and `jsonb_object_agg` return `null`, so their types include `null`. Write `coalesce(jsonb_agg(…), '[]')` for a non-null array or `coalesce(jsonb_object_agg(…), '{}')` for a non-null object (`'{}'::jsonb` and `'{}'::json` work too). With any other default, the column is `Json`.
 
 <Pairs>
 
 - `jsonb_agg(1) filter (where false)` → `null`
 - `coalesce(jsonb_agg(1) filter (where false), '[]')` → `[]`
+- `coalesce(jsonb_object_agg('a', 1) filter (where false), '{}')` → `{}`
 
 </Pairs>
 
