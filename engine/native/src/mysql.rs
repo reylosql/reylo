@@ -1153,7 +1153,7 @@ mod tests {
             }
             let asked = "select @@session.lock_wait_timeout";
             // Whether a plan asked, beside `explain_json_format_version` where the server has it.
-            let asks = |ran: &[String]| ran.iter().any(|s| s.starts_with(asked));
+            let asking = |ran: &[String]| ran.iter().any(|s| s.starts_with(asked));
             let set = |n: u64| format!("set session lock_wait_timeout = {n}");
             // What each statement that sets `lock_wait_timeout` sets it to, apart from the version of
             // explain's JSON that a plan sets beside it on a server that answers in another.
@@ -1170,7 +1170,7 @@ mod tests {
                 }
                 let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
                 assert_eq!(planned.expect("planned").scans.len(), 1, "{host:?}");
-                assert_eq!(asks(&ran), asks, "{host:?}: {ran:?}");
+                assert_eq!(asking(&ran), asks, "{host:?}: {ran:?}");
                 assert_eq!(writes(&ran), set_around, "{host:?}: {ran:?}");
             }
             assert_eq!(number(&session.query(asked).await.expect("rows")[0][0]), 1);
@@ -1178,7 +1178,7 @@ mod tests {
             session.for_an_editor(5).await.expect("set up");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             planned.expect("planned");
-            assert!(asks(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(asking(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
             session.query(&set(6)).await.expect("set");
             planned_with(&sent, &mut session.connection, &analysis).await.0.expect("planned");
             admin.query_drop(format!("kill {}", session.connection.conn.id())).await.unwrap();
@@ -1186,7 +1186,7 @@ mod tests {
             let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed on a connection opened again");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
-            assert!(asks(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(asking(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
             // A setting the server won't put back fails the plan, which leaves it at a second, and
             // the next plan asks again.
             let refusing = Sent::default();
@@ -1196,10 +1196,10 @@ mod tests {
             refused.query("set session lock_wait_timeout=9".to_string()).await.expect("set");
             let analysis = refused.analyze("select id from t where n = :n").await.expect("analyzed");
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
-            assert!(planned.is_err() && asks(&ran) && writes(&ran) == [set(1), set(9)], "{planned:?}: {ran:?}");
+            assert!(planned.is_err() && asking(&ran) && writes(&ran) == [set(1), set(9)], "{planned:?}: {ran:?}");
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
-            assert!(asks(&ran) && writes(&ran).is_empty(), "{ran:?}");
+            assert!(asking(&ran) && writes(&ran).is_empty(), "{ran:?}");
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }
@@ -1230,8 +1230,8 @@ mod tests {
             let asked = |ran: &[String]| ran.iter().any(|s| s.starts_with("select @@session.lock_wait_timeout, @@session.explain_json_format_version"));
             // The version the host sets, and what each plan after it sets and puts back. Only the
             // first asks the session what its settings are.
-            let second = ["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"].as_slice();
-            let first = ["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"].as_slice();
+            let second: &[&str] = &["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"];
+            let first: &[&str] = &["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"];
             for (version, around) in [(2, second), (1, first), (2, second)] {
                 session.query(&format!("set session explain_json_format_version = {version}, lock_wait_timeout = 8")).await.expect("set");
                 for (at, sql) in ["select id from t where n = :n", "update t set n = :v where n = :n", "delete from t where n = :n"].into_iter().enumerate() {
