@@ -1,0 +1,29 @@
+bigint_in_range.sql: at_most_one () -> { id: int }
+bigint_past_range.sql: many () -> { id: int }
+bigint_past_range_left.sql: many () -> { id: int? }
+bit_literal.sql: many () -> { id: int }
+datetime_double.sql: at_most_one () -> { id: int }
+distinct_cast.sql: many () -> { amount: decimal(30,20) }
+distinct_where.sql: many () -> { amount: decimal(30,20) }
+double_string_sum.sql: at_most_one () -> { id: int }
+exact_arithmetic.sql: at_most_one () -> { id: int }
+exact_cast.sql: at_most_one () -> { amount: decimal(30,20) }
+exact_left_join.sql: at_most_one () -> { id: int? }
+exact_literal.sql: at_most_one () -> { amount: decimal(30,20) }
+exact_param.sql: at_most_one (amount: decimal) -> { id: int }
+except_round.sql: many () -> { amount: decimal }
+group_by_abs.sql: many () -> { amount: decimal(30,20) }
+grouped_where.sql: many () -> { amount: decimal(30,20), n: bigint }
+int_double.sql: at_most_one () -> { id: int }
+intersect_exponent_sum.sql: many () -> { amount: decimal }
+join_on_computed.sql: many () -> { id: int }
+key_cast.sql: many () -> { id: int }
+key_cents.sql: many () -> { id: int }
+key_in_one.sql: many () -> { id: int }
+key_tuple.sql: many () -> { id: int }
+left_join_literal.sql: many () -> { id: int? }
+nested_join_literal.sql: many () -> { id: int? }
+union_string_sum.sql: many () -> { amount: decimal }
+view_temptable.sql: many () -> { amount: decimal }
+where_literal.sql: many () -> { id: int }
+with_query_abs.sql: many () -> { amount: decimal(30,20) }

@@ -566,9 +566,10 @@ impl<'a> From<'a> {
     fn compares(&self, class: Option<Class>, value: &Expr) -> bool {
         if !reads_column(value) {
             let read = value_class(value);
-            // Any value read from a placeholder that may be a number, not only one computed
-            // ([`Class::Fine`]); a string, as a cast to one is, is converted to a DATETIME, and a
-            // cast to a date or time compares as one.
+            // A DATETIME to a hundredth of a second converts a constant to its own type, and
+            // compares a number read from a placeholder as a double, which its microseconds are lost
+            // in ([`Class::Fine`]): any such value that may be a number. A string, as a cast to one
+            // is, is converted to a DATETIME, and a cast to a date or time compares as one.
             let mut top = value;
             while let Expr::Nested(inner) = top {
                 top = inner;
