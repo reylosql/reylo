@@ -1355,9 +1355,8 @@ fn groups_formed_from_rows(s: &SelectStmt) -> bool {
 }
 
 /// The entries of a select list a GROUP BY may name, anywhere in its grouping sets: the one at a
-/// position (`GROUP BY 2`), and for a bare name each one that goes by it, or whose name the build
-/// can't figure ([`crate::jsonshape::figured_name`]), which may be it (`(regexp_matches(…))[1]`
-/// goes by `regexp_matches`).
+/// position (`GROUP BY 2`), and for a bare name each one with that alias or with none, whose name
+/// Postgres derives from its expression (`(regexp_matches(…))[1]::int` goes by `regexp_matches`).
 fn named_entries<'t>(items: &[Node], targets: &'t [Node]) -> Vec<&'t Node> {
     let mut named = Vec::new();
     for item in items {
@@ -1367,7 +1366,7 @@ fn named_entries<'t>(items: &[Node], targets: &'t [Node]) -> Vec<&'t Node> {
             Some(NodeEnum::AConst(_)) => named.extend(integer_literal(item).and_then(|at| usize::try_from(at).ok()?.checked_sub(1)).and_then(|at| targets.get(at))),
             Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => {
                 let Some(NodeEnum::String(name)) = c.fields[0].node.as_ref() else { continue };
-                named.extend(targets.iter().filter(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if crate::jsonshape::figured_name(rt).is_none_or(|n| n == name.sval))));
+                named.extend(targets.iter().filter(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.name.is_empty() || rt.name == name.sval)));
             }
             _ => {}
         }
@@ -6463,6 +6462,7 @@ mod tests {
             "SELECT json_agg(y) FROM (SELECT 1 AS y FROM (VALUES (1)) v (x) GROUP BY generate_series(1, 0)) s",
             "SELECT json_agg(x), generate_series(1, 0) AS g FROM (VALUES (1)) v (x) GROUP BY ROLLUP (g)",
             "SELECT json_agg(x), (regexp_matches('abc', '([0-9]+)'))[1] FROM (VALUES (1)) v (x) GROUP BY ROLLUP (regexp_matches)",
+            "SELECT json_agg(x), (regexp_matches('abc', '([0-9]+)'))[1]::int FROM (VALUES (1)) v (x) GROUP BY ROLLUP (regexp_matches)",
             "WITH todos (n) AS (VALUES (1)) SELECT json_agg(n) FROM public.todos",
             "WITH RECURSIVE v (x) AS (VALUES (1)) SELECT json_agg(x) FROM v",
             "SELECT json_agg(n) FROM todos HAVING count(*) >= 0",
