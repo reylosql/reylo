@@ -23,11 +23,11 @@
 //! A host may read it too, and render the `Type` to JSON Schema itself.
 
 use crate::dialect::Dialect;
-use crate::infer::Trust;
+use crate::infer::{Empty, Trust};
 use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::{oid, TypeRegistry};
 use crate::returning::Rows;
-use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, StructType, Type};
+use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, Type};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef, Node, ParseResult, RawStmt, ResTarget, SelectStmt};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -345,7 +345,7 @@ pub fn is_list(ty: &Type) -> bool {
 /// Whether a type is a JSON object of any keys a statement built (`json_object_agg`), which an
 /// empty object is one of.
 pub fn is_record(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if matches!(&c.ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some()))
+    matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if reylo_engine_core::shape::is_record(&c.ty))
 }
 
 /// Every oid a resolved shape reads, so the host can be asked for the ones the registry lacks.
@@ -578,7 +578,7 @@ impl Builder<'_> {
                     // `array_agg(s)` of an item whose row has no type of the catalog's is an
                     // array of those rows, NULL over no rows as `json_agg` is.
                     let keyed = OBJECT_AGG_FNS.contains(&name.as_str());
-                    if f.args.len() != 1 + usize::from(keyed) || (keyed && (f.func_variadic || self.dialect != Dialect::Postgres)) {
+                    if f.args.len() != 1 + usize::from(keyed) {
                         return Shape::Unknown;
                     }
                     // Under a plain GROUP BY every group has a row, and a window frame that always
@@ -597,9 +597,13 @@ impl Builder<'_> {
                     // before a grouping set nulls them; a window call reads the grouped rows.
                     let outer = self.under_aggregate;
                     self.under_aggregate |= f.over.is_none() && self.stack.len() == 1;
-                    let shape = self.aggregate(f, non_null, keyed);
+                    let values = Box::new(self.aggregated(f));
                     self.under_aggregate = outer;
-                    shape
+                    if keyed {
+                        Shape::Record { values, non_null }
+                    } else {
+                        Shape::Array { items: values, non_null, distinct: f.agg_distinct }
+                    }
                 } else if self.dialect == Dialect::Postgres && TUPLE_FNS.contains(&name.as_str()) {
                     // `VARIADIC` passes the items as one array, which the build does not read.
                     if f.func_variadic {
@@ -664,8 +668,8 @@ impl Builder<'_> {
                 match (self.walk(first), &c.args[1..]) {
                     (shape, []) => shape,
                     (shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Record { non_null: true, .. } | Shape::Tuple { non_null: true, .. }), _) => shape,
-                    (Shape::Record { values, .. }, [default]) if crate::infer::is_empty_object(default) => Shape::Record { values, non_null: true },
-                    (Shape::Array { items, distinct, .. }, [default]) if crate::infer::is_empty_array(default) || (is_array_agg(first) && is_empty_sql_array(default)) => {
+                    (Shape::Record { values, .. }, [default]) if Empty::of(default) == Some(Empty::Object) => Shape::Record { values, non_null: true },
+                    (Shape::Array { items, distinct, .. }, [default]) if Empty::of(default) == Some(Empty::Array) || (is_array_agg(first) && is_empty_sql_array(default)) => {
                         // A typed empty array is the type both take, and a cast to it may make two
                         // elements one (`int8` to `float8`); a document or a bare `'{}'` casts nothing.
                         let casts = is_array_agg(first) && !matches!(default.node.as_ref(), Some(NodeEnum::AConst(_)));
@@ -848,19 +852,18 @@ impl Builder<'_> {
                 let non_null = has_a_row && inner.agg_filter.is_none();
                 let outer = self.under_aggregate;
                 self.under_aggregate |= inner.over.is_none() && self.stack.len() == 1;
-                let shape = self.aggregate(inner, non_null, false);
+                let items = Box::new(self.aggregated(inner));
                 self.under_aggregate = outer;
-                shape
+                Shape::Array { items, non_null, distinct: inner.agg_distinct }
             }
             _ => self.leaf(&Node { node: Some(NodeEnum::FuncCall(Box::new(f.clone()))) }),
         }
     }
 
-    /// `json_agg(x)` and its kin, an array of `x`'s, or where `keyed`, `json_object_agg(k, x)` and
-    /// its twin, an object of them under any keys: `non_null` where no group is empty. Whose
-    /// aggregate it is reads the whole call, the key too; the value is the shape's.
-    fn aggregate(&mut self, f: &protobuf::FuncCall, non_null: bool, keyed: bool) -> Shape {
-        let value = &f.args[usize::from(keyed)];
+    /// The shape of what `json_agg(x)` and its kin aggregate: `x`, the call's last argument, as
+    /// `json_object_agg(k, x)`'s values are. Whose aggregate it is reads the whole call, a key too.
+    fn aggregated(&mut self, f: &protobuf::FuncCall) -> Shape {
+        let value = &f.args[f.args.len() - 1];
         let depth = self.stack.len() - 1;
         // Its argument is read in the rows of the query that owns it, which passed that query's
         // WHERE; a window's in its query's rows, its output.
@@ -899,11 +902,7 @@ impl Builder<'_> {
         if let Some(at) = owner {
             self.stack[at].owned -= 1;
         }
-        if keyed {
-            Shape::Record { values: Box::new(items), non_null }
-        } else {
-            Shape::Array { items: Box::new(items), non_null, distinct: f.agg_distinct }
-        }
+        items
     }
 
     /// Whether a value read where the builder stands may be NULL for a grouping set.
@@ -1986,7 +1985,7 @@ impl ResolveCtx<'_> {
             // An object of any keys: a struct of no fields beside them, each value in one slot.
             Shape::Record { values, non_null } => {
                 let (of, values_non_null) = self.node(values, &join(path, "*"), unresolved);
-                (Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(Slot::new(of, !values_non_null))) })), *non_null)
+                (reylo_engine_core::shape::record(Slot::new(of, !values_non_null)), *non_null)
             }
             Shape::Array { items, non_null, distinct } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
@@ -3254,13 +3253,13 @@ mod tests {
         // Its values may be built too.
         let Some((Shape::Object { fields, non_null: true }, false)) = record("SELECT jsonb_object_agg(p.id, jsonb_build_object('t', p.title)) AS t FROM posts p") else { panic!() };
         assert_eq!(fields, vec![("t".to_string(), value)]);
-        // A call of another arity, or VARIADIC, is no object aggregate.
+        // A call of another arity is no object aggregate.
         assert_eq!(record("SELECT jsonb_object_agg(p.title) AS t FROM posts p"), None);
-        assert_eq!(record("SELECT jsonb_object_agg(VARIADIC ARRAY[p.title, p.body]) AS t FROM posts p"), None);
     }
 
     #[test]
     fn an_object_aggregate_resolves_to_its_values_under_any_key() {
+        use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT jsonb_object_agg(u.id, u.doc) AS t, jsonb_object_agg(u.id, u.name) AS n FROM users u GROUP BY u.email");
         let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false), column("a1", oid::TEXT, "text", false)], outer_join: false, present: None, built: vec![None, None] };

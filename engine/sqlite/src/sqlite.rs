@@ -17,7 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, StringType, TupleType, Type};
+use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -941,7 +941,7 @@ fn content(ty: &Ty) -> Type {
         Ty::Record { values } => {
             let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
-            Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(rest)) }))
+            reylo_engine_core::shape::record(rest)
         }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {

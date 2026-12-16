@@ -3,6 +3,8 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
+use crate::types::{Kind, Slot, StructType, Type};
+
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -38,6 +40,17 @@ pub enum Shape {
     Nullable(Box<Shape>),
     /// Nothing the build derived.
     Unknown,
+}
+
+/// The type of an object of any keys, each holding a value in the slot `values`, which a
+/// [`Shape::Record`] resolves to: a struct of no fields beside them.
+pub fn record(values: Slot) -> Type {
+    Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
+}
+
+/// Whether a type is one [`record`] makes.
+pub fn is_record(ty: &Type) -> bool {
+    matches!(&ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some())
 }
 
 /// A synthesized statement whose result columns are one constructor's value expressions.

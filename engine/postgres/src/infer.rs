@@ -3997,10 +3997,8 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     Some((reads, items.queries))
 }
 
-/// `'[]'`, as JSON text or cast to `json` or `jsonb`: the default that keeps an array an array, here
-/// and in [`crate::jsonshape`].
-/// An empty JSON value a `coalesce` defaults a document to: `'[]'` or `'{}'`, alone or cast to
-/// `json` or `jsonb`.
+/// An empty JSON value, `'[]'` or `'{}'`, as JSON text or cast to `json` or `jsonb`: the default
+/// that keeps an array an array, or an object of any keys one, here and in [`crate::jsonshape`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Empty {
     Array,
@@ -4008,37 +4006,16 @@ pub enum Empty {
 }
 
 impl Empty {
-    fn of(node: &Node) -> Option<Empty> {
-        if is_empty_array(node) {
-            Some(Empty::Array)
-        } else if is_empty_object(node) {
-            Some(Empty::Object)
-        } else {
-            None
+    pub(crate) fn of(node: &Node) -> Option<Empty> {
+        match node.node.as_ref() {
+            Some(NodeEnum::AConst(c)) => match &c.val {
+                Some(protobuf::a_const::Val::Sval(s)) if s.sval == "[]" => Some(Empty::Array),
+                Some(protobuf::a_const::Val::Sval(s)) if s.sval == "{}" => Some(Empty::Object),
+                _ => None,
+            },
+            Some(NodeEnum::TypeCast(t)) if t.type_name.as_ref().and_then(|n| last_string(&n.names)).is_some_and(|n| n == "json" || n == "jsonb") => t.arg.as_deref().and_then(Empty::of),
+            _ => None,
         }
-    }
-}
-
-/// Whether `node` is an empty JSON object, `'{}'`, alone or cast to `json` or `jsonb`.
-pub(crate) fn is_empty_object(node: &Node) -> bool {
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => matches!(&c.val, Some(protobuf::a_const::Val::Sval(s)) if s.sval == "{}"),
-        Some(NodeEnum::TypeCast(t)) => {
-            let json = t.type_name.as_ref().and_then(|n| last_string(&n.names)).is_some_and(|n| n == "json" || n == "jsonb");
-            json && t.arg.as_deref().is_some_and(is_empty_object)
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn is_empty_array(node: &Node) -> bool {
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => matches!(&c.val, Some(protobuf::a_const::Val::Sval(s)) if s.sval == "[]"),
-        Some(NodeEnum::TypeCast(t)) => {
-            let json = t.type_name.as_ref().and_then(|n| last_string(&n.names)).is_some_and(|n| n == "json" || n == "jsonb");
-            json && t.arg.as_deref().is_some_and(is_empty_array)
-        }
-        _ => false,
     }
 }
 

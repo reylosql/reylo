@@ -674,7 +674,7 @@ impl Builder<'_> {
                         let window = usize::from(f.over.is_some());
                         self.in_aggregate += 1;
                         self.in_window += window;
-                        let items = self.walk_as(args[usize::from(keyed)], Reads::Copy);
+                        let items = self.walk_as(args[args.len() - 1], Reads::Copy);
                         self.in_aggregate -= 1;
                         self.in_window -= window;
                         if keyed {

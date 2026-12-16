@@ -1900,7 +1900,8 @@ impl<'a> Engine<'a> {
     /// the shape of the item's constructor, resolved, or for a column the item reads the same way
     /// from an item of its own, that one's, `depth` levels down at most. Such a column is as
     /// nullable as the item's result and the joins of `sql` make it, which settling it already
-    /// says; `coalesce(c, '[]')` of one is its array and never NULL. A `*` over an item reads each of
+    /// says; `coalesce(c, '[]')` of one is its array and never NULL, as `coalesce(c, '{}')` is its object
+    /// of any keys. A `*` over an item reads each of
     /// the item's columns by the name the result gives it. Each target's reads go in the columns the
     /// target is ([`Engine::places`]). The item's column goes by the name its alias or the WITH
     /// clause gives it and is found by its place, so a name the item's result holds twice finds none.
