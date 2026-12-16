@@ -87,8 +87,8 @@ struct Walk {
     /// Each name in a table's place, with the most done to it.
     named: Vec<(String, Access)>,
     called: Vec<(String, Access)>,
-    /// The names of the functions its expressions call, which are no table's place.
-    scalars: Vec<String>,
+    /// The names it calls in a table's place, where a function's expression calls are not.
+    placed: Vec<String>,
     made: Vec<String>,
     /// The WITH queries in scope, a frame for each query that holds some, innermost last: each one's
     /// name, with what it reads.
@@ -129,6 +129,15 @@ impl Walk {
             Some((_, a)) => *a = (*a).max(access),
             None => self.called.push((name, access)),
         }
+    }
+
+    /// A name called in a table's place: a table function's, or a table's whose hints the parser
+    /// reads as arguments.
+    fn call_in_place(&mut self, name: String, access: Access) {
+        if !self.placed.contains(&name) {
+            self.placed.push(name.clone());
+        }
+        self.call(name, access);
     }
 
     /// A statement whose effect the engine does not read.
@@ -187,7 +196,7 @@ impl Walk {
         }
         for n in written {
             if n.called {
-                self.call(n.name, Access::Write);
+                self.call_in_place(n.name, Access::Write);
             } else if !n.name.starts_with('@') {
                 self.touch(n.name, Access::Write);
             }
@@ -248,8 +257,8 @@ fn names_in_factor(factor: &TableFactor) -> Vec<Named> {
 /// The names a walk found in a table's place. A function its expressions call is in none: a write
 /// through the query writes no rows of it, and a hint on the query locks none.
 fn places(walk: Walk) -> Vec<Named> {
-    let Walk { named, called, scalars, .. } = walk;
-    named.into_iter().map(|(name, _)| Named { name, called: false }).chain(called.into_iter().filter(|(n, _)| !scalars.contains(n)).map(|(name, _)| Named { name, called: true })).collect()
+    let Walk { named, called, placed, .. } = walk;
+    named.into_iter().map(|(name, _)| Named { name, called: false }).chain(called.into_iter().filter(|(n, _)| placed.contains(n)).map(|(name, _)| Named { name, called: true })).collect()
 }
 
 /// The table functions SQL Server reserves that search a table, which their first argument names.
@@ -407,7 +416,7 @@ impl Visitor for Walk {
             if access != Access::Read {
                 for n in self.sources(&name.to_string(), &mut Vec::new()) {
                     if n.called {
-                        self.call(n.name, access);
+                        self.call_in_place(n.name, access);
                     } else {
                         self.touch(n.name, access);
                     }
@@ -427,7 +436,7 @@ impl Visitor for Walk {
         // A name with arguments is a table function's, or a table's whose hints the parser reads as
         // arguments: the catalog tells which.
         if args.is_some() {
-            self.call(name.to_string(), access);
+            self.call_in_place(name.to_string(), access);
         } else if name.0.len() < 4 {
             self.touch(name.to_string(), access);
         }
@@ -437,7 +446,6 @@ impl Visitor for Walk {
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = e {
             if f.name.0.len() > 1 {
-                self.scalars.push(f.name.to_string());
                 self.call(f.name.to_string(), Access::Read);
             }
         }
@@ -667,6 +675,8 @@ mod tests {
         assert_eq!(reading("with next_job as (select top (1) id from jobs (readpast) order by id) delete from next_job output deleted.id").called, [("jobs".to_string(), Access::Write)]);
         assert_eq!(reading("with x as (select id from dbo.tvf(@p_1)) delete from x").called, [("dbo.tvf".to_string(), Access::Write)]);
         assert_eq!(reading("with c as (select id from dbo.docs where doc.exist('/a') = 1) delete from c").called, [("doc.exist".to_string(), Access::Read)]);
+        // A table called with its hints keeps its place though a method shares its name.
+        assert_eq!(reading("with c as (select id from doc.value (rowlock) where doc.value('(/a)[1]', 'int') = 1) select id from c with (updlock)").called, [("doc.value".to_string(), Access::Readlock)]);
         assert!(reading("update users set name = 'x'").cascades && reading("delete from users").cascades && !reading("insert into users (id) values (1)").cascades);
     }
 
