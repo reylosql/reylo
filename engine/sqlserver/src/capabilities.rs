@@ -252,9 +252,16 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
                         capabilities.touch(name.clone(), Access::Write);
                     }
                 }
-                // A built-in function, or a column's method.
-                2 => {}
-                _ => unknown = true,
+                // A built-in function, or a column's method, which nothing writes.
+                2 if row.access != Access::Write => {}
+                // A name the catalog does not resolve says nothing of what it reaches, and a write
+                // to it nothing of the triggers it sets off.
+                _ => {
+                    unknown = true;
+                    if row.access == Access::Write {
+                        unseen(true, capabilities);
+                    }
+                }
             }
             continue;
         };
@@ -437,6 +444,13 @@ mod tests {
         assert!(c.external && !c.ddl);
         let (c, _) = caps(&[row(None, None, 2, Some("database"), Some(("other.dbo.t", 0)), None, None, None)]);
         assert!(c.ddl && c.transaction && c.session && c.external);
+        // So may a write to a name the catalog does not resolve, called or not.
+        for kind in [0, 2] {
+            let (c, unknown) = caps(&[row(None, None, 2, None, Some(("q", kind)), None, None, None)]);
+            assert!(unknown && c.ddl && c.transaction && c.session && c.external, "{kind}");
+        }
+        let (c, unknown) = caps(&[row(None, None, 0, None, Some(("missing", 0)), None, None, None)]);
+        assert!(unknown && !c.ddl && !c.external);
         // A catalog the session does not see whole, a walk cut off, a DDL trigger on DDL.
         let mut hidden = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
         hidden[14] = json!(0);

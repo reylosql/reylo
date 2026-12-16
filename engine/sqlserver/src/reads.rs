@@ -143,7 +143,7 @@ impl Walk {
     /// What writing `name` writes, with `factors` the statement's own: the table it names, or what
     /// the alias or the WITH query it names stands for, through others in turn.
     fn written(&self, name: &str, factors: &[&TableFactor], seen: &mut Vec<String>) -> Vec<Named> {
-        let aliased: Vec<&&TableFactor> = factors.iter().filter(|f| alias_of(f).is_some_and(|a| crate::sqlserver::names_cte(std::slice::from_ref(&a.to_string()), name))).collect();
+        let aliased: Vec<&&TableFactor> = factors.iter().filter(|f| alias_of(f).is_some_and(|a| crate::sqlserver::names_cte(std::slice::from_ref(&a.value), name))).collect();
         if !aliased.is_empty() {
             return aliased.into_iter().flat_map(|f| self.under(f, seen)).collect();
         }
@@ -635,6 +635,10 @@ mod tests {
             // An alias spelled as its table's name is the table.
             ("update jobs set attempts = attempts + 1 from jobs as jobs", &[("jobs", Write)]),
             ("delete jobs from jobs as jobs where id = 1", &[("jobs", Write)]),
+            // An alias in brackets is the same alias.
+            ("update [j] set n = n + 1 from dbo.jobs as [j]", &[("dbo.jobs", Write)]),
+            ("delete [j] from dbo.jobs as [j]", &[("dbo.jobs", Write)]),
+            ("update j set n = n + 1 from dbo.jobs as [j]", &[("dbo.jobs", Write)]),
             // A hint on a WITH query holds the locks of what it reads, through another in turn.
             ("with q as (select id from dbo.jobs) select id from q with (updlock)", &[("dbo.jobs", Readlock)]),
             ("with q as (select id from dbo.jobs) select id from q", &[("dbo.jobs", Read)]),
