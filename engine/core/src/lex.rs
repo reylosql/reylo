@@ -658,7 +658,6 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     // Per open parenthesis, what opened it: its `)` ends no operand after a [`Last::Clause`], and
     // a cast's type after a [`Last::Type`].
     let mut parens: Vec<Last> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
     let mut placeholders: Vec<Placeholder> = Vec::new();
     let mut opaque: Vec<(usize, usize)> = Vec::new();
     // The largest position a positional placeholder has named so far; a bare `?` takes the next.
@@ -667,12 +666,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     let mut first_named: Option<(usize, usize)> = None;
     // Where each `?` of a ClickHouse conditional that has not met its `:` ends.
     let mut conditionals: Vec<usize> = Vec::new();
-    let push = |name: String, start: usize, end: usize, params: &mut Vec<String>, placeholders: &mut Vec<Placeholder>| {
-        if !params.contains(&name) {
-            params.push(name.clone());
-        }
-        placeholders.push(Placeholder { name, start, end });
-    };
+    let push = |name: String, start: usize, end: usize, placeholders: &mut Vec<Placeholder>| placeholders.push(Placeholder { name, start, end });
     let position = |digits: &str, largest: &mut u64| {
         let n = digits.trim_start_matches('0');
         let n = if n.is_empty() { "0" } else { n };
@@ -853,7 +847,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                         let cast = b.get(end) == Some(&b':') && b.get(end + 1) == Some(&b':') && b.get(end + 2).is_some_and(|&c| is_name_start(c));
                         if cast && (i == 0 || b[i - 1] != b'.') {
                             one_prefix(sql, &mut first_named, i, end)?;
-                            push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                            push(sql[i + 1..end].to_string(), i, end, &mut placeholders);
                             i = end;
                             last = Last::Operand;
                         } else {
@@ -864,7 +858,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || structured || grammar == Some(Colon::Opens)) => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                        push(sql[i + 1..end].to_string(), i, end, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -887,7 +881,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 match close {
                     Some(close) if !sql[colon + 1..close].trim().is_empty() => {
                         one_prefix(sql, &mut first_named, i, close + 1)?;
-                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut params, &mut placeholders);
+                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut placeholders);
                         i = close + 1;
                         last = Last::Operand;
                     }
@@ -924,14 +918,14 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     }
                     Some(&n) if n.is_ascii_digit() && dialect == Dialect::Postgres => {
                         let end = digits_end(b, i + 1);
-                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
+                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
                     Some(&n) if is_name_start(n) && sqlite_named => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                        push(sql[i + 1..end].to_string(), i, end, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -961,14 +955,14 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                         continue;
                     }
                     one_prefix(sql, &mut first_named, i, end)?;
-                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                    push(sql[i + 1..end].to_string(), i, end, &mut placeholders);
                     i = end;
                     last = Last::Operand;
                 }
                 Some(&n) if is_name_start(n) && !prev_is_name_char(b, i) && sqlite_named => {
                     let end = placeholder_end(sql, i, &rules)?;
                     one_prefix(sql, &mut first_named, i, end)?;
-                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                    push(sql[i + 1..end].to_string(), i, end, &mut placeholders);
                     i = end;
                     last = Last::Operand;
                 }
@@ -998,11 +992,11 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     // SQLite's `?NNN` names position NNN, as `$NNN` does, so it takes that name.
                     let end = digits_end(b, i + 1);
-                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
+                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut placeholders);
                     i = end;
                 } else {
                     largest = largest.saturating_add(1);
-                    push(largest.to_string(), i, i + 1, &mut params, &mut placeholders);
+                    push(largest.to_string(), i, i + 1, &mut placeholders);
                     i += 1;
                 }
                 last = Last::Operand;
@@ -1071,6 +1065,9 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
             }
         }
     }
+    // Each name once, where it is first written.
+    let mut seen = std::collections::HashSet::with_capacity(placeholders.len());
+    let mut params: Vec<String> = placeholders.iter().filter(|p| seen.insert(p.name.as_str())).map(|p| p.name.clone()).collect();
     let positional = params.iter().filter(|p| is_positional(p)).count();
     let style = match (positional, params.len()) {
         (_, 0) => Style::None,
@@ -1159,6 +1156,16 @@ pub fn is_positional(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit())
 }
 
+/// Where each name first stands among `names`, by the name: what searching `names` for each one
+/// finds, read in one pass.
+pub fn first_places<'a>(names: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> {
+    let mut out = std::collections::HashMap::new();
+    for (i, name) in names.into_iter().enumerate() {
+        out.entry(name).or_insert(i);
+    }
+    out
+}
+
 /// Rewrite every placeholder to the target's syntax.
 pub fn rewrite(sql: &str, lexed: &Lexed, target: Target) -> Rewritten {
     rewrite_with(sql, lexed, target, &|_, rendered| rendered.to_string())
@@ -1172,18 +1179,24 @@ pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(
     let mut inserted = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut last = 0;
+    // Each name's place in the binding order, counted from 1.
+    let places = match target {
+        Target::Dollar | Target::Numbered | Target::AtNumbered => first_places(lexed.params.iter().map(String::as_str)),
+        Target::Question | Target::Braced => Default::default(),
+    };
+    let number = |name: &str| places.get(name).map_or(0, |i| i + 1);
     for p in &lexed.placeholders {
         let rendered = match target {
             Target::Dollar => {
                 if is_positional(&p.name) {
                     format!("${}", p.name)
                 } else {
-                    format!("${}", lexed.params.iter().position(|q| q == &p.name).map_or(0, |i| i + 1))
+                    format!("${}", number(&p.name))
                 }
             }
             Target::Question => "?".to_string(),
-            Target::Numbered => format!("?{}", lexed.params.iter().position(|q| q == &p.name).map_or(0, |i| i + 1)),
-            Target::AtNumbered => format!("@p_{}", lexed.params.iter().position(|q| q == &p.name).map_or(0, |i| i + 1)),
+            Target::Numbered => format!("?{}", number(&p.name)),
+            Target::AtNumbered => format!("@p_{}", number(&p.name)),
             Target::Braced => format!("{{{}}}", p.name),
         };
         let rendered = decorate(&p.name, &rendered);
