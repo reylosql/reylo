@@ -936,23 +936,18 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
 /// serves the condition, so a table is reported only where no index on it starts with a column the
 /// condition compares (held to the catalog, as the module's comment says). A plan MySQL cut short
 /// at a key lookup that found no row says nothing of the tables after it, which `unchecked` says.
-/// This is the first version of the JSON ([`mysql_format`]), the one the session is set to for the
-/// plan; a plan in another is no plan of this reader's, and says it wasn't checked. Where `fold`,
-/// the server compares table names without case ([`mysql_name`]).
+/// This is the first version of the JSON, which opens with `query_block` and which the session is
+/// set to for the plan; a plan in another (from the hypergraph optimizer, which answers in the
+/// second whatever the session's setting) says it wasn't checked. Where `fold`, the server compares
+/// table names without case ([`mysql_name`]).
 pub fn mysql(plan: &Value, fold: bool) -> MysqlPlan {
     let mut read = MysqlPlan { fold, ..MysqlPlan::default() };
-    match mysql_format(plan) {
-        Some(1) => mysql_node(plan, &mut read),
-        _ => read.unchecked = Some(format!("in version {} of explain's JSON, which isn't read", plan["json_schema_version"].as_str().unwrap_or_default())),
+    if plan.get("query_block").is_some() {
+        mysql_node(plan, &mut read);
+    } else {
+        read.unchecked = Some("in another version of explain's JSON than the first, which isn't read".to_string());
     }
     read
-}
-
-/// The version of the JSON a MySQL plan is written in, as `explain_json_format_version` chose it:
-/// from the second on, the plan says it in `json_schema_version` (`"2.0"`), and the first says
-/// none. None where it says one that is no number.
-pub fn mysql_format(plan: &Value) -> Option<u64> {
-    plan["json_schema_version"].as_str().map_or(Some(1), |version| version.split('.').next()?.parse().ok())
 }
 
 /// A table's, a database's or an alias's name as the server compares it: where `fold`, a server
@@ -1591,11 +1586,14 @@ mod tests {
     /// the plan, says it wasn't checked, rather than that it read nothing whole.
     #[test]
     fn a_mysql_plan_in_another_version_of_explains_json_is_unchecked() {
+        // As MySQL 9.7 writes it, and as 8.4 writes a single table's delete, which it doesn't plan.
         let second = json!({"query": "/* select#1 */ select `s`.`t`.`id` AS `id` from `s`.`t` where (`s`.`t`.`n` = 'a')", "query_plan": {"inputs": [{"alias": "t", "operation": "Table scan on t", "table_name": "t", "access_type": "table", "schema_name": "s"}], "condition": "(s.t.n = 'a')", "operation": "Filter: (s.t.n = 'a')", "access_type": "filter", "filter_columns": ["s.t.n"]}, "query_type": "select", "json_schema_version": "2.0"});
-        assert_eq!((mysql_format(&second), mysql_format(&json!({"query_block": {"select_id": 1}})), mysql_format(&json!({"json_schema_version": "two"}))), (Some(2), Some(1), None));
-        let read = mysql(&second, false);
-        assert!(!read.reads_whole());
-        assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned { scans: Vec::new(), unchecked: Some("in version 2.0 of explain's JSON, which isn't read".to_string()) });
+        let unplanned = json!({"operation": "<not executable by iterator executor>", "query_type": "delete"});
+        for plan in [second, unplanned] {
+            let read = mysql(&plan, false);
+            assert!(!read.reads_whole());
+            assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned { scans: Vec::new(), unchecked: Some("in another version of explain's JSON than the first, which isn't read".to_string()) });
+        }
     }
 
     /// Where the server compares table names without case, its plan names a table as the statement
