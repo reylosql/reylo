@@ -221,6 +221,13 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
             flatten(&join.relation, &mut factors);
         }
     }
+    // A qualifier that is no item's but may be one's, as a server's folding of case past ASCII may
+    // make it ([`crate::mysql_names::may_match`]), proves nothing.
+    if let Some(q) = qualifier {
+        if !factors.iter().any(|f| names(f).contains(q)) && factors.iter().any(|f| names(f).iter().any(|n| crate::mysql_names::may_match(n, q))) {
+            return false;
+        }
+    }
     factors.into_iter().filter(|f| qualifier.is_none_or(|q| names(f).contains(q))).all(|f| {
         let extended = extended || names(f).iter().any(|n| nulled.contains(n));
         let bare = qualifier.is_none();
@@ -285,21 +292,54 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         SetExpr::Query(inner) => return passed_on(inner, renames, name, &scope, cx, reading, depth),
         _ => return true,
     };
-    let place = match renames.iter().position(|r| r == name) {
-        Some(i) => Some(i),
-        None if renames.is_empty() => None,
-        None => return reading.bare,
+    // How a name the query writes for a column reads as `name`: certainly, not at all, or as a
+    // server's folding of case past ASCII may make it ([`crate::mysql_names::may_match`]), which
+    // proves nothing. MySQL drops the spaces a column's name begins with.
+    let name = name.trim_start();
+    let reads = |written: &str| {
+        let written = written.trim_start();
+        if written.eq_ignore_ascii_case(name) {
+            Some(true)
+        } else if crate::mysql_names::may_match(written, name) {
+            None
+        } else {
+            Some(false)
+        }
+    };
+    let place = if renames.is_empty() {
+        None
+    } else {
+        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r) != Some(false));
+        match (read.next(), read.next()) {
+            (None, _) => return reading.bare,
+            (Some((i, r)), None) if reads(r) == Some(true) => Some(i),
+            _ => return false,
+        }
     };
     // A wildcard holds the column where a FROM item of the query has it.
-    let (mut held, mut unnamed) = (false, false);
+    let (mut held, mut unnamed, mut unsure) = (false, false, false);
     for (i, item) in s.projection.iter().enumerate() {
+        let written = match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+            SelectItem::UnnamedExpr(expr) => parts(expr).and_then(|c| c.last().cloned()),
+            _ => None,
+        };
         let e = match item {
-            SelectItem::ExprWithAlias { expr, alias } if place.map_or(alias.value.eq_ignore_ascii_case(name), |p| p == i) => expr,
-            SelectItem::UnnamedExpr(expr) if place.map_or(parts(expr).is_some_and(|c| c.last().is_some_and(|last| last == name)), |p| p == i) => expr,
-            SelectItem::UnnamedExpr(expr) => {
-                unnamed |= parts(expr).is_none();
-                continue;
-            }
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place == Some(i) => expr,
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_deref().map(reads) {
+                Some(Some(true)) => expr,
+                Some(Some(false)) => continue,
+                Some(None) => {
+                    unsure = true;
+                    continue;
+                }
+                // An expression the query names by its text.
+                None => {
+                    unnamed = true;
+                    continue;
+                }
+            },
+            SelectItem::ExprWithAlias { .. } | SelectItem::UnnamedExpr(_) => continue,
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if place.is_some() => return false,
             SelectItem::Wildcard(_) => {
                 if !tracks(&[name.to_string()], &s.from, &scope, cx, reading.extended, reading.outer, depth) {
@@ -329,7 +369,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         };
         let maybe = |c: &[String]| match c {
             [_] => true,
-            [.., q, _] => own.contains(q),
+            [.., q, _] => own.iter().any(|n| crate::mysql_names::may_match(n, q)),
             [] => false,
         };
         if let Some(c) = parts(e).filter(|c| mine(c)) {
@@ -348,8 +388,9 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         let holds = read.columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
         return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
-    // A name an item writes by its text may be the one a wildcard seemed to hold.
-    !unnamed && (held || reading.bare)
+    // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
+    // hold, or a bare name's.
+    !unnamed && !unsure && (held || reading.bare)
 }
 
 /// Whether a WITH query of a WITH RECURSIVE reads itself, which MySQL materializes.
@@ -1254,6 +1295,17 @@ mod tests {
             assert_eq!(reduced(&sql), None, "{sql}");
         }
         assert_eq!(tested(&query(&format!("select u.id, `1 + 1` as m {join} (select user_id, 1 + 1 from posts) p on p.user_id = u.id where `1 + 1` is not null")), &none()), Vec::<usize>::new());
+        // A name MySQL's folding of case past ASCII may make another's, as `É` the alias `é` reads,
+        // proves nothing, and the spaces a column's alias begins with are no part of its name.
+        for sql in [
+            "select u.id, é from users u left join (select id as i, 1 + 1 as É from users) p on p.i = u.id + 100 where é is not null",
+            "select u.id, é.m from users u left join (select id as i, 1 + 1 as m from users) É on É.i = u.id + 100 where é.m is not null",
+            "select u.id, p.v from users u left join (select id as i, 1 + 1 as ` v` from users) p on p.i = u.id + 100 where p.v is not null",
+            "select u.id, p.é from users u left join (select id, 1 + 1 from users) p (i, É) on p.i = u.id + 100 where p.é is not null",
+        ] {
+            assert_eq!(reduced(sql), None, "{sql}");
+            assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
         let starred = format!("select u.id, p.`1 + 1` as m {join} (select posts.*, 1 + 1 from posts) p on p.user_id = u.id where p.`1 + 1` is not null");
         assert_eq!(reduced(&starred), None);
         assert_eq!(tested(&query(&starred), &none()), Vec::<usize>::new());
