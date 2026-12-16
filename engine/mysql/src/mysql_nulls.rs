@@ -100,7 +100,9 @@ use Strict::{At, Every, Last};
 /// it reads a NULL after it. A position not named may give a value for NULL, as every argument of
 /// `coalesce`, `ifnull`, `if`, `char`, `field`, `interval`, `json_array`, `json_object`, `quote`
 /// and `isnull` does. That a function is NULL for more than its NULL arguments (`str_to_date` for
-/// text that is no date) changes nothing here.
+/// text that is no date) changes nothing here. A NULL of each type an argument may take counts:
+/// `is_ipv4`, `is_ipv6` and `json_valid` are 0 for one that is no string, a number, a date or a
+/// BIT, so none of them is here, and a time read from a NULL [`floating_cast`] is a zero time.
 pub const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
     // Strings.
     ("ascii", 1, 1, Every), ("bin", 1, 1, Every), ("bit_length", 1, 1, Every), ("char_length", 1, 1, Every), ("character_length", 1, 1, Every), ("compress", 1, 1, Every), ("concat", 1, 12, Every), ("concat_ws", 2, 12, At(&[0])), ("conv", 3, 3, Every), ("crc32", 1, 1, Every), ("elt", 2, 2, Every), ("elt", 3, 12, At(&[0])), ("export_set", 3, 5, Every), ("find_in_set", 2, 2, Every), ("format", 2, 3, At(&[0, 1])), ("from_base64", 1, 1, Every), ("greatest", 2, 12, Every), ("hex", 1, 1, Every), ("insert", 4, 4, Every), ("instr", 2, 2, Every), ("lcase", 1, 1, Every), ("least", 2, 12, Every), ("left", 2, 2, Every), ("length", 1, 1, Every), ("locate", 2, 3, Every), ("lower", 1, 1, Every), ("lpad", 3, 3, Every), ("ltrim", 1, 1, Every), ("make_set", 2, 12, At(&[0])), ("md5", 1, 1, Every), ("mid", 2, 3, Every), ("nullif", 2, 2, At(&[0])), ("oct", 1, 1, Every), ("octet_length", 1, 1, Every), ("ord", 1, 1, Every), ("regexp_instr", 2, 6, Every), ("regexp_like", 2, 3, Every), ("regexp_replace", 3, 6, Every), ("regexp_substr", 2, 5, Every), ("repeat", 2, 2, Every), ("replace", 3, 3, Every), ("reverse", 1, 1, Every), ("right", 2, 2, Every), ("rpad", 3, 3, Every), ("rtrim", 1, 1, Every), ("sha", 1, 1, Every), ("sha1", 1, 1, Every), ("sha2", 2, 2, Every), ("soundex", 1, 1, Every), ("space", 1, 1, Every), ("strcmp", 2, 2, Every), ("substr", 2, 3, Every), ("substring", 2, 3, Every), ("substring_index", 3, 3, Every), ("to_base64", 1, 1, Every), ("ucase", 1, 1, Every), ("uncompress", 1, 1, Every), ("uncompressed_length", 1, 1, Every), ("unhex", 1, 1, Every), ("upper", 1, 1, Every), ("weight_string", 1, 1, Every),
@@ -110,9 +112,9 @@ pub const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
     ("adddate", 2, 2, Every), ("addtime", 2, 2, Every), ("convert_tz", 3, 3, Every), ("date", 1, 1, Every), ("date_add", 2, 2, Every), ("date_format", 2, 2, Every), ("date_sub", 2, 2, Every), ("datediff", 2, 2, Every), ("day", 1, 1, Every), ("dayname", 1, 1, Every), ("dayofmonth", 1, 1, Every), ("dayofweek", 1, 1, Every), ("dayofyear", 1, 1, Every), ("from_days", 1, 1, Every), ("from_unixtime", 1, 2, Every), ("hour", 1, 1, Every), ("last_day", 1, 1, Every), ("makedate", 2, 2, Every), ("maketime", 3, 3, Every), ("microsecond", 1, 1, Every), ("minute", 1, 1, Every), ("month", 1, 1, Every), ("monthname", 1, 1, Every), ("period_add", 2, 2, Every), ("period_diff", 2, 2, Every), ("quarter", 1, 1, Every), ("sec_to_time", 1, 1, Every), ("second", 1, 1, Every), ("str_to_date", 2, 2, Every), ("subdate", 2, 2, Every), ("subtime", 2, 2, Every), ("time", 1, 1, Every), ("time_format", 2, 2, Every), ("time_to_sec", 1, 1, Every), ("timediff", 2, 2, Every), ("timestamp", 1, 2, Every), ("timestampadd", 3, 3, At(&[1, 2])), ("timestampdiff", 3, 3, At(&[1, 2])), ("to_days", 1, 1, Every), ("to_seconds", 1, 1, Every), ("unix_timestamp", 1, 1, Every), ("week", 1, 2, At(&[0])), ("weekday", 1, 1, Every), ("weekofyear", 1, 1, Every), ("year", 1, 1, Every), ("yearweek", 1, 2, At(&[0])),
     // JSON: a document's editors are NULL for a NULL document or path, and not for a NULL value,
     // which they write as JSON's null.
-    ("json_array_append", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_array_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_contains", 2, 3, Every), ("json_contains_path", 3, 10, At(&[0, 1, 2])), ("json_depth", 1, 1, Every), ("json_extract", 2, 10, Every), ("json_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_keys", 1, 2, Every), ("json_length", 1, 2, Every), ("json_merge_patch", 2, 10, Last), ("json_merge_preserve", 2, 10, Every), ("json_overlaps", 2, 2, Every), ("json_pretty", 1, 1, Every), ("json_quote", 1, 1, Every), ("json_remove", 2, 10, Every), ("json_replace", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_search", 3, 10, At(&[0, 1, 2, 4, 5, 6, 7, 8, 9])), ("json_set", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_storage_size", 1, 1, Every), ("json_type", 1, 1, Every), ("json_unquote", 1, 1, Every), ("json_valid", 1, 1, Every), ("json_value", 2, 2, At(&[0])),
+    ("json_array_append", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_array_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_contains", 2, 3, Every), ("json_contains_path", 3, 10, At(&[0, 1, 2])), ("json_depth", 1, 1, Every), ("json_extract", 2, 10, Every), ("json_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_keys", 1, 2, Every), ("json_length", 1, 2, Every), ("json_merge_patch", 2, 10, Last), ("json_merge_preserve", 2, 10, Every), ("json_overlaps", 2, 2, Every), ("json_pretty", 1, 1, Every), ("json_quote", 1, 1, Every), ("json_remove", 2, 10, Every), ("json_replace", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_search", 3, 10, At(&[0, 1, 2, 4, 5, 6, 7, 8, 9])), ("json_set", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_storage_size", 1, 1, Every), ("json_type", 1, 1, Every), ("json_unquote", 1, 1, Every), ("json_value", 2, 2, At(&[0])),
     // The rest.
-    ("any_value", 1, 1, Every), ("bin_to_uuid", 1, 2, At(&[0])), ("format_bytes", 1, 1, Every), ("inet6_aton", 1, 1, Every), ("inet6_ntoa", 1, 1, Every), ("inet_aton", 1, 1, Every), ("inet_ntoa", 1, 1, Every), ("is_ipv4", 1, 1, Every), ("is_ipv6", 1, 1, Every), ("st_astext", 1, 2, Every), ("st_geomfromtext", 1, 3, Every), ("st_x", 1, 2, Every), ("st_y", 1, 2, Every), ("statement_digest_text", 1, 1, Every), ("uuid_to_bin", 1, 2, At(&[0])),
+    ("any_value", 1, 1, Every), ("bin_to_uuid", 1, 2, At(&[0])), ("format_bytes", 1, 1, Every), ("inet6_aton", 1, 1, Every), ("inet6_ntoa", 1, 1, Every), ("inet_aton", 1, 1, Every), ("inet_ntoa", 1, 1, Every), ("st_astext", 1, 2, Every), ("st_geomfromtext", 1, 3, Every), ("st_x", 1, 2, Every), ("st_y", 1, 2, Every), ("statement_digest_text", 1, 1, Every), ("uuid_to_bin", 1, 2, At(&[0])),
 ];
 
 /// Which arguments of a call of `count` arguments make it NULL where they are NULL, by
@@ -921,7 +923,7 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
         Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
         Expr::InList { expr, .. } | Expr::Between { expr, .. } => answering(expr),
         Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => answering(expr),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } if !floating_cast(expr) => answering(expr),
         Expr::Interval(i) => answering(&i.value),
         Expr::Substring { expr, substring_from, substring_for, .. } => {
             let mut out = answering(expr);
@@ -962,7 +964,7 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
                         Last => i + 1 == count,
                     })
                     .flat_map(|(_, a)| match a {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => answering(x),
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if !floating_cast(x) => answering(x),
                         _ => Vec::new(),
                     })
                     .collect()
@@ -970,6 +972,21 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
             _ => Vec::new(),
         },
         _ => Vec::new(),
+    }
+}
+
+/// Whether an expression is a CAST or CONVERT to DOUBLE, FLOAT or REAL, which MySQL reads as a zero
+/// time where it reads a time from one that is NULL: measured on 8.4.11, `second(cast(NULL as
+/// double))` is 0, `extract(second from …)` too, and `cast(… as time)` of one is `00:00:00`, in 18
+/// of the date and time functions of [`STRICT_FUNCTIONS`] (and with no NO_ZERO_DATE in the mode,
+/// those that give a date). Read through anything else it is NULL (`second(-cast(NULL as
+/// double))`). So [`answering`] follows no call or cast into one.
+fn floating_cast(e: &Expr) -> bool {
+    use ast::DataType as T;
+    let floating = |t: &T| matches!(t, T::Float(_) | T::FloatUnsigned(_) | T::Float4 | T::Float8 | T::Float32 | T::Float64 | T::Real | T::RealUnsigned | T::Double(_) | T::DoubleUnsigned(_) | T::DoublePrecision | T::DoublePrecisionUnsigned);
+    match strip(e) {
+        Expr::Cast { data_type, .. } | Expr::Convert { data_type: Some(data_type), .. } => floating(data_type),
+        _ => false,
     }
 }
 
@@ -1588,6 +1605,9 @@ mod tests {
         assert_eq!(strict("json_contains_path(p.doc, 'one', p.first, p.second)"), ["p.doc", "p.first"]);
         assert_eq!(strict("json_set(p.doc, '$.a', p.v, p.path, 1) is not null"), ["p.doc", "p.path"]);
         assert_eq!(strict("elt(1, p.title) = 'x'"), ["p.title"]);
+        // A floating cast read through an operator, or compared, is NULL where its column is.
+        assert_eq!(strict("second(-cast(p.n as double)) is not null"), ["p.n"]);
+        assert_eq!(strict("cast(p.n as double) > 0"), ["p.n"]);
         // What NULL can pass: an OR whose arms test different columns, `IS NULL`, `<=>`,
         // `coalesce`, `IS NOT TRUE`, NOT over a test that is true for NULL, and a `NOT IN` over a
         // subquery, which is true for NULL where the subquery is empty.
@@ -1613,6 +1633,15 @@ mod tests {
             "char(p.n) = ''",
             "1 between p.lo and 2",
             "`lower`(p.title) = 'x'",
+            // 0 for a NULL number, date or BIT; a time read from a NULL floating cast is a zero time.
+            "is_ipv4(p.n) is not null",
+            "is_ipv6(p.n) = 0",
+            "json_valid(p.at) = 0",
+            "second(cast(p.n as double)) = 0",
+            "minute(convert(p.n, real)) = 0",
+            "extract(second from cast(p.n as float)) = 0",
+            "cast(cast(p.n as double) as time) is not null",
+            "date_format(cast(p.n as double precision), '%s') = '00'",
         ] {
             assert_eq!(strict(test), Vec::<String>::new(), "{test}");
         }
@@ -1753,6 +1782,9 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having app.count(*) > 0",
             "select sum(amt), json_arrayagg(id) from sales having group_concat(amt) is not null",
             "select sum(amt), json_arrayagg(id) from sales having (select count(*) from pending) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having not is_ipv4(max(amt))",
+            "select sum(amt), json_arrayagg(id) from sales having json_valid(max(amt)) = 0",
+            "select sum(amt), json_arrayagg(id) from sales having second(cast(max(amt) as double)) is not null",
             "select sum(amt), json_arrayagg(id) from sales group by store with rollup having count(amt) > 0",
             "select sum(1), json_arrayagg(1) where false",
             "select sum(1), json_arrayagg(1) from dual where 1 = 1",
