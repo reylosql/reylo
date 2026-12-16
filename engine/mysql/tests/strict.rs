@@ -1,6 +1,6 @@
 //! `STRICT_FUNCTIONS` measured on the server `REYLO_TEST_MYSQL` names (skipped where it is not
 //! set): each row's function, at every number of arguments the row covers, with an argument the row
-//! names NULL, of each type in turn, and the others drawn from values chosen to give a value in its place (numbers at their
+//! names NULL, then of each other type in turn, and the others drawn from values chosen to give a value in its place (numbers at their
 //! bounds, empty and non-empty text and binary strings, JSON documents and paths, dates, times and
 //! time zones, a point, formats and patterns), which it never does; and each row's function NULL
 //! for some such call, so that a function the server lacks, or a stored function of the name in its
@@ -72,7 +72,11 @@ fn each_row_is_null_for_a_null_argument_as_the_server_answers() {
                     Strict::Last => vec![count - 1],
                 };
                 for i in positions {
-                    for (mut args, null) in draws(count - 1, &format!("{name} {count} {i}")).into_iter().zip(NULLS.iter().cycle()) {
+                    let drawn = draws(count - 1, &format!("{name} {count} {i}"));
+                    // Every call with the NULL itself, and as many again shared by the other types.
+                    let calls = drawn.iter().map(|args| (args, &NULLS[0])).chain(drawn.iter().zip(NULLS[1..].iter().cycle()));
+                    for (args, null) in calls {
+                        let mut args = args.clone();
                         args.insert(i, null);
                         let sql = call(name, &args);
                         // A call the server refuses says nothing.

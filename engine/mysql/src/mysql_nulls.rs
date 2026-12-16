@@ -283,11 +283,11 @@ struct Reading {
 /// renames its columns. MySQL materializes the queries [`crate::mysql_keys::materialized`] names,
 /// and their columns are as they are stored. Merged, a column is its expression, computed where it
 /// is read. One of the item's own FROM read as it is passes on whether it is NULL. Any other holds
-/// where what it reads does, and where an outer join around may null-extend its row, only if the
-/// expression is itself NULL there, for a column of its own rows that tracks them and that it is
-/// NULL for ([`answering`]): what reads the column may not ask whether the row is there. `1 + 1`,
-/// a parameter, a subquery, `id is null`, `coalesce(at, now())` and a column of the query around
-/// it are not. None holds that calls what may give another value each time, or that is a
+/// where each column it reads does and is for certain the item's own, as a bare name inside a
+/// LATERAL table is not, and where an outer join around may null-extend its row, only if the
+/// expression is itself NULL there, for one of those columns ([`answering`]): what reads the column
+/// may not ask whether the row is there. `1 + 1`, a parameter, a subquery, `id is null` and
+/// `coalesce(at, now())` are not. None holds that calls what may give another value each time, or that is a
 /// [`floating_cast`]. A column the query may hold under a name no item writes (`1 + 1`, named by
 /// its text) is not known to be another item's, a wildcard's included.
 fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
@@ -371,18 +371,11 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
             }
             _ => continue,
         };
-        // A column of the query's own rows: one qualified with an item of its FROM, or a bare
-        // one where no enclosing query's may be meant. Inside a LATERAL table a bare name may be
-        // either, so it proves no row is there and must hold as the query's own would.
-        let own = from_names(&s.from);
+        // A column of the query's own rows for certain: one qualified with an item of its FROM, or a
+        // bare one outside every LATERAL table, where it may be a column of the query around.
         let mine = |c: &[String]| match c {
             [_] => !reading.outer,
-            [.., q, _] => own.contains(q),
-            [] => false,
-        };
-        let maybe = |c: &[String]| match c {
-            [_] => true,
-            [.., q, _] => own.iter().any(|n| crate::mysql_names::may_match(n, q)),
+            [.., q, _] => from_names(&s.from).contains(q),
             [] => false,
         };
         if let Some(c) = parts(e).filter(|c| mine(c)) {
@@ -393,7 +386,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         let Some(mut columns) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e) && !floating_cast(e)) else { return false };
         columns.sort_unstable();
         columns.dedup();
-        let holds = columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        let holds = columns.iter().all(|c| mine(c) && tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
         return holds && (!reading.extended || answering(e).into_iter().filter_map(parts).any(|c| mine(&c) && tracks(&c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
     // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
@@ -496,8 +489,12 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             }));
             true
         }
-        Expr::Value(_) | Expr::TypedString { .. } | Expr::Subquery(_) | Expr::Exists { .. } => true,
-        Expr::InSubquery { expr, .. } => walk(expr, out),
+        Expr::Value(_) | Expr::TypedString { .. } | Expr::Exists { .. } => true,
+        // MySQL folds a subquery of no table into the expression (`(select x.v)` is `x.v`, `1 in
+        // (select x.v)` is `1 = x.v`), whose columns are then its own. One of a table it reads
+        // apart, and a table whose select list holds one that reads its rows it materializes.
+        Expr::Subquery(q) => !folded(q),
+        Expr::InSubquery { expr, subquery, .. } => !folded(subquery) && walk(expr, out),
         Expr::Prefixed { value, .. } => walk(value, out),
         Expr::Nested(x)
         | Expr::UnaryOp { expr: x, .. }
@@ -534,6 +531,15 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             let (args, whole) = crate::mysql::call_args(f);
             all(&args, out) && whole
         }
+        _ => false,
+    }
+}
+
+/// Whether a subquery reads no table, so that MySQL folds it into the expression around it.
+fn folded(q: &Query) -> bool {
+    match q.body.as_ref() {
+        SetExpr::Select(s) => s.from.is_empty() || crate::mysql::is_dual(s),
+        SetExpr::Query(inner) => folded(inner),
         _ => false,
     }
 }
@@ -1494,6 +1500,29 @@ mod tests {
             assert_eq!(tested(&query(&format!("select s.v from (select id, {cast} as v from posts) s where second(s.v) is not null")), &none()), Vec::<usize>::new(), "{cast}");
         }
         assert_eq!(tested(&query("select s.v from (select id, n * 1.5 as v from posts) s where second(s.v) is not null"), &none()), vec![0]);
+        // A subquery of no table is its expression, and a LATERAL table's column may be one of the
+        // query around, computed there: each is a value for a row that is not there, a floating
+        // cast, or another value at each read.
+        let lateral = "from users u left join (select user_id, coalesce(at, '2020-01-01') as day, 1 + 1 as k, cast(n as double) as d from posts) s on s.user_id = u.id join lateral";
+        for sql in [
+            "select s.v from (select id, (select cast(n as double)) as v from posts) s where second(s.v) is not null".to_string(),
+            "select d.m from (select (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
+            "select d.m from (select 1 in (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
+            format!("select x.m {lateral} (select s.day as m from users where id = 1) x on true where year(x.m) = 2020"),
+            format!("select x.m {lateral} (select day as m from users where id = 1) x on true where year(x.m) = 2020"),
+            format!("select x.m {lateral} (select s.k as m from users where id = 1) x on true where x.m is not null"),
+            format!("select x.m {lateral} (select s.d as m from users where id = 1) x on true where second(x.m) is not null"),
+            format!("select x.m {lateral} (select y.m from (select s.k as m from users) y) x on true where x.m is not null"),
+        ] {
+            assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
+        // A LATERAL table's own column, qualified, and one beside a subquery of a table hold.
+        for sql in [
+            "select x.m from users u join lateral (select p.title as m from posts p where p.user_id = u.id) x on true where x.m is not null",
+            "select x.m from (select id, (select max(id) from posts where user_id = users.id) as m from users) x where x.m is not null",
+        ] {
+            assert_eq!(tested(&query(sql), &none()), vec![0], "{sql}");
+        }
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
         // A view's own query, as the server stores it, its names qualified with its schema.
