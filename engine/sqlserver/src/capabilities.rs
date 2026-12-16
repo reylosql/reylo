@@ -46,7 +46,7 @@ pub const CATALOG: &str = "with roots as ( \
         cast(case when d.referenced_server_name is not null then 'server' \
           when d.referenced_database_name is not null and d.referenced_database_name <> db_name() then 'database' \
           when d.referenced_id is null then 'unresolved' end as nvarchar(16)) as unread, \
-        case when o.type = 'V' then 0 when o.type = 'D' then 2 else 1 end as rule, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
+        case when o.type = 'V' then 0 when o.type = 'D' then 2 else 1 end as carries, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
       from sys.sql_expression_dependencies d join sys.objects o on o.object_id = d.referencing_id \
       where d.referencing_class = 1 and d.referenced_class = 1 and o.type in ('V', 'FN', 'IF', 'TF', 'D', 'C', 'U', 'SP') \
       union all select s.object_id, object_id(s.base_object_name), \
@@ -67,7 +67,7 @@ pub const CATALOG: &str = "with roots as ( \
       where d.referencing_class = 1 and d.referenced_class = 1 and d.referenced_id is not null and objectproperty(d.referencing_id, 'IsView') = 1), \
     walk as ( \
       select r.id, cast(null as int) as via, r.access, r.unread, cast(r.name as nvarchar(4000)) as root, r.kind, 0 as depth from roots r \
-      union all select e.to_id, w.id, case e.rule when 0 then case when w.access = 3 then 0 else w.access end when 1 then 0 else e.rule end, \
+      union all select e.to_id, w.id, case e.carries when 0 then case when w.access = 3 then 0 else w.access end when 1 then 0 else e.carries end, \
         e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1 \
       from walk w join edges e on e.from_id = w.id \
       where w.depth < 16 and (e.on_write = 0 or w.access = 2)) \
