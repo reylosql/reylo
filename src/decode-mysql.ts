@@ -466,36 +466,8 @@ type MariadbColumn = { type?: string; columnType?: number; name?: string | (() =
 /** A GeoJSON geometry, which mariadb writes as one (`ST_PointFromText('POINT(1 2)')`, from its coordinates alone): the literal its escape() gives. */
 const isGeometry = (v: unknown) => v !== null && typeof v === "object" && !(v instanceof Uint8Array) && GEO_TYPES.has((v as { type?: unknown }).type as string);
 
-/** A stream, which mariadb's execute() sends as long data. */
+/** A stream, which mariadb's execute() sends as long data and no statement's text can hold. */
 const isStream = (v: unknown) => v !== null && typeof v === "object" && typeof (v as { pipe?: unknown }).pipe === "function" && typeof (v as { read?: unknown }).read === "function";
-
-/** `values` with each stream as the bytes it gives, read once however many placeholders take it. */
-function streamsRead(values: unknown[]): Promise<unknown[]> {
-  const read = new Map<unknown, Promise<Uint8Array>>();
-  return Promise.all(
-    values.map((v) => {
-      if (!isStream(v)) return v;
-      let bytes = read.get(v);
-      if (bytes === undefined) read.set(v, (bytes = streamed(v as AsyncIterable<unknown>)));
-      return bytes;
-    }),
-  );
-}
-
-/** A stream's bytes, which a statement's text holds where execute() would send them as long data. */
-async function streamed(v: AsyncIterable<unknown>): Promise<Uint8Array> {
-  // Named structurally, so that a project without Node's types can type-check the module.
-  const { TextEncoder } = globalThis as unknown as { TextEncoder: new () => { encode(text: string): Uint8Array } };
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of v) chunks.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : (chunk as Uint8Array));
-  const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
-  let at = 0;
-  for (const c of chunks) {
-    bytes.set(c, at);
-    at += c.byteLength;
-  }
-  return bytes;
-}
 
 /** What UTF-8 writes 中 as, which `hex(_binary '中')` shows where the driver writes the statement's text in UTF-8. */
 const UTF8_ZHONG = "E4B8AD";
@@ -538,27 +510,23 @@ const MARIADB_QUERY = "reylo cannot run this mysql statement through mariadb's q
  * the sql_mode, the session is read first, on the connection the statement then runs on: a Pool
  * hands out a PoolConnection, so that the read and the statement share one session.
  */
-async function mariadbWritten<T>(c: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, given: unknown[], run: (conn: AnyClient, sql: string) => Promise<T>, held = false): Promise<T> {
-  if (given.length && marks === undefined) throw new TypeError(`${MARIADB_QUERY}: Reylo writes the values into the statement at its placeholders, and a query defined by hand needs \`marks\` there, the place of each placeholder in its text, which a build step writes.`);
-  if (given.some((v) => isStream(v) && typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function")) throw new TypeError(`${MARIADB_QUERY}: Reylo writes each value into the statement, and reads a stream's bytes for it as it goes, which this stream gives no way to. Pass its bytes.`);
-  // A stream is bytes, which hold no text: it is read within the run's turn, so that a run called after this one follows it.
-  const texts = given.filter((v) => !isStream(v));
-  const wide = texts.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
-  const reads = given.length > 0 && (built !== undefined || wide || texts.some((v) => textOf(v)?.includes("\\")));
+async function mariadbWritten<T>(c: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], run: (conn: AnyClient, sql: string) => Promise<T>, held = false): Promise<T> {
+  if (values.length && marks === undefined) throw new TypeError(`${MARIADB_QUERY}: Reylo writes the values into the statement at its placeholders, and a query defined by hand needs \`marks\` there, the place of each placeholder in its text, which a build step writes.`);
+  if (values.some(isStream)) throw new TypeError(`${MARIADB_QUERY}: Reylo writes each value into the statement, which can't hold a stream. Pass its bytes.`);
+  const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
+  const reads = values.length > 0 && (built !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
   const pool = typeof c.getConnection === "function" && typeof c.release !== "function";
   // A Date and a geometry take the driver's own literal, from escape(), which a Pool gives only from a connection it holds.
-  const escaped = pool && given.some((v) => v instanceof Date || isGeometry(v));
-  const written = (conn: AnyClient, escapes: boolean, values: unknown[]) => (values.length ? inlineMysql(text, marks!, values, (v) => (isGeometry(v) ? conn.escape(v) : mysqlLiteral(v, conn, escapes))) : text);
+  const escaped = pool && values.some((v) => v instanceof Date || isGeometry(v));
+  const written = (conn: AnyClient, escapes: boolean) => (values.length ? inlineMysql(text, marks!, values, (v) => (isGeometry(v) ? conn.escape(v) : mysqlLiteral(v, conn, escapes))) : text);
   const body = async (handed: () => void) => {
-    // Where the session needs no read and no value is a stream, the statement goes to the driver
-    // before anything is awaited, so that a call made on the connection next, its own rollback()
-    // too, follows it.
-    if (!reads && !escaped) return await handing(run(c, written(c, true, texts.length === given.length ? given : await streamsRead(given))), handed);
+    // Where the session needs no read, the statement goes to the driver before anything is awaited,
+    // so that a call made on the connection next, its own rollback() too, follows it.
+    if (!reads && !escaped) return await handing(run(c, written(c, true)), handed);
     const pooled = pool ? await answer<AnyClient>((done) => c.getConnection(done)) : undefined;
     const conn = pooled ?? c;
     try {
-      const values = texts.length === given.length ? given : await streamsRead(given);
-      if (!reads) return await handing(run(conn, written(conn, true, values)), handed);
+      if (!reads) return await handing(run(conn, written(conn, true)), handed);
       // Where a value holds a character outside ASCII, the read also has the driver write 中, whose
       // bytes show the charset it writes the text in: the session's charset says how the server
       // reads the text, not how the driver writes it, which a server that reports no change of
@@ -574,7 +542,7 @@ async function mariadbWritten<T>(c: AnyClient, text: string, marks: Marks | unde
       if (wide && String(hex).toUpperCase() !== UTF8_ZHONG) {
         throw new Error(`${MARIADB_QUERY}: Reylo writes each value into the statement, and on this connection the driver writes text in a charset that is not UTF-8 while the session reads it as UTF-8, as after SET NAMES on a server that reports no change of charset, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ソ). Connect with utf8mb4.`);
       }
-      return await handing(run(conn, written(conn, reading.backslashEscapes, values)), handed);
+      return await handing(run(conn, written(conn, reading.backslashEscapes)), handed);
     } finally {
       if (pooled) await answer((done) => pooled.release(done));
     }

@@ -1045,19 +1045,8 @@ test("mysql: mariadb's query() gets each statement with its values written in by
   session = "STRICT_TRANS_TABLES";
   await assert.rejects(execute(mariadb as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, /which the build found as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES, and this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/);
   assert.deepEqual(sent, [SESSION_READ, `select 'a\\', 'x?', 'b\\', ('${LEAK}') as n -- '`, SESSION_READ]);
-  // A stream goes as the bytes it gives, which execute() would send as long data, read once however
-  // many placeholders take it, and within the run's turn, so that a run called after it follows it.
-  sent.length = 0;
-  await execute(mariadb as never, ins, { s: Readable.from(["hel", Buffer.from("lo")]) });
-  const twice: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (a, b) values (:s, :s)", params: ["s"] };
-  const slow = Readable.from((async function* () {
-    for (const chunk of ["a", "b", "c"]) yield await new Promise((resolve) => setImmediate(() => resolve(chunk)));
-  })());
-  const wrote = execute(mariadb as never, twice, { s: slow });
-  const read = execute(mariadb as never, { dialect: "mysql", sql: "select 1", params: [] }, {});
-  await Promise.all([wrote, read]);
-  assert.deepEqual(sent, ["insert into t (s) values ((_binary X'68656c6c6f'))", "insert into t (a, b) values ((_binary X'616263'), (_binary X'616263'))", "select 1"]);
-  // A query defined by hand without the places of its placeholders is refused.
+  // A stream, which no statement's text can hold, is refused, and so is a query defined by hand without the places of its placeholders.
+  await assert.rejects(execute(mariadb as never, ins, { s: Readable.from(["hello"]) }) as Promise<unknown>, /which can't hold a stream\. Pass its bytes\./);
   await assert.rejects(execute(mariadb as never, { dialect: "mysql", sql: "select :n as n", params: ["n"], text: "select ? as n", order: ["n"] }, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
   // A literal stands apart from what is beside it, as a bound value does: a space keeps a number from
   // a word, and a quoted literal is one expression in parentheses, which MySQL joins to no quoted
