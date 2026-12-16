@@ -213,7 +213,8 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     assert.deepEqual(ticket!.capabilities, { tables: tables({ queue: "write", tickets: "write" }) });
     assert.deepEqual(synonym!.capabilities, { tables: tables({ users: "read" }) });
     assert.deepEqual(called!.capabilities, { tables: tables({ posts: "read", users: "read" }) });
-    assert.deepEqual(secret!.capabilities, { tables: "unknown" });
+    // A body the server does not show may do anything a view may: read any table, or another server's.
+    assert.deepEqual(secret!.capabilities, { tables: "unknown", external: true });
     // A system-versioned table keeps its old rows in its history table.
     assert.deepEqual(history!.capabilities, { tables: tables({ prices: "write", prices_history: "write" }) });
     // A write keeps up an indexed view over its table, and checks the key its foreign key refers to.
@@ -224,7 +225,7 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     assert.deepEqual(begin!.capabilities, { tables: tables({ audit: "write" }), transaction: true });
     assert.deepEqual(made!.capabilities, { tables: tables({ users: "read", users_copy: "write" }), ddl: true });
     assert.deepEqual(builtIn!.capabilities, { tables: {} });
-    assert.deepEqual(otherDatabase!.capabilities, { tables: "unknown" });
+    assert.deepEqual(otherDatabase!.capabilities, { tables: "unknown", external: true });
   } finally {
     await db.drop();
   }

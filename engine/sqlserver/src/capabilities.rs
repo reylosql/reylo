@@ -26,67 +26,72 @@ use reylo_engine_core::types::{Access, Capabilities};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-/// `{roots}` is the batch's names, each a row of `values` `(name, access, kind)` (access 0 reads,
-/// 1 locks, 2 writes; kind 0 a name in a table's place, 1 a table the batch makes, 2 a name it
-/// calls), and `@P1` whether the batch deletes or updates rows. One row for each object the walk reaches from
-/// each name, by the path it takes: `(id, via, access, unread, root, kind, type, schema, name,
-/// definition, ms_shipped, root's schema, root's name, depth, whether the session may see every
-/// object's definition, how many DDL triggers the database has)`, where `via` is the object it was reached
-/// through (none for a name of the batch's, whose `root` and `kind` the row carries), `access` 3 an
-/// indexed view's rows, which a write keeps up and which reads its tables, and `unread` why what it
-/// reaches is unknown: `server` (a linked server's), `database` (another database's) or
-/// `unresolved` (no object of the name). An object's type is the catalog's, and a system object's,
-/// which the database's catalog does not list, its base type, which for a synonym would be its
-/// object's.
-pub const CATALOG: &str = "with roots as ( \
-      select cast(r.name as nvarchar(4000)) as name, r.access, r.kind, \
-        case when parsename(r.name, 4) is not null or (parsename(r.name, 3) is not null and parsename(r.name, 3) <> db_name()) then null else object_id(r.name) end as id, \
-        cast(case when parsename(r.name, 4) is not null then 'server' \
-          when parsename(r.name, 3) is not null and parsename(r.name, 3) <> db_name() and (r.kind <> 2 or db_id(parsename(r.name, 3)) is not null) then 'database' end as nvarchar(16)) as unread \
-      from (values {roots}) r (name, access, kind)), \
-    edges as ( \
+/// `@P1` is whether the batch deletes or updates rows, and `@P2` the batch's names, as XML, each an
+/// element `<r n="…" a="…" k="…"/>`: its name; its access (0 reads, 1 locks, 2 writes); and its kind
+/// (0 a name in a table's place, 1 a table the batch makes, 2 a name it calls). One row for each
+/// object the walk reaches from each name, by each path it takes that visits no object twice:
+/// `(id, via, access, unread, root, kind, type, schema, name, definition, ms_shipped, root's schema,
+/// root's name, depth, whether the session may see every object's definition, how many DDL
+/// triggers the database has)`, where `via` is the object it was reached through (none for a name
+/// of the batch's, whose `root` and `kind` the row carries), `access` 3 an indexed view's rows, which
+/// a write keeps up and which reads its tables, and `unread` why what it reaches is unknown:
+/// `server` (a linked server's), `database` (a database's named by it, which may be another's) or
+/// `unresolved` (no object of the name). A reference of a column's method (`h.empid.GetDescendant`),
+/// which the catalog records as a name whose database or schema does not exist, reads nothing. An
+/// object's type is the catalog's, and a system object's, which the database's catalog does not
+/// list, its base type, which for a synonym would be its object's.
+///
+/// Catalog rows are read uncommitted, so that a session's DDL holds up no analysis, and each edge
+/// once: a schema-bound module's references are one per column.
+pub const CATALOG: &str = "set nocount on; set transaction isolation level read uncommitted; \
+    declare @edges table (from_id int, to_id int, unread nvarchar(16), carries int, on_write int); \
+    insert into @edges select distinct e.from_id, e.to_id, e.unread, e.carries, e.on_write from ( \
       select case when o.type in ('D', 'C') then o.parent_object_id else d.referencing_id end as from_id, d.referenced_id as to_id, \
-        cast(case when d.referenced_server_name is not null then 'server' \
-          when d.referenced_database_name is not null and d.referenced_database_name <> db_name() then 'database' \
+        cast(case when d.referenced_server_name is not null then 'server' when d.referenced_database_name is not null then 'database' \
           when d.referenced_id is null then 'unresolved' end as nvarchar(16)) as unread, \
         case when o.type in ('V', 'IF') then 0 when o.type = 'D' then 2 else 1 end as carries, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
       from sys.sql_expression_dependencies d join sys.objects o on o.object_id = d.referencing_id \
       where d.referencing_class = 1 and d.referenced_class = 1 and o.type in ('V', 'FN', 'IF', 'TF', 'D', 'C', 'U', 'SP') \
+        and not (d.referenced_id is null and d.referenced_server_name is null and ((d.referenced_database_name is not null and db_id(d.referenced_database_name) is null) \
+          or (d.referenced_database_name is null and d.referenced_schema_name is not null and schema_id(d.referenced_schema_name) is null))) \
       union all select s.object_id, object_id(s.base_object_name), \
-        cast(case when parsename(s.base_object_name, 4) is not null then 'server' \
-          when parsename(s.base_object_name, 3) is not null and parsename(s.base_object_name, 3) <> db_name() then 'database' \
+        cast(case when parsename(s.base_object_name, 4) is not null then 'server' when parsename(s.base_object_name, 3) is not null then 'database' \
           when object_id(s.base_object_name) is null then 'unresolved' end as nvarchar(16)), 0, 0 \
       from sys.synonyms s \
-      union all select t.parent_id, t.object_id, cast(null as nvarchar(16)), 2, 1 from sys.triggers t where t.parent_class = 1 and t.is_disabled = 0 \
-      union all select f.referenced_object_id, f.parent_object_id, cast(null as nvarchar(16)), \
-        case when @P1 = 1 and (f.delete_referential_action > 0 or f.update_referential_action > 0) then 2 else 1 end, 1 \
+      union all select t.parent_id, t.object_id, null, 2, 1 from sys.triggers t where t.parent_class = 1 and t.is_disabled = 0 \
+      union all select f.referenced_object_id, f.parent_object_id, null, case when @P1 = 1 and (f.delete_referential_action > 0 or f.update_referential_action > 0) then 2 else 1 end, 1 \
       from sys.foreign_keys f where f.is_disabled = 0 \
-      union all select f.parent_object_id, f.referenced_object_id, cast(null as nvarchar(16)), 1, 1 from sys.foreign_keys f where f.is_disabled = 0 \
-      union all select c.from_object_id, e.parent_object_id, cast(null as nvarchar(16)), case when @P1 = 1 and e.delete_referential_action = 1 then 2 else 1 end, 1 \
-      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
-      union all select c.to_object_id, e.parent_object_id, cast(null as nvarchar(16)), case when @P1 = 1 and e.delete_referential_action = 1 then 2 else 1 end, 1 \
-      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
-      union all select e.parent_object_id, c.from_object_id, cast(null as nvarchar(16)), 1, 1 \
-      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
-      union all select e.parent_object_id, c.to_object_id, cast(null as nvarchar(16)), 1, 1 \
-      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
-      union all select t.object_id, t.history_table_id, cast(null as nvarchar(16)), 0, 0 from sys.tables t where t.history_table_id is not null \
-      union all select p.target_object_id, p.object_id, cast(null as nvarchar(16)), 1, 0 \
+      union all select f.parent_object_id, f.referenced_object_id, null, 1, 1 from sys.foreign_keys f where f.is_disabled = 0 \
+      union all select n.node, e.parent_object_id, null, case when @P1 = 1 and e.delete_referential_action = 1 then 2 else 1 end, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id cross apply (values (c.from_object_id), (c.to_object_id)) n (node) where e.is_disabled = 0 \
+      union all select e.parent_object_id, n.node, null, 1, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id cross apply (values (c.from_object_id), (c.to_object_id)) n (node) where e.is_disabled = 0 \
+      union all select t.object_id, t.history_table_id, null, 0, 0 from sys.tables t where t.history_table_id is not null \
+      union all select p.target_object_id, p.object_id, null, 1, 0 \
       from sys.security_predicates p join sys.security_policies s on s.object_id = p.object_id where s.is_enabled = 1 \
-      union all select d.referenced_id, d.referencing_id, cast(null as nvarchar(16)), 3, 1 \
+      union all select d.referenced_id, d.referencing_id, null, 3, 1 \
       from sys.sql_expression_dependencies d join sys.indexes i on i.object_id = d.referencing_id and i.index_id = 1 \
-      where d.referencing_class = 1 and d.referenced_class = 1 and d.referenced_id is not null and objectproperty(d.referencing_id, 'IsView') = 1), \
+      where d.referencing_class = 1 and d.referenced_class = 1 and d.referenced_id is not null and objectproperty(d.referencing_id, 'IsView') = 1 \
+    ) e where e.to_id is null or e.to_id <> e.from_id; \
+    with roots as ( \
+      select x.value('@n', 'nvarchar(4000)') as name, x.value('@a', 'int') as access, x.value('@k', 'int') as kind \
+      from (select cast(@P2 as xml) as d) s cross apply s.d.nodes('/r') r (x)), \
+    named as ( \
+      select name, access, kind, case when parsename(name, 3) is not null or parsename(name, 4) is not null then null else object_id(name) end as id, \
+        cast(case when parsename(name, 4) is not null then 'server' \
+          when parsename(name, 3) is not null and (kind <> 2 or db_id(parsename(name, 3)) is not null) then 'database' end as nvarchar(16)) as unread \
+      from roots), \
     walk as ( \
-      select r.id, cast(null as int) as via, r.access, r.unread, cast(r.name as nvarchar(4000)) as root, r.kind, 0 as depth from roots r \
+      select r.id, cast(null as int) as via, r.access, r.unread, cast(r.name as nvarchar(4000)) as root, r.kind, 0 as depth, cast(concat(',', r.id, ',') as varchar(max)) as path from named r \
       union all select e.to_id, w.id, case e.carries when 0 then case when w.access = 3 then 0 else w.access end when 1 then 0 else e.carries end, \
-        e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1 \
-      from walk w join edges e on e.from_id = w.id \
-      where w.depth < 16 and (e.on_write = 0 or w.access = 2)) \
+        e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1, cast(concat(w.path, e.to_id, ',') as varchar(max)) \
+      from walk w join @edges e on e.from_id = w.id \
+      where w.depth < 16 and (e.on_write = 0 or w.access = 2) and (e.to_id is null or charindex(concat(',', e.to_id, ','), w.path) = 0)) \
     select w.id, w.via, w.access, w.unread, w.root, w.kind, t.type, object_schema_name(w.id), object_name(w.id), \
       case when t.type in ('V', 'FN', 'IF', 'TF') then object_definition(w.id) end, objectproperty(w.id, 'IsMSShipped'), \
       coalesce(parsename(w.root, 2), schema_name()), parsename(w.root, 1), w.depth, has_perms_by_name(db_name(), 'DATABASE', 'VIEW DEFINITION'), \
       (select count(*) from sys.triggers d where d.parent_class = 0 and d.is_disabled = 0) \
-    from walk w left join sys.objects o on o.object_id = w.id \
+    from (select distinct id, via, access, unread, root, kind, depth from walk) w left join sys.objects o on o.object_id = w.id \
       cross apply (select cast(coalesce(o.type, cast(objectpropertyex(w.id, 'BaseType') as char(2))) as nvarchar(4)) as type) t \
     option (maxrecursion 64)";
 
@@ -113,10 +118,10 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .map(|(name, access)| (name, *access, 0))
         .chain(reading.made.iter().map(|name| (name, Access::Write, 1)))
         .chain(reading.called.iter().map(|(name, access)| (name, *access, 2)))
-        .map(|(name, access, kind)| format!("(N'{}', {}, {kind})", name.replace('\'', "''"), level(access)))
+        .map(|(name, access, kind)| format!("<r n=\"{}\" a=\"{}\" k=\"{kind}\"/>", escaped(name), level(access)))
         .collect();
     if !roots.is_empty() {
-        match host.query(&CATALOG.replace("{roots}", &roots.join(", ")), vec![json!(reading.cascades)], Scope::Statement)? {
+        match host.query(CATALOG, vec![json!(reading.cascades), json!(roots.concat())], Scope::Statement)? {
             Ok(rows) => unknown |= reached(&rows, reading.ddl, &mut capabilities),
             // A catalog the session may not read says nothing of what the names are.
             Err(_) => unknown = true,
@@ -126,6 +131,11 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         capabilities.unknown_tables();
     }
     Some(Some(capabilities))
+}
+
+/// A name as an XML attribute's value holds it.
+fn escaped(name: &str) -> String {
+    name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
 /// The number the catalog query takes for an access.
@@ -190,6 +200,7 @@ fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> b
     let mut unknown = false;
     // The views and functions whose bodies hold locks: what is reached through them is locked.
     let mut locking: HashSet<i64> = HashSet::new();
+    let mut read: HashSet<i64> = HashSet::new();
     // Code the engine does not read may reach past the database, and any table.
     let unread = |capabilities: &mut Capabilities| capabilities.external = true;
     for row in &rows {
@@ -230,14 +241,18 @@ fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> b
             }
             Some("U" | "S" | "IT" | "SO") => {}
             Some("V" | "FN" | "IF" | "TF") if row.shipped => {}
+            // Each body once, however many paths reach it.
+            Some("V" | "FN" | "IF" | "TF") if !read.insert(id) => {}
             Some("V" | "FN" | "IF" | "TF") => match row.definition.map(words) {
                 Some(Some(body)) => {
                     if body.iter().any(|w| HELD.iter().any(|h| w.eq_ignore_ascii_case(h))) {
                         locking.insert(id);
                     }
                     // Another server's data, or an extended procedure, the one thing a function may
-                    // execute: either may reach this database again, and any table.
-                    if body.iter().any(|w| OUTSIDE.iter().chain(&["exec", "execute"]).any(|o| w.eq_ignore_ascii_case(o))) {
+                    // execute (`execute as` is whom it runs as): either may reach this database
+                    // again, and any table.
+                    let executes = body.windows(2).any(|w| ["exec", "execute"].iter().any(|e| w[0].eq_ignore_ascii_case(e)) && !w[1].eq_ignore_ascii_case("as"));
+                    if executes || body.iter().any(|w| OUTSIDE.iter().any(|o| w.eq_ignore_ascii_case(o))) {
                         unknown = true;
                         unread(capabilities);
                     }
