@@ -12,7 +12,7 @@ import { descriptor } from "../src/descriptor.ts";
 import { engine, type Analysis } from "../src/engine.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type StatementDescriptor = TypeDefs.StatementDescriptor;
 
@@ -395,9 +395,26 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create table owners (id int8 primary key);
     create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
     create table queue (id int8 primary key, ticket int8 default nextval('tickets'), note text);
+    create sequence dom_ids;
+    create domain dom_id as int8 default nextval('dom_ids');
+    create table dommed (id dom_id, note text);
+    create table domless (id dom_id default 1, note text);
+    create schema auth;
+    create function auth.email() returns text stable language sql as 'select ''x''::text';
+    create table slots (id int8 primary key, remaining int8 not null);
+    create table bookings (slot_id int8 not null);
+    alter table bookings enable row level security;
+    create policy booked on bookings for insert with check ((select remaining > 0 from slots s where s.id = slot_id for update));
+    create view document as select table_to_xml('audit', true, false, '') as d;
+    create table legacy (id int8 default nextval(('public.tickets'::text)::regclass), note text);
+    create table counters (id int8 primary key, nextval int8, stamp int8);
+    create view open_jobs as select id from jobs where not done for update;
+    create function audited() returns int language plpgsql as $$ begin insert into audit (what) values ('read'); return 1; end $$;
+    create view audited_jobs as select id, audited() as a from jobs;
+    create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar, legacy, counter, returned] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -415,6 +432,23 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "update owners set id = :id where id = :old",
       "update queue set (ticket, note) = (default, 'retry') where id = :id",
       "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
+      "insert into dommed (note) values (:note)",
+      "select id from open_jobs",
+      "values ((select max(a) from audited_jobs))",
+      "with audited_jobs as (select * from audited_jobs) select id from audited_jobs",
+      "select j.stamp from jobs j",
+      "select id from jobs",
+      "select ('tickets'::regclass).nextval",
+      "select txid_current()",
+      "select * into jobs_copy from jobs union all select * from jobs",
+      "insert into domless (note) values (:note)",
+      "select u.email from users u",
+      "insert into bookings (slot_id) values (:slot::int8)",
+      "select d from document",
+      "select x.pg_terminate_backend from unnest(array[1]) x",
+      "insert into legacy (note) values (:note)",
+      "select c.nextval, nextval('tickets') as n from counters c",
+      "insert into counters (id, stamp) values (:id, 1) on conflict (id) do update set stamp = excluded.stamp + counters.nextval",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -441,6 +475,37 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
     assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
     assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    // A column with no default of its own takes its domain's, which writes its sequence.
+    assert.deepEqual(domained!.capabilities, { tables: { "public.dom_ids": "write", "public.dommed": "write" } });
+    // A view that locks the rows it reads locks them for a read of it.
+    assert.deepEqual(lockingView!.capabilities, { tables: { "public.jobs": "readlock", "public.open_jobs": "readlock" } });
+    // A view read in any clause, or under a WITH query's name where that query is not in scope, runs what it calls.
+    const unread = { tables: "unknown", ddl: true, session: true, external: true };
+    assert.deepEqual(hidden!.capabilities, unread);
+    assert.deepEqual(shadowed!.capabilities, unread);
+    // A field selection calls the function of its name, and a table a function takes the rows of is read alone where none is called.
+    assert.deepEqual(stamped!.capabilities, unread);
+    assert.deepEqual(jobs!.capabilities, { tables: { "public.jobs": "read" } });
+    assert.deepEqual(called!.capabilities, { tables: "unknown" });
+    assert.deepEqual(xid!.capabilities, { tables: {} });
+    // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
+    assert.equal(into!.kind, "other");
+    assert.deepEqual(into!.capabilities, unread);
+    assert.deepEqual(domless!.capabilities, { tables: { "public.domless": "write" } });
+    // A column is no call of a function of its name that takes no row, as auth.email() is.
+    assert.deepEqual(qualified!.capabilities, { tables: { "public.users": "read" } });
+    // A write runs the WITH CHECK of the policies of its table, which here locks the slot it reads.
+    assert.deepEqual(booked!.capabilities, { tables: { "public.bookings": "write", "public.slots": "readlock" } });
+    // A view that runs a query of a table it names in text may run anything.
+    assert.deepEqual(document!.capabilities, unread);
+    // A function in FROM that returns one value is that value under its alias, which column notation passes to the function of its name.
+    assert.deepEqual(scalar!.capabilities, { tables: {}, external: true });
+    // A default that names its sequence in text writes one the catalog cannot say ahead of the run.
+    assert.deepEqual(legacy!.capabilities, { tables: "unknown" });
+    // A column of the name is no call of the sequence function.
+    assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
+    // The row an insert proposes is its table's, whose columns win over a function of their name.
+    assert.deepEqual(returned!.capabilities, { tables: { "public.counters": "write" } });
   } finally {
     await db.drop();
   }
@@ -600,6 +665,51 @@ test("analyze reads MySQL, its server's version and the server's own error codes
     assert.equal(user!.result.cardinality, "at_most_one");
     assert.deepEqual(user!.result.columns.map((c) => [c.name, c.nullable ?? false, c.comment]), [["id", false, undefined], ["email", false, undefined], ["bio", true, "Shown on the profile page"]]);
     assert.deepEqual(missing!.diagnostics.map((d) => d.code), ["1054"]);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze says what a ClickHouse statement may do: the tables it reads through views, what it writes, and where it reaches past the database", { skip: clickhouseLive }, async () => {
+  const db = await clickhouseDatabase("reylo_analyze_api_capabilities", `create table t (id UInt64, name String) engine = MergeTree order by id;
+    create table fed (id UInt64) engine = MergeTree order by id;
+    create table copies (id UInt64) engine = MergeTree order by id;
+    create materialized view feeds to copies as select id from fed;
+    create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
+    create view plain_view as select id, name from t`);
+  try {
+    const [read, view, remote, fetched, generated, merged, inserted, fedInsert, deleted, updated, fed] = await same(db.url, [
+      "select id, name from t where id = {id:UInt64}",
+      "select id from plain_view",
+      "select a from remote_rows",
+      "select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')",
+      "select number from numbers(3)",
+      "select id from merge(currentDatabase(), '^t$')",
+      "insert into t (id, name) values ({id:UInt64}, {name:String})",
+      "insert into fed (id) values ({id:UInt64})",
+      "delete from t where id in (select id from plain_view where name = {name:String})",
+      "alter table t update name = {name:String} where id = {id:UInt64}",
+      "select id from feeds",
+    ]);
+    const t = (table: string) => `${new URL(db.address).pathname.slice(1)}.${table}`;
+    assert.deepEqual(read!.capabilities, { tables: { [t("t")]: "read" } });
+    // A view reads the tables its query does.
+    assert.deepEqual(view!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "read" } });
+    // A table whose engine reads a URL, and a table function that does, reach past the database.
+    assert.deepEqual(remote!.capabilities, { tables: { [t("remote_rows")]: "read" }, external: true });
+    assert.deepEqual(fetched!.capabilities, { tables: "unknown", external: true });
+    assert.deepEqual(generated!.capabilities, { tables: {} });
+    // merge() reads tables its arguments choose, of any engine, which the server's tree does not show.
+    assert.deepEqual(merged!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(inserted!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view's query runs on each insert into its table, and the engine does not read it.
+    assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
+    assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view is read as the table it writes, where the server names it.
+    const targets = await db.client.query({ query: "select count() as n from system.columns where database = 'system' and table = 'tables' and name = 'target_table'", format: "JSONEachRow" });
+    const named = Number(((await targets.json()) as { n: string | number }[])[0]!.n) > 0;
+    assert.deepEqual(fed!.capabilities, named ? { tables: { [t("copies")]: "read", [t("feeds")]: "read" } } : { tables: "unknown", ddl: true, session: true, external: true });
   } finally {
     await db.drop();
   }

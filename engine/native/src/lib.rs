@@ -139,7 +139,7 @@ impl std::error::Error for HostError {}
 
 use serde_json::{json, Value};
 use std::future::Future;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// The hash of the sources that connect to Postgres, MySQL and SQL Server and read their answers (`build.rs`),
 /// which the migrations' cache keys its replays by.
@@ -345,6 +345,11 @@ pub trait Program {
     /// the engine's sources, this crate's, and anything else of the host's that an analysis reads.
     /// A `ping` answers with it as `cache`.
     fn fingerprint(&self) -> String;
+    /// The answers to `run` requests of one connection that the host sent together
+    /// ([`crate::serve`]), one for each, in their order, where the program answers them in fewer
+    /// round trips together than in turn, as Postgres's does; `None` where it does not, and each is
+    /// served in turn. A program that wraps another passes them on to it.
+    fn serve_runs(&mut self, requests: &[Value]) -> impl Future<Output = Option<Vec<Value>>>;
 }
 
 pub fn main<P: Program>(program: P) {
@@ -360,31 +365,152 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
         return;
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    runtime.block_on(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        let mut out = tokio::io::stdout();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let mut text = answer(&mut program, &line).await;
-            text.push('\n');
-            if out.write_all(text.as_bytes()).await.is_err() || out.flush().await.is_err() {
+    runtime.block_on(answer_lines(&mut program, tokio::io::stdin(), tokio::io::stdout()));
+}
+
+/// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
+/// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
+/// fill a round trip to a distant server, few enough that the first answer waits on little.
+#[doc(hidden)]
+pub const WINDOW: usize = 8;
+
+/// How much of its input the program reads at once, and so how far past a request it sees the
+/// requests sent with it: a window of statements ([`WINDOW`]) a few kibibytes long each.
+/// It is more than std's own buffer of standard input holds (8 KiB, 12 KiB on Windows), so that
+/// each read passes that buffer by, and every line read is in this one, where the window looks.
+const READ_AHEAD: usize = 64 << 10;
+
+/// Answers each line of `input` with one line on `output`, in their order. A `run` is answered
+/// together with the `run`s after it that the host sent with it, where the program answers them so
+/// ([`Program::serve_runs`]): those of the same connection, planned alike ([`together`]), whose
+/// lines are already read in full, up to [`WINDOW`] of them. Nothing waits for a line still
+/// on its way, so a request sent alone is answered as soon as it arrives, and an answer the program
+/// gives on its own is written as soon as it is given.
+async fn answer_lines<P: Program>(program: &mut P, input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin) {
+    let mut input = BufReader::with_capacity(READ_AHEAD, input);
+    // A request read ahead that does not go with the ones before it, answered next.
+    let mut held = None;
+    loop {
+        let (line, request) = match held.take() {
+            Some(kept) => kept,
+            None => match next_line(&mut input).await {
+                Some(line) => {
+                    let request = read(&line);
+                    (line, request)
+                }
+                None => break,
+            },
+        };
+        let run = Op::of(&request) == Some(Op::Run);
+        let (mut texts, mut requests) = (vec![line], vec![request]);
+        while run && requests.len() < WINDOW {
+            let Some(line) = buffered_line(&mut input) else { break };
+            let request = read(&line);
+            if !together(&requests[0], &request) {
+                held = Some((line, request));
                 break;
             }
+            texts.push(line);
+            requests.push(request);
         }
-    });
+        // All at once where the program answers them together, else each as soon as it is answered.
+        let answered = if requests.len() > 1 { program.serve_runs(&requests).await } else { None };
+        let written = match answered {
+            Some(answers) => {
+                assert_eq!(answers.len(), requests.len(), "one answer for each request");
+                write(&mut output, answers.into_iter().zip(&requests).map(|(answer, request)| identified(answer, request))).await
+            }
+            None => {
+                let mut written = true;
+                for (line, request) in texts.iter().zip(&requests) {
+                    written = write(&mut output, [respond(program, line, request).await]).await;
+                    if !written {
+                        break;
+                    }
+                }
+                written
+            }
+        };
+        if !written {
+            break;
+        }
+    }
+}
+
+/// Writes each answer as a line, and says whether the host is still there to read them.
+async fn write(output: &mut (impl AsyncWrite + Unpin), answers: impl IntoIterator<Item = String>) -> bool {
+    let mut text = String::new();
+    for answer in answers {
+        text.push_str(&answer);
+        text.push('\n');
+    }
+    output.write_all(text.as_bytes()).await.is_ok() && output.flush().await.is_ok()
+}
+
+/// The next line of `input`, waited for: none at the input's end, at an error reading it, or at a
+/// line that is not UTF-8, which ends it.
+async fn next_line<R: AsyncRead + Unpin>(input: &mut BufReader<R>) -> Option<String> {
+    let mut bytes = Vec::new();
+    if input.read_until(b'\n', &mut bytes).await.ok()? == 0 {
+        return None;
+    }
+    line(bytes)
+}
+
+/// The next line already read in full, taken from `input`'s buffer without reading more: none at
+/// a line not all read yet, or one that is not UTF-8, which [`next_line`] reads as it comes.
+fn buffered_line<R: AsyncRead + Unpin>(input: &mut BufReader<R>) -> Option<String> {
+    let end = input.buffer().iter().position(|&b| b == b'\n')?;
+    let line = line(input.buffer()[..=end].to_vec())?;
+    input.consume(end + 1);
+    Some(line)
+}
+
+/// A line's text without its `\n`, or its `\r\n`: none where it is not UTF-8.
+fn line(mut bytes: Vec<u8>) -> Option<String> {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether `request` is answered together with `first`, a `run`: a `run` of the same connection,
+/// planned alike ([`plans`]).
+fn together(first: &Value, request: &Value) -> bool {
+    Op::of(request) == Some(Op::Run) && request["conn"] == first["conn"] && plans(request) == plans(first)
 }
 
 /// The answer to one request line, as one line of JSON carrying the request's `id` back: the
-/// program's own where it knows the request, else the core's. Every host of a program answers
-/// through it: `main` above, and the WebAssembly component (engine/wasip2).
+/// program's own where it knows the request, else the core's, as [`serve`] answers each request it
+/// does not answer together with others. The WebAssembly component (engine/wasip2) answers each of
+/// its requests through it.
 pub async fn answer<P: Program>(program: &mut P, line: &str) -> String {
-    let request: Value = match serde_json::from_str(line) {
+    respond(program, line, &read(line)).await
+}
+
+/// The request a line holds, or, for a line that holds none, an error the program knows no
+/// request by, which the core answers.
+fn read(line: &str) -> Value {
+    match serde_json::from_str(line) {
         Ok(request) => request,
         Err(e) => json!({ "status": "error", "message": format!("not a request: {e}") }),
-    };
-    let mut answer = match program.serve(&request).await {
+    }
+}
+
+/// [`answer`], for the request already read from `line`.
+async fn respond<P: Program>(program: &mut P, line: &str, request: &Value) -> String {
+    let answer = match program.serve(request).await {
         Some(answer) => answer,
-        None => serde_json::from_str(&core_answer(program, &request, line)).unwrap_or_else(|e| json!({ "status": "error", "message": e.to_string() })),
+        None => serde_json::from_str(&core_answer(program, request, line)).unwrap_or_else(|e| json!({ "status": "error", "message": e.to_string() })),
     };
+    identified(answer, request)
+}
+
+/// The answer as its line, carrying the request's `id` back.
+fn identified(mut answer: Value, request: &Value) -> String {
     if let (Some(answer), Some(id)) = (answer.as_object_mut(), request.get("id")) {
         answer.insert("id".into(), id.clone());
     }
@@ -434,6 +560,8 @@ pub(crate) fn decode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     /// The hash that names each analysis in `reylo/.cache/` covers every file of the crate: one left
     /// out would let an analysis the edited code shapes otherwise keep the name of one it shaped before.
     #[test]
@@ -449,6 +577,170 @@ mod tests {
             }
             assert!(hashed.contains(&name.as_str()), "{name} is not in the cache fingerprint");
         }
+    }
+
+    /// A program that answers each request with what it was asked, and keeps how: alone (`serve`),
+    /// or together with others (`serve_runs`, where `together` is set).
+    #[derive(Default)]
+    struct Kept {
+        together: bool,
+        asked: Vec<Vec<String>>,
+    }
+
+    impl super::Program for Kept {
+        fn call(&self, _: &str) -> String {
+            json!({ "status": "error", "message": "the core's" }).to_string()
+        }
+        async fn serve(&mut self, request: &Value) -> Option<Value> {
+            super::Op::of(request)?;
+            self.asked.push(vec![request["sql"].as_str().unwrap_or_default().to_string()]);
+            Some(json!({ "status": "ok", "sql": request["sql"] }))
+        }
+        fn fingerprint(&self) -> String {
+            String::new()
+        }
+        async fn serve_runs(&mut self, requests: &[Value]) -> Option<Vec<Value>> {
+            if !self.together {
+                return None;
+            }
+            self.asked.push(requests.iter().map(|r| r["sql"].as_str().unwrap_or_default().to_string()).collect());
+            Some(requests.iter().map(|r| json!({ "status": "ok", "sql": r["sql"] })).collect())
+        }
+    }
+
+    /// Input that arrives in these pieces, each read on its own, as from a pipe a host writes to.
+    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+
+    impl tokio::io::AsyncRead for Pieces {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(mut piece) = self.0.pop_front() {
+                let n = piece.len().min(buf.remaining());
+                buf.put_slice(&piece[..n]);
+                if n < piece.len() {
+                    self.0.push_front(piece.split_off(n));
+                }
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The program's answer lines to `pieces`, and how it was asked for them.
+    fn served(together: bool, pieces: &[&[u8]]) -> (Vec<Value>, Vec<Vec<String>>) {
+        let mut program = Kept { together, ..Kept::default() };
+        let mut out = Vec::new();
+        let input = Pieces(pieces.iter().map(|p| p.to_vec()).collect());
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(super::answer_lines(&mut program, input, &mut out));
+        let lines = String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        (lines, program.asked)
+    }
+
+    fn run(id: u64, conn: Value, sql: &str) -> String {
+        format!("{}\n", json!({ "op": "run", "conn": conn, "sql": sql, "id": id }))
+    }
+
+    /// `run`s of one connection read in full together are answered together, up to a window's
+    /// bound, and nothing else is: another connection, another request, a `run` that asks for no
+    /// plan, a line that holds no request, or one not all read yet stops the window, and is
+    /// answered after it. Each line is answered once, in its order, with its `id`.
+    #[test]
+    fn runs_read_in_full_together_are_answered_together_and_every_line_once_in_order() {
+        let mut input = String::new();
+        for id in 0..10 {
+            input += &run(id, json!(1), &format!("a{id}"));
+        }
+        input += &run(10, json!(2), "b");
+        input += &run(11, json!(2), "c");
+        input += &format!("{}\n", json!({ "op": "schema", "conn": 2, "id": 12 }));
+        input += &run(13, json!(2), "d");
+        input += &format!("{}\n", json!({ "op": "run", "conn": 2, "sql": "e", "scans": false, "id": 14 }));
+        input += &run(15, json!("2"), "f");
+        input += &run(16, json!("2"), "g");
+        input += "not a request\n";
+        input += &run(17, json!(2), "h");
+        input += &format!("{}\n", json!({ "op": "run", "conn": 2.0, "sql": "i", "id": 18 }));
+        let (lines, asked) = served(true, &[input.as_bytes()]);
+        let expected: Vec<Vec<&str>> = vec![vec!["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"], vec!["a8", "a9"], vec!["b", "c"], vec![""], vec!["d"], vec!["e"], vec!["f", "g"], vec!["h"], vec!["i"]];
+        assert_eq!(asked, expected);
+        assert_eq!(lines.len(), 20);
+        let ids: Vec<Value> = lines.iter().map(|l| l["id"].clone()).collect();
+        let mut want: Vec<Value> = (0..=12).map(|id| json!(id)).collect();
+        want.extend([json!(13), json!(14), json!(15), json!(16), Value::Null, json!(17), json!(18)]);
+        assert_eq!(ids, want);
+        // A line that holds no request is the core's to answer, after those before it.
+        assert_eq!(lines[17]["message"], "the core's");
+
+        // A line still on its way stops the window, and is read as it arrives.
+        let (first, second) = (run(1, json!(1), "x"), run(2, json!(1), "y"));
+        let (lines, asked) = served(true, &[first.as_bytes(), &second.as_bytes()[..10], &second.as_bytes()[10..]]);
+        assert_eq!(asked, [vec!["x"], vec!["y"]]);
+        assert_eq!(lines.iter().map(|l| l["id"].clone()).collect::<Vec<_>>(), [json!(1), json!(2)]);
+        // `\r\n` ends a line as `\n` does.
+        let (lines, asked) = served(true, &[format!("{first}{second}").replace('\n', "\r\n").as_bytes()]);
+        assert_eq!((asked, lines.len()), (vec![vec!["x".to_string(), "y".to_string()]], 2));
+    }
+
+    /// A program that answers each `run` alone gets each alone, with the same answers in the same
+    /// order as one that answers them together.
+    #[test]
+    fn a_program_that_answers_in_turn_gets_each_request_alone() {
+        let input: String = (0..3).map(|id| run(id, json!(1), &format!("s{id}"))).collect();
+        let (alone, asked) = served(false, &[input.as_bytes()]);
+        assert_eq!(asked, [vec!["s0"], vec!["s1"], vec!["s2"]]);
+        assert_eq!(alone, served(true, &[input.as_bytes()]).0);
+    }
+
+    /// A program that answers each request in turn has each answer written as soon as it is
+    /// answered, before the next request it read with it is served.
+    #[test]
+    fn each_answer_of_a_program_that_answers_in_turn_is_written_before_the_next_is_served() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl tokio::io::AsyncWrite for Shared {
+            fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        // How many answers were written when each request was served.
+        struct Turn(Rc<RefCell<Vec<u8>>>, Vec<usize>);
+        impl super::Program for Turn {
+            fn call(&self, _: &str) -> String {
+                String::new()
+            }
+            async fn serve(&mut self, _: &Value) -> Option<Value> {
+                self.1.push(self.0.borrow().iter().filter(|&&b| b == b'\n').count());
+                Some(json!({ "status": "ok" }))
+            }
+            fn fingerprint(&self) -> String {
+                String::new()
+            }
+            async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+                None
+            }
+        }
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let mut program = Turn(out.clone(), Vec::new());
+        let input: String = (0..3).map(|id| run(id, json!(1), "s")).collect();
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(super::answer_lines(&mut program, Pieces([input.into_bytes()].into()), Shared(out)));
+        assert_eq!(program.1, [0, 1, 2]);
+    }
+
+    /// A line that is not UTF-8 ends the program's input, as it always has: the lines before it,
+    /// read ahead with it, are answered first.
+    #[test]
+    fn a_line_that_is_not_utf8_ends_the_input_after_the_lines_before_it() {
+        let mut input = format!("{}{}", run(1, json!(1), "x"), run(2, json!(1), "y")).into_bytes();
+        input.extend_from_slice(b"\xff\n");
+        input.extend_from_slice(run(3, json!(1), "z").as_bytes());
+        let (lines, asked) = served(true, &[&input]);
+        assert_eq!(asked, [vec!["x", "y"]]);
+        assert_eq!(lines.len(), 2);
     }
 
     #[test]

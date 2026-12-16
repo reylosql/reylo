@@ -1,4 +1,4 @@
-//! JavaScript driver detection and codec library checks for `reylo generate -g typescript`
+//! JavaScript driver detection and codec library checks for `reylo generate:typescript`
 //! (ports of `src/installed-drivers.ts` and the library/driver checks in `src/project.ts`).
 
 use reylo_engine::project;

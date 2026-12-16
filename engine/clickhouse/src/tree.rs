@@ -841,6 +841,100 @@ pub fn tables(lines: &[&str]) -> Vec<String> {
     Tree::read(lines, &[]).map(|tree| tree.tables()).unwrap_or_default()
 }
 
+/// What a statement's tree, as the server resolves it (`EXPLAIN QUERY TREE`), has the server run
+/// beside reading rows ([`reached`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reached {
+    /// Each function it calls but an aggregate or a window function, all of which are the
+    /// server's own, with the text of the call's first argument where that is a string constant:
+    /// the dictionary a `dictGet` reads, the table a `joinGet` does.
+    pub calls: Vec<(String, Option<String>)>,
+    /// Each table it reads, as the tree writes it: `database.table`, neither part quoted.
+    pub tables: Vec<String>,
+    /// The name of each table function it reads rows from.
+    pub table_functions: Vec<String>,
+    /// Whether it holds a scalar subquery the server left out, writing a call of `__getScalar` in
+    /// its place, as it does for a large value unless asked with
+    /// `enable_scalar_subquery_optimization = 0`: what that query runs is not here.
+    pub hidden: bool,
+}
+
+/// What the tree the server resolves a statement to runs ([`Reached`]), its subqueries' and the
+/// folded constants' included: a constant the server folded keeps what it computed it from under
+/// it, a scalar subquery's query among them. `None` where the lines are no tree, or hold a name
+/// the server did not resolve.
+///
+/// A name, an alias and a setting's text are the statement's, written as they are, a line break
+/// in one included, so what one writes may read as a line or a field of the server's, and may
+/// part a line of the server's in two. The server writes each field whole, so each call, table
+/// and table function is read wherever a line holds its field, whatever the line begins with: what
+/// a name writes only adds to what the statement runs.
+pub fn reached(lines: &[&str]) -> Option<Reached> {
+    let tree = Tree::read(lines, &[])?;
+    let mut out = Reached::default();
+    for i in 0..tree.nodes.len() {
+        let line = server_fields(tree.nodes[i].1);
+        let text = &*line;
+        let kind = text.split_once(" id: ").map(|(kind, _)| kind);
+        // The first argument of the call the line begins: the first node of its list, where it is
+        // a string constant.
+        let first = (kind == Some("FUNCTION")).then(|| tree.listed(i, "ARGUMENTS").and_then(|args| args.first().copied()).and_then(|arg| string_constant(tree.nodes[arg].1))).flatten();
+        for (at, field) in text.match_indices("function_name: ") {
+            let rest = &text[at + field.len()..];
+            let (name, after) = rest.split_once(", ").unwrap_or((rest, ""));
+            if text[..at].ends_with("table_") {
+                if !out.table_functions.iter().any(|seen| seen == name) {
+                    out.table_functions.push(name.to_string());
+                }
+                continue;
+            }
+            let kind = after.strip_prefix("function_type: ").map(|kind| kind.split(", ").next().unwrap_or_default());
+            out.hidden |= name == "__getScalar";
+            if !matches!(kind, Some("aggregate" | "window")) {
+                out.calls.push((name.to_string(), first.clone()));
+            }
+        }
+        // A table's name runs to the line's end, but for what modifies it, which the server writes
+        // after it, opening with whether it reads it with FINAL ([`crate::does`] reads it both ways).
+        for (at, field) in text.match_indices("table_name: ") {
+            let name = &text[at + field.len()..];
+            if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
+                out.tables.push(name.to_string());
+            }
+        }
+        // An argument a table function reads itself, as a format's or a database's name, which
+        // the server leaves for it: a name anywhere else is one it did not resolve.
+        if kind == Some("IDENTIFIER") {
+            let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
+            let list = parent(i).filter(|&j| tree.kind(j) == "LIST");
+            let arguments = list.and_then(parent).filter(|&j| tree.nodes[j].1 == "ARGUMENTS");
+            if !arguments.and_then(parent).is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A line as far as what it holds may be a field of the server's: a constant's value, which the
+/// server writes in quotes with every quote, backslash and line break in it escaped, left out.
+fn server_fields(line: &str) -> std::borrow::Cow<'_, str> {
+    let value = line.trim_start().starts_with("CONSTANT id: ").then(|| Some((line.find("constant_value: ")?, line.rfind(", constant_value_type: ")?))).flatten();
+    match value {
+        Some((start, end)) if start < end => format!("{}{}", &line[..start], &line[end..]).into(),
+        _ => line.into(),
+    }
+}
+
+/// The text a `CONSTANT` node of a `String` holds, where it holds no escape but a quote's: the
+/// server writes a text between quotes, a quote in it after a backslash.
+fn string_constant(text: &str) -> Option<String> {
+    let (rest, ty) = text.strip_prefix("CONSTANT id: ")?.rsplit_once(", constant_value_type: ")?;
+    let value = rest.split_once("constant_value: ")?.1.strip_prefix('\'')?.strip_suffix('\'')?;
+    let unescaped = value.replace("\\'", "'");
+    (ty == "String" && !unescaped.contains('\\')).then_some(unescaped)
+}
+
 /// Which of a SELECT's columns are each a conversion to a type the statement names, a `CAST` at
 /// the top of what the column computes: the type such a column has is the statement's to say,
 /// whatever value a parameter the server read as a constant has. `None` where the lines are no

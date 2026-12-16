@@ -627,9 +627,20 @@ pub const SET_RETURNING_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_c
 pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
     JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\"";
 
-/// Every set-returning function one argument can call, as `(x).f` and `t.f` do.
-pub const SET_RETURNING_ATTRIBUTES_QUERY: &str = "SELECT DISTINCT p.proname::pg_catalog.text FROM pg_catalog.pg_proc p \
-    WHERE p.proretset AND p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2";
+/// The functions one argument can call, as `(x).f` and `t.f` do where the value has no field `f`
+/// (none that takes `internal`, which no SQL value is),
+/// that return a set, are volatile, or are a user's or an extension's: `(proname, returns a set,
+/// may act)`, the last where an overload is volatile or a user's or an extension's, whose code the
+/// verdicts on what a statement does read. A built-in of any other kind returns one value, reads
+/// alone and raises the server's own errors.
+pub const ATTRIBUTE_FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog.bool_or(p.proretset), \
+      pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+    FROM pg_catalog.pg_proc p \
+    WHERE p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2 \
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
+        WHERE p.proargtypes[i] OPERATOR(pg_catalog.=) 'pg_catalog.internal'::pg_catalog.regtype::pg_catalog.oid) \
+      AND (p.proretset OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+    GROUP BY p.proname";
 
 /// The answers the proofs have given while one public proof runs ([`answering`]), by what each was
 /// asked. A statement nested in another is asked about from every level around it, by several
@@ -915,15 +926,9 @@ fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &
 /// Whether a join condition holds of every pair of rows: the constant `true`, or an integer
 /// literal equated to itself (`ON 1 = 1`) where `=` can only be the built-in one.
 fn always_true(quals: &protobuf::Node, catalog: &Catalog) -> bool {
-    let integer = |n: &protobuf::Node| match n.node.as_ref() {
-        Some(NodeEnum::AConst(c)) if !c.isnull => match &c.val {
-            Some(protobuf::a_const::Val::Ival(i)) => Some(i.ival),
-            _ => None,
-        },
-        _ => None,
-    };
+    let integer = infer::integer_literal;
     match quals.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval),
+        Some(NodeEnum::AConst(_)) => infer::is_true(quals),
         Some(NodeEnum::AExpr(e)) if is_equality(e) && e.name.len() == 1 && catalog.equality(Operand::Is(oid::INT4), Operand::Is(oid::INT4)) => match (e.lexpr.as_deref().and_then(integer), e.rexpr.as_deref().and_then(integer)) {
             (Some(l), Some(r)) => l == r,
             _ => false,
@@ -965,10 +970,11 @@ fn one_row_function(f: &protobuf::RangeFunction, catalog: &Catalog) -> Result<()
     Ok(())
 }
 
-/// Whether a statement's LIMIT and OFFSET keep every row of a result of one row: a constant
-/// `LIMIT` of one row or more, or `LIMIT ALL` (which `LIMIT NULL` is too), and no `OFFSET` but a
-/// constant 0. A parameter may be 0 or NULL, and `LIMIT 0` and `OFFSET 1` drop the row.
-fn limit_keeps_a_row(s: &SelectStmt) -> bool {
+/// Whether a statement's LIMIT and OFFSET keep every row of a result of one row, and so a row of
+/// any result that has one: a constant `LIMIT` of one row or more, or `LIMIT ALL` (which `LIMIT
+/// NULL` is too), and no `OFFSET` but a constant 0. A parameter may be 0 or NULL, and `LIMIT 0` and
+/// `OFFSET 1` drop the row.
+pub(crate) fn limit_keeps_a_row(s: &SelectStmt) -> bool {
     let constant = |n: Option<&protobuf::Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(NodeEnum::AConst(c)) => Some(match &c.val {
             _ if c.isnull => None,

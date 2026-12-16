@@ -88,10 +88,10 @@ const SETTINGS_READ: [&str; 2] = [INFERS, KEEPS_NULLABLE];
 const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('cast_string_to_dynamic_use_inference', 'cast_keep_nullable')";
 
 const DESCRIBE: &str = "DESCRIBE (\n";
-const TREE: &str = "EXPLAIN QUERY TREE\n";
+pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// Asks the tree as the server resolves the statement, before its passes rewrite it: there an `if`
 /// whose condition the server knows still holds both its branches.
-const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
+pub(crate) const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
 const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
@@ -644,7 +644,7 @@ fn set_clauses(rows: &[Vec<Value>]) -> usize {
 const HIDDEN: &str = "The server's description of this statement leaves out a SETTINGS clause it holds, as it does where one sets limit or offset, so Reylo cannot read what the clause changes: write LIMIT and OFFSET in the statement instead.";
 
 /// The lines of a tree the server answers with, a row a line.
-fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
+pub(crate) fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
     rows.iter().filter_map(|row| row.first().and_then(as_str)).flat_map(str::lines).collect()
 }
 
@@ -860,6 +860,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // rewrites only once a parameter is one shows there, as a tuple compared with a parameter's
     // tuple becomes an `and` of the comparisons of its parts.
     let valued = values.map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
+    // What running it may do, read off the tree of the text the tree above is of, asked with these,
+    // and whether the session or the statement gives every result row a filter, which is SQL too.
+    let session_filter = settings.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.first().and_then(as_str) == Some("additional_result_filter") && row.get(1).and_then(as_str).is_some_and(|value| !value.is_empty())));
+    let filtered = session_filter || crate::tree::setting(&parsed_lines, "additional_result_filter") == Some(true);
+    let capabilities = crate::does::of_select(&tree_text, filtered, host);
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {
@@ -961,7 +966,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.columns = columns;
     typed.cardinality = cardinality;
     typed.cardinality_reason = reason.map(String::from);
-    typed.read_only = true;
+    // A SELECT writes nothing where it does nothing but read tables: a function it calls, a view it
+    // reads or a table's engine may write, run a command or reach past the database.
+    let capabilities = capabilities?;
+    typed.read_only = crate::does::reads_only(&capabilities);
+    typed.capabilities = Some(capabilities);
     // ClickHouse names a column with no alias by its expression's text, which is no name to rely on.
     let items = parsed_tree.as_ref().and_then(Tree::items);
     let targets = targets(sql, &typed.columns, items);
@@ -1384,26 +1393,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if let Some(p) = lexed.placeholders.iter().find(names_partition) {
         return refuse(vec![at(p, format!("Reylo types no parameter as a partition's id, which the server reads from the statement's text where a write is checked. Write the id in the statement in place of {}, or name the partition by its key's value, as IN PARTITION {{day:Date}} does.", &sql[p.start..p.end]), 10)]);
     }
-    // The server's tree of a statement writes each name as it is, and what follows a line break
-    // in one would read as a line of the tree's own. An escape may stand for one, and the engine
-    // reads a name's escapes no further than a backslash's and a quote's.
-    let unread = |&&(start, end): &&(usize, usize)| {
-        let b = body.as_bytes();
-        if !matches!(b.get(start), Some(b'`' | b'"')) || end > b.len() {
-            return false;
-        }
-        let mut i = start + 1;
-        while i + 1 < end {
-            match b[i] {
-                c if c < b' ' => return true,
-                b'\\' if !matches!(b[i + 1], b'\\' | b'`' | b'"' | b'\'') => return true,
-                b'\\' => i += 2,
-                _ => i += 1,
-            }
-        }
-        false
-    };
-    if let Some(&(start, end)) = lexed.opaque.iter().find(unread) {
+    if let Some((start, end)) = crate::does::unreadable_name(body, lexed) {
         return refuse(vec![Diagnostic { message: "This name holds a control character or an escape, and the server's description of the statement writes a name as it is, a line break included, so Reylo cannot read what the statement writes. Write the name without it.".into(), start, length: end - start, code: 10, server_code: None }]);
     }
     let ask = |text: String| host.query(&text, Vec::new(), Scope::Statement);
@@ -1416,6 +1406,22 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let columns = parameters.columns(&first);
     let select = if insert { None } else { as_select(body, lexed, &code, true) };
     let values = written.as_ref().and_then(|w| w.rows.as_ref());
+    // What running it may do: write its table, and run what the SELECT it is checked as reads and
+    // calls, each parameter a column: an INSERT's own SELECT, the values of its VALUES, or the
+    // SELECT of the rows a DELETE or an UPDATE changes.
+    let checked = parameters.text(body, lexed, &columns);
+    let selects: Option<Vec<String>> = match (&written, &select) {
+        (Some(w), _) => match (&w.rows, w.select) {
+            (_, Some(start)) => Some(vec![checked.sql[moved(&checked, start)..].to_string()]),
+            (Some((_, rows)), None) if rows.iter().all(|&(start, end)| reads_as_select(body, lexed, &code, start, end)) => {
+                let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
+                Some(if values.is_empty() { Vec::new() } else { vec![format!("SELECT\n{}", values.join(",\n"))] })
+            }
+            _ => None,
+        },
+        (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
+        (None, None) => None,
+    };
     // What the server is asked of the statement with its parameters written one way: of an
     // INSERT … VALUES, each of `rows` as the SELECT of its values, built into the table, or, where
     // `by_column` says VALUES reads a value by its column's type, described alone, and then the
@@ -1561,6 +1567,12 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if insert && (written.is_none() || target.is_none()) && !lexed.placeholders.is_empty() {
         return refuse(vec![whole(sql, "Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT.", 10, None)]);
     }
+    let to = target.as_ref().map(|target| match target.names.as_slice() {
+        [] if written.as_ref().is_some_and(|w| w.function) => crate::does::Target::Function,
+        [] => crate::does::Target::Unnamed,
+        names => crate::does::Target::Table(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
+    });
+    let capabilities = crate::does::of_write(selects, to, host);
     let described_table: Option<Described> = match table {
         Some(answer) => Some(answer?),
         None => None,
@@ -1871,6 +1883,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         return refuse(vec![whole(sql, format!("Reylo cannot read the type of a value this statement writes with a parameter{why}, so nothing would hold the value to its column."), 10, None)]);
     }
     typed.cardinality = Cardinality::None;
+    typed.capabilities = Some(capabilities?);
     Some(typed)
 }
 
@@ -2100,6 +2113,8 @@ struct Parse {
     /// The table, by its database's name and its own, each quoted: none where an INSERT's rows go
     /// to a table function, or the parse names none.
     table: Option<String>,
+    /// The same names, unquoted: the database's, where the statement gives one, and the table's.
+    names: Vec<String>,
     /// The columns an INSERT lists.
     listed: Listed,
     /// The column each assignment of an UPDATE names, in its order.
@@ -2152,7 +2167,8 @@ fn target(lines: &[&str]) -> Option<Parse> {
                 None => Listed::Table,
                 Some(&list) => children(list).into_iter().map(name).collect::<Option<Vec<_>>>().map_or(Listed::Unread, Listed::Names),
             };
-            Some(Parse { table: if function { None } else { table(&names[..]) }, listed, assigned: Vec::new(), settings, lightweight: false })
+            let table = if function { None } else { table(&names[..]) };
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed, assigned: Vec::new(), settings, lightweight: false })
         }
         // Its database and its table, its WHERE, its assignments and its settings; or its
         // commands, then its database and its table, and its settings.
@@ -2172,9 +2188,16 @@ fn target(lines: &[&str]) -> Option<Parse> {
                 Some(list) => children(list).into_iter().map(|assignment| text(assignment).strip_prefix("Assignment ").map(unescaped)).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
-            Some(Parse { table: table(&names[..]), listed: Listed::Table, assigned, settings, lightweight })
+            let table = table(&names[..]);
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed: Listed::Table, assigned, settings, lightweight })
         }
-        _ => Some(Parse { table: None, listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false }),
+        // Its WHERE, then its database and its table, and its settings.
+        "DeleteQuery" => {
+            let names: Vec<String> = root.iter().skip(1).filter_map(|&child| name(child)).collect();
+            let table = table(&names[..]);
+            Some(Parse { names: if table.is_some() { names } else { Vec::new() }, table, listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false })
+        }
+        _ => Some(Parse { table: None, names: Vec::new(), listed: Listed::Table, assigned: Vec::new(), settings, lightweight: false }),
     }
 }
 
@@ -2696,6 +2719,30 @@ mod tests {
         assert_eq!(a.rewritten.sql, sql);
         assert_eq!(a.rewritten.order, ["id", "since"]);
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_select_is_read_only_where_it_does_nothing_but_read_tables() {
+        let tree = "QUERY id: 0\n  PROJECTION COLUMNS\n    r String\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: side_effect, function_type: ordinary, result_type: String\n  JOIN TREE\n    TABLE id: 3, alias: __table1, table_name: app.t";
+        let row = |values: [&str; 6]| values.iter().map(|value| json!(value)).collect::<Vec<_>>();
+        // The catalog, where the function is of `origin`, and the table that is read or written.
+        let catalog = |origin: &'static str| {
+            move |sent: &str| match sent.split_once("UNION ALL ").map_or(sent, |(first, _)| first) {
+                part if part.starts_with("SELECT 'function'") => Ok(vec![row(["function", "side_effect", origin, "", "", ""]), row(["table", "app", "t", "MergeTree", "", "0"])]),
+                part if part.starts_with("SELECT 'written'") => Ok(vec![row(["written", "app", "t", "MergeTree", "", "0"])]),
+                _ => server(&[("r", "String")], tree)(sent),
+            }
+        };
+        let read = run("SELECT side_effect(name) AS r FROM t", &catalog("System"));
+        assert!(read.read_only && read.diagnostics.is_empty(), "{:?}", read.diagnostics);
+        assert_eq!(read.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": { "app.t": "read" } })));
+        // An executable function runs a command of the server's, which may do anything.
+        let executable = run("SELECT side_effect(name) AS r FROM t", &catalog("ExecutableUserDefined"));
+        assert!(!executable.read_only);
+        assert_eq!(executable.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": "unknown", "ddl": true, "session": true, "external": true })));
+        let written = run("INSERT INTO t (r) VALUES ('a')", &|sent: &str| if sent.starts_with(TREE) { Ok(vec![vec![json!("QUERY id: 0")]]) } else { catalog("System")(sent) });
+        assert!(!written.read_only && written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+        assert_eq!(written.capabilities.and_then(|c| serde_json::to_value(c).ok()), Some(json!({ "tables": { "app.t": "write" } })));
     }
 
     #[test]
@@ -3734,10 +3781,12 @@ mod tests {
         let either = messages("INSERT INTO u (id) SELECT CAST(x AS {n:UInt8})", &constant("CAST", ["UInt8", "UInt16"], true));
         assert_eq!(either.len(), 1, "{either:?}");
         assert!(either[0].starts_with("{n:UInt8} is in a value of the type UInt16 that is written to the column id, of the type UInt8."), "{}", either[0]);
-        // A SELECT with no parameter writes nothing that depends on one, and is asked nothing of its values.
+        // A SELECT with no parameter writes nothing that depends on one, and is asked nothing of its
+        // values: its tree only for what it runs ([`crate::does`]).
         asked.borrow_mut().clear();
         assert!(refused("INSERT INTO u (id, a) SELECT 1000, 2", &[]).is_empty());
-        assert!(!asked.borrow().iter().any(|s| s.starts_with(TREE) || s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
+        assert!(!asked.borrow().iter().any(|s| s.starts_with(DESCRIBE)), "{:?}", asked.borrow());
+        assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(TREE)).cloned().collect::<Vec<_>>(), [format!("{ANALYZED}SELECT 1000, 2")], "{:?}", asked.borrow());
         // An INSERT whose rows the text does not show is refused where it holds a parameter.
         let hidden = refused("INSERT INTO u SETTINGS max_threads = {n:UInt64}", &[]);
         assert_eq!(hidden.iter().map(|(_, message)| message.as_str()).collect::<Vec<_>>(), ["Reylo cannot read what this INSERT writes, so nothing would hold its parameters to their columns. Write its rows as VALUES, or as a SELECT."]);

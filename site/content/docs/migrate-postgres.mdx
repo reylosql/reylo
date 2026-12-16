@@ -143,7 +143,7 @@ Reylo writes the concurrent build into its own migration file:
 create index concurrently orders_email on orders (email);
 ```
 
-Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one.
+Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one. Some changes must drop the old index first, such as a partial index over a column changing type. If that index is unique (including primary keys and unique constraints), Reylo rebuilds it in the same transaction, along with any index built between the drop and the rebuild. Those builds block writes and require `--blocking`; other non-unique indexes rebuild with `concurrently` in the next file.
 
 If a deploy is killed during a concurrent build or drop, Postgres keeps running it in the background:
 

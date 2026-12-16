@@ -410,7 +410,7 @@ How Reylo Migrate handles new indexes and constraints depends on the database:
 <DialectRule dialects="Postgres,MySQL,SQLite">
 <Dialect value="Postgres">
 
-New and changed indexes build with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints split across two files. Split `CHECK` and `SET NOT NULL` migrations also prepend a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
+New and changed indexes build with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints split across two files. Split `CHECK` and `SET NOT NULL` migrations also prepend a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`, as do unique indexes or keys that must be dropped before rebuilding.
 
 </Dialect>
 <Dialect value="MySQL">

@@ -19,5 +19,5 @@ rollup_by_ordinal.sql: many () -> { o: jsonb { n: string? }? }
 rollup_leaf.sql: many () -> { o: jsonb { n: string? }? }
 rollup_nested.sql: many () -> { o: jsonb { a: { b: string? }? }? }
 rollup_window.sql: many () -> { o: jsonb string?[]? }
-sublink_inner_with.sql: one () -> { v: jsonb? }
+sublink_inner_with.sql: one () -> { v: jsonb }
 subquery_with_hides.sql: one () -> { v: jsonb? }

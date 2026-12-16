@@ -55,12 +55,19 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [paths]         Run generators from .reylo.yaml, -g <name>, or a
+  generate [paths]         Run the generators .reylo.yaml configures, or a
                            command after --
-    -g, --generator <name> Run one generator (built-in or from .reylo.yaml)
+    -g, --generator <name> Run this one of them; repeat for more
     -- <command>           Run this command as a generator without .reylo.yaml
-    --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
+  generate:typescript      Write queries into one TypeScript module
+    --out <file>           The .ts file to write
+    --url <url>            Use this database instead of the project's
+<Rust>
+  generate:rust-sqlx       Write queries into one Rust file for sqlx
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
+</Rust>
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url
@@ -191,7 +198,7 @@ type Returns = {
 ```
 
 <Rust>
-With `--format rust`, it prints the module [`reylo generate`](#reylo-generate) writes.
+With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](#reylo-generate) writes.
 
 </Rust>
 The `--format yaml` flag prints a YAML document per statement.
@@ -513,7 +520,7 @@ reylo db introspect --schema app
 
 ## `reylo generate` [preview]
 
-Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
+Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, or a command passed after `--` ([details](/docs/reylo/cli#reylo-generate)).
 
 Run every configured generator, select generators with `-g`, scope `queries` with positional paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
 
@@ -527,18 +534,18 @@ reylo generate --url "$STAGING_DATABASE_URL"
 
 Each [custom generator](/docs/reylo/cli#custom-codegen) receives your schema and analyzed queries over the [JSON-RPC protocol](/docs/protocol#reylo-generate-protocol).
 
-Run the built-in `typescript` generator with `-g typescript` and `--out` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
+Run `reylo generate:typescript` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
-$ reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
+$ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
 ✓ Wrote src/queries.ts
 ```
 
 <Rust>
-Pass `-g rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
+Run `reylo generate:rust-sqlx` to write them for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
-reylo generate -g rust-sqlx --out src/queries.rs
+reylo generate:rust-sqlx --out src/queries.rs
 ```
 
 </Rust>
