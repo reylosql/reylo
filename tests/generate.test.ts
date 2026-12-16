@@ -473,13 +473,21 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   assert.equal(wrapped.status, 2);
   assert.match(wrapped.err, /generator `ts` runs generate:typescript through npx: write its command as \[reylo, generate:typescript, \.\.\.\]/);
   // An npm script that only shares the prefix is a generator of its own.
-  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  names: [node, gen.mjs, generate:zod]\n");
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  names: [node, gen.mjs, generate:zod]\n  more: [node, gen.mjs, generate:typescript]\n");
   assert.equal(reylo(root, ["generate"]).status, 0);
   // A --url given to the run would replace one the built-in names itself, so the run refuses both.
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescript, q, --out, queries.ts, --url, file:./app.db]\n");
   const doubled = reylo(root, ["generate", "--url", "file:./app.db"]);
   assert.equal(doubled.status, 2);
   assert.match(doubled.err, /--url would replace the --url generator `ts` names in its own command/);
+  // A project with no database of its own skips the generators that need one, and not a built-in that names its own.
+  const env = readFileSync(join(root, ".env"), "utf8");
+  rmSync(join(root, ".env"));
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  names: [node, gen.mjs]\n  own: [reylo, generate:typescript, q, --out, own.ts, --url, file:./app.db]\n");
+  const unnamed = reylo(root, ["generate"]);
+  assert.equal(unnamed.status, 2);
+  assert.equal(existsSync(join(root, "own.ts")), true);
+  writeFileSync(join(root, ".env"), env);
   // A reylo command that is no built-in generator is refused when it runs.
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescipt, q, --out, queries.ts]\n");
   const typo = reylo(root, ["generate"]);

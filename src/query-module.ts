@@ -1,7 +1,7 @@
 // The module TypeScript reads for a `.sql` file, written in one place: the content mapper's
 // (src/mapper-server.ts), its fallback where the build-time half cannot load (src/mapper.ts), and
 // the docs site's capture (site/scripts/capture-types.ts) all write it here. The query is declared
-// under its file's name, as `reylo generate typescript` exports it, so a hover over an import
+// under its file's name, as `reylo generate:typescript` exports it, so a hover over an import
 // reads `const listTodos: Query<…>` for list_todos.sql. It imports nothing, so the content mapper's
 // fallback can write it where nothing else loads.
 
@@ -33,7 +33,7 @@ const DECLARED = new Set(["sql", "raw", "params"]);
 
 /**
  * The name a `.sql` file's module declares its query under, which a hover over any import of it
- * shows: the file's stem as `reylo generate typescript` names its export (`listTodos` for
+ * shows: the file's stem as `reylo generate:typescript` names its export (`listTodos` for
  * list_todos.sql), else `query` where the stem has no such name, is a reserved word or is a value
  * the module declares itself.
  */
@@ -123,7 +123,7 @@ export type QueryModule = {
 
 /**
  * The type of the query's Standard Query member, `StandardQuery`, which a `.sql` file's module and
- * `reylo generate typescript` declare and export, or undefined where it has nothing to add: each
+ * `reylo generate:typescript` declare and export, or undefined where it has nothing to add: each
  * output column's name and decoder, which a driver that decodes each value once as it reads it
  * calls, typed column by column so it knows what each gives; and a total order as the literal
  * `true`, which a driver's signature can require of a query it compares results of by position. The

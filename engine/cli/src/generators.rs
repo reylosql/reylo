@@ -210,64 +210,8 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             return 2;
         }
     };
-    if only_builtins {
-        let failed = selected.iter().fold(false, |failed, target| run_builtin(target, builtin_url.as_deref(), project.file.as_deref()) != 0 || failed);
-        return i32::from(failed);
-    }
-
-    // Resolve the database URL and dialect.
-    let given = url.is_some();
-    let (url, source) = match url.map(|u| Ok(Some((u, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
-        Ok(Some((u, s))) if !u.is_empty() => (u, s),
-        Ok(_) => {
-            eprintln!("reylo generate: {}", project.missing_url());
-            return 2;
-        }
-        Err(message) => {
-            eprintln!("reylo generate: {message}");
-            return 2;
-        }
-    };
-    let Some(dialect) = project::dialect_of(&url) else {
-        eprintln!("reylo generate: Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://.");
-        return 2;
-    };
-    let base = if given { cwd.clone() } else { project.root.clone() };
-    if dialect == Dialect::Sqlite {
-        if let Err(why) = project::sqlite_path(&url, &base) {
-            eprintln!("reylo generate: Cannot read the SQLite URL {url} ({source}): {why}.");
-            return 2;
-        }
-    }
-
-    // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
-    // (a search, which leaves out the project's Reylo directory and build and dependency folders).
-    let scoped = !paths.is_empty();
-    let sql_paths = match discover_queries(&project, &cwd, paths) {
-        Ok(list) => list,
-        Err(errors) => {
-            for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
-            }
-            return 1;
-        }
-    };
-    // A path named outright that belongs to another project is refused, unless --url names the
-    // database; a search leaves the files of other projects below this one's root out.
-    let mut sql_paths = sql_paths;
-    if scoped && !given {
-        for path in &sql_paths {
-            if let Some(other) = path.parent().and_then(|dir| other_project(&project, dir, &cwd, &env)) {
-                eprintln!("reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url", shown(&cwd, path), shown(&cwd, &other));
-                return 2;
-            }
-        }
-    } else if !scoped {
-        sql_paths.retain(|path| path.parent().is_none_or(|dir| other_project(&project, dir, &cwd, &env).is_none()));
-    }
-
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected, builtin_url.as_deref()))
+    rt.block_on(run_all(&project, &cwd, &env, url, paths, &selected, builtin_url.as_deref()))
 }
 
 fn available_generators(project: &Project) -> String {
@@ -289,10 +233,13 @@ fn check_builtin(label: &str, command: &[String]) -> Result<(), String> {
             Some(sub) if is_builtin(sub) => Ok(()),
             sub => Err(format!("{label} runs `reylo{}`, which is no generator: a generator that runs reylo runs {}", sub.map(|s| format!(" {s}")).unwrap_or_default(), known.join(" or "))),
         },
-        _ => match command.iter().find(|arg| is_builtin(arg)) {
-            Some(sub) => Err(format!("{label} runs {sub} through {}: write its command as [reylo, {sub}, ...], which runs it with this reylo", command[0])),
-            None => Ok(()),
-        },
+        _ => {
+            let is_reylo = |arg: &str| matches!(Path::new(arg).file_name().and_then(|n| n.to_str()), Some("reylo" | "reylo.exe"));
+            match command.windows(2).find(|pair| is_reylo(&pair[0]) && is_builtin(&pair[1])) {
+                Some([_, sub]) => Err(format!("{label} runs {sub} through {}: write its command as [reylo, {sub}, ...], which runs it with this reylo", command[0])),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -409,21 +356,10 @@ async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure>
 }
 
 /// Runs the selected generators in order. The analysis the JSON-RPC generators share is made when the
-/// first of them runs; if it fails, it is reported once and every JSON-RPC generator is skipped, while
-/// each built-in, which analyzes its own files, still runs.
-#[allow(clippy::too_many_arguments)]
-async fn run_all(
-    project: &Project,
-    cwd: &Path,
-    dialect: Dialect,
-    url: &str,
-    given: bool,
-    base: &Path,
-    sql_paths: &[PathBuf],
-    scoped: bool,
-    selected: &[Target<'_>],
-    builtin_url: Option<&str>,
-) -> i32 {
+/// first of them runs, from the database and files it names; if any of that fails, it is reported once
+/// and every JSON-RPC generator is skipped, while each built-in, which reads its own, still runs.
+async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String], selected: &[Target<'_>], builtin_url: Option<&str>) -> i32 {
+    let scoped = !paths.is_empty();
     // Each selected generator runs in order: a built-in as its own command, every other over one-shot
     // NDJSON JSON-RPC 2.0 on stdio, with the analysis made when the first of those runs.
     let child_env = project.resolved_env();
@@ -436,7 +372,10 @@ async fn run_all(
             continue;
         }
         if prepared.is_none() {
-            prepared = Some(prepare(project, dialect, url, given, base, sql_paths, scoped).await);
+            prepared = Some(match locate(project, cwd, env, url.clone(), paths) {
+                Ok((dialect, url, given, base, sql_paths)) => prepare(project, dialect, &url, given, &base, &sql_paths, scoped).await,
+                Err(code) => Err(code),
+            });
         }
         let Some(Ok((dialect_version, queries, schema))) = &prepared else { continue };
         let params = GenerateParams {
@@ -489,6 +428,64 @@ async fn run_all(
         Some(Err(code)) => code,
         _ => i32::from(failed),
     }
+}
+
+/// Where the JSON-RPC generators' analysis reads from: the database, its dialect, whether `--url`
+/// named it, the directory a relative path in it is read from, and the `.sql` files; or the exit code
+/// of the failure, which is already reported.
+fn locate(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String]) -> Result<(Dialect, String, bool, PathBuf, Vec<PathBuf>), i32> {
+    // Resolve the database URL and dialect.
+    let given = url.is_some();
+    let (url, source) = match url.map(|u| Ok(Some((u, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
+        Ok(Some((u, s))) if !u.is_empty() => (u, s),
+        Ok(_) => {
+            eprintln!("reylo generate: {}", project.missing_url());
+            return Err(2);
+        }
+        Err(message) => {
+            eprintln!("reylo generate: {message}");
+            return Err(2);
+        }
+    };
+    let Some(dialect) = project::dialect_of(&url) else {
+        eprintln!("reylo generate: Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://.");
+        return Err(2);
+    };
+    let base = if given { cwd.to_path_buf() } else { project.root.clone() };
+    if dialect == Dialect::Sqlite {
+        if let Err(why) = project::sqlite_path(&url, &base) {
+            eprintln!("reylo generate: Cannot read the SQLite URL {url} ({source}): {why}.");
+            return Err(2);
+        }
+    }
+
+    // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
+    // (a search, which leaves out the project's Reylo directory and build and dependency folders).
+    let scoped = !paths.is_empty();
+    let sql_paths = match discover_queries(project, cwd, paths) {
+        Ok(list) => list,
+        Err(errors) => {
+            for line in errors {
+                eprintln!("{} {line}", paint("bold red", "✗"));
+            }
+            return Err(1);
+        }
+    };
+    // A path named outright that belongs to another project is refused, unless --url names the
+    // database; a search leaves the files of other projects below this one's root out.
+    let mut sql_paths = sql_paths;
+    if scoped && !given {
+        for path in &sql_paths {
+            if let Some(other) = path.parent().and_then(|dir| other_project(project, dir, cwd, env)) {
+                eprintln!("reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url", shown(cwd, path), shown(cwd, &other));
+                return Err(2);
+            }
+        }
+    } else if !scoped {
+        sql_paths.retain(|path| path.parent().is_none_or(|dir| other_project(project, dir, cwd, env).is_none()));
+    }
+
+    Ok((dialect, url, given, base, sql_paths))
 }
 
 /// The analysis the JSON-RPC generators share: every query, and the schema; or the exit code of the
