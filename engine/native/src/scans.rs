@@ -739,20 +739,49 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// lists the ones before it left. One count the programs share is the statement's broken foreign
 /// keys, which only an `FkCounter 0` adding to it raises: where none does, a loop that runs only
 /// while it is above zero never runs.
-pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
-    let programs = listing.chunk_by(|a, b| b.addr > a.addr);
-    let mut automatic = automatic.iter();
+///
+/// The catalog and the automatic indexes' lists are read only once a loop could be reported, and
+/// the first that fails to be read is the answer: most programs (a lookup by key, a read of every
+/// row with no filter) have no such loop, and need neither.
+pub fn sqlite<E>(listing: &[Op], automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteCatalog, E>) -> Result<Vec<Scan>, E> {
+    let (automatic, catalog) = (Lazy::new(automatic), Lazy::new(catalog));
     let breaks_keys = listing.iter().any(|o| o.opcode == "FkCounter" && o.p1 == 0 && o.p2 > 0);
     // One finding for a table and its columns, the first a program gives, which one index
     // serves: a foreign key's check in the statement's own program joins the child to the
     // parent's row, and its action's program filters the same rows by the key it is passed.
     let mut out: Vec<Scan> = Vec::new();
-    for scan in programs.flat_map(|ops| sqlite_program(ops, &mut automatic, breaks_keys, catalog)) {
-        if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
-            out.push(scan);
+    // How many automatic indexes the programs before this one build, whose lists come first.
+    let mut built = 0;
+    for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
+        for scan in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
+            if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
+                out.push(scan);
+            }
         }
+        built += ops.iter().filter(|o| o.opcode == "OpenAutoindex").count();
     }
-    out
+    Ok(out)
+}
+
+/// What [`sqlite`] reads the first time a loop needs it, and keeps for the statement's other loops.
+/// A read that fails is the answer [`sqlite`] gives, which then asks nothing more of it.
+struct Lazy<T, F> {
+    value: std::cell::OnceCell<T>,
+    read: std::cell::Cell<Option<F>>,
+}
+
+impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
+    fn new(read: F) -> Self {
+        Lazy { value: std::cell::OnceCell::new(), read: std::cell::Cell::new(Some(read)) }
+    }
+
+    /// The value, read now where it isn't yet.
+    fn get(&self) -> Result<&T, E> {
+        if let Some(read) = self.read.take() {
+            let _ = self.value.set(read()?);
+        }
+        Ok(self.value.get().expect("asked again after its read failed"))
+    }
 }
 
 /// The scans of one SQLite program. SQLite's `explain query plan` writes `SCAN calls` for a table
@@ -766,17 +795,14 @@ pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 /// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
 /// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
 /// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
-/// repairs, is read only where the statement can break a key (`breaks_keys`).
-fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>, breaks_keys: bool, catalog: &SqliteCatalog) -> Vec<Scan> {
-    let mut opened: HashMap<i64, &Btree> = HashMap::new();
-    for op in ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite") {
-        if let Some(b) = catalog.roots.get(&(op.p3, op.p2)) {
-            opened.insert(op.p1, b);
-        }
-    }
+/// repairs, is read only where the statement can break a key (`breaks_keys`). The program's
+/// automatic indexes take the statement's lists from the `built`-th on.
+fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteCatalog, impl FnOnce() -> Result<SqliteCatalog, E>>) -> Result<Vec<Scan>, E> {
+    // What each cursor reads, once a loop is to be held to the catalog.
+    let mut opened: Option<HashMap<i64, &Btree>> = None;
     // Each automatic index the program builds takes the next list, whatever fills it: a table's
     // loop, or a subquery's rows.
-    let autoindexes: Vec<(i64, i64, Vec<String>)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").map(|o| (o.addr, o.p1, automatic.next().cloned().unwrap_or_default())).collect();
+    let autoindexes: Vec<(i64, i64, usize)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").enumerate().map(|(k, o)| (o.addr, o.p1, built + k)).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // The last instruction before `at` that writes register `reg`.
@@ -791,9 +817,17 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
         // The loop that fills an automatic index, in its own body rather than a loop inside it,
         // with the columns of the index it fills: the last opened on that cursor before it.
         let fills = ops.iter().filter(own).find_map(|i| (i.opcode == "IdxInsert").then(|| autoindexes.iter().filter(|(at, c, _)| *c == i.p1 && *at < i.addr).last()).flatten());
-        if let Some((_, _, columns)) = fills {
-            let columns = columns.clone();
+        // The tests that skip a row.
+        let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
+        // A loop that does neither reads its table whole for no condition an index could serve.
+        if fills.is_none() && skips.is_empty() {
+            continue;
+        }
+        let catalog = catalog.get()?;
+        let opened = &*opened.get_or_insert_with(|| ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").filter_map(|op| catalog.roots.get(&(op.p3, op.p2)).map(|b| (op.p1, b))).collect());
+        if let Some(&(_, _, list)) = fills {
             if let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) {
+                let columns = automatic.get()?.get(list).cloned().unwrap_or_default();
                 out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
             }
             continue;
@@ -813,10 +847,9 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
             .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1) && own_key(o)).map(|o| o.p1))
             .collect();
-        // The tests that skip a row, and, where the condition is an OR, the earlier branches'
-        // tests, which jump forward into the body when they hold.
-        let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
-        let Some(last) = skips.iter().map(|o| o.addr).max() else { continue };
+        // Where the condition is an OR, the earlier branches' tests, which jump forward into the
+        // body when they hold.
+        let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
         // Each test's columns of this table, read bare or through a function, and whether it reads
         // another table's.
@@ -894,7 +927,7 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
         }
         out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
     }
-    out
+    Ok(out)
 }
 
 /// The register an instruction writes.
@@ -1317,6 +1350,11 @@ mod tests {
         Op { addr, opcode: opcode.into(), p1, p2, p3 }
     }
 
+    /// [`sqlite`] over a listing whose automatic indexes and catalog are at hand.
+    fn read(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
+        sqlite(ops, || Ok::<_, ()>(automatic.to_vec()), || Ok(catalog.clone())).unwrap()
+    }
+
     fn sample(leading: &[(&str, &[&str])]) -> SqliteCatalog {
         let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect();
         SqliteCatalog {
@@ -1330,60 +1368,73 @@ mod tests {
         // `select id from calls where status = ?1`, on SQLite 3.54, and `delete from calls where status = ?1`.
         for open in ["OpenRead", "OpenWrite"] {
             let ops = [op(1, open, 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 3, 1), op(4, "Ne", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)];
-            let scans = sqlite(&ops, &[], &sample(&[]));
+            let scans = read(&ops, &[], &sample(&[]));
             assert_eq!(scans.iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of calls: no index serves its filter on status"], "{open}");
-            assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status"])])), [], "{open}");
+            assert_eq!(read(&ops, &[], &sample(&[("calls", &["status"])])), [], "{open}");
         }
+    }
+
+    #[test]
+    fn a_sqlite_listing_reads_its_catalog_and_automatic_indexes_only_for_a_loop_that_could_be_reported() {
+        let unread = |ops: &[Op]| sqlite(ops, || Err("the automatic indexes"), || Err("the catalog"));
+        // A lookup by key (`where id = ?1`), and a read of every row with no condition.
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Variable", 1, 1, 0), op(3, "SeekRowid", 0, 6, 1), op(4, "Column", 0, 3, 2), op(5, "ResultRow", 2, 1, 0)]), Ok(vec![]));
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 6, 0), op(3, "Column", 0, 3, 1), op(4, "ResultRow", 1, 1, 0), op(5, "Next", 0, 3, 0)]), Ok(vec![]));
+        // A loop that skips rows on a test is held to the catalog; one that fills an automatic
+        // index takes its columns from `explain query plan` too.
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 3, 1), op(4, "Ne", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)]), Err("the catalog"));
+        let filled = [op(1, "OpenRead", 0, 4, 0), op(2, "OpenAutoindex", 1, 2, 0), op(3, "Rewind", 0, 7, 0), op(4, "Column", 0, 0, 1), op(5, "IdxInsert", 1, 1, 0), op(6, "Next", 0, 4, 0)];
+        assert_eq!(sqlite(&filled, || Err("the automatic indexes"), || Ok(sample(&[]))), Err("the automatic indexes"));
     }
 
     #[test]
     fn a_sqlite_test_on_another_tables_column_is_a_join_and_a_plain_loop_or_a_null_test_is_nothing() {
         // `select w.name, c.id from workspaces w join calls c on c.model = w.name where w.id = ?1`.
         let ops = [op(1, "OpenRead", 0, 2, 0), op(2, "OpenRead", 1, 5, 0), op(4, "SeekRowid", 0, 13, 1), op(5, "Rewind", 1, 13, 0), op(6, "Column", 1, 2, 2), op(7, "Column", 0, 1, 3), op(8, "Ne", 3, 12, 2), op(9, "Column", 0, 1, 4), op(10, "Rowid", 1, 5, 0), op(11, "ResultRow", 4, 2, 0), op(12, "Next", 1, 6, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on model");
+        assert_eq!(read(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on model");
         // `select id, name from workspaces`.
         let ops = [op(1, "OpenRead", 0, 2, 0), op(2, "Rewind", 0, 7, 0), op(3, "Rowid", 0, 1, 0), op(4, "Column", 0, 1, 2), op(5, "ResultRow", 1, 2, 0), op(6, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+        assert_eq!(read(&ops, &[], &sample(&[])), []);
         // `select c.id, m.provider from calls c join models m on m.name = c.model`: a null test before the lookup.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 4, 0), op(4, "Rewind", 0, 13, 0), op(5, "Column", 0, 2, 1), op(6, "IsNull", 1, 12, 0), op(7, "SeekGE", 1, 12, 1), op(10, "ResultRow", 2, 2, 0), op(12, "Next", 0, 5, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("models", &["name"])])), []);
+        assert_eq!(read(&ops, &[], &sample(&[("models", &["name"])])), []);
         // `select id from calls where model <> ?1`: an Eq that skips the equal rows, which no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 2, 1), op(4, "Eq", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+        assert_eq!(read(&ops, &[], &sample(&[])), []);
         // `select id from calls where at < created`: two columns of one row.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 9, 0), op(3, "Column", 0, 4, 1), op(4, "Column", 0, 1, 2), op(5, "Ge", 2, 8, 1), op(6, "Rowid", 0, 3, 0), op(7, "ResultRow", 3, 1, 0), op(8, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+        assert_eq!(read(&ops, &[], &sample(&[])), []);
     }
 
     #[test]
     fn a_sqlite_or_needs_an_index_on_each_branch_and_is_null_is_a_filter() {
         // `select id from calls where workspace_id = ?1 or status = ?2`: the first branch jumps into the body.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Eq", 2, 8, 1), op(5, "Column", 0, 3, 3), op(6, "Ne", 4, 10, 3), op(8, "Rowid", 0, 5, 0), op(9, "ResultRow", 5, 1, 0), op(10, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id"])]))[0].columns, ["status", "workspace_id"]);
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id", "status"])])), []);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["workspace_id"])]))[0].columns, ["status", "workspace_id"]);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["workspace_id", "status"])])), []);
         // `select id from calls where (workspace_id = ?1 or model = ?2) and status = ?3`, an index on status.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 13, 0), op(3, "Column", 0, 1, 1), op(4, "Eq", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 12, 3), op(7, "Column", 0, 3, 5), op(8, "Ne", 6, 12, 5), op(9, "Rowid", 0, 7, 0), op(10, "ResultRow", 7, 1, 0), op(12, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status"])])), []);
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id"])])).len(), 1);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["status"])])), []);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["workspace_id"])])).len(), 1);
         // `… where (workspace_id <> ?1 or model = ?2) and status = ?3`, an index on model alone: its arm is optional.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 13, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 12, 3), op(7, "Column", 0, 3, 5), op(8, "Ne", 6, 12, 5), op(9, "Rowid", 0, 7, 0), op(10, "ResultRow", 7, 1, 0), op(12, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
         // `… where (workspace_id <> ?1 or model = ?2) and (status = ?3 or at = ?4)`, an index on model alone: the second OR is unserved.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 15, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 14, 3), op(7, "Column", 0, 3, 5), op(8, "Eq", 6, 11, 5), op(9, "Column", 0, 4, 7), op(10, "Ne", 8, 14, 7), op(11, "Rowid", 0, 9, 0), op(12, "ResultRow", 9, 1, 0), op(14, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status", "at"])])), []);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["status", "at"])])), []);
         // `… where (workspace_id <> ?1 or model = ?2) and (status = ?3 or at < id)`: the second OR has an arm no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 16, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 15, 3), op(7, "Column", 0, 3, 5), op(8, "Eq", 6, 12, 5), op(9, "Column", 0, 4, 7), op(10, "Column", 0, 0, 8), op(11, "Ge", 8, 15, 7), op(12, "Rowid", 0, 9, 0), op(13, "ResultRow", 9, 1, 0), op(15, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])), []);
+        assert_eq!(read(&ops, &[], &sample(&[("calls", &["model"])])), []);
         // Without the AND's term, `… where workspace_id <> ?1 or model = ?2`: an OR no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 10, 3), op(7, "Rowid", 0, 7, 0), op(8, "ResultRow", 7, 1, 0), op(10, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+        assert_eq!(read(&ops, &[], &sample(&[])), []);
         // `select c.id from calls p cross join calls c on c.at > p.at where p.id = ?1`: a self-join is two rows.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 5, 0), op(3, "SeekRowid", 0, 12, 1), op(4, "Rewind", 1, 12, 0), op(5, "Column", 1, 4, 2), op(6, "Column", 0, 4, 3), op(7, "Le", 3, 11, 2), op(8, "Rowid", 1, 4, 0), op(9, "ResultRow", 4, 1, 0), op(11, "Next", 1, 5, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on at");
+        assert_eq!(read(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on at");
         // `select id from calls where status is null`.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 7, 0), op(3, "Column", 0, 3, 1), op(4, "NotNull", 1, 6, 0), op(5, "ResultRow", 1, 1, 0), op(6, "Next", 0, 3, 0)];
-        assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on status");
+        assert_eq!(read(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on status");
     }
 
     #[test]
@@ -1395,7 +1446,7 @@ mod tests {
         let main = [op(0, "Init", 0, 15, 0), op(2, "OpenWrite", 0, 2, 0), op(3, "Variable", 1, 2, 0), op(4, "SeekRowid", 0, 14, 2), op(5, "Rowid", 0, 3, 0), op(6, "OpenRead", 1, 5, 0), op(7, "Rewind", 1, 12, 0), op(8, "Column", 1, 1, 4), op(9, "Ne", 3, 11, 4), op(10, "FkCounter", 0, 1, 0), op(11, "Next", 1, 8, 0), op(12, "Delete", 0, 1, 0), op(13, "Program", 3, 0, 5), op(14, "Halt", 0, 0, 0)];
         let cascade = [op(0, "Init", 0, 1, 0), op(1, "Null", 0, 1, 0), op(2, "OpenRead", 0, 5, 0), op(3, "Rewind", 0, 9, 0), op(4, "Column", 0, 1, 2), op(5, "Param", 0, 3, 0), op(6, "Ne", 3, 8, 2), op(7, "RowSetAdd", 1, 4, 0), op(8, "Next", 0, 4, 0), op(9, "OpenWrite", 0, 5, 0), op(10, "OpenRead", 1, 2, 0), op(11, "Halt", 0, 0, 0)];
         let listing: Vec<Op> = main.iter().chain(&cascade).cloned().collect();
-        let messages = |ops: &[Op], leading: &[(&str, &[&str])]| sqlite(ops, &[], &sample(leading)).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
+        let messages = |ops: &[Op], leading: &[(&str, &[&str])]| read(ops, &[], &sample(leading)).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
         assert_eq!(messages(&listing, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
         assert_eq!(messages(&cascade, &[]), ["SQLite reads every row of calls: no index serves its filter on workspace_id"]);
         assert_eq!(messages(&listing, &[("calls", &["workspace_id"])]), Vec::<String>::new());
@@ -1406,11 +1457,11 @@ mod tests {
         // `select c.id, m.provider from calls c join models m on m.name = c.model`, models unindexed: SQLite indexes models as it joins.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 4, 0), op(3, "Rewind", 0, 20, 0), op(4, "Once", 0, 12, 0), op(5, "OpenAutoindex", 2, 3, 0), op(6, "Rewind", 1, 12, 0), op(7, "Column", 1, 0, 1), op(8, "Column", 1, 1, 2), op(9, "MakeRecord", 1, 3, 4), op(10, "IdxInsert", 2, 4, 0), op(11, "Next", 1, 7, 0), op(13, "SeekGE", 2, 19, 5), op(18, "ResultRow", 6, 2, 0), op(19, "Next", 0, 4, 0)];
         let automatic = sqlite_automatic(&["SCAN c".into(), "SEARCH m USING AUTOMATIC COVERING INDEX (name=?)".into()]);
-        assert_eq!(sqlite(&ops, &automatic, &sample(&[])).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of models: no index serves its join on name"]);
+        assert_eq!(read(&ops, &automatic, &sample(&[])).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of models: no index serves its join on name"]);
         // A trigger's program, listed after the statement's, takes the next list.
         let listing: Vec<Op> = ops.iter().chain(&ops).cloned().collect();
         let automatic = sqlite_automatic(&["SEARCH m USING AUTOMATIC COVERING INDEX (name=?)".into(), "TRIGGER t".into(), "SEARCH m USING AUTOMATIC COVERING INDEX (provider=?)".into()]);
-        assert_eq!(sqlite(&listing, &automatic, &sample(&[])).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of models: no index serves its join on name", "SQLite reads every row of models: no index serves its join on provider"]);
+        assert_eq!(read(&listing, &automatic, &sample(&[])).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of models: no index serves its join on name", "SQLite reads every row of models: no index serves its join on provider"]);
     }
 
     #[test]
