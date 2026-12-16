@@ -677,8 +677,9 @@ mod tests {
 
     /// A port the test server is reached through, which takes the first letter off each statement
     /// that holds `refused`, for the server to refuse, and answers nothing more on a connection once
-    /// it is sent a statement that holds `stalled`. A read can hold several packets, as a statement's
-    /// close and the request after it, so each is looked at by itself.
+    /// it is sent a statement that holds `stalled`. Each packet is looked at whole, by itself: a read
+    /// can hold several, as a statement's close and the request after it, or part of one. The URL
+    /// keeps a lent connection on TCP, which mysql_async otherwise leaves for the server's socket.
     async fn relay(base: &str, refused: Option<&'static str>, stalled: Option<&'static str>) -> String {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -688,7 +689,7 @@ mod tests {
         }
         let (login, server) = base.trim_end_matches('/').rsplit_once('@').expect("a user in the URL");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("{login}@{}", listener.local_addr().unwrap());
+        let url = format!("{login}@{}?prefer_socket=false", listener.local_addr().unwrap());
         let server = server.to_string();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
@@ -697,22 +698,21 @@ mod tests {
                 let silent = std::sync::Arc::new(AtomicBool::new(false));
                 let silenced = silent.clone();
                 tokio::spawn(async move {
-                    let mut bytes = vec![0; 1 << 16];
+                    let (mut bytes, mut pending) = (vec![0; 1 << 16], Vec::new());
                     while let Ok(n @ 1..) = sent.read(&mut bytes).await {
+                        pending.extend_from_slice(&bytes[..n]);
                         // A packet's length and its number, then the command and the text.
-                        let mut at = 0;
-                        while at + 5 < n {
-                            let end = (at + 4 + usize::from(bytes[at]) + (usize::from(bytes[at + 1]) << 8) + (usize::from(bytes[at + 2]) << 16)).min(n);
-                            if holds(&bytes[at + 5..end], refused) {
-                                bytes[at + 5] = b'x';
+                        while let Some(end) = pending.get(..3).map(|head| 4 + (usize::from(head[0]) | usize::from(head[1]) << 8 | usize::from(head[2]) << 16)).filter(|&end| end <= pending.len()) {
+                            let mut packet: Vec<u8> = pending.drain(..end).collect();
+                            if packet.len() > 5 && holds(&packet[5..], refused) {
+                                packet[5] = b'x';
                             }
-                            if holds(&bytes[at + 5..end], stalled) {
+                            if holds(&packet[4..], stalled) {
                                 silenced.store(true, SeqCst);
                             }
-                            at = end;
-                        }
-                        if asks.write_all(&bytes[..n]).await.is_err() {
-                            break;
+                            if asks.write_all(&packet).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 });
