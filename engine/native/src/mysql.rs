@@ -292,9 +292,13 @@ impl Connection {
         }
         // A prepare left unanswered: its reply may still come on this connection, which nothing asks
         // again; the statement's analysis fails with why, and the next request opens another. One
-        // that may have left state on the session is opened again now, or by the next request.
-        if unanswered(&result) || (answers::leaves_state(&result) && self.reopen().await.is_err()) {
+        // that may have left state on the session is opened again; where the server won't open
+        // another (an account held to one connection), the session keeps on and lets go of every
+        // named lock it holds, which another session would wait on.
+        if unanswered(&result) {
             self.stale = true;
+        } else if answers::leaves_state(&result) && self.reopen().await.is_err() {
+            let _ = self.conn.query_drop("do release_all_locks()").await;
         }
         match result {
             Ok(analysis) => Ok(analysis),
