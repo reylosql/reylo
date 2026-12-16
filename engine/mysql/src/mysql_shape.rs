@@ -678,8 +678,10 @@ impl Builder<'_> {
                         self.in_window -= window;
                         Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
                     }
-                    // The value is the first argument that is not NULL. A constructor that is
-                    // never NULL is the value whatever follows it; one that may be NULL keeps its
+                    // The value is the first argument that is not NULL, of the type MySQL gives all
+                    // of them together: text where one of them is no JSON, which a document holds as
+                    // a string ([`json_typed`]). A constructor that is never NULL is the value
+                    // whatever follows it, where all of it is JSON; one that may be NULL keeps its
                     // shape only where every other argument has it too, which the engine knows of
                     // an empty array alone: `json_array(null)` has an item that is null, a `?` is
                     // whatever is bound, and `cast('x' as date)` is NULL.
@@ -687,7 +689,7 @@ impl Builder<'_> {
                         let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
                         match self.walk(first) {
                             Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }) => shape,
+                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }) if args[1..].iter().all(|a| json_typed(a)) => shape,
                             shape if args.len() == 1 => shape,
                             _ => Shape::Unknown,
                         }
@@ -1232,6 +1234,23 @@ fn calls_window(e: &Expr) -> bool {
     }
 }
 
+/// Whether MySQL types an expression as JSON however its parameters are sent: a constructor, a cast to
+/// JSON, a guard of those alone, or a scalar subquery of one. A `?` is none: a driver that writes its
+/// value into the statement's text writes a string, which makes a guard around it text.
+fn json_typed(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => json_typed(inner),
+        Expr::Cast { data_type: DataType::JSON, .. } => true,
+        Expr::Function(f) => match name(f).as_str() {
+            "json_object" | "json_array" | "json_arrayagg" => true,
+            "coalesce" | "ifnull" => args(f).is_some_and(|a| a.iter().all(|x| json_typed(x))),
+            _ => false,
+        },
+        Expr::Subquery(q) => single_projection(q).is_some_and(json_typed),
+        _ => false,
+    }
+}
+
 /// Whether a FROM reads no table: it has none, or it is `DUAL`.
 fn reads_no_table(from: &[TableWithJoins]) -> bool {
     match from {
@@ -1430,8 +1449,13 @@ mod tests {
             assert_eq!(shape(&format!("coalesce(json_arrayagg(u.id), {guard})")), None, "{guard}");
         }
         assert_eq!(shape("coalesce((select json_object('id', p.id) from posts p limit 1), json_object())"), None);
-        // A constructor that is never NULL is the value whatever follows it.
-        assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
+        // A constructor that is never NULL is the value whatever follows it, where that is JSON too:
+        // any other argument makes the guard text, and a parameter may be sent as text.
+        assert!(matches!(shape("coalesce(json_object('id', u.id), json_object())"), Some(Shape::Object { non_null: true, .. })));
+        assert!(matches!(shape("ifnull(json_array(u.id), cast('[]' as json))"), Some(Shape::Tuple { non_null: true, .. })));
+        for fallback in ["?", "'{}'", "u.name", "null", "coalesce(json_object(), '{}')"] {
+            assert_eq!(shape(&format!("coalesce(json_object('id', u.id), {fallback})")), None, "{fallback}");
+        }
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");

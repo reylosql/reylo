@@ -113,7 +113,7 @@ In Rust, `#[reylo::query]` writes these types:
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)` | sqlx's `Json` of what it builds |
-| `json_array(…)` | `serde_json::Value` |
+| `json_array(…)` | `serde_json::Value`, and sqlx's `Json<Vec<serde_json::Value>>` for `json_array()` |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
