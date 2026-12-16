@@ -17,7 +17,7 @@ import { mapperHandlers } from "../src/mapper-server.ts";
 import { Session } from "../src/analyze.ts";
 import { reportedDiagnostics, type Reported } from "../src/mapper-diagnostics.ts";
 import { createHash } from "node:crypto";
-import { languageServer, ROOT, pgLive, postgresDatabase } from "./helpers.ts";
+import { languageServer, ROOT, pgLive, postgresDatabase, removeFixture } from "./helpers.ts";
 
 test("a workspace checks every query with a five-connection Postgres role", { skip: pgLive }, async () => {
   const db = await postgresDatabase("mapper_shared", "create table items (id integer primary key, title text not null)");
@@ -291,7 +291,7 @@ const MAIN = [
 ].join("\n");
 
 const projectsTemp = realpathSync(mkdtempSync(join(tmpdir(), "reylo-project-fixtures-")));
-after(() => rmSync(projectsTemp, { recursive: true, force: true }));
+after(() => removeFixture(projectsTemp));
 
 function tree(): string {
   const root = realpathSync(mkdtempSync(join(projectsTemp, "project-")));
@@ -390,7 +390,7 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
       if (stopped.status !== 0) child.kill();
     } else if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
-    rmSync(root, { recursive: true, force: true });
+    removeFixture(root);
   }
 });
 
@@ -451,7 +451,7 @@ for (const mode of ["cold config", "cold missing cache", "warm selector"] as con
       if (stopped.status !== 0) child.kill();
     } else if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
-    rmSync(root, { recursive: true, force: true });
+    removeFixture(root);
   }
 });
 

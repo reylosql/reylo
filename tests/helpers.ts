@@ -1,6 +1,6 @@
 // What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -44,6 +44,15 @@ export const retypedWarnings = { expected: false };
 process.on("warning", (w: Error & { code?: string }) => {
   if (w.code === "REYLO_COLUMN_RETYPED" && !retypedWarnings.expected) throw new Error(`a module warned of a retyped column on a schema no migration changed: ${w.message}`);
 });
+
+/**
+ * Removes a fixture a compiler or the engine ran in. Windows lets go of a process's files only
+ * once it is gone, a moment after a stopped compiler's pipes close, so a removal right after one
+ * can meet EPERM; Node tries a removal again on that error.
+ */
+export function removeFixture(path: string): void {
+  rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
 
 export function driver(name: string): any {
   const pkg = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0]!;
