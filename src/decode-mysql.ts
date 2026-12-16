@@ -443,27 +443,29 @@ type MariadbCast = { type: string; buffer(): unknown; string(): string | null };
 
 type MariadbColumn = { type?: string; columnType?: number; name?: string | (() => string); isSet?: () => boolean; scale?: number };
 
-// mariadb writes each value into the statement's text itself, escaping it as its escape() does:
-// a quote doubled, which every session reads alike, and a backslash as it is, or each of them after
-// a backslash. Either way the session must read a backslash as the driver took it. The two hazards
-// of mysql2's query() hold here too: the server's NO_BACKSLASH_ESCAPES status flag, which the
-// driver may go by, can be stale after a stored routine changes sql_mode, and a charset other than
-// UTF-8 can write a character outside ASCII with a quote's or a backslash's byte. A third is this
-// driver's alone: in big5, cp932, gb18030, gbk and sjis a character's second byte may be a
-// backslash's, so a session in one of them can read a byte of 0x80 or above and the backslash the
-// driver writes after it as one character, and the quote or backslash that backslash escaped stands
-// bare. Some versions of the driver write such bytes as the session reads them and some do not, and
-// nothing on the client tells which. So where a value holds a backslash, a quote the driver writes
-// after one, or a character outside ASCII, the session's sql_mode and character_set_client, the
-// charset it reads the statement in, are read first, on the connection the statement then runs on,
-// and a value the session would read otherwise than the driver wrote it is refused: on those five
-// charsets, wherever the driver writes backslashes, that is bytes with a quote or a backslash after
-// a byte of 0x80 or above. A driver from before mariadb 3.2.5, 3.3.4, 3.4.7 and 3.5.4 writes
-// backslashes on every session, so where it was told the session is in NO_BACKSLASH_ESCAPES a value
-// holding a double quote or a control character is read for too. And the driver finds the
-// statement's placeholders with a scan of its own, which reads the text as the default sql_mode
-// does, so a statement whose build read its strings otherwise is refused (scansAsBuilt), and one
-// whose build read them so runs only on a session that reads them so too.
+// mariadb writes each value into the statement's text itself, escaping it as its escape() does: a
+// backslash as it is or after another, and a quote doubled, which every session reads alike, or
+// after a backslash (doubled in every sql_mode from 3.5.6). Either way the session must read a
+// backslash as the driver took it. The two hazards of mysql2's query() hold here too: the server's
+// NO_BACKSLASH_ESCAPES status flag, which the driver may go by, can be stale after a stored routine
+// changes sql_mode, and a charset other than UTF-8 can write a character outside ASCII with a
+// quote's or a backslash's byte. A third is this driver's alone: in big5, cp932, gb18030, gbk and
+// sjis a character's second byte may be a backslash's, so a session in one of them can read a byte
+// of 0x80 or above and the backslash the driver writes after it as one character, and the quote or
+// backslash that backslash escaped stands bare. Some versions of the driver write such bytes as the
+// session reads them and some do not, and nothing on the client tells which. So where a value holds
+// a backslash, a quote the driver writes after one, or a character outside ASCII, the session's
+// sql_mode and character_set_client, the charset it reads the statement in, are read first, on the
+// connection the statement then runs on, and a value the session would read otherwise than the
+// driver wrote it is refused: on those five charsets, wherever the driver writes backslashes, that
+// is bytes with a quote or a backslash after a byte of 0x80 or above. A driver from before mariadb
+// 3.2.5, 3.3.4, 3.4.7 and 3.5.4 writes backslashes on every session, so where it was told the
+// session is in NO_BACKSLASH_ESCAPES a value holding a double quote or a control character is read
+// for too. And the driver finds the statement's placeholders with a scan of its own, which reads
+// the text as the default sql_mode does, or from mariadb 3.2.7, 3.3.6, 3.4.9 and 3.5.6 as the
+// server's NO_BACKSLASH_ESCAPES flag says, and nothing on the client tells which. So a statement
+// whose build read its strings otherwise than the default is refused (scansAsBuilt), and one whose
+// build read them so runs only on a session that reads them so too and whose flag says so.
 
 const QUOTE = 0x27, BACKSLASH = 0x5c;
 
@@ -503,6 +505,8 @@ const STATUS_NO_BACKSLASH_ESCAPES = 1 << 9;
  * How mariadb and PlanetScale find the placeholders in a statement's text, each with a scan of its
  * own: as a session whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES reads it, a
  * backslash in a string escaping the character after it and a double quote opening a string.
+ * mariadb 3.2.7, 3.3.6, 3.4.9, 3.5.6 and later read a backslash as itself where the server reports
+ * NO_BACKSLASH_ESCAPES, so a statement this reading moves runs on mariadb only where it reports none.
  */
 const SCANS: SqlMode = { backslashEscapes: true, ansiQuotes: false };
 
@@ -512,7 +516,10 @@ const sameReading = (a: SqlMode, b: SqlMode) => a.backslashEscapes === b.backsla
  * A statement whose strings each sql_mode reads otherwise carries the mode its build read it under
  * (`built`), and its placeholders are the ones that reading found. A driver whose scan reads it
  * otherwise would write a value at a place the build read as inside a string, where the value's
- * own quote ends that string and the rest of the value is read as SQL, so it is refused.
+ * own quote ends that string and the rest of the value is read as SQL, so it is refused. mariadb
+ * from 3.2.7, 3.3.6, 3.4.9 and 3.5.6 reads it as the server's NO_BACKSLASH_ESCAPES flag says, which
+ * may be the build's reading, but an older one reads it as SCANS on every session, and nothing on
+ * the client tells which.
  */
 function scansAsBuilt(driver: string, built: SqlMode | undefined) {
   if (built === undefined || sameReading(built, SCANS)) return;
@@ -550,21 +557,25 @@ async function asWritten<T>(c: AnyClient, values: unknown[], built: SqlMode | un
   return held ? await body(() => {}) : await inTurn(pool ? undefined : c, !plain, body);
 
   /**
-   * How the driver writes a quote on this connection, after a backslash or doubled (which every
-   * session reads alike), and so whether the session must read a backslash as the driver does. The
+   * How the driver writes a backslash on this connection, after another or as itself, and so how
+   * the session must read one, and whether it writes a quote after a backslash or doubled (which
+   * every session reads alike), each asked of the driver itself: mariadb 3.5.6 doubles a quote in
+   * every sql_mode and still writes a backslash after another outside NO_BACKSLASH_ESCAPES. The
    * driver goes by the flag of the last answer it had, so this is read with no run of Reylo's still
    * waiting on the connection (inTurn), and again after the session's read, the last answer before
    * the statement.
    */
   function writes(conn: AnyClient) {
-    const escapes = typeof conn.escape !== "function" || conn.escape("'") !== "''''";
+    const asked = typeof conn.escape === "function";
+    const escapes = !asked || conn.escape("\\") !== "'\\'";
+    const quoteSlashed = !asked || conn.escape("'") === "'\\''";
     // A driver that writes backslashes on a session it was told is in NO_BACKSLASH_ESCAPES goes by
     // no flag (mariadb before 3.2.5, 3.3.4, 3.4.7 and 3.5.4), and such a session would keep the
     // backslash it writes before a double quote or a control character: `say "hi"` stored as
     // `say \"hi\"`. A flag left stale by a stored routine that took NO_BACKSLASH_ESCAPES out is not
     // read for here: that would cost a statement for nearly every JSON value.
     const told = ((Number(conn.info?.status) || 0) & STATUS_NO_BACKSLASH_ESCAPES) !== 0;
-    return { escapes, slashed: backslash || (escapes && (quote || (other && told))) };
+    return { escapes, quoteSlashed, told, slashed: backslash || (quote && quoteSlashed) || (escapes && other && told) };
   }
 
   /** Whether the session must be read before the statement goes to the driver. */
@@ -580,15 +591,21 @@ async function asWritten<T>(c: AnyClient, values: unknown[], built: SqlMode | un
     // charset leaves as it was.
     const encoded = wide || trailed;
     const [[mode, charset, hex]] = await answer<[[unknown, unknown, unknown?]]>((done) => conn.query({ sql: encoded ? `${SESSION_READ}, hex(_binary ?)` : SESSION_READ, ...MARIADB_OPTIONS, rowsAsArray: true }, encoded ? ["中"] : [], done));
-    const { escapes, slashed } = writes(conn);
+    const { escapes, quoteSlashed, told, slashed } = writes(conn);
     const reading = readsText(String(mode));
     const reads = String(charset);
     const writing = FAMILY_WRITING[String(hex).toUpperCase()] ?? "other";
     if (built !== undefined && !sameReading(reading, built)) {
       throw new Error(`reylo cannot run this mysql statement through mariadb: the build found its placeholders as a session reads them whose sql_mode ${modeWords(built)}, and this session's sql_mode ${modeWords(reading)}, so it reads the statement's strings otherwise. Set the session's sql_mode as the build's was.`);
     }
+    // The build read the statement as the scan of every version does where the server reports no
+    // NO_BACKSLASH_ESCAPES; where it reports one the session no longer has, a scan that goes by the
+    // report would find other placeholders.
+    if (built !== undefined && told) {
+      throw new Error(`reylo cannot run this mysql statement through mariadb: this session's sql_mode ${modeWords(reading)}, as the build's was, and the server reports NO_BACKSLASH_ESCAPES to the driver, as after a stored routine that set it, so mariadb 3.2.7, 3.3.6, 3.4.9, 3.5.6 and later would find the statement's placeholders as a session in NO_BACKSLASH_ESCAPES reads them and could write a value where the build found a string. Set the session's sql_mode again (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date.`);
+    }
     if (slashed && reading.backslashEscapes !== escapes) {
-      throw new Error(`reylo cannot run this mysql statement through mariadb: mariadb writes each value into the statement ${escapes ? "with a backslash before each quote, double quote and backslash, and this session's sql_mode, with NO_BACKSLASH_ESCAPES, reads a backslash as itself" : "with each quote doubled and each backslash as it is, and this session's sql_mode, without NO_BACKSLASH_ESCAPES, reads a backslash as an escape"}, so it would read a value holding ${escapes ? "a quote, a double quote, a backslash or a control character otherwise than the driver wrote it. Take NO_BACKSLASH_ESCAPES out of the session's sql_mode, or use mariadb 3.2.5, 3.3.4, 3.4.7, 3.5.4 or later, which write each value as such a session reads it, or, if a stored routine set sql_mode, set it again after the call (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date." : "a backslash otherwise than the driver wrote it. Set the session's sql_mode again (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date, as after a stored routine that set it."}`);
+      throw new Error(`reylo cannot run this mysql statement through mariadb: mariadb writes each value into the statement ${escapes ? `with a backslash before each ${quoteSlashed ? "quote, " : ""}double quote and backslash, and this session's sql_mode, with NO_BACKSLASH_ESCAPES, reads a backslash as itself` : "with each quote doubled and each backslash as it is, and this session's sql_mode, without NO_BACKSLASH_ESCAPES, reads a backslash as an escape"}, so it would read a value holding ${escapes ? `${quoteSlashed ? "a quote, " : ""}a double quote, a backslash or a control character otherwise than the driver wrote it. Take NO_BACKSLASH_ESCAPES out of the session's sql_mode, or use mariadb 3.2.5, 3.3.4, 3.4.7, 3.5.4 or later, which write each value as such a session reads it, or, if a stored routine set sql_mode, set it again after the call (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date.` : "a backslash otherwise than the driver wrote it. Set the session's sql_mode again (set session sql_mode = @@session.sql_mode), which brings the server's report of it up to date, as after a stored routine that set it."}`);
     }
     if (wide && !reads.startsWith("utf8")) {
       throw new Error(`reylo cannot run a mysql statement through mariadb with a value holding a character outside ASCII: mariadb writes each value into the statement, and this connection's charset, ${reads}, is not UTF-8, so such a character could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.`);
@@ -868,10 +885,11 @@ export async function planetscale(m: AnyClient, text: string, values: unknown[],
 }
 
 // A binary parameter is typed Uint8Array, and every driver binds one as it is (pg-promise too,
-// since it gets { text, values }) but two (lab/driver-matrix, S1c). mariadb writes any value
-// that is not a Buffer as JSON, so a plain Uint8Array (TextEncoder's, getRandomValues') arrived
-// as the text {"0":1,"1":2,"2":255}: it gets a Buffer over the same memory, where a Buffer
-// exists (not in every Worker). Neon's neon() before 0.10 is the other (src/execute.ts, `asByteaHex`).
+// since it gets { text, values }) but two (lab/driver-matrix, S1c). mariadb before 3.5.6 writes
+// any value that is not a Buffer as JSON, so a plain Uint8Array (TextEncoder's, getRandomValues')
+// arrives as the text {"0":1,"1":2,"2":255}: it gets a Buffer over the same memory, where a Buffer
+// exists (not in every Worker). The view copies nothing, and nothing on a connection tells the
+// driver's version, so every version gets it. Neon's neon() before 0.10 is the other (src/execute.ts, `asByteaHex`).
 function asBuffer(v: unknown) {
   // Named structurally, so that a project without Node's types can type-check the module.
   const NodeBuffer = (globalThis as { Buffer?: { isBuffer(v: unknown): boolean; from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
