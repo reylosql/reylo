@@ -945,21 +945,27 @@ pub fn mysql(plan: &Value) -> MysqlPlan {
 /// A MySQL plan's tables read whole by a condition that compares one of their columns as an index
 /// serves, each a scan unless an index on its table starts with such a column. Only these need the
 /// catalog: the name the plan gives each is a table the statement as MySQL rewrote it names
-/// ([`MysqlPlan::tables`]), and then that table's indexes say whether one serves the condition
-/// ([`MysqlPlan::planned`]). A plan with none, as a key lookup's, needs neither.
+/// ([`mysql_aliases`]), and that table's indexes say whether one serves the condition. A plan with
+/// none, as a key lookup's, needs neither.
 #[derive(Default)]
 pub struct MysqlPlan {
     whole: Vec<MysqlWhole>,
     unchecked: Option<String>,
 }
 
-/// A table [`MysqlPlan`] holds: the name the plan gives it, its condition and the columns that
-/// reads, and the table with its database, once the rewritten statement names it.
+/// A table [`MysqlPlan`] holds: the name the plan gives it, its condition and the columns that reads.
 struct MysqlWhole {
     name: String,
     condition: String,
     refs: Vec<(String, String, bool)>,
-    table: Option<(String, String)>,
+}
+
+impl MysqlWhole {
+    /// The table and its database, where `aliases` names it and it is not the server's own: one the
+    /// rewritten statement doesn't name (a derived table) has no indexes to read.
+    fn table(&self, aliases: &HashMap<String, (String, String)>) -> Option<(String, String)> {
+        aliases.get(&self.name).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str())).cloned()
+    }
 }
 
 impl MysqlPlan {
@@ -968,26 +974,20 @@ impl MysqlPlan {
         !self.whole.is_empty()
     }
 
-    /// Names each table read whole by `aliases`, the tables the rewritten statement names by the
-    /// name the plan gives each ([`mysql_aliases`]), leaving out one it doesn't name (a derived
-    /// table), which has no indexes to read, and the server's own; and gives the tables named, each
-    /// once, whose indexes [`MysqlPlan::planned`] then needs.
-    pub fn tables(&mut self, aliases: &HashMap<String, (String, String)>) -> Vec<(String, String)> {
-        self.whole.retain_mut(|whole| {
-            whole.table = aliases.get(&whole.name).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str())).cloned();
-            whole.table.is_some()
-        });
-        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table.clone()).collect();
+    /// The tables read whole, each once, as `aliases` names them: those whose indexes
+    /// [`MysqlPlan::planned`] needs.
+    pub fn tables(&self, aliases: &HashMap<String, (String, String)>) -> Vec<(String, String)> {
+        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases)).collect();
         tables.sort();
         tables.dedup();
         tables
     }
 
-    /// The scans, each table named by [`MysqlPlan::tables`] held to its indexes: `leading` maps a
-    /// table's indexes to their first column.
-    pub fn planned(self, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
+    /// The scans, each table read whole as `aliases` names it, held to its indexes: `leading` maps
+    /// a table's indexes to their first column.
+    pub fn planned(self, aliases: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
         let scans = self.whole.into_iter().filter_map(|whole| {
-            let key = whole.table?;
+            let key = whole.table(aliases)?;
             let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
             // Served as the condition's AND's and OR's nest ([`mysql_served`]).
             if mysql_served(&whole.condition, &whole.name, &firsts) {
@@ -1014,7 +1014,7 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan) {
             if let (Some(name), Some("ALL" | "index"), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
                 let refs = mysql_columns(condition);
                 if refs.iter().any(|(t, _, indexable)| t == name && *indexable) {
-                    read.whole.push(MysqlWhole { name: name.to_string(), condition: condition.to_string(), refs, table: None });
+                    read.whole.push(MysqlWhole { name: name.to_string(), condition: condition.to_string(), refs });
                 }
             }
             fields.values().for_each(|v| mysql_node(v, read));
@@ -1461,9 +1461,7 @@ mod tests {
     /// A MySQL plan read through its stages, `tables` naming what the plan calls each table and
     /// `leading` the indexes of each.
     fn mysql_planned(plan: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
-        let mut read = mysql(plan);
-        read.tables(tables);
-        read.planned(leading)
+        mysql(plan).planned(tables, leading)
     }
 
     #[test]
@@ -1479,11 +1477,11 @@ mod tests {
         ]}});
         let read = mysql(&settled);
         assert!(!read.reads_whole());
-        assert_eq!(read.planned(&HashMap::new()), Planned::default());
+        assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned::default());
         // A plan cut short at a key lookup that found no row says so with nothing else to read.
         let cut = mysql(&json!({"query_block": {"select_id": 1, "message": "Impossible WHERE noticed after reading const tables"}}));
         assert!(!cut.reads_whole());
-        assert_eq!(cut.planned(&HashMap::new()).unchecked.as_deref(), Some("at a key lookup that found no row, so the tables joined after it weren't checked"));
+        assert_eq!(cut.planned(&HashMap::new(), &HashMap::new()).unchecked.as_deref(), Some("at a key lookup that found no row, so the tables joined after it weren't checked"));
 
         // Two blocks of a UNION, a derived table and a subquery each: the tables read whole, named
         // once each across databases, leaving out the derived table and the server's own.
@@ -1499,7 +1497,7 @@ mod tests {
             ]}}}
         ]}}});
         let aliases: HashMap<String, (String, String)> = [("p", "s", "posts"), ("posts", "s", "posts"), ("c", "archive", "calls"), ("calls", "archive", "calls"), ("tables", "information_schema", "tables"), ("é`x", "s", "café"), ("café", "s", "café")].into_iter().map(|(a, db, t)| (a.to_string(), (db.to_string(), t.to_string()))).collect();
-        let mut read = mysql(&plan);
+        let read = mysql(&plan);
         assert!(read.reads_whole());
         let named = read.tables(&aliases);
         assert_eq!(named, [("archive".to_string(), "calls".to_string()), ("s".to_string(), "café".to_string()), ("s".to_string(), "posts".to_string())]);
@@ -1513,7 +1511,7 @@ mod tests {
         };
         let every = indexes(&[("s", "posts", "author"), ("s", "posts", "id"), ("archive", "calls", "id"), ("s", "authors", "post"), ("archive", "posts", "topic"), ("s", "café", "id")]);
         let only: HashMap<_, _> = every.clone().into_iter().filter(|(key, _)| named.contains(key)).collect();
-        let planned = read.planned(&only);
+        let planned = read.planned(&aliases, &only);
         assert_eq!(planned, mysql_planned(&plan, &aliases, &every));
         assert_eq!(planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), [
             "MySQL reads every row of posts: no index serves its filter on topic, score",

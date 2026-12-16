@@ -227,9 +227,9 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
     // Only a table the plan reads whole by a condition an index could serve needs the catalog: a
     // plan with none, as a key lookup's, is read without it.
-    let mut read = crate::scans::mysql(&plan);
+    let read = crate::scans::mysql(&plan);
     if !read.reads_whole() {
-        return Ok(read.planned(&HashMap::new()));
+        return Ok(read.planned(&HashMap::new(), &HashMap::new()));
     }
     let failed = |e: mysql_async::Error| answers::failed(e, |m| m);
     // The statement as MySQL rewrote it, which names each alias's table.
@@ -237,20 +237,23 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     let rewritten = notes.into_iter().find(|(_, code, _)| *code == 1003).map_or_else(String::new, |(_, _, note)| text(note));
     // Each of those tables with its database, as the rewritten statement names it, and the first
     // column of each of its indexes MySQL can read a comparison through (not a FULLTEXT or SPATIAL
-    // index, nor an invisible one), [`TABLES_AT_ONCE`] tables to a query.
-    let tables = read.tables(&crate::scans::mysql_aliases(&rewritten));
+    // index, nor an invisible one), [`TABLES_AT_ONCE`] tables to a query. Each name is sent in
+    // hexadecimal, which reads the same in whatever character set the session's client is left in
+    // (a server's `init_connect` may set another), and compared as the UTF-8 it is.
+    let aliases = crate::scans::mysql_aliases(&rewritten);
+    let hex = |name: &str| name.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
-    for some in tables.chunks(TABLES_AT_ONCE) {
-        let named = vec!["(table_schema = ? and table_name = ?)"; some.len()].join(" or ");
+    for some in read.tables(&aliases).chunks(TABLES_AT_ONCE) {
+        let named = vec!["(table_schema = convert(unhex(?) using utf8mb4) and table_name = convert(unhex(?) using utf8mb4))"; some.len()].join(" or ");
         let first: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
-            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where ({named}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), some.iter().flat_map(|(db, table)| [db.as_str(), table.as_str()]).collect::<Vec<_>>())
+            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where ({named}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), some.iter().flat_map(|(db, table)| [hex(db), hex(table)]).collect::<Vec<_>>())
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
             leading.entry((text(db), text(table))).or_default().insert(text(index), text(column));
         }
     }
-    Ok(read.planned(&leading))
+    Ok(read.planned(&aliases, &leading))
 }
 
 /// A connection to the MySQL server a URL names, as the program opens one, refused where the
@@ -992,10 +995,11 @@ mod tests {
             let url = format!("{}/{name}", base.trim_end_matches('/'));
             let (mut admin, _) = open(&base).await.expect("the test server");
             let mut setup = vec![format!("drop database if exists {name}"), format!("drop database if exists {other}"), format!("create database {name}"), format!("create database {other}")];
-            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
+            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&name, "`東京`", "n varchar(20), key by_n (n)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
                 setup.push(format!("create table {db}.{table} (id int primary key, {columns})"));
                 setup.push(format!("insert into {db}.{table} (id, n) values (1, 'a'), (2, 'b')"));
             }
+            setup.push(format!("create view {name}.tokyo as select id, n from {name}.`東京` ignore index (by_n)"));
             for i in 0..70 {
                 setup.push(format!("create table {name}.wide_{i} (id int primary key, n int{})", if i % 7 == 0 { ", key by_n (n)" } else { "" }));
             }
@@ -1034,6 +1038,11 @@ mod tests {
                 let sent: u64 = after.2.iter().map(|(statement, rows)| rows - before.2.get(statement).copied().unwrap_or(0)).sum();
                 assert_eq!((after.0 - before.0, after.1 - before.1 - 1, sent), (rewritten, reads, rows), "{sql}");
             }
+            // A session whose client a server's setup left in latin1, as `init_connect` may: a view's
+            // table, which the plan names, is still found by its name, and its index serves the filter.
+            connection.query("set names latin1".to_string()).await.expect("set");
+            let analysis = connection.analyze("select id from tokyo where n = :n").await.expect("analyzed");
+            assert_eq!(connection.scans(&analysis).await.expect("planned"), crate::scans::Planned::default());
             for db in [&name, &other] {
                 admin.query_drop(format!("drop database {db}")).await.unwrap();
             }
