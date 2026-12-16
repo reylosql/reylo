@@ -69,20 +69,28 @@ impl Connection {
     ///
     /// The plan runs with no `character_set_results`, as the analysis does, so that every name comes
     /// back in its own set, the catalog's UTF-8, whatever set the host gave the session: in another, a
-    /// name it can't hold reads as `?` and finds no index. The session's own `lock_wait_timeout` and
-    /// `character_set_results` are put back after.
+    /// name it can't hold reads as `?` and finds no index. It is set with the lock's bound, in one
+    /// statement; a server that refuses it, which refuses the whole statement, is bounded as before
+    /// and planned under its own set. The session's own settings are put back after.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         let kept: Option<(u64, Option<String>)> = self.conn.query_first("select @@session.lock_wait_timeout, @@session.character_set_results").await.ok().flatten();
-        let bounded = match kept {
-            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1, character_set_results = NULL").await.is_ok(),
-            None => false,
-        };
+        // What `character_set_results` is put back as: NULL (which a server such as TiDB reads back
+        // as an empty name), or a set's name, which is letters, digits and underscores; any other
+        // setting is left as it is.
+        let results = kept.as_ref().and_then(|(_, set)| match set.as_deref() {
+            None | Some("") => Some("NULL".to_string()),
+            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some(name.to_string()),
+            Some(_) => None,
+        });
+        let held = results.is_some() && self.conn.query_drop("set session lock_wait_timeout = 1, character_set_results = NULL").await.is_ok();
+        let bounded = held || (kept.is_some() && self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok());
         let mut planned = plan(&mut self.conn, analysis).await;
-        if let (true, Some((wait, results))) = (bounded, kept) {
-            // A character set's name is letters, digits and underscores; NULL, or the empty name a
-            // server that writes NULL that way (TiDB) gives, is put back as NULL.
-            let results = results.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).unwrap_or_else(|| "NULL".to_string());
-            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {wait}, character_set_results = {results}")).await {
+        if let (true, Some((wait, _))) = (bounded, &kept) {
+            let back = match results.filter(|_| held) {
+                Some(results) => format!("set session lock_wait_timeout = {wait}, character_set_results = {results}"),
+                None => format!("set session lock_wait_timeout = {wait}"),
+            };
+            if let Err(e) = self.conn.query_drop(back).await {
                 planned = planned.and(Err(answers::failed(e, |m| m)));
             }
         }
