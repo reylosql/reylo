@@ -817,7 +817,9 @@ fn strict_all(e: &Expr) -> Vec<&Expr> {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             let mut out = strict_all(left);
             for c in strict_all(right) {
-                add(&mut out, c);
+                if !out.iter().any(|o| same(o, c)) {
+                    out.push(c);
+                }
             }
             out
         }
@@ -844,13 +846,6 @@ fn columns(exprs: Vec<&Expr>) -> Vec<Vec<String>> {
         }
     }
     out
-}
-
-/// Add an expression to a list where no other is the same ([`same`]).
-fn add<'e>(list: &mut Vec<&'e Expr>, e: &'e Expr) {
-    if !list.iter().any(|o| same(o, e)) {
-        list.push(e);
-    }
 }
 
 /// Whether two expressions are one column, or one expression as written.
@@ -1184,7 +1179,8 @@ pub(crate) struct Input<'a> {
     /// `json_objectagg` are NULL and `count` is 0.
     pub(crate) rows: bool,
     /// Arguments the HAVING's aggregates read, as it writes them, that the group holds a row where
-    /// they are not NULL: a `sum`, `avg`, `min` or `max` of one is not NULL.
+    /// they are not NULL: a `sum`, `avg`, `min` or `max` of one is not NULL. Each is matched as
+    /// written: on a server that keeps the case of names, `t.x` and `T.x` are two tables' columns.
     values: Vec<&'a Expr>,
 }
 
@@ -1214,14 +1210,12 @@ fn kept(having: &Expr) -> Input<'_> {
     match strip(having) {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             let (mut left, right) = (kept(left), kept(right));
-            for value in right.values {
-                add(&mut left.values, value);
-            }
+            left.values.extend(right.values);
             Input { rows: left.rows || right.rows, values: left.values }
         }
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
             let (left, right) = (kept(left), kept(right));
-            Input { rows: left.rows && right.rows, values: left.values.into_iter().filter(|v| right.values.iter().any(|r| same(r, v))).collect() }
+            Input { rows: left.rows && right.rows, values: left.values.into_iter().filter(|v| right.values.iter().any(|r| strip(r) == strip(v))).collect() }
         }
         test => {
             let mut out = Input::default();
@@ -1233,7 +1227,7 @@ fn kept(having: &Expr) -> Input<'_> {
                 match grouped_aggregate(e) {
                     Some(Windowed::Follows(arg)) => {
                         out.rows = true;
-                        add(&mut out.values, arg);
+                        out.values.push(arg);
                     }
                     Some(Windowed::Always) => out.rows = true,
                     None => {}
@@ -1313,7 +1307,7 @@ impl Input<'_> {
     /// one has it, as one of the select list does, and a column of the select list only where
     /// none has (measured on 8.0.46, 8.4.11 and 26.7.0), so an alias of the name hides nothing.
     fn holds(&self, arg: &Expr, scope: &Scope) -> bool {
-        self.values.iter().any(|v| same(v, arg)) && one_value(arg) && scope.reads_tracked(arg)
+        self.values.iter().any(|v| strip(v) == strip(arg)) && one_value(arg) && scope.reads_tracked(arg)
     }
 }
 
@@ -1741,7 +1735,7 @@ mod tests {
         // to prepare, under a GROUP BY and without one.
         let four = "sum(amt), min(amt), max(amt), avg(amt)";
         let positions = |sql: &str| probe(sql).map(|(_, follows, always)| (follows, always));
-        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(amt) not between 0 and 2", "count(amt) <=> 3", "count(AMT) > 0", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
+        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(amt) not between 0 and 2", "count(amt) <=> 3", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
             assert_eq!(positions(&format!("select store, {four} from sales group by store having {having}")), Some((vec![], vec![1, 2, 3, 4])), "{having}");
             assert_eq!(positions(&format!("select {four} from sales having {having}")), Some((vec![], vec![0, 1, 2, 3])), "{having}");
         }
@@ -1805,6 +1799,7 @@ mod tests {
         for (sql, probed) in [
             ("select max(amt) from sales having count(tax) > 0", "SELECT amt FROM sales"),
             ("select max(amt) from sales having count(sales.amt) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(AMT) > 0", "SELECT amt FROM sales"),
             ("select max(amt) from sales having count(amt) > 0 or count(tax) > 0", "SELECT amt FROM sales"),
             ("select max(amt) from sales having count(*) > 0 and min(tax) > 0", "SELECT amt FROM sales"),
             ("select max(if(rand() < 0.5, amt, null)) from sales having count(if(rand() < 0.5, amt, null)) > 0", "SELECT if(rand() < 0.5, amt, NULL) FROM sales"),
@@ -1817,6 +1812,10 @@ mod tests {
             ("select max(p.m) from stores u left join (select store, 1 + 1 as m from sales) p on p.store = u.id having count(p.m) > 0", "SELECT p.m FROM stores u LEFT JOIN (SELECT store, 1 + 1 AS m FROM sales) AS p ON p.store = u.id"),
         ] {
             assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![])), "{sql}");
+        }
+        // Where the server keeps the case of names, `t` and `T` are two tables.
+        for sql in ["select max(t.x) from a t join b T on true having count(T.x) > 0", "select max(T.x) from a t join b T on true having count(T.x) > 0 or count(t.x) > 0"] {
+            assert!(probe(sql).is_some_and(|(_, follows, always)| follows == [0] && always.is_empty()), "{sql}");
         }
         // One read as it is stored, as a materialized table's, an outer join's column that a
         // count reads NULL on a null-extended row, an expression of such columns, and a select
