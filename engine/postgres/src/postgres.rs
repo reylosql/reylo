@@ -813,24 +813,24 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
 /// every operator a set-returning function implements. A view among the relations comes with its
 /// defining statement and the keys of the tables that statement reads, as an analysis reads them.
 pub fn catalog(host: &Host, functions: &[String], relations: &[String]) -> Lazy<Catalog> {
-    catalog_in(host, functions, relations, &OnceCell::new())
+    catalog_in(host, functions, relations, &Session::default())
 }
 
-/// [`catalog`], under the session's [`trust`] as `session` holds it, which is read into it here
-/// where nothing has read it yet ([`Engine::session`]).
-fn catalog_in(host: &Host, functions: &[String], relations: &[String], session: &OnceCell<Lazy<Trust>>) -> Lazy<Catalog> {
+/// [`catalog`], under what `session` holds of the session, which is read into it here where
+/// nothing has read it yet ([`Engine::session`]).
+fn catalog_in(host: &Host, functions: &[String], relations: &[String], session: &Session) -> Lazy<Catalog> {
     let relations = sorted(relations.to_vec());
     let engine = Engine::new(host);
     let prefetched = engine.prefetch(&relations);
-    let operators = set_returning_operators(host);
+    let operators = session.operators(host);
     let rows = catalog_rows(host, functions, &relations);
-    let trust = session.get_or_init(|| trust(host)).as_ref();
+    let trust = session.trust(host);
     let (Some(()), Some(operators), Some(rows), Some(trust)) = (prefetched, operators, rows, trust) else { return None };
     let (views, view_relations, view_functions) = engine.viewed(&relations)?;
     let view_rows = if views.is_empty() { None } else { Some(catalog_rows(host, &view_functions, &view_relations)?) };
-    let mut catalog = build_catalog(&operators, rows);
+    let mut catalog = build_catalog(operators, rows);
     if let Some(rows) = view_rows {
-        merge_keys(&mut catalog, build_catalog(&operators, rows));
+        merge_keys(&mut catalog, build_catalog(operators, rows));
     }
     crate::bodies::belied_labels(&mut catalog, host)?;
     catalog.views = views;
@@ -876,8 +876,33 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
     catalog.deterministic_only = trust.deterministic_only;
 }
 
+/// What the catalog says of the session, each part read at most once while the host's answers stay
+/// the same ([`Engine::session`]). What a statement says of itself (`null_equals`, its parameters)
+/// goes on a copy of its trust, never on this one.
+#[derive(Default)]
+struct Session {
+    trust: OnceCell<Lazy<Trust>>,
+    operators: OnceCell<Lazy<Operators>>,
+}
+
+impl Session {
+    /// The session's [`trust`].
+    fn trust(&self, host: &Host) -> Option<&Trust> {
+        self.trust.get_or_init(|| trust(host)).as_ref()
+    }
+
+    /// The session's [`set_returning_operators`].
+    fn operators(&self, host: &Host) -> Option<&Operators> {
+        self.operators.get_or_init(|| set_returning_operators(host)).as_ref()
+    }
+}
+
+/// The operators some set-returning function implements, the set-returning functions one argument
+/// can call, and the operators a function that is not immutable implements.
+type Operators = (HashSet<String>, HashSet<String>, HashSet<String>);
+
 /// The operators some set-returning function implements, and the set-returning functions one argument can call.
-fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String>, HashSet<String>)> {
+fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let names = |sql, set_returning: bool| {
         host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
     };
@@ -896,11 +921,11 @@ fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String
 /// its label; those whose every overload is an aggregate; the operators a function that is not
 /// immutable implements. A question in the same round as the row-count proof's, with the same
 /// answers.
-fn immutable(host: &Host, functions: &[String]) -> Lazy<infer::Immutable> {
+fn immutable(host: &Host, functions: &[String], session: &Session) -> Lazy<infer::Immutable> {
     let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
-    let operators = set_returning_operators(host);
+    let operators = session.operators(host);
     let (rows, (_, _, mutable_operators)) = (rows?, operators?);
-    let mut immutable = infer::Immutable { mutable_operators, ..Default::default() };
+    let mut immutable = infer::Immutable { mutable_operators: mutable_operators.clone(), ..Default::default() };
     for row in rows.unwrap_or_default() {
         let Some(name) = row.first().and_then(as_str) else { continue };
         let flag = |at: usize| row.get(at).and_then(as_bool);
@@ -1017,10 +1042,9 @@ struct Comments {
 
 struct Engine<'a> {
     host: &'a Host<'a>,
-    /// What the catalog says of the session ([`trust`]), read once: the host's answers do not
-    /// change while an engine reads them. What a statement says of itself (`null_equals`, its
-    /// parameters) goes on a copy of it, never on this one.
-    session: OnceCell<Lazy<Trust>>,
+    /// What the catalog says of the session, read once: the host's answers do not change while an
+    /// engine reads them.
+    session: Session,
     registry: RefCell<TypeRegistry>,
     /// The parse-named relations' columns: relation oid → (name, attnum → NOT NULL).
     relations: RefCell<HashMap<u32, (String, HashMap<i32, bool>)>>,
@@ -1108,12 +1132,12 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>) -> Engine<'a> {
-        Engine { host, session: OnceCell::new(), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session: Session::default(), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     /// The session's [`trust`] ([`Engine::session`]).
     fn session_trust(&self) -> Option<&Trust> {
-        self.session.get_or_init(|| trust(self.host)).as_ref()
+        self.session.trust(self.host)
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1164,7 +1188,7 @@ impl<'a> Engine<'a> {
             diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {relation}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
         }
         let nullable = nullable.map(|n| n.params);
-        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]));
+        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]), &self.session);
         let trust = self.session_trust().cloned().zip(nullable.clone()).zip(immutable).map(|((mut trust, nullable), immutable)| {
             trust.non_null_params = true;
             trust.nullable_params = nullable;
@@ -1172,7 +1196,7 @@ impl<'a> Engine<'a> {
             trust.immutable = Some(std::sync::Arc::new(immutable));
             trust
         });
-        let operators = set_returning_operators(self.host);
+        let operators = self.session.operators(self.host);
         let written = self.written_columns(parsed.as_ref(), &relations);
         // Each parameter written whole and bare, the SELECT that feeds an INSERT included, with its column.
         let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations));
@@ -1216,9 +1240,9 @@ impl<'a> Engine<'a> {
         *self.column_oids.borrow_mut() = raw.columns.iter().map(|c| c.oid).collect();
         let trust = Trust { param_types: raw.params.clone(), ..trust };
         // The catalog the row-count proof reads, with what the describe and the trust settled.
-        let mut catalog = build_catalog(&operators, catalog_rows);
+        let mut catalog = build_catalog(operators, catalog_rows);
         if let Some(rows) = view_rows {
-            merge_keys(&mut catalog, build_catalog(&operators, rows));
+            merge_keys(&mut catalog, build_catalog(operators, rows));
         }
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
         catalog.views = view_definitions;
