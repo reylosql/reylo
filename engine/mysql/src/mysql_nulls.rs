@@ -248,8 +248,8 @@ struct Reading {
 /// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
 /// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
 /// that is never NULL (`Item_func_isnull`). `1 + 1`, `2`, a parameter, a subquery and a column of
-/// the query around it read none. A column named bare that the query may hold under a name no
-/// item writes (`1 + 1`, named by its text) is not known to be another item's.
+/// the query around it read none. A column the query may hold under a name no item writes (`1 +
+/// 1`, named by its text) is not known to be another item's, a wildcard's included.
 fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
     let mut scope = ctes.to_vec();
     scope.extend(declared(q));
@@ -294,9 +294,17 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
             }
             _ => continue,
         };
+        // A column of the query's own rows: one qualified with an item of its FROM, or a bare
+        // one where no enclosing query's may be meant. Inside a LATERAL table a bare name may be
+        // either, so it proves no row is there and must hold as the query's own would.
         let own = from_names(&s.from);
         let mine = |c: &[String]| match c {
             [_] => !reading.outer,
+            [.., q, _] => own.contains(q),
+            [] => false,
+        };
+        let maybe = |c: &[String]| match c {
+            [_] => true,
             [.., q, _] => own.contains(q),
             [] => false,
         };
@@ -311,10 +319,11 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
             columns.sort_unstable();
             columns.dedup();
         }
-        let holds = read.columns.iter().all(|c| !mine(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        let holds = read.columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
         return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
-    held || (reading.bare && !unnamed)
+    // A name an item writes by its text may be the one a wildcard seemed to hold.
+    !unnamed && (held || reading.bare)
 }
 
 /// Whether MySQL materializes a SELECT `s` of the query `q` that a FROM item is, rather than merge
@@ -1238,6 +1247,13 @@ mod tests {
             assert_eq!(reduced(&sql), None, "{sql}");
         }
         assert_eq!(tested(&query(&format!("select u.id, `1 + 1` as m {join} (select user_id, 1 + 1 from posts) p on p.user_id = u.id where `1 + 1` is not null")), &Views::default()), Vec::<usize>::new());
+        let starred = format!("select u.id, p.`1 + 1` as m {join} (select posts.*, 1 + 1 from posts) p on p.user_id = u.id where p.`1 + 1` is not null");
+        assert_eq!(reduced(&starred), None);
+        assert_eq!(tested(&query(&starred), &Views::default()), Vec::<usize>::new());
+        // A bare name inside a LATERAL table that may be its own column holds as that column would:
+        // here `d`'s, which a LEFT JOIN null-extends.
+        let maybe_own = "select u.id, p.m from users u join lateral (select x.m from (select m from users v left join (select user_id, 1 + 1 as m from posts) d on d.user_id = v.id where v.id = u.id) x) p on true where p.m is not null";
+        assert_eq!(tested(&query(maybe_own), &Views::default()), Vec::<usize>::new());
         // Columns that each read two of the table below, at every level, take bounded work: past
         // it they prove nothing.
         let nested = (0..20).fold("select user_id as a, user_id as b from posts".to_string(), |inner, _| format!("select a + b as a, a - b as b from ({inner}) x"));
