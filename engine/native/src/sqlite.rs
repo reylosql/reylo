@@ -68,6 +68,9 @@ struct File {
     /// Where the copies of a held file are made, from the first time it is held to the connection's close.
     #[cfg(not(target_family = "wasm"))]
     copies: std::cell::RefCell<Option<Copies>>,
+    /// Where the path led, its links resolved, as the last connection to the file itself opened it.
+    #[cfg(not(target_family = "wasm"))]
+    led: std::cell::RefCell<Option<std::path::PathBuf>>,
 }
 
 /// The statements of one command line's run against a database file, opened as the program's are
@@ -388,6 +391,8 @@ impl File {
             held: std::cell::Cell::new(false),
             #[cfg(not(target_family = "wasm"))]
             copies: std::cell::RefCell::new(None),
+            #[cfg(not(target_family = "wasm"))]
+            led: std::cell::RefCell::new(None),
         }
     }
 
@@ -400,7 +405,7 @@ impl File {
     /// again after the checks it makes of a new one: so the next statement of a window
     /// ([`Connection::run`]) meets a schema changed, a lock taken or Turso's rows written since as a
     /// request alone would, and the schema is parsed again only where it changed. A connection to a
-    /// file since renamed, deleted or replaced ([`unmoved`]), or to a held file's copy made again
+    /// file since renamed, deleted or replaced ([`File::unmoved`]), or to a held file's copy made again
     /// since, gives way to a new one; and so does any on WebAssembly, where a connection lives for
     /// one request (below).
     fn reopen(&self, kept: Option<Db>) -> rusqlite::Result<Db> {
@@ -414,10 +419,15 @@ impl File {
         };
         // A held file's connection reads its copy, which `open_copy` keeps while it stands.
         #[cfg(not(target_family = "wasm"))]
-        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| unmoved(db, &self.path)), None) };
+        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| self.unmoved(db)), None) };
         let db = match kept {
             Some(db) => db,
-            None => Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?,
+            None => {
+                // Read before the open, so that a link pointed elsewhere meanwhile costs an open and no more.
+                #[cfg(not(target_family = "wasm"))]
+                self.led.replace(std::fs::canonicalize(&self.path).ok());
+                Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?
+            }
         };
         // A database in WAL mode keeps its index in shared memory, the `-shm` file mapped, which
         // WebAssembly cannot map: in exclusive locking mode SQLite keeps the index in its own memory
@@ -516,6 +526,26 @@ impl File {
         }
         Err(failed(std::io::Error::other("its logs were restarted under every copy")))
     }
+
+    /// Whether the path still leads to the file `db`, its last connection to the file itself, reads,
+    /// as a new connection would read it: where it led as `db` opened it, its links resolved (a link
+    /// pointed at another file since leads elsewhere), and there to the same file, by its inode (one
+    /// renamed or deleted since, or put in its place, is another; Windows refuses to move a file a
+    /// connection holds open).
+    #[cfg(not(target_family = "wasm"))]
+    fn unmoved(&self, db: &Db) -> bool {
+        let led = std::fs::canonicalize(&self.path).is_ok_and(|now| self.led.borrow().as_ref() == Some(&now));
+        #[cfg(unix)]
+        {
+            let mut moved = 0;
+            led && db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved)).is_ok() && moved == 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = db;
+            led
+        }
+    }
 }
 
 /// The functions the host lists for the SQLite engines the app of the project at or above
@@ -573,24 +603,6 @@ fn tolerate_turso(db: &Db) -> rusqlite::Result<()> {
         Err(e) if turso_schema(&e) => allow_unreadable_rows(db),
         _ => Ok(()),
     }
-}
-
-/// Whether `path` still leads to the file `db` reads, as a new connection would read it: to the
-/// path SQLite opened, its links resolved (a link pointed at another file since leads elsewhere),
-/// and there to the same file, by its inode (one renamed or deleted since, or put in its place, is
-/// another). Windows refuses to move a file a connection holds open; SQLite there keeps the path
-/// as it was given, so a link pointed elsewhere since is not told.
-#[cfg(not(target_family = "wasm"))]
-fn unmoved(db: &Db, path: &str) -> bool {
-    let resolved = |path: &str| std::fs::canonicalize(path).ok();
-    let led = db.path().and_then(resolved).is_some_and(|opened| resolved(path) == Some(opened));
-    #[cfg(unix)]
-    {
-        let mut moved = 0;
-        led && db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved)).is_ok() && moved == 0
-    }
-    #[cfg(not(unix))]
-    led
 }
 
 /// A database file and its logs as they stood: each one's size and time, where it exists.
