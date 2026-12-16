@@ -388,6 +388,10 @@ export function queries(d: Dialect, typed = true) {
     farInstants: q(`select '10000-01-01 00:00:00+00'::timestamptz as far, '0002-01-01 00:00:00+00 BC'::timestamptz as bc`, [], "one", { columns: [["far", "timestamptz"], ["bc", "timestamptz"]] }),
     farBack: q(`select :far::timestamptz = '10000-01-01 00:00:00+00'::timestamptz as far, :bc::timestamptz = '0002-01-01 00:00:00+00 BC'::timestamptz as bc`, ["far", "bc"], "one", { inputs: { far: { type: T.timestamptz }, bc: { type: T.timestamptz } }, columns: [["far", "bool"], ["bc", "bool"]] }),
     typedBig: q(`select id, big from ${t("typed")} where id = 1`, [], "one", { columns: [["id", "int"], ["big", d === "sqlite" ? "int" : "int8"]] }),
+    // MySQL: a LIMIT's placeholder, and a BIGINT and a BIGINT UNSIGNED compared with one, each with the type the engine gives it.
+    limited: q(`select id from ${t("people")} order by id limit :n`, ["n"], "many", { inputs: { n: { type: { kind: "integer", bits: 32 } } }, columns: [["id", "int"]] }),
+    bigBy: q(`select id from ${t("typed")} where big = :big`, ["big"], "many", { inputs: { big: { type: { kind: "integer", bits: 64, label: "bigint" } } }, columns: [["id", "int"]] }),
+    ubigBy: q(`select id from ${t("typed")} where ubig = :ubig`, ["ubig"], "many", { inputs: { ubig: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } } }, columns: [["id", "int"]] }),
     // A row of no type the catalog has, and an array of them, whose oids say nothing of their fields.
     anonymousRows: q(`select s, array[s] as many from (select id, big from ${t("typed")} where id = 1) s`, [], "one", { columns: [["s", ANONYMOUS_ROW], ["many", `${ANONYMOUS_ROW}[]`]] }),
     // The same rows as a subquery's array, which is empty over no rows.
@@ -1230,6 +1234,19 @@ export const SCENARIOS: Scenario[] = [
       } else {
         typedEq(await call(ctx, q.zeroBack, client, { doc: { z: -0 } }), { doc: true }, "-0 inside the document");
       }
+    },
+  },
+  {
+    id: "S11e integers: a LIMIT takes a number, and a BIGINT and a BIGINT UNSIGNED find their row past 2^53 after their statement ran with a small number",
+    on: "client",
+    dialects: ["mysql"],
+    async run(ctx, client, q) {
+      eq(((await call(ctx, q.limited, client, { n: 2 })) as unknown[]).length, 2, "the rows under LIMIT 2");
+      // Each statement first with a number, which a driver may bind as a DOUBLE, then past 2^53.
+      eq(await call(ctx, q.bigBy, client, { big: 5 }), [], "the rows of the BIGINT 5");
+      eq(await call(ctx, q.bigBy, client, { big: TYPED.mysql.big }), [{ id: 1 }], "the row of the BIGINT past -2^53");
+      eq(await call(ctx, q.ubigBy, client, { ubig: 5 }), [], "the rows of the BIGINT UNSIGNED 5");
+      eq(await call(ctx, q.ubigBy, client, { ubig: TYPED.mysql.ubig }), [{ id: 1 }], "the row of the BIGINT UNSIGNED 2^64 - 1");
     },
   },
   {

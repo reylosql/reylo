@@ -671,6 +671,26 @@ test("mysql: execute() → [rows, fields] on mysql2, a repeated name repeated in
   assert.deepEqual(await execute(pool, my, { id: 1, name: "ada" }), []);
 });
 
+test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL reads exactly where mysql2 before 3.24 would bind a DOUBLE, which LIMIT refuses and a BIGINT reads digits through once a statement has run with one", async () => {
+  const executed: unknown[][] = [];
+  const pool = { query: async () => [[], []] as [unknown, unknown], execute: async (_options: unknown, values: unknown[]) => (executed.push(values), [[], []] as [unknown, unknown]) };
+  const q: QueryModule<"mysql"> = {
+    dialect: "mysql",
+    sql: "select id from t where n = :n and u = :u and i = :i and f = :f and b = :b limit :l",
+    params: ["n", "u", "i", "f", "b", "l"],
+    inputs: { n: { type: myType("bigint") }, u: { type: { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } }, i: { type: myType("int") }, f: { type: myType("double") }, b: { type: myType("tinyint(1)") }, l: { type: myType("int") } },
+  };
+  await execute(pool, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, l: 10 });
+  await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, l: 0 });
+  await execute(pool, q, { n: "9007199254740993", u: 1, i: 2, f: -0, b: false, l: 1 });
+  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 0n], ["9007199254740993", 1n, 2n, -0, false, 1n]]);
+  // mariadb binds a number of an integer as an integer itself, and gets it as it is.
+  const bound: unknown[][] = [];
+  const mariadb = { query: async () => [], batch: async () => [], execute: async (_sql: string, values: unknown[]) => (bound.push(values), []) };
+  await execute(mariadb, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, l: 10 });
+  assert.deepEqual(bound, [[5, 0, 7, 2.5, true, 10]]);
+});
+
 test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare Hyperdrive does, Reylo writes the values into the text and runs query() from then on", async () => {
   const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" });
   const sent: string[] = [];

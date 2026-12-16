@@ -962,9 +962,23 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, integersAsBigInts(query, bound), query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
   },
 };
+
+/**
+ * The values, an integer parameter's number as a BigInt. mysql2 binds a number as a DOUBLE and,
+ * before 3.24, where it adopts no integer type the server names for a placeholder, a BigInt as
+ * its digits: MySQL refuses a DOUBLE for LIMIT, and once a statement has run with one in an
+ * integer's place reads later digits through it, rounding a BIGINT past 2^53. It reads digits
+ * exactly in every place, and mysql2 from 3.24 binds a BigInt as the integer the server names.
+ */
+function integersAsBigInts(query: QueryModule<"mysql">, { values, names }: Bound): unknown[] {
+  return values.map((v, i) => {
+    const kind = query.inputs?.[names[i]!]?.kind;
+    return typeof v === "number" && Number.isInteger(v) && (kind === "int" || kind === "int8") ? BigInt(v) : v;
+  });
+}
 
 /** PlanetScale's Connection, Client and transaction from 1.x, which have execute() and no query(). */
 export const planetscaleDriver: MysqlDriver = {
