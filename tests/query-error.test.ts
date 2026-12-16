@@ -404,7 +404,7 @@ test("the option savepoint is Postgres's alone, takes a boolean, is refused amon
   // @ts-expect-error SQLite too.
   await assert.rejects(lite.run(new DatabaseSync(":memory:"), {}, { savepoint: true }), /The option savepoint is Postgres's alone/);
   // Options kept in a variable carry no savepoint to another database's query either.
-  const options = { savepoint: true } as const;
+  const options = { signal: new AbortController().signal, savepoint: true } as const;
   // @ts-expect-error Postgres's alone.
   await assert.rejects(my.run({} as MysqlClient, {}, options), /Postgres's alone/);
   // @ts-expect-error A boolean.
