@@ -948,6 +948,10 @@ impl<P: reylo_engine::Program> reylo_engine::Program for CliProgram<P> {
         self.0.serve(request).await
     }
 
+    async fn serve_runs(&mut self, requests: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+        self.0.serve_runs(requests).await
+    }
+
     fn fingerprint(&self) -> String {
         self.0.fingerprint()
     }
@@ -1085,6 +1089,32 @@ mod tests {
         for (value, is) in [(None, false), (Some(""), false), (Some("false"), false), (Some("FALSE"), false), (Some("False"), false), (Some("0"), false), (Some("true"), true), (Some("1"), true), (Some("yes"), true), (Some("woodpecker"), true)] {
             assert_eq!(ci(value.map(std::ffi::OsStr::new)), is, "CI={value:?}");
         }
+    }
+
+    /// The CLI's program passes `run`s the host sent together on to the database's program, which
+    /// answers them in fewer round trips than in turn ([`reylo_engine::Program::serve_runs`]): left
+    /// at the trait's default, every request would still be answered, each in turn, and no answer
+    /// would show it.
+    #[test]
+    fn the_cli_program_passes_runs_sent_together_on() {
+        struct Together;
+        impl reylo_engine::Program for Together {
+            fn call(&self, _: &str) -> String {
+                String::new()
+            }
+            async fn serve(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> {
+                None
+            }
+            fn fingerprint(&self) -> String {
+                String::new()
+            }
+            async fn serve_runs(&mut self, requests: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+                Some(requests.to_vec())
+            }
+        }
+        let runs = [serde_json::json!({ "op": "run", "conn": 1, "sql": "select 1" }), serde_json::json!({ "op": "run", "conn": 1, "sql": "select 2" })];
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(runtime.block_on(reylo_engine::Program::serve_runs(&mut super::CliProgram(Together), &runs)), Some(runs.to_vec()));
     }
 
     #[test]

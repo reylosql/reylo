@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { connect, createServer, type AddressInfo, type Server } from "node:net";
+import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Session } from "../src/analyze.ts";
 import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
@@ -406,6 +406,122 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
     });
     assert.match((await done.closed).stdout, /✓ a\.sql\n✓ b\.sql\n✓ c\.sql/);
   } finally {
+    await drop();
+  }
+});
+
+/** A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in it. */
+async function recording(url: string): Promise<{ url: string; count: (text: string) => number; close: () => void }> {
+  const { hostname, port } = new URL(url);
+  let sent = "";
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    const upstream = connect(Number(port), hostname);
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    client.on("data", (bytes: Buffer) => {
+      sent += bytes.toString("latin1");
+      upstream.write(bytes);
+    });
+    upstream.pipe(client);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const at = new URL(url);
+  at.hostname = "127.0.0.1";
+  at.port = String((server.address() as AddressInfo).port);
+  return {
+    url: at.href,
+    count: (text) => sent.split(text).length - 1,
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+/** `reylo engine postgres` as a host drives it: `ask` writes its requests in one write, as a type check sends the imports it reads at once, and gives their answers. */
+function engineProcess() {
+  const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"] });
+  let buffered = "";
+  const waiting: ((line: string) => void)[] = [];
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      waiting.shift()?.(line);
+    }
+  });
+  return {
+    ask: (requests: object[]): Promise<any[]> => {
+      const answers = requests.map(() => new Promise<any>((done) => waiting.push((line) => done(JSON.parse(line)))));
+      child.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+      return Promise.all(answers);
+    },
+    end: () => child.stdin.end(),
+  };
+}
+
+test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive }, async () => {
+  const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
+  // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY%20-c%20lock_timeout%3D1s`);
+  const statements = [
+    "select id, n from free where n = :n",
+    "select id from free where n + 1 = :n",
+    "select missing from free",
+    "select at from free",
+    "select f.id from free f join held h on h.id = f.n",
+    "insert into held (id) values (:id) returning id",
+    "select id from free where n + 1 = :n",
+  ];
+  const catalog = "x.indkey[0]";
+  const plans = "explain (verbose, format json, costs off)";
+  const answered = async (asked: (p: ReturnType<typeof engineProcess>, runs: object[]) => Promise<any[]>, texts = statements) => {
+    const p = engineProcess();
+    try {
+      const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
+      assert.equal(opened.status, "opened", JSON.stringify(opened));
+      const [catalogs, explains] = [proxy.count(catalog), proxy.count(plans)];
+      const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1 })));
+      assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains };
+    } finally {
+      p.end();
+    }
+  };
+  try {
+    const alone = await answered(async (p, runs) => {
+      const answers = [];
+      for (const run of runs) answers.push(...(await p.ask([run])));
+      return answers;
+    });
+    const together = await answered((p, runs) => p.ask(runs));
+    assert.deepEqual(together.answers, alone.answers);
+    assert.deepEqual(alone.answers.map((answer) => [answer.status, answer.analysis?.diagnostics.length]), [["analysis", 0], ["analysis", 0], ["analysis", 1], ["analysis", 1], ["analysis", 0], ["analysis", 0], ["analysis", 0]]);
+    assert.match(alone.answers[1].analysis.notes.join("\n"), /every row/);
+    assert.match(alone.answers[3].analysis.diagnostics[0].message, /DateStyle/);
+    // Each statement's plan in a transaction of its own, and the catalog of every table they read once.
+    assert.equal(together.explains, alone.explains);
+    assert.equal(alone.explains, 5);
+    assert.equal(alone.catalogs, alone.explains);
+    assert.equal(together.catalogs, 1);
+    // Another session's lock is the statement's own that names its table: the statements queued behind it on the session the lock retired are analyzed on another.
+    const locked = [statements[0], "select id from held", statements[1]];
+    const during = await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table held in access exclusive mode");
+      return answered((p, runs) => p.ask(runs), locked);
+    });
+    assert.deepEqual(during.answers.map((answer) => answer.status), ["analysis", "locked", "analysis"]);
+    assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
+  } finally {
+    proxy.close();
     await drop();
   }
 });
