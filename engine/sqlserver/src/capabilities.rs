@@ -140,8 +140,12 @@ struct Reached<'a> {
 /// The tables the rows name into `capabilities`, and its flags; whether it may also touch tables
 /// they cannot name.
 fn reached(rows: &[Vec<Value>], capabilities: &mut Capabilities) -> bool {
-    let int = |v: Option<&Value>| v.and_then(|v| v.as_i64().or_else(|| as_str(v)?.trim().parse().ok()));
-    let text = |v: Option<&Value>| v.and_then(as_str).map(str::trim).filter(|s| !s.is_empty());
+    fn int(v: Option<&Value>) -> Option<i64> {
+        v.and_then(|v| v.as_i64().or_else(|| as_str(v)?.trim().parse().ok()))
+    }
+    fn text(v: Option<&Value>) -> Option<&str> {
+        v.and_then(as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
     let rows: Vec<Reached> = rows
         .iter()
         .map(|r| Reached {
