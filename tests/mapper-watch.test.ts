@@ -10,7 +10,7 @@ import module from "node:module";
 import path from "node:path";
 import url from "node:url";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { languageServer, ROOT } from "./helpers.ts";
+import { languageServer, removeFixture, ROOT } from "./helpers.ts";
 
 // An edit to a project's files reaches the type check two ways: TypeScript watches the files under
 // the tsconfig's directory that the content mapper names, and the mapper watches every project's
@@ -70,7 +70,7 @@ function tree(): { root: string; outside: string; remove: () => void } {
     handle.exec(`create table users (id ${type} primary key)`);
     handle.close();
   }
-  return { root, outside, remove: () => rmSync(parent, { recursive: true, force: true }) };
+  return { root, outside, remove: () => removeFixture(parent) };
 }
 
 type Host = {

@@ -1,0 +1,1 @@
+select c.id, (select max(o.id) from orders o where o.id < 0 having count(c.id order by o.id) > 0) as m, (select json_agg(o.id) from orders o where o.id < 0 having count(c.id order by o.id) > 0) as j from customers c group by c.id

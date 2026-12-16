@@ -225,6 +225,10 @@ impl Program for Sqlite {
         cache_fingerprint().to_string()
     }
 
+    async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+        None
+    }
+
     async fn serve(&mut self, request: &Value) -> Option<Value> {
         let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
@@ -238,7 +242,7 @@ impl Program for Sqlite {
                         self.next += 1;
                         // The project's directory, where the host names it (src/analyze.ts).
                         let functions = request["project"].as_str().map(|dir| engine_functions(std::path::Path::new(dir))).unwrap_or_default();
-                        self.connections.insert(self.next, Connection { file, answers: AnswerCache::until_cleared(), functions });
+                        self.connections.insert(self.next, Connection { file, answers: crate::lasting(), functions });
                         json!({ "status": "opened", "conn": self.next, "version": crate::engines::sqlite::sqlite_tree::version() })
                     }
                     // A file that cannot be opened is a database that cannot be reached: a build runs on `reylo/.cache/`.

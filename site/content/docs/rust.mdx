@@ -406,14 +406,14 @@ Each analyzed statement is cached in `reylo/.cache/`.
 When `DATABASE_URL` is unset or unreachable, the macro reads from that cache so rebuilds succeed offline. Because `reylo/.cache/` is ignored by git by default, CI or container builds without a database have two options:
 
 - Commit `reylo/.cache/` after building against your dev database. The `reylo analyze` command only scans `.sql` files, not inline macros.
-- Move inline statements into `.sql` files, replace the `#[reylo::query]` calls with modules from [`reylo generate -g rust-sqlx`](#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
+- Move inline statements into `.sql` files, replace the `#[reylo::query]` calls with modules from [`reylo generate:rust-sqlx`](#codegen), and commit both the `.sql` files and `src/queries.rs`. The generated file checks each `.sql` file at compile time with `include_str!`.
 
 ## Codegen
 
 Reylo can write every query's module to one file instead.
 
 ```sh
-reylo generate -g rust-sqlx --out src/queries.rs
+reylo generate:rust-sqlx --out src/queries.rs
 ```
 
 It writes what `#[reylo::query]` would for each `.sql` file of the crate: `Query`, `Row` and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
@@ -442,8 +442,8 @@ The crate compiles the file as any other Rust: no proc macro, and no database wh
 Name the files or folders to read, or a glob in quotes:
 
 ```sh
-reylo generate src/queries src/reports -g rust-sqlx --out src/queries.rs
-reylo generate 'src/**/*.sql' -g rust-sqlx --out src/queries.rs
+reylo generate:rust-sqlx src/queries src/reports --out src/queries.rs
+reylo generate:rust-sqlx 'src/**/*.sql' --out src/queries.rs
 ```
 
 If you omit input paths, it reads every `.sql` file under `src/` from the nearest `Cargo.toml`. At a workspace root, it reads every member's.
@@ -453,7 +453,7 @@ If you omit input paths, it reads every `.sql` file under `src/` from the neares
 A module is named after its file in snake_case, whatever folder the file is in. Two files with one name fail:
 
 ```terminal
-$ reylo generate -g rust-sqlx --out src/queries.rs
+$ reylo generate:rust-sqlx --out src/queries.rs
 ✗ src/queries/admin/get-user.sql and src/queries/users/get_user.sql are both the module get_user: rename one
 ```
 
@@ -469,7 +469,7 @@ let same: queries::UserRole = role; // the public schema's, also at the top
 Generate again in CI, against its database, and fail when the file changed:
 
 ```sh
-reylo generate -g rust-sqlx --out src/queries.rs && git diff --exit-code
+reylo generate:rust-sqlx --out src/queries.rs && git diff --exit-code
 ```
 
 An edited query fails to compile until the file is written again.

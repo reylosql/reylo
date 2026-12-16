@@ -1655,7 +1655,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)) }, undone, breach: None }),
         }
     }
 }
@@ -1729,6 +1729,11 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
 /// The code of the error a SQLite migration's run gives where another run applied migrations since
 /// this one read the history: the deploy reads the database again.
 const RACED: &str = "reylo-raced";
+
+/// The code of the error a migration's run gives where it gave up waiting for another session's
+/// lock, after every try it makes: each dialect says a lock wait by codes of its own, which mean
+/// other things on another, so the run says it once, where it gives up.
+const LOCK_HELD: &str = "reylo-lock-held";
 
 /// Why a migration may not turn foreign keys on, on Turso's engine.
 const TURSO_KEYS_ON: &str = "It turns foreign keys on, which Turso's engine takes inside the migration's transaction, so dropping a table others reference would cascade to their rows: take it out, since Reylo sets them back as they were after each migration.";
@@ -5722,7 +5727,7 @@ async fn sqlite_wait(db: &mut Db, sql: &str) -> Result<(), Error> {
             // Busy with this connection's own statements is no other connection's lock, and never ends by waiting.
             Err(e) if e.waited_for_a_lock() && !e.message.contains("statements in progress") => {
                 if started.elapsed() >= SQLITE_WAIT {
-                    return Err(Error::new(format!("another connection held this database's write lock for ten minutes: {e}")));
+                    return Err(Error { code: Some(LOCK_HELD.into()), ..Error::new(format!("another connection held this database's write lock for ten minutes: {e}")) });
                 }
                 db.sleep(pause).await?;
                 pause = (pause * 2).min(std::time::Duration::from_secs(1));
@@ -6489,8 +6494,17 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
         let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
         return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
-    Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }
-        .note("Nothing was recorded, so the next deploy runs it again.")
+    let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
+    // Stopped rather than refused, by a lock another session held (`LOCK_HELD`), or by Postgres
+    // at `statement_timeout` or on a cancel request (`query_canceled`): nothing in its SQL failed, so
+    // what stopped it is what to change, which may still be a limit the file sets itself.
+    if e.code.as_deref() == Some(LOCK_HELD) {
+        return problem.note("Another session held a lock it needed, rather than its SQL failing.").fix("Deploy again once that session's transaction ends", &["reylo migrate deploy"]);
+    }
+    if d == Dialect::Postgres && e.code.as_deref() == Some("57014") {
+        return problem.note("The database stopped it at a time limit or on a cancel request, rather than its SQL failing.").fix("Raise the limit or stop the cancel, then deploy again", &["reylo migrate deploy"]);
+    }
+    problem
         .fix("Fix the file, update the lock, then deploy again", &["reylo migrate dev", "reylo migrate deploy"])
         .fix("If another database already ran it, write a new migration instead", &["reylo migrate new <name>"])
 }
@@ -15068,6 +15082,23 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 mod tests {
     fn lines(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_migration_the_database_stopped_is_not_blamed_on_its_sql() {
+        let m = Migration { name: "20261027110000_b.sql".into(), time: "20261027110000".into(), path: "b.sql".into(), sql: String::new() };
+        let advice = |d: Dialect, code: &str| {
+            let e = Error { code: Some(code.into()), ..Error::new("stopped".into()) };
+            deploy_failure(&m, &e, d, false, true).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
+        };
+        // A lock wait the run gave up on, on every dialect.
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::Sqlserver] {
+            assert_eq!(advice(d, LOCK_HELD), ["Deploy again once that session's transaction ends"], "{d:?}");
+        }
+        // Postgres's statement_timeout, or a cancel request, which gives the same code.
+        assert_eq!(advice(Dialect::Postgres, "57014"), ["Raise the limit or stop the cancel, then deploy again"]);
+        // Any other failure is the file's.
+        assert_eq!(advice(Dialect::Postgres, "42601")[0], "Fix the file, update the lock, then deploy again");
     }
 
     #[test]

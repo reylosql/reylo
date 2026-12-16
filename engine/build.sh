@@ -28,6 +28,21 @@ cd "$(dirname "$0")"
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
+# fetch <url> <file> <sha256>: a download, tried again after any failure, a name that didn't
+# resolve included (curl's own --retry leaves those alone, and the oldest build containers' curl has
+# no --retry-all-errors), then held to its SHA-256.
+fetch() {
+  local try
+  for try in 1 2 3 4 5; do
+    curl -fsSL -A reylo-build -o "$2" "$1" && break
+    [ "$try" = 5 ] && { echo "$1: the download failed 5 times" >&2; exit 1; }
+    sleep $((try * 5))
+  done
+  if [ "$(sha256 "$2")" != "$3" ]; then
+    echo "$1: the download's SHA-256 is $(sha256 "$2"), expected $3" >&2
+    exit 1
+  fi
+}
 SQLITE_ZIP="sqlite-amalgamation-3530400.zip"
 SQLITE_URL="https://sqlite.org/2026/$SQLITE_ZIP"
 SQLITE_SHA256=1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d
@@ -35,11 +50,7 @@ SQLITE=sqlite/.sqlite
 if [ ! -f "$SQLITE/sqlite-amalgamation-3530400/sqlite3.c" ]; then
   mkdir -p "$SQLITE"
   echo "fetching $SQLITE_URL"
-  curl -fsSL -o "$SQLITE/$SQLITE_ZIP" "$SQLITE_URL"
-  if [ "$(sha256 "$SQLITE/$SQLITE_ZIP")" != "$SQLITE_SHA256" ]; then
-    echo "$SQLITE_ZIP: the archive's SHA-256 is $(sha256 "$SQLITE/$SQLITE_ZIP"), expected $SQLITE_SHA256" >&2
-    exit 1
-  fi
+  fetch "$SQLITE_URL" "$SQLITE/$SQLITE_ZIP" "$SQLITE_SHA256"
   # Python's zipfile, which this step needs anyway, rather than unzip, which some runners lack.
   (cd "$SQLITE" && python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall()' "$SQLITE_ZIP")
 fi
@@ -57,11 +68,7 @@ LIBSQL=migrate/.libsql
 if [ ! -f "$LIBSQL/sqlite3-private.c" ] || [ ! -d "$LIBSQL/sqlean" ]; then
   mkdir -p "$LIBSQL"
   echo "fetching $LIBSQL_CRATE from crates.io"
-  curl -fsSL -o "$LIBSQL/$LIBSQL_CRATE.crate" "https://static.crates.io/crates/libsql-ffi/$LIBSQL_CRATE.crate"
-  if [ "$(sha256 "$LIBSQL/$LIBSQL_CRATE.crate")" != "$LIBSQL_SHA256" ]; then
-    echo "$LIBSQL_CRATE: the crate's SHA-256 is $(sha256 "$LIBSQL/$LIBSQL_CRATE.crate"), expected $LIBSQL_SHA256" >&2
-    exit 1
-  fi
+  fetch "https://static.crates.io/crates/libsql-ffi/$LIBSQL_CRATE.crate" "$LIBSQL/$LIBSQL_CRATE.crate" "$LIBSQL_SHA256"
   tar -xzf "$LIBSQL/$LIBSQL_CRATE.crate" -C "$LIBSQL" "$LIBSQL_CRATE/bundled/src/sqlite3.c" "$LIBSQL_CRATE/bundled/src/sqlite3.h" "$LIBSQL_CRATE/bundled/src/sqlite3ext.h" "$LIBSQL_CRATE/bundled/sqlean"
   rm -rf "$LIBSQL/sqlean"
   mv "$LIBSQL/$LIBSQL_CRATE/bundled/sqlean" "$LIBSQL/sqlean"
@@ -81,11 +88,7 @@ TIB_SHA256=e07324791de2bdaed058af4aa433a0b5ec5c0beac407a9797419c19805df2415
 TIB_SOURCE="$TIB_SHA256 $(sha256 native/tiberius-0.13.0.patch)"
 if [ "$(cat $TIB/.source 2>/dev/null || true)" != "$TIB_SOURCE" ]; then
   rm -rf "$TIB" && mkdir -p native/.patched
-  curl -fsSL -A reylo-build -o native/.patched/tiberius.crate https://static.crates.io/crates/tiberius/tiberius-0.13.0.crate
-  if [ "$(sha256 native/.patched/tiberius.crate)" != "$TIB_SHA256" ]; then
-    echo "tiberius 0.13.0: the crate's SHA-256 is $(sha256 native/.patched/tiberius.crate), expected $TIB_SHA256" >&2
-    exit 1
-  fi
+  fetch https://static.crates.io/crates/tiberius/tiberius-0.13.0.crate native/.patched/tiberius.crate "$TIB_SHA256"
   tar -xzf native/.patched/tiberius.crate -C native/.patched && mv native/.patched/tiberius-0.13.0 "$TIB" && rm native/.patched/tiberius.crate
   (cd "$TIB" && patch -s -p1 < ../../tiberius-0.13.0.patch)
   echo "$TIB_SOURCE" > "$TIB/.source"

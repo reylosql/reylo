@@ -13,7 +13,7 @@
 // project with no migrations gets none, and a lock that can't be read gives `migrate` its error to
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
@@ -195,10 +195,10 @@ function refusal(title: string, ...lines: string[]): string {
 }
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
-export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[]; dirs: string[] }> {
+export async function projectMigrations(root: string, env: Record<string, string | undefined> = process.env): Promise<{ list?: Migration[]; error?: string; watched: string[]; dirs: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read (as in
   // `projectFiles`): a `direct_url` that runs a command doesn't run it.
-  const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
+  const project = resolveProject(await projectEngine(), root, env, { urlGiven: true });
   // The directory of Reylo's files, which `dir` names: the cache is `.cache/` inside it.
   const dir = dirname(project.cache);
   const shown = relative(project.root, dir) || ".";
@@ -289,10 +289,10 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string, reader?: Pick<Engine, "call">): Promise<{ files?: DeployFiles; error?: string; watched: string[]; dirs: string[] }> {
+export async function projectFiles(root: string, reader?: Pick<Engine, "call">, env: Record<string, string | undefined> = process.env): Promise<{ files?: DeployFiles; error?: string; watched: string[]; dirs: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read: a
   // `direct_url` that runs a command doesn't run it.
-  const project = resolveProject(reader ?? (await projectEngine()), root, process.env, { urlGiven: true });
+  const project = resolveProject(reader ?? (await projectEngine()), root, env, { urlGiven: true });
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");
@@ -336,23 +336,39 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
  * The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what
  * the build watches: the files it read, which an edit to changes it, and the directories it listed,
  * which a file added or removed changes as well.
+ *
+ * With `named`, `root` is a directory the plugin's `project` option names, which the build was
+ * told to take the migrations from: its project is the one that directory is in, whatever
+ * `REYLO_CONFIG` says, and a directory that isn't there, or a project with no migrations, fails the
+ * build with `error` rather than leaving `migrate` to find none when the bundle runs.
  */
-export async function embeddedModule(root: string): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string }> {
+export async function embeddedModule(root: string, named = false): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string; error?: string }> {
+  const fallback = { watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml")], dirs: [join(root, "reylo")] };
+  if (named && !statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+    return { code: "", watched: [], dirs: [dirname(root)], error: `The project option names ${root}, which is not a directory: name a directory in the project whose migrations the bundle runs.` };
+  }
+  const env = named ? { ...process.env, REYLO_CONFIG: undefined } : process.env;
   try {
-    const { list, error, watched, dirs } = await projectMigrations(root);
-    const raw = await projectFiles(root);
+    const { list, error, watched, dirs } = await projectMigrations(root, env);
+    const raw = await projectFiles(root, undefined, env);
     const value = error !== undefined ? { error } : list;
+    const read = { watched: [...new Set([...watched, ...raw.watched])], dirs: [...new Set([...dirs, ...raw.dirs])] };
+    // Whether the project has migrations at all is the migrations' reader's answer, which reads
+    // nothing the deploy's files leave out, so an unset variable there can't hide a missing directory.
+    if (named && error === undefined && list === undefined) {
+      return { code: "", ...read, error: `The project option names ${root}, and its project has no migrations directory, ${dirs[0]}: name a directory in the project whose migrations the bundle runs.` };
+    }
     return {
       code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
-      watched: [...new Set([...watched, ...raw.watched])],
-      dirs: [...new Set([...dirs, ...raw.dirs])],
+      ...read,
     };
   } catch (e) {
     // A project whose files can't be read at all, as a `reylo/migrations` that is a file, gives
     // `migrate` the error to throw, and fails no build that never calls it.
     // The build says so too, and rebuilds once the project changes.
     const warning = `Reylo can't read the project's migrations: ${(e as Error).message}`;
+    if (named) return { code: "", ...fallback, error: warning };
     const error = JSON.stringify({ error: warning });
-    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml")], dirs: [join(root, "reylo")], warning };
+    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, ...fallback, warning };
   }
 }

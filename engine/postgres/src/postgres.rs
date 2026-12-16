@@ -872,8 +872,10 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 
 /// The operators some set-returning function implements, and the set-returning functions one argument can call.
 fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String>, HashSet<String>)> {
-    let names = |sql| host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>());
-    let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY), names(cardinality::SET_RETURNING_ATTRIBUTES_QUERY));
+    let names = |sql, set_returning: bool| {
+        host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
+    };
+    let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY, false), names(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, true));
     // A server that refuses the question leaves every operator mutable.
     let mutable = host.query(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
@@ -938,8 +940,10 @@ fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::P
         }
     }
     let mut out = Vec::new();
-    if let Some(tree) = crate::stack::parse(&rewritten.sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()) {
-        walk(&tree, names, rewritten, &mut out);
+    if let Ok(parsed) = crate::stack::view(&rewritten.sql) {
+        if let Ok(tree) = parsed.json() {
+            walk(tree, names, rewritten, &mut out);
+        }
     }
     out
 }
@@ -985,7 +989,7 @@ fn returns_sql_json(part: &str) -> bool {
             _ => false,
         }
     }
-    crate::stack::parse(&format!("SELECT {part}")).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_none_or(|tree| walk(&tree))
+    crate::stack::view(&format!("SELECT {part}")).map_or(true, |parsed| parsed.json().map_or(true, walk))
 }
 
 /// The rows of the row-count proof's catalog queries, as the host answered them.
@@ -1039,9 +1043,10 @@ struct Engine<'a> {
     probing: RefCell<Vec<String>>,
     /// Every `probe` call so far, whatever the statement: a bound on the work one analysis does.
     probe_calls: Cell<usize>,
-    /// What each probe settled to, for the rest of the analysis: settled again, a probe would
-    /// settle every probe it reads again, which a chain of WITH queries doubles at each link.
-    settled: RefCell<HashMap<String, Option<DescribedStatement>>>,
+    /// What each probe settled to, by its text and what its drafter said of it, for the rest of the
+    /// analysis: settled again, a probe would settle every probe it reads again, which a chain of
+    /// WITH queries doubles at each link.
+    settled: RefCell<HashMap<(String, Option<bool>), Option<DescribedStatement>>>,
     /// How many times a probe met itself among the probes being settled ([`Engine::probing`]),
     /// or a WITH query read itself and took the assumption it is being settled under
     /// ([`Engine::with_stack`]): an outcome that rests on either is not kept.
@@ -1446,7 +1451,7 @@ impl<'a> Engine<'a> {
         let columns: Vec<Column> = raw.columns.iter().map(|c| Column { delimiter: registry.delimiter(c.oid), ..Column::new(c.name.clone(), registry.render(c.oid), true) }).collect();
         let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), registry.render(o)) }).collect();
         // A CALL returns its OUT parameters' values as one row, and a procedure with none no row.
-        let call = crate::stack::parse(&rewritten.sql)
+        let call = crate::stack::view(&rewritten.sql)
             .is_ok_and(|parsed| matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CallStmt(_))));
         let cardinality = match columns.is_empty() {
             true => Cardinality::None,
@@ -1454,7 +1459,8 @@ impl<'a> Engine<'a> {
             false => Cardinality::Many,
         };
         Some(Analysis {
-            kind: Some(StatementKind::of(&kind)),
+            // None of the five, `SELECT … INTO` included, which creates the table it fills.
+            kind: Some(StatementKind::Other),
             comment: None,
             params,
             columns,
@@ -1839,15 +1845,15 @@ impl<'a> Engine<'a> {
         // Every probe is described before the items any of them reads are followed, so those
         // take what the probe budget leaves and never a probe the statement's own JSON needs.
         let mut described = Vec::with_capacity(plan.probes.len());
-        for probe in &plan.probes {
+        for (probe, &held) in plan.probes.iter().zip(&plan.held) {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
             let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
             let mut one = match (&probe.wider, around_first) {
-                (Some(wider), true) => (wider.as_str(), self.probe(wider, trust)),
-                _ => (probe.sql.as_str(), self.probe(&probe.sql, trust)),
+                (Some(wider), true) => (wider.as_str(), self.draft(wider, trust, held)),
+                _ => (probe.sql.as_str(), self.draft(&probe.sql, trust, held)),
             };
             if let (Some(None), Some(wider), false) = (&one.1, &probe.wider, around_first) {
-                one = (wider.as_str(), self.probe(wider, trust));
+                one = (wider.as_str(), self.draft(wider, trust, held));
             }
             pending |= one.1.is_none();
             described.push(one);
@@ -1861,7 +1867,7 @@ impl<'a> Engine<'a> {
                 (Some(read), Some(Some(_))) => if *text == probe.sql { Some(read.sql.as_str()) } else { read.wider.as_deref() },
                 _ => None,
             };
-            present.push(match read.map(|read| self.probe(read, trust)) {
+            present.push(match read.map(|read| self.draft(read, trust, false)) {
                 Some(None) => {
                     pending = true;
                     None
@@ -2188,7 +2194,7 @@ impl<'a> Engine<'a> {
     /// Allow the analysis of `sql` the probes the queries it writes may need ([`QUERY_PROBES`],
     /// [`QUERY_PROBE_CALLS`]) beside the fixed ones, before it probes anything.
     fn allow(&self, sql: &str) {
-        let queries = crate::stack::parse(sql).map_or(0, |parsed| parsed.protobuf.nodes().iter().filter(|(node, ..)| matches!(node, syntax::postgres::NodeRef::SelectStmt(_))).count());
+        let queries = crate::stack::view(sql).map_or(0, |parsed| parsed.protobuf.nodes().iter().filter(|(node, ..)| matches!(node, syntax::postgres::NodeRef::SelectStmt(_))).count());
         self.limits.set(Limits { probes: MAX_PROBES + QUERY_PROBES * queries, calls: MAX_PROBE_CALLS + QUERY_PROBE_CALLS * queries });
     }
 
@@ -3077,7 +3083,7 @@ impl<'a> Engine<'a> {
         use infer::ItemRead;
         use syntax::postgres::protobuf::CommonTableExpr;
         let none = vec![None; count];
-        let Ok(parsed) = crate::stack::parse(sql) else { return Some(none) };
+        let Ok(parsed) = crate::stack::view(sql) else { return Some(none) };
         let with = match parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) {
             Some(NodeEnum::SelectStmt(s)) => s.with_clause.clone(),
             _ => None,
@@ -3396,15 +3402,13 @@ impl<'a> Engine<'a> {
         Some(cardinality::exactly_one(sql, Dialect::Postgres, trust, &catalog).is_ok())
     }
 
-    /// Describe a synthesized statement the way the main one is described, refinement included.
-    /// `Some(None)` is a probe the database refused, which proves nothing.
     /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
     /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
     /// those operands then of no type.
     fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
-        match (self.probe(probe, trust)?, plain) {
+        match (self.draft(probe, trust, false)?, plain) {
             (Some(described), _) => Some(Some(described.columns)),
-            (None, Some(plain)) => Some(self.probe(plain, trust)?.map(|d| {
+            (None, Some(plain)) => Some(self.draft(plain, trust, false)?.map(|d| {
                 let mut columns = d.columns;
                 for at in operands {
                     if let Some(column) = columns.get_mut(*at) {
@@ -3417,12 +3421,26 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Describe a statement the main one holds, or one that selects a column of it, the way the main
+    /// one is described, refinement included. `Some(None)` is a probe the database refused, which
+    /// proves nothing.
     fn probe(&self, sql: &str, trust: &Trust) -> Lazy<Option<DescribedStatement>> {
+        self.probe_as(sql, trust, None)
+    }
+
+    /// [`Engine::probe`] of a statement drafted to read values of another's expressions, with
+    /// whether the groups its aggregates stand for hold a row ([`Trust::drafted`]).
+    fn draft(&self, sql: &str, trust: &Trust, held: bool) -> Lazy<Option<DescribedStatement>> {
+        self.probe_as(sql, trust, Some(held))
+    }
+
+    fn probe_as(&self, sql: &str, trust: &Trust, drafted: Option<bool>) -> Lazy<Option<DescribedStatement>> {
         if self.probing.borrow().iter().any(|p| p == sql) {
             self.assumptions.set(self.assumptions.get() + 1);
             return Some(None);
         }
-        if let Some(outcome) = self.settled.borrow().get(sql) {
+        let key = (sql.to_string(), drafted);
+        if let Some(outcome) = self.settled.borrow().get(&key) {
             return Some(outcome.clone());
         }
         if self.probe_calls.get() >= self.limits.get().calls {
@@ -3437,10 +3455,10 @@ impl<'a> Engine<'a> {
         }
         let assumptions = self.assumptions.get();
         self.probing.borrow_mut().push(sql.to_string());
-        let outcome = self.probe_inner(sql, trust);
+        let outcome = if trust.drafted == drafted { self.probe_inner(sql, trust) } else { self.probe_inner(sql, &Trust { drafted, ..trust.clone() }) };
         self.probing.borrow_mut().pop();
         if let (true, Some(settled)) = (self.assumptions.get() == assumptions, &outcome) {
-            self.settled.borrow_mut().insert(sql.to_string(), settled.clone());
+            self.settled.borrow_mut().insert(key, settled.clone());
         }
         outcome
     }
@@ -3532,8 +3550,8 @@ struct ConflictTarget {
 /// CONSTRAINT name` names its index, and a target with an expression (`(lower(email))`) is matched
 /// against index expressions the build does not compare: neither is one.
 fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
+    let Ok(tree) = parsed.json() else { return Vec::new() };
     fn walk(v: &Value, out: &mut Vec<ConflictTarget>) {
         match v {
             Value::Object(map) => {
@@ -3582,8 +3600,8 @@ fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
 /// other key. A key that only holds a parameter (`case :sort when 'name' then name end`) is none,
 /// and neither is a grouping set's.
 fn constant_keys(sql: &str) -> Vec<(usize, KeyClause, bool)> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
+    let Ok(tree) = parsed.json() else { return Vec::new() };
     fn param(wrapper: &Value) -> Option<usize> {
         let node = wrapper.get("node")?;
         if let Some(p) = node.get("ParamRef") {
@@ -3693,7 +3711,7 @@ fn unmatched_conflict(target: &ConflictTarget, rows: &[Vec<Value>], catalog: &Ca
 fn missing_rows(sql: &str, origins: &[bool], columns: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<bool> {
     let count = origins.len();
     let none = vec![false; count];
-    let Ok(parsed) = crate::stack::parse(sql) else { return none };
+    let Ok(parsed) = crate::stack::view(sql) else { return none };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return none };
     // (the rows RETURNING can name, the target relation, the RETURNING list)
     let shape = |node: &NodeEnum| -> Option<(Rows, String, Vec<syntax::postgres::protobuf::Node>)> {
@@ -3830,7 +3848,7 @@ fn sublink_rows(sql: &str) -> Option<SublinkRows> {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{Node, SetOperation, SubLinkType};
     use syntax::postgres::NodeRef;
-    let parsed = crate::stack::parse(sql).ok()?;
+    let parsed = crate::stack::view(sql).ok()?;
     let (mut tables, mut ctes) = (Vec::new(), Vec::new());
     for (node, _, _, _) in parsed.protobuf.nodes() {
         match node {
@@ -3986,7 +4004,7 @@ enum CheckArg {
 fn check_documents(text: &str, column: &str) -> Vec<(String, Vec<CheckArg>)> {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::Node;
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return Vec::new() };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
     fn uncast<'n>(node: &'n Node, through: &[&str]) -> &'n Node {
@@ -4065,7 +4083,7 @@ pub fn with_values(ty: Type, values: Option<&[String]>, string: bool) -> Type {
 fn refuses_null(text: &str, column: &str) -> bool {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{BoolExprType, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return false };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     fn conjunct(node: &syntax::postgres::protobuf::Node, column: &str) -> bool {
@@ -4099,7 +4117,7 @@ fn refused(column: &str, not_null: bool, checks: Option<&Value>, domains: Option
 fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet<String> {
     use syntax::postgres::protobuf::node::Node as N;
     let strict = |expression: &str| -> Vec<String> {
-        let Ok(parsed) = crate::stack::parse(&format!("SELECT {expression}")) else { return Vec::new() };
+        let Ok(parsed) = crate::stack::view(&format!("SELECT {expression}")) else { return Vec::new() };
         let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
         let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
         let Some(value) = target.val.as_deref() else { return Vec::new() };
@@ -4123,7 +4141,7 @@ fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet
 fn check_items(text: &str, column: &str, casts: bool) -> bool {
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{BoolExprType, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return false };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return false };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return false };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     fn null(node: &syntax::postgres::protobuf::Node, casts: bool) -> bool {
@@ -4164,7 +4182,7 @@ fn check_items(text: &str, column: &str, casts: bool) -> bool {
 fn check_values(text: &str, column: &str, types: (Option<u32>, Option<u32>), trust: &Trust) -> Option<Vec<String>> {
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     /// A cast to a string type that keeps the value whole: one with a length (`varchar(1)`) cuts it,
@@ -4293,7 +4311,7 @@ fn check_json_kinds(text: &str, column: &str, trust: &Trust) -> Vec<&'static str
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{AExprKind, BoolExprType, Node, NullTestType};
-    let Ok(parsed) = crate::stack::parse(&format!("SELECT {text}")) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&format!("SELECT {text}")) else { return Vec::new() };
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
     let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
     let names_column = |node: &Node| matches!(node.node.as_ref(), Some(N::ColumnRef(c)) if matches!(c.fields.as_slice(), [f] if matches!(f.node.as_ref(), Some(N::String(s)) if s.sval == column || s.sval == "value")));
@@ -4353,7 +4371,7 @@ pub fn check_array_values(text: &str, column: &str, types: (Option<u32>, Option<
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{AExprKind, BoolExprType, Node, NullTestType};
     let array_type = types.1.filter(|base| [oid::TEXT_ARRAY, oid::VARCHAR_ARRAY].contains(base))?;
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     /// A cast to a string type, as the server prints one around a column of a domain: with no
@@ -4431,7 +4449,7 @@ pub fn check_non_finite(text: &str, column: &str, types: (Option<u32>, Option<u3
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{a_const::Val, AExprKind, BoolExprType, Node, NullTestType};
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     let check = target.val.as_deref()?;
@@ -4592,7 +4610,7 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
     use crate::resolution::{Kind, Operand};
     use syntax::postgres::protobuf::node::Node as N;
     use syntax::postgres::protobuf::{a_const::Val, AExprKind, BoolExprType, Node, NullTestType};
-    let parsed = crate::stack::parse(&format!("SELECT {text}")).ok()?;
+    let parsed = crate::stack::view(&format!("SELECT {text}")).ok()?;
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     let check = target.val.as_deref()?;
@@ -5213,7 +5231,7 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
             _ => order.push(None),
         }
     }
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     let Some((targets, from, with)) = jsonshape::top_context(top) else { return Vec::new() };
     // A RETURNING list's old and new rows are the target's, read by its name.
@@ -5323,7 +5341,7 @@ fn shown(relation: &str) -> String {
 /// Each INSERT the statement runs, as [`InsertTarget`] reads it: the top statement, a WITH before it
 /// allowed, and every data-modifying WITH query that is an INSERT.
 fn insert_targets(sql: &str) -> Vec<InsertTarget> {
-    let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     // A data-modifying WITH query stands only at the top, where it runs whatever reads it.
     let with = match top {
@@ -5418,7 +5436,7 @@ fn unwritten(target: &InsertTarget, rows: &[Vec<Value>]) -> Option<String> {
 /// operation, whose names are the result's, or a write's `RETURNING`. `None` for any other statement,
 /// and for one the parser does not read.
 fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>> {
-    let parsed = crate::stack::parse(&rewritten.sql).ok()?;
+    let parsed = crate::stack::view(&rewritten.sql).ok()?;
     let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
     let items = match top {
         NodeEnum::SelectStmt(s) => {
@@ -5466,7 +5484,7 @@ fn result_targets(sql: &str, rewritten: &Rewritten) -> Option<Vec<ResultTarget>>
 /// says: the name an alias gives it (`as x`), else a column's own name (the `id` of `mt.id`), else
 /// the target's first word. Nothing from a `*` on, which stands for columns the list does not name.
 fn column_spans(sql: &str, rewritten: &Rewritten) -> Vec<(usize, usize)> {
-    let Ok(parsed) = crate::stack::parse(&rewritten.sql) else { return Vec::new() };
+    let Ok(parsed) = crate::stack::view(&rewritten.sql) else { return Vec::new() };
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
     let Some((items, _, _)) = jsonshape::top_context(top) else { return Vec::new() };
     let targets: Vec<&syntax::postgres::protobuf::ResTarget> = items.iter().map_while(|i| match i.node.as_ref() {
@@ -5540,7 +5558,7 @@ fn word_after_as(text: &str, name: &str) -> Option<(usize, usize)> {
 /// Whether the statement is a COPY that streams through the connection (`FROM STDIN`, `TO
 /// STDOUT`), which no driver's query call carries.
 fn copies_through_the_connection(sql: &str) -> bool {
-    let Ok(parsed) = crate::stack::parse(sql) else { return false };
+    let Ok(parsed) = crate::stack::view(sql) else { return false };
     matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CopyStmt(c)) if c.filename.is_empty())
 }
 

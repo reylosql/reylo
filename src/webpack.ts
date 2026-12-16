@@ -8,6 +8,7 @@ import { dirname } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
 import { readSqlFile } from "./sql-text.ts";
 import { tooling } from "./tooling-loader.ts";
+import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type LoaderContext = {
   resourcePath: string;
@@ -23,6 +24,8 @@ type LoaderContext = {
   emitWarning?(warning: Error): void;
   /** Absent on a host that keeps no result of a loader. */
   cacheable?(flag: boolean): void;
+  /** The options of the rule that applied the loader, which `rule(options)` gives it. */
+  getOptions?(): unknown;
   async(): (error: Error | null, code?: string, map?: unknown) => void;
 };
 
@@ -70,8 +73,9 @@ function check(compilation: Compilation, finishBuild: (build: object) => boolean
  * its statement, and the project's migrations go in the bundle, which `migrate` runs from it. A
  * function, as Reylo's other bundler plugins are, so that options it may take reach the loader.
  */
-export function rule(): { test: RegExp; use: string } {
-  return { test: /\.sql$|(?:^|[\\/])embedded-migrations\.[jt]s$/, use: "reylo/webpack" };
+export function rule(options?: PluginOptions): { test: RegExp; use: string | { loader: string; options: PluginOptions } } {
+  const given = pluginOptions(options);
+  return { test: /\.sql$|(?:^|[\\/])embedded-migrations\.[jt]s$/, use: Object.keys(given).length ? { loader: "reylo/webpack", options: given } : "reylo/webpack" };
 }
 
 export default function reyloSqlLoader(this: LoaderContext, source: string, map?: unknown): void {
@@ -87,12 +91,19 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
   this.cacheable?.(false);
   // reylo's placeholder takes the project's migrations, for `migrate`.
   if (placeholder) {
-    tooling(root).then((t) => t.embeddedModule(root)).then(
-      ({ code, watched, dirs, warning }) => {
+    let named: { dir: string; named: boolean };
+    try {
+      named = migrationsRoot(pluginOptions(this.getOptions?.()), root);
+    } catch (error) {
+      return done(error as Error);
+    }
+    tooling(root).then((t) => t.embeddedModule(named.dir, named.named)).then(
+      ({ code, watched, dirs, warning, error }) => {
         if (warning) this.emitWarning?.(new Error(warning));
         for (const file of watched) this.addDependency(file);
         // A migration added or removed rebuilds it, as an edit to one does.
         for (const dir of dirs) (this.addContextDependency ?? this.addDependency).call(this, dir);
+        if (error !== undefined) return done(new Error(`reylo: ${error}`));
         done(null, code);
       },
       (error: Error) => done(error),

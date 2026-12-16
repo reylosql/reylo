@@ -55,8 +55,8 @@ const HELD: Record<Dialect, string[]> = {
   sqlserver: [],
 };
 
-/** "reylo/module", which a module a build step writes imports, from the sources. */
-const ALIAS = { "reylo/module": join(ROOT, "src", "module.ts"), reylo: join(ROOT, "src", "index.ts") };
+/** "reylo/module", "reylo/clauses" and "reylo", from the sources. */
+const ALIAS = { "reylo/module": join(ROOT, "src", "module.ts"), "reylo/clauses": join(ROOT, "src", "clauses.ts"), reylo: join(ROOT, "src", "index.ts") };
 
 /** The module a build step writes for a statement of one int column, on each dialect's usual driver alone: pg, mysql2, better-sqlite3. */
 const MODULE: Record<Dialect, string> = {
@@ -240,4 +240,80 @@ test("count() reads its number on MySQL in a process of its own", { skip: mysqlL
 test("count() reads its number on SQLite in a process of its own", async () => {
   const sqlite = `import { defineSqliteQuery, syncSqliteDriver } from "reylo/module";\nconst q = defineSqliteQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [syncSqliteDriver] });`;
   assert.equal(await counted(sqlite, `const { DatabaseSync } = await import("node:sqlite");\nconst db = new DatabaseSync(":memory:");`, "runSync", "db.close()"), COUNTS);
+});
+
+test("importing clauses and count from reylo or reylo/clauses bundles only the clause writer, never migrate or dialect drivers", async () => {
+  for (const specifier of ["reylo", "reylo/clauses"]) {
+    const { metafile } = await build({
+      stdin: { contents: `import { count, limit, offset, orderBy, sql, where } from ${JSON.stringify(specifier)};\nexport { count, limit, offset, orderBy, sql, where };\n`, resolveDir: ROOT },
+      bundle: true,
+      minify: true,
+      platform: "node",
+      format: "esm",
+      write: false,
+      metafile: true,
+      alias: ALIAS,
+      logLevel: "silent",
+    });
+    const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
+    for (const forbidden of [/^src\/migrate/, /^src\/decode/, /^src\/error-codes/, /^src\/errors\.ts$/, /^src\/build-time\.ts$/, /^src\/codecs\.ts$/, /^src\/postgres-types\.ts$/]) {
+      assert.deepEqual(files.filter((f) => forbidden.test(f)), [], `${specifier} pulled ${forbidden}`);
+    }
+    assert.ok(files.includes("src/clauses-core.ts"), specifier);
+  }
+});
+
+test("unbundled ESM imports of reylo/clauses and reylo/module never load the migrate WebAssembly module or error tables", () => {
+  const loaded = (entry: string): string[] => {
+    const out = fresh(`import { registerHooks } from "node:module";
+const files = new Set();
+registerHooks({
+  resolve(specifier, context, next) {
+    const r = next(specifier, context);
+    const i = r.url.indexOf("/src/");
+    if (i !== -1) files.add(r.url.slice(i + 5));
+    return r;
+  },
+});
+await import(${JSON.stringify(pathToFileURL(join(ROOT, "src", entry)).href)});
+console.log(JSON.stringify([...files].sort()));`);
+    return JSON.parse(out) as string[];
+  };
+  const clauses = loaded("clauses.ts");
+  assert.ok(!clauses.some((f) => f.startsWith("migrate") || f.startsWith("decode") || f.startsWith("error-codes") || f === "errors.ts" || f === "build-time.ts" || f === "codecs.ts" || f === "postgres-types.ts" || f === "stream.ts"), clauses.join(", "));
+  const mod = loaded("module.ts");
+  assert.ok(!mod.some((f) => f.startsWith("migrate") || f === "errors.ts" || f === "error-codes-mysql.ts" || f === "error-codes-postgres.ts" || f === "error-codes-clickhouse.ts" || f === "build-time.ts" || f === "stream.ts"), mod.join(", "));
+});
+
+test("importing only sql from a bundler .sql module drops definePostgresQuery and the run time", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reylo-pure-module-"));
+  try {
+    writeFileSync(
+      join(dir, "q.mjs"),
+      `import { definePostgresQuery, readNumber, pgDriver } from "reylo/module";\nexport const sql = "select 1 as n";\nexport const raw = "select 1 as n\\n";\nexport const params = [];\nexport default /* @__PURE__ */ definePostgresQuery({ sql: raw, params, cardinality: "one", text: sql, columns: [["n", "int"]], readers: { int: readNumber }, drivers: [pgDriver] });\n`,
+    );
+    writeFileSync(
+      join(dir, "mssql_q.mjs"),
+      `import { defineSqlserverQuery } from "reylo/module";\nimport ReyloMssql from "mssql";\nexport const sql = "select @p1 as n";\nexport const raw = "select :id as n\\n";\nexport const params = ["id"];\nexport default /* @__PURE__ */ defineSqlserverQuery({ sql: raw, params, cardinality: "one", text: sql, order: ["id"], columns: [["n", "int"]], libraries: { get mssql() { return ReyloMssql.TYPES; } } });\n`,
+    );
+    for (const [file, pattern] of [["./q.mjs", /select 1 as n/], ["./mssql_q.mjs", /select @p1 as n/]] as const) {
+      const { metafile, outputFiles } = await build({
+        stdin: { contents: `import { sql } from ${JSON.stringify(file)};\nexport { sql };\n`, resolveDir: dir },
+        bundle: true,
+        minify: true,
+        platform: "node",
+        format: "esm",
+        external: ["mssql"],
+        write: false,
+        metafile: true,
+        alias: ALIAS,
+        logLevel: "silent",
+      });
+      const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
+      assert.deepEqual(files, [], file);
+      assert.match(outputFiles[0]!.text, pattern, file);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
