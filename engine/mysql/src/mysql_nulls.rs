@@ -22,7 +22,9 @@
 //! NULL. Measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `select u.id, p.m from users u left join
 //! (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null` returns
 //! every user, with NULL in `m` for those with no post, and so does `where u.id = p.m` with `2 as
-//! m`. So a test proves the row of the column it tests only where that column [`tracks`] it.
+//! m`. Read as a date or a time it is its expression's value on such a row too, whatever it reads:
+//! `where year(p.day) = 2020` returns them with `coalesce(at, '2020-01-01') as day`. So a test
+//! proves the row of the column it tests only where that column [`tracks`] it.
 
 use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
@@ -181,8 +183,7 @@ impl<'a> Scope<'a> {
 
     /// Whether an expression reads only columns that [`Scope::tracks`] says prove their row.
     fn reads_tracked(&self, e: &Expr) -> bool {
-        let mut read = Read::default();
-        walk(e, &mut read) && read.columns.iter().all(|c| self.tracks(c))
+        read(e).is_some_and(|columns| columns.iter().all(|c| self.tracks(c)))
     }
 }
 
@@ -280,15 +281,15 @@ struct Reading {
 /// Whether the query `q` of a FROM item gives its column `name` as a test of it reads it
 /// ([`tracks`]), the column at `name`'s place among `renames` (in lower case) where the item
 /// renames its columns. MySQL materializes the queries [`crate::mysql_keys::materialized`] names,
-/// and their columns are as they are stored. Merged, a column of the
-/// item's own FROM read as it is passes on whether it is NULL. Any other column holds where what it
-/// reads does, and where an outer join around may null-extend its row, only if it is no constant
-/// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
-/// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
-/// that is never NULL (`Item_func_isnull`); and none holds that calls what may give another value
-/// each time, which MySQL calls again where the column is read. `1 + 1`, `2`, a parameter, a subquery and a column of
-/// the query around it read none. A column the query may hold under a name no item writes (`1 +
-/// 1`, named by its text) is not known to be another item's, a wildcard's included.
+/// and their columns are as they are stored. Merged, a column is its expression, computed where it
+/// is read. One of the item's own FROM read as it is passes on whether it is NULL. Any other holds
+/// where what it reads does, and where an outer join around may null-extend its row, only if the
+/// expression is itself NULL there, for a column of its own rows that tracks them and that it is
+/// NULL for ([`answering`]): what reads the column may not ask whether the row is there. `1 + 1`,
+/// a parameter, a subquery, `id is null`, `coalesce(at, now())` and a column of the query around
+/// it are not. None holds that calls what may give another value each time, or that is a
+/// [`floating_cast`]. A column the query may hold under a name no item writes (`1 + 1`, named by
+/// its text) is not known to be another item's, a wildcard's included.
 fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
     let mut scope = ctes.to_vec();
     scope.extend(declared(q));
@@ -389,16 +390,11 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         }
         // A call the engine cannot vouch gives one value ([`crate::mysql_keys::calls_unvouched`])
         // is called again where the column is read, after the test, and may give NULL there.
-        let mut read = Read::default();
-        if !walk(e, &mut read) || crate::mysql_keys::calls_unvouched(e) {
-            return false;
-        }
-        for columns in [&mut read.columns, &mut read.rows] {
-            columns.sort_unstable();
-            columns.dedup();
-        }
-        let holds = read.columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
-        return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, cx, true, reading.outer, depth)));
+        let Some(mut columns) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e) && !floating_cast(e)) else { return false };
+        columns.sort_unstable();
+        columns.dedup();
+        let holds = columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        return holds && (!reading.extended || answering(e).into_iter().filter_map(parts).any(|c| mine(&c) && tracks(&c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
     // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
     // hold, or a bare name's.
@@ -473,49 +469,31 @@ fn parts(e: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// What an expression reads outside its subqueries ([`walk`]).
-#[derive(Default)]
-struct Read {
-    /// The columns it names, each as its parts in lower case.
-    columns: Vec<Vec<String>>,
-    /// Those it names outside an IS NULL, IS UNKNOWN or `isnull()`.
-    rows: Vec<Vec<String>>,
+/// The columns an expression names outside its subqueries, each as its parts in lower case; `None`
+/// where it has a part this does not read.
+fn read(e: &Expr) -> Option<Vec<Vec<String>>> {
+    let mut columns = Vec::new();
+    walk(e, &mut columns).then_some(columns)
 }
 
-/// Read an expression into `out`; false where it has a part this does not read.
-fn walk(e: &Expr, out: &mut Read) -> bool {
-    fn all(exprs: &[&Expr], out: &mut Read) -> bool {
+/// Read an expression's columns into `out` ([`read`]); false where it has a part this does not read.
+fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
+    fn all(exprs: &[&Expr], out: &mut Vec<Vec<String>>) -> bool {
         exprs.iter().fold(true, |whole, e| walk(e, out) && whole)
     }
     match e {
         _ if crate::mysql::is_variable(e) => true,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            out.columns.extend(parts(e));
-            out.rows.extend(parts(e));
+            out.extend(parts(e));
             true
         }
-        Expr::IsNull(x) | Expr::IsUnknown(x) => {
-            let before = out.rows.len();
-            let whole = walk(x, out);
-            out.rows.truncate(before);
-            whole
-        }
-        Expr::Function(f) if crate::mysql::builtin(f) == "isnull" => {
-            let before = out.rows.len();
-            let (args, whole) = crate::mysql::call_args(f);
-            let whole = all(&args, out) && whole;
-            out.rows.truncate(before);
-            whole
-        }
         Expr::MatchAgainst { columns, .. } => {
-            for name in columns {
-                let read: Vec<String> = name.0.iter().filter_map(|p| match p {
+            out.extend(columns.iter().map(|name| {
+                name.0.iter().filter_map(|p| match p {
                     ast::ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
                     _ => None,
-                }).collect();
-                out.columns.push(read.clone());
-                out.rows.push(read);
-            }
+                }).collect()
+            }));
             true
         }
         Expr::Value(_) | Expr::TypedString { .. } | Expr::Subquery(_) | Expr::Exists { .. } => true,
@@ -529,6 +507,8 @@ fn walk(e: &Expr, out: &mut Read) -> bool {
         | Expr::Extract { expr: x, .. }
         | Expr::Ceil { expr: x, .. }
         | Expr::Floor { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsUnknown(x)
         | Expr::IsNotNull(x)
         | Expr::IsNotUnknown(x)
         | Expr::IsTrue(x)
@@ -981,16 +961,18 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
 /// time where it reads a time from one that is NULL: measured on 8.4.11, `second(cast(NULL as
 /// double))` is 0, `extract(second from …)` too, and `cast(… as time)` of one is `00:00:00`, in 18
 /// of the date and time functions of [`STRICT_FUNCTIONS`] (and with no NO_ZERO_DATE in the mode,
-/// those that give a date). So does a CASE that may give one. Read through an operator it is NULL
-/// (`second(-cast(NULL as double))`). Rather than keep a list of the functions that read a time,
-/// which a release may lengthen, [`answering`] follows no call or cast into one, an operator's
-/// operand still.
+/// those that give a date). So does what may give one back as it is: a CASE, an IF or a unary
+/// plus. Read through any other operator it is NULL (`second(-cast(NULL as double))`). Rather than
+/// keep a list of the functions that read a time, which a release may lengthen, [`answering`]
+/// follows no call or cast into one, an operator's operand still.
 fn floating_cast(e: &Expr) -> bool {
     use ast::DataType as T;
     let floating = |t: &T| matches!(t, T::Float(_) | T::FloatUnsigned(_) | T::Float4 | T::Float8 | T::Float32 | T::Float64 | T::Real | T::RealUnsigned | T::Double(_) | T::DoubleUnsigned(_) | T::DoublePrecision | T::DoublePrecisionUnsigned);
     match strip(e) {
         Expr::Cast { data_type, .. } | Expr::Convert { data_type: Some(data_type), .. } => floating(data_type),
         Expr::Case { conditions, else_result, .. } => conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).any(floating_cast),
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => floating_cast(expr),
+        Expr::Function(f) if crate::mysql::builtin(f) == "if" => crate::mysql::call_args(f).0.into_iter().skip(1).any(floating_cast),
         _ => false,
     }
 }
@@ -1429,6 +1411,10 @@ mod tests {
             // name of the table it reads, which no RECURSIVE makes read itself.
             format!("select p.m {join} (select user_id, (select count(*) from posts) as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("with posts as (select user_id, 2 as m from posts) select p.m {join} posts p on p.user_id = u.id where u.id = p.m"),
+            // One that gives a value for a NULL row, which a date or time is read from all the same.
+            format!("select p.m {join} (select user_id, coalesce(at, '2020-01-01') as m from posts) p on p.user_id = u.id where year(p.m) = 2020"),
+            format!("select p.m {join} (select user_id, case when at is null then now() else at end as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select id, match (title) against ('a') as m from posts) p on p.id = u.id where p.m > 0"),
             // SELECT ALL is merged, as a SELECT that says nothing is.
             format!("select p.m {join} (select all user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
         ] {
@@ -1441,7 +1427,6 @@ mod tests {
         for sql in [
             format!("select p.m {join} (select user_id, user_id + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("select p.m {join} (select user_id, (id is null) + id as m from posts) p on p.user_id = u.id where p.m is not null"),
-            format!("select p.m {join} (select id, match (title) against ('a') as m from posts) p on p.id = u.id where p.m > 0"),
             format!("select p.m {join} (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.user_id is not null"),
             format!("select p.m {join} (select user_id, user_id as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("select p.m {join} (select user_id, count(*) as m from posts group by user_id) p on p.user_id = u.id where p.m > 0"),
@@ -1504,6 +1489,11 @@ mod tests {
         ] {
             assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
         }
+        // A floating cast, which a time is read from where it is NULL.
+        for cast in ["cast(n as double)", "+convert(n, float)", "case when id > 0 then cast(n as real) end", "if(id > 0, cast(n as double), 0)"] {
+            assert_eq!(tested(&query(&format!("select s.v from (select id, {cast} as v from posts) s where second(s.v) is not null")), &none()), Vec::<usize>::new(), "{cast}");
+        }
+        assert_eq!(tested(&query("select s.v from (select id, n * 1.5 as v from posts) s where second(s.v) is not null"), &none()), vec![0]);
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
         // A view's own query, as the server stores it, its names qualified with its schema.
