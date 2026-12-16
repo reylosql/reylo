@@ -1,6 +1,6 @@
-// Clauses a query takes with `.extend(...)`: the file's statement as written, inside a query of
-// Reylo's that filters, sorts, pages or counts the rows it returns. The statement itself is never
-// rewritten. A filter or a sort is a fragment of the app's own SQL, in the database's own dialect,
+// Clauses a query takes with `.extend(...)`, and the count `count(query)` puts around one: the file's
+// statement as written, inside a query of Reylo's that filters, sorts, pages or counts the rows it
+// returns. The statement itself is never rewritten. A filter or a sort is a fragment of the app's own SQL, in the database's own dialect,
 // written with the `where` or `orderBy` tag: a column taken from a query (`posts.$title`) is written
 // as its name in the query around the statement, and every other value is bound as a parameter, so
 // no value is ever written into the text. A filter only removes rows, so the file's types hold for every row the
@@ -11,6 +11,7 @@ import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.
 import { ParameterError, readNumber, type Kind, type Readers } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
+import type { Plan } from "./codecs.ts";
 
 // What marks a column, a fragment and a clause: registered symbols, which no JSON a request carries
 // can hold, so a value the app binds is never read as SQL, and a query another copy of reylo built
@@ -47,23 +48,21 @@ export interface Fragment<Need = any> {
 /** Where a clause goes in the query around the statement. */
 export type Stage = "where" | "order" | "limit" | "offset" | "count";
 
-/** What `.extend` hands a clause's `assemble`: each clause of the query, in the order they were given. `readers` are Postgres's readers of the column the clause makes, which `.extend` installs whichever clause's `assemble` writes the query. */
+/** What `.extend` hands a clause's `assemble`: each clause of the query, in the order they were given. `readers` are Postgres's readers of the column a count makes, which `count()` installs. */
 export type ClauseBody = { readonly stage: Stage; readonly fragment?: Fragment; readonly n?: number; readonly assemble: Assemble; readonly readers?: Readers };
 
 /** The query module of `module` with `clauses`: the one function every clause carries. */
 export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]) => QueryModule<D>;
 
 /**
- * A clause a query takes with `.extend(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
- * the columns it names, which the query's rows must hold (any, for an annotation that takes every
- * clause); `Out` is `count` for a clause whose query returns one number.
+ * A clause a query takes with `.extend(...)`: `where`, `orderBy`, `limit`, `offset`. `Need` is the
+ * columns it names, which the query's rows must hold (any, for an annotation that takes every clause).
  *
  * @preview A new release may change it.
  */
-export interface Clause<Need = any, Out extends "rows" | "count" = "rows"> {
+export interface Clause<Need = any> {
   readonly [CLAUSE]: ClauseBody;
   readonly "~need"?: (row: Need) => void;
-  readonly "~out"?: Out;
 }
 
 type Intersection<U> = (U extends unknown ? (u: U) => void : never) extends (i: infer I) => void ? I : never;
@@ -128,12 +127,10 @@ export function offset(n: number): Clause {
 }
 
 /**
- * Counts the rows, after the query's filters: `.extend(where`…`, count())` returns one number.
- *
- * @preview A new release may change it.
+ * The count `count(query)` puts around a query, after its filters: one number, which on Postgres is
+ * a float, whose text is read as a number. It is no clause `.extend()` takes, which refuses it.
  */
-export function count(): Clause<unknown, "count"> {
-  // A count on Postgres is a float, whose text is read as a number.
+export function countClause(): Clause {
   return { [CLAUSE]: { stage: "count", assemble, readers: { float: readNumber } } };
 }
 
@@ -188,21 +185,28 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   const reject = (why: string): never => {
     throw new ParameterError(`${where}${why}`);
   };
+  // A count is one number, which has no rows left to filter, sort, page or count again.
+  const counts = given.some((c) => c[CLAUSE].stage === "count");
+  if (module.composed?.clauses.some((c) => c[CLAUSE].stage === "count")) {
+    refuse(counts ? "count() takes a query that returns a list of rows, and this one is a count already." : "A count takes no clauses: give them to the query it counts, as count(posts.extend(where`…`)).");
+  }
+  // What the query around the statement needs of it, whether it filters, sorts, pages or counts its rows.
+  const subject = counts ? "count() takes a query" : "A query takes clauses";
   const dialect: Dialect = query.dialect;
-  // The clauses write Postgres's, MySQL's and SQLite's placeholders and paging, and no other dialect's.
-  if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") return refuse(`A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging they write, and this is a ${dialect === "clickhouse" ? "ClickHouse" : "SQL Server"} statement.`);
+  // The query around the statement writes Postgres's, MySQL's and SQLite's placeholders and paging, and no other dialect's.
+  if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") return refuse(`${subject} on Postgres, MySQL and SQLite, whose placeholders and paging Reylo writes, and this is a ${dialect === "clickhouse" ? "ClickHouse" : "SQL Server"} statement.`);
   // The rows the clauses filter are the statement's, so its cardinality is theirs.
-  if (query.cardinality !== "many") refuse(`A query takes clauses where it returns a list of rows, and this statement returns ${query.cardinality === "none" ? "none" : "one row at most"}.`);
+  if (query.cardinality !== "many") refuse(`${subject} where it returns a list of rows, and this statement returns ${query.cardinality === "none" ? "none" : "one row at most"}.`);
   // The engine says what about a query a query around it would undo, for a statement it read as a
   // query; a module without it holds another statement, or was built before reylo said.
   const outer = query.outer;
-  if (outer === undefined) refuse("A query takes clauses where Reylo read its statement as a query, and this one is not, or its module was built by an earlier reylo: build it again with this version of reylo (reylo generate typescript writes the files it wrote). A query defined by hand passes outer: {} with defineQuery to say it is a query that ends with no order by or limit.");
-  if (outer!.limit) refuse("A query takes limit() and offset() where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.");
-  if (outer!.order) refuse("A query takes clauses where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: leave the order by out of the file.");
-  if (outer!.lock) refuse("A query takes clauses where its statement locks no rows, and this one locks the rows it reads, every one before the clauses filter them.");
-  if (outer!.writes) refuse("A query takes clauses where its statement only reads, and this one writes in its with, which a database takes only at the top of a statement.");
-  if (query.value) refuse("A query takes clauses over its columns, and this statement returns one value per row, a column it gives no name: name it with `as`.");
-  if (query.columns === undefined) refuse("A query takes clauses over its columns, and a query defined by hand without its columns names none.");
+  if (outer === undefined) refuse(`${subject} where Reylo read its statement as a query, and this one is not, or its module was built by an earlier reylo: build it again with this version of reylo (reylo generate typescript writes the files it wrote). A query defined by hand passes outer: {} with defineQuery to say it is a query that ends with no order by or limit.`);
+  if (outer!.limit) refuse(`${counts ? subject : "A query takes limit() and offset()"} where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.`);
+  if (outer!.order) refuse(`${subject} where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: leave the order by out of the file.`);
+  if (outer!.lock) refuse(`${subject} where its statement locks no rows, and this one locks the rows it reads, every one before ${counts ? "the count counts" : "the clauses filter"} them.`);
+  if (outer!.writes) refuse(`${subject} where its statement only reads, and this one writes in its with, which a database takes only at the top of a statement.`);
+  if (query.value) refuse(`${subject} over its columns, and this statement returns one value per row, a column it gives no name: name it with \`as\`.`);
+  if (query.columns === undefined) refuse(`${subject} over its columns, and a query defined by hand without its columns names none.`);
   // A query around the statement reads its columns by name, which a database refuses (MySQL) or
   // reads as ambiguous (Postgres) where two share one. MySQL and SQLite compare column names
   // without regard to case, SQLite its ASCII letters alone, and SQLite renames the second.
@@ -211,17 +215,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   for (const [name] of query.columns!) {
     const folded = dialect === "postgres" ? name : dialect === "sqlite" ? name.replace(/[A-Z]/g, (c) => c.toLowerCase()) : name.toLowerCase();
     const first = seen.get(folded);
-    if (first !== undefined) refuse(`A query takes clauses over its columns by name, and it returns two named "${first}"${first === name ? "" : ` and "${name}"`}: name one with \`as\`.`);
+    if (first !== undefined) refuse(`${subject} over its columns by name, and it returns two named "${first}"${first === name ? "" : ` and "${name}"`}: name one with \`as\`.`);
     seen.set(folded, name);
     names.add(name);
   }
   // The clauses go in the query's order, so one given after a later stage would go before it: a
-  // filter or a sort after the page, or anything after the count.
+  // filter or a sort after the page.
   let last: Stage = "where";
   const once = new Set<Stage>();
   for (const c of clauses) {
     const stage = c[CLAUSE].stage;
-    if (RANK[stage] < RANK[last]) reject(`${NAME[stage]} can't come after ${NAME[last]}: a query filters and sorts its rows, then pages them, then counts them, so give it before.`);
+    if (RANK[stage] < RANK[last]) reject(`${NAME[stage]} can't come after ${NAME[last]}: a query filters and sorts its rows, then pages them, so give it before.`);
     if (stage !== "where" && stage !== "order") {
       if (once.has(stage)) reject(`A query takes one ${NAME[stage]}.`);
       once.add(stage);
@@ -229,7 +233,8 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     if (RANK[stage] > RANK[last]) last = stage;
   }
   const counting = once.has("count");
-  if (counting && (once.has("limit") || once.has("offset"))) reject("count() counts the rows a query's filters keep, and takes no limit() or offset().");
+  // The query a count goes around is the code's, so one that pages is the code's error.
+  if (counting && (once.has("limit") || once.has("offset"))) refuse("count() counts the rows a query's filters keep, and takes a query with no limit() or offset(): count the query before it pages them.");
   const base = compile(query);
   const quote = dialect === "mysql" ? (n: string) => `\`${n.replaceAll("`", "``")}\`` : (n: string) => `"${n.replaceAll('"', '""')}"`;
   // The statement up to its last token, where the engine found one followed by semicolons or
@@ -252,13 +257,16 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // names: the SQL it writes is a stand-in, which the placeholder replaces once the text is whole, so
   // that each placeholder's mark is its own and never a `?` or a `$1` inside a column's name.
   const taken = new Set(base.order);
-  const bind = (v: unknown, kind: Kind, name: string): string => {
+  // The cast written around each bound value's placeholder, in the order they stand in the text.
+  const casts: (readonly [string, string] | undefined)[] = [];
+  const bind = (v: unknown, kind: Kind, name: string, type?: EngineType, codec?: Plan, cast?: readonly [string, string]): string => {
+    casts.push(cast);
     let bound = `with.${name}`;
     for (let n = 2; taken.has(bound); n++) bound = `with.${name}.${n}`;
     taken.add(bound);
     order.push(bound);
     fixed[bound] = v;
-    inputs[bound] = { type: { kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType, kind, nullable: true };
+    inputs[bound] = { type: type ?? ({ kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType), kind, nullable: true, ...(codec === undefined ? {} : { codec }) };
     return STAND_IN;
   };
   // A fragment's text read as its database reads it: a value written inside a string, a quoted name
@@ -289,11 +297,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       else if (v !== null && typeof v === "object" && Symbol.for("reylo.module") in v) reject(`A ${stage} holds a query at its value ${i + 1}: a clause binds values, so write a subquery as SQL in the fragment.`);
       // A fragment's value has no SQL type of its own, so it goes to the driver as it is: a Date,
       // a decimal or an object reaches each driver as one of its own choosing (node:sqlite reads an
-      // object as its named parameters), so the app writes the text it means.
+      // object as its named parameters), so the app writes the text it means. A value whose class
+      // is a codec's type (a Temporal value, a decimal library's) names its type, and binds as a
+      // parameter of that type takes it, through the codecs' run time its module passes.
       else {
-        const what = unbindable(v, dialect);
-        if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
-        out += bind(v, "unknown", `${stage}.${i + 1}`);
+        const binding = query.codecRuntime?.bindingOf?.(v, dialect);
+        if (typeof binding === "object") out += bind(v, binding.kind, `${stage}.${i + 1}`, binding.type, binding.plan, binding.cast);
+        else {
+          const what = binding ?? unbindable(v, dialect);
+          if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value, and a value of a type js.codecs gives (a Temporal value, a decimal library's) where the query returns or takes one and its database has a column of that type. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
+          out += bind(v, "unknown", `${stage}.${i + 1}`);
+        }
       }
       out += strings[i + 1] ?? "";
     });
@@ -325,15 +339,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   if (limited) text += ` limit ${bind(rows(limited[CLAUSE].n, "limit()"), "int", "limit")}`;
   else if (offsetted && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
   if (offsetted) text += ` offset ${bind(rows(offsetted[CLAUSE].n, "offset()"), "int", "offset")}`;
-  // Each stand-in as the dialect's placeholder, its mark at its place in the text, which a driver
-  // that takes the statement in pieces or writes values into it reads.
+  // Each stand-in as the dialect's placeholder, inside the cast its value takes, its mark at its
+  // place in the text, which a driver that takes the statement in pieces or writes values into it reads.
   const head = opening.length + inner.length;
   let written = text.slice(0, head);
   for (const [i, piece] of text.slice(head).split(STAND_IN).entries()) {
     if (i > 0) {
       const placeholder = dialect === "postgres" ? `$${++next}` : "?";
+      const [before, after] = casts[i - 1] ?? ["", ""];
+      written += before;
       marks.push([written.length, written.length + placeholder.length]);
-      written += placeholder;
+      written += placeholder + after;
     }
     written += piece;
   }
@@ -374,7 +390,9 @@ function unbindable(v: unknown, dialect: "postgres" | "mysql" | "sqlite"): strin
   if (Object.prototype.toString.call(v) === "[object Uint8Array]") return undefined;
   // A Postgres array may nest, for a column of more than one dimension.
   if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
-  return v instanceof Date ? "a Date" : "an object";
+  if (v instanceof Date) return "a Date";
+  const temporal = /^\[object (Temporal\.\w+)\]$/.exec(Object.prototype.toString.call(v));
+  return temporal ? `a ${temporal[1]}` : "an object";
 }
 
 /** What a reading of SQL text found: which characters are code, the comments, and whether it ends in code, in a line comment, or inside a string, a quoted name or a block comment. */

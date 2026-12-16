@@ -3,6 +3,12 @@ import { DecodeError, ParameterError } from "./values.ts";
 /** A stream can read the module of a query built by another copy of Reylo. */
 export const MODULE = Symbol.for("reylo.module");
 
+/**
+ * A query's own count, which the copy of Reylo that built the query makes: that copy's run time
+ * reads the count's rows, with the reader of its number the count installs there.
+ */
+export const COUNTED = Symbol.for("reylo.count");
+
 /** Prefix Reylo's parameter and decoding errors with the SQL file. Leave driver errors alone. */
 export function errorsAt(where: string) {
   return function named(error: unknown): unknown {

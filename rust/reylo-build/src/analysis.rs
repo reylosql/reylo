@@ -257,7 +257,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
         Some(url) => (Some(url.to_string()), "--url".to_string()),
         None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
-    let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
+    let cache = project.home()?.join(".cache");
     let located = Located {
         root: project.root.clone(),
         cache,
@@ -280,7 +280,7 @@ fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String
 /// migrations, lock and `schema.sql` are.
 pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    let home = home_of(&project);
+    let home = project.home()?;
     Ok((project.root, home))
 }
 
@@ -288,17 +288,13 @@ pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
 /// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
 pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
-    Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
+    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.file))
 }
 
 /// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
 /// place of `schema.sql`.
 pub fn declares_schema(dir: &Path) -> Result<bool, String> {
     Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
-}
-
-pub(crate) fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
-    project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
 
 /// Why a project whose files are in `home` (`shown` as its messages write it) can't have its
@@ -336,8 +332,8 @@ fn shell_word(path: &str) -> String {
 /// schema and migrations in the project's `reylo/` directory, each where it exists.
 pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     let Ok(project) = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect()) else { return Vec::new() };
-    let home = home_of(&project);
-    let own = [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")];
+    // A `dir` that names a variable nothing sets has no files of its own yet; its build is refused, and runs again once a file that may set it changes.
+    let own = project.home().map(|home| [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")]).into_iter().flatten();
     project.file.iter().cloned().chain(project.env_files().iter().cloned()).chain(own).filter(|p| p.exists()).collect()
 }
 
@@ -750,7 +746,7 @@ fn sha256(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
+    use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
 
     #[test]
@@ -988,5 +984,22 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A build and `reylo::migrate!()` read each key's variables as the command line does, from the
+    /// environment, then the env files, and refuse a key they read that needs one nothing sets.
+    #[test]
+    fn the_project_s_files_and_what_the_migrations_leave_out_read_their_variables() {
+        let root = std::env::temp_dir().join(format!("reylo-build-variables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "REYLO_BUILD_TEST_DIR=db\nREYLO_BUILD_TEST_TABLE=audit_*\n").unwrap();
+        std::fs::write(root.join(".reylo.yaml"), "dir: ${REYLO_BUILD_TEST_DIR}\nmigrate:\n  exclude:\n    tables: [${REYLO_BUILD_TEST_TABLE}]\nshadow_url: ${REYLO_BUILD_TEST_UNSET_SHADOW}\n").unwrap();
+        // A build never reads `shadow_url`, so the variable it needs refuses nothing.
+        assert_eq!(home(&root).unwrap(), (root.clone(), root.join("db")));
+        assert_eq!(exclude(&root).unwrap().0, r#"{"tables":["audit_*"]}"#);
+        std::fs::write(root.join(".env"), "").unwrap();
+        assert_eq!(home(&root).unwrap_err(), ".reylo.yaml: \"dir\" names ${REYLO_BUILD_TEST_DIR}, which neither the environment nor .env.local nor .env sets.");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

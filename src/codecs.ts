@@ -649,7 +649,93 @@ function pastMicroseconds(codec: Codec, v: unknown): boolean {
  * define function where its statement holds a value a codec gives another type, so that an app none
  * of whose statements has one bundles none of this module.
  */
-export const codecRuntime = { decodePlan, decodeCodecs, encodePlan };
+export const codecRuntime = { decodePlan, decodeCodecs, encodePlan, bindingOf };
+
+/**
+ * The codecs whose type is a class of its own, so that a value names its codec by its class alone,
+ * and the type a parameter of each has on each database where a column takes the codec: what a
+ * clause (src/clauses.ts) binds such a value as, through the path a parameter of a statement
+ * takes. tests/codecs.test.ts holds each to `leafCodec`. SQLite has no column of these types, and
+ * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no time of day (its
+ * TIME is a duration) and no network address.
+ */
+export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = {
+  date: { postgres: { kind: "date", label: "date" }, mysql: { kind: "date", label: "date" } },
+  time: { postgres: { kind: "time", label: "time" } },
+  datetime: { postgres: { kind: "datetime", label: "timestamp" }, mysql: { kind: "datetime", label: "datetime" } },
+  instant: { postgres: { kind: "instant", label: "timestamptz" } },
+  duration: { postgres: { kind: "duration", label: "interval" }, mysql: { kind: "duration", label: "time" } },
+  ...Object.fromEntries((["decimal.js", "bignumber.js", "big.js"] as const).map((library) => [`decimal:${library}`, { postgres: { kind: "decimal", label: "numeric" }, mysql: { kind: "decimal", label: "decimal" } }])),
+  "vector:float32": {
+    postgres: { kind: "array", label: "vector", element: { type: { kind: "float", exponent_bits: 8, mantissa_bits: 23 } } },
+    mysql: { kind: "array", label: "vector", element: { type: { kind: "float", exponent_bits: 8, mantissa_bits: 23 } } },
+  },
+  "vector:float16": { postgres: { kind: "array", label: "halfvec", element: { type: { kind: "float", exponent_bits: 5, mantissa_bits: 10 } } } },
+  "inet:ip-address": { postgres: { kind: "union", label: "inet", members: [{ kind: "string", format: "ipv4" }, { kind: "string", format: "ipv6" }] } as EngineType },
+};
+
+/** The codec whose class `v` is a value of, told as a parameter of the codec tells it: a Temporal value, a decimal library's, a vector's typed array, an ip-address; undefined for any other value. */
+function classCodec(v: unknown): Codec | undefined {
+  if (v === null || typeof v !== "object") return undefined;
+  const t = tag(v);
+  for (const [codec, name] of Object.entries(TEMPORAL)) if (t === `[object Temporal.${name}]`) return codec as Codec;
+  for (const [codec, name] of Object.entries(VECTOR_CLASS)) if (t === `[object ${name}]`) return codec as Codec;
+  // bignumber.js's values hold big.js's fields too, so it is told first.
+  for (const codec of ["decimal:decimal.js", "decimal:bignumber.js", "decimal:big.js"] as const) if (isDecimalValue(codec, undefined, v)) return codec;
+  const o = v as Partial<AddressValue>;
+  return typeof o.address === "string" && typeof o.subnetMask === "number" && typeof o.correctForm === "function" ? "inet:ip-address" : undefined;
+}
+
+/**
+ * How a value whose class is a codec's type binds where no statement gives it a type, as a
+ * clause's does: its plan, and the type and kind of a parameter of its codec on `dialect`, so that
+ * it is written as that parameter's value is. An array, on Postgres, of such values all of one codec
+ * binds as an array of that type. Undefined where `v` holds no such value; where it holds one
+ * `dialect` has no column of, or an array mixes one with other values, what it is, for an error.
+ */
+function bindingOf(v: unknown, dialect: Dialect): Binding | string | undefined {
+  if (!Array.isArray(v)) {
+    const codec = classCodec(v);
+    if (codec === undefined) return undefined;
+    const what = `a ${VECTOR_CLASS[codec] ?? (TEMPORAL[codec] ? `Temporal.${TEMPORAL[codec]}` : codec.startsWith("decimal:") ? `${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}` : "network address from ip-address")}`;
+    const type = CLASS_TYPES[codec]?.[dialect];
+    return type === undefined ? what : { plan: codec, type, kind: columnKind(type, dialect), cast: castTo(codec, type, dialect) };
+  }
+  // The codecs of an array's values at every level, null ones left out.
+  const codecs = new Set<Codec | undefined>();
+  const leaves = (a: readonly unknown[]): void => a.forEach((e) => (Array.isArray(e) ? leaves(e) : e != null && codecs.add(classCodec(e))));
+  leaves(v);
+  if (!codecs.size || (codecs.size === 1 && codecs.has(undefined))) return undefined;
+  const [codec] = codecs;
+  if (codecs.size > 1 || dialect !== "postgres") return codecs.size > 1 ? "an array holding values of more than one type" : "an array";
+  const element = bindingOf(v.flat(Infinity).find((e) => e != null), dialect);
+  if (typeof element !== "object") return element;
+  const type: EngineType = { kind: "array", element: { nullable: true, type: element.type } };
+  return { plan: { array: codec! }, type, kind: columnKind(type, dialect), cast: ["", `${element.cast[1]}[]`] };
+}
+
+/**
+ * A value bound where no statement gives it a type: its plan, the type and kind of a parameter of
+ * its codec, and the SQL written on each side of its placeholder, a cast to that type, so that the
+ * database reads the value as the type its class is rather than as whatever the SQL around it
+ * takes (an instant beside a `date` would otherwise be cut to its day). The database then compares
+ * it as it compares the two types.
+ */
+export type Binding = { readonly plan: Plan; readonly type: EngineType; readonly kind: string; readonly cast: readonly [string, string] };
+
+/**
+ * The cast of a placeholder to a codec's type: Postgres's by the type's name, MySQL's `CAST` to
+ * its own type and the `to_vector` a statement's own VECTOR parameter takes. A MySQL decimal takes
+ * none, since MySQL has no cast to a decimal of every precision, and a placeholder beside a decimal
+ * is read as one; nor does a MySQL duration, since a prepared statement reads the text bound into
+ * `cast(? as time)` as 00:00:00 where the duration is positive (MySQL 8.4).
+ */
+function castTo(codec: Codec, type: EngineType, dialect: Dialect): readonly [string, string] {
+  if (dialect === "postgres") return ["", `::${bareName(type)}`];
+  if (codec === "vector:float32") return ["to_vector(", ")"];
+  return codec === "date" || codec === "datetime" ? ["cast(", ` as ${codec === "date" ? "date" : "datetime(6)"})`] : ["", ""];
+}
+
 export type CodecRuntime = typeof codecRuntime;
 
 /** A parameter's value with its plan's codecs written as the driver binds them, wherever they stand in it. */

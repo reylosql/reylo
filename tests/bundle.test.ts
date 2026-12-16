@@ -5,6 +5,8 @@
 // rarer types (src/postgres-types.ts), only where a module passes it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -173,10 +175,10 @@ test("an app that imports a database's error names from reylo bundles that list 
   }
 });
 
-/** What `.extend(count())` returns, as `[typeof, value]`, for `module`'s query `q` on the client `connect` makes as `db`, in a process of its own, where its readers are only the ones its modules install: first after a filter whose assembler, as an older copy of reylo's would, writes the query and passes no reader, then over every row, then over none. */
+/** What `count(q)` returns, as `[typeof, value]`, for `module`'s query `q` on the client `connect` makes as `db`, in a process of its own, where its readers are only the ones its modules install: first over a filter whose assembler, as an older copy of reylo's would, writes the query and passes no reader, then over every row, then over none. */
 async function counted(module: string, connect: string, run = "run", end = "db.end?.()"): Promise<string> {
   const { outputFiles } = await build({ stdin: { contents: `${module}\nexport { q };\nexport { count, where } from "reylo";\n`, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-  return fresh(`${outputFiles[0]!.text}\n{\n${connect}\ntry {\n  const CLAUSE = Symbol.for("reylo.clause");\n  const older = (c) => ({ [CLAUSE]: { ...c[CLAUSE], assemble: (m, cs) => ({ ...c[CLAUSE].assemble(m, cs), readers: undefined }) } });\n  const totals = [await q.extend(older(where(["true"])), count()).${run}(db), await q.extend(count()).${run}(db), await q.extend(where(["false"]), count()).${run}(db)];\n  console.log(JSON.stringify(totals.map((n) => [typeof n, n])));\n} finally { await ${end}; }\n}`);
+  return fresh(`${outputFiles[0]!.text}\n{\n${connect}\ntry {\n  const CLAUSE = Symbol.for("reylo.clause");\n  const older = (c) => ({ [CLAUSE]: { ...c[CLAUSE], assemble: (m, cs) => ({ ...c[CLAUSE].assemble(m, cs), readers: undefined }) } });\n  const totals = [await count(q.extend(older(where(["true"])))).${run}(db), await count(q).${run}(db), await count(q.extend(where(["false"]))).${run}(db)];\n  console.log(JSON.stringify(totals.map((n) => [typeof n, n])));\n} finally { await ${end}; }\n}`);
 }
 
 const COUNTS = '[["number",1],["number",1],["number",0]]';
@@ -190,6 +192,33 @@ test("count() reads its number on Postgres in a process none of whose modules re
     `import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n, 'x' as t", params: [], columns: [["n", "int"], ["t", "text"]], readers: { int: readNumber }, outer: {}, drivers: [pgliteDriver] });`,
   ]) {
     assert.equal(await counted(module, connect, "run", "db.close()"), COUNTS, module);
+  }
+});
+
+test("an app's bundle holds the SQL writer of clauses and counts only where it imports one", async () => {
+  const text = async (contents: string) => (await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" })).outputFiles[0]!.text;
+  // The writer names the query it writes around a statement reylo_query.
+  assert.ok(!(await text(`${MODULE.postgres}\nexport { q };`)).includes("reylo_query"));
+  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { count } from "reylo";`)).includes("reylo_query"));
+  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { limit } from "reylo";`)).includes("reylo_query"));
+});
+
+test("count() reads its number on Postgres over a query another copy of reylo built, with that copy's own readers", async () => {
+  // Two bundles are two copies of reylo, each with its own readers: the query's reads no float column of its own.
+  const dir = mkdtempSync(join(tmpdir(), "reylo-copies-"));
+  try {
+    const bundle = async (contents: string, file: string) => {
+      const { outputFiles } = await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
+      writeFileSync(join(dir, file), outputFiles[0]!.text);
+      return JSON.stringify(pathToFileURL(join(dir, file)).href);
+    };
+    const query = await bundle(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nexport const q = definePostgresQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [pgliteDriver] });`, "query.mjs");
+    const counter = await bundle(`export { count } from "reylo";`, "count.mjs");
+    const pglite = JSON.stringify(pathToFileURL(join(DRIVERS, "@electric-sql", "pglite", "dist", "index.js")).href);
+    const out = fresh(`const { q } = await import(${query});\nconst { count } = await import(${counter});\nconst { PGlite } = await import(${pglite});\nconst db = new PGlite();\ntry {\n  const n = await count(q).run(db);\n  console.log(JSON.stringify([typeof n, n]));\n} finally { await db.close(); }`);
+    assert.equal(out, '["number",1]');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

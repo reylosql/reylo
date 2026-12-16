@@ -263,8 +263,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let package = project.package.clone();
     let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
-    let cache_dir = project_root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
+    let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
     let codecs = serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null);
+    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
     let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
     let allow_nested_arrays = project.config.allow_nested_arrays.unwrap_or(false);
