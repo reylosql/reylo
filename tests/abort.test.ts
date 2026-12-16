@@ -181,6 +181,40 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     held.release();
     assert.equal(await one.run(pool), 1);
     await assert.rejects(sleep.run(pool, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    // A connection lost under the statement rejects it, as on pool.query(), and its client goes.
+    const lost = sleep.run(pool, { s: 5 }, { signal: new AbortController().signal });
+    await new Promise((r) => setTimeout(r, 100));
+    await client.query("select pg_terminate_backend(pid) from pg_stat_activity where query = 'select pg_sleep($1)::text'");
+    await assert.rejects(lost, { code: "57P01" });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(pool.totalCount, 0);
+    // A connect listener's own statement on a new client runs before the cancel can reach anything.
+    const setup = new pg.Pool({ connectionString: PG, max: 1 });
+    const setupRuns: Promise<unknown>[] = [];
+    setup.on("connect", (c: { query(sql: string): Promise<unknown> }) => void setupRuns.push(c.query("select pg_sleep(0.3)")));
+    try {
+      await assert.rejects(one.run(setup, {}, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
+      await Promise.all(setupRuns);
+      assert.equal(await one.run(setup, {}, { signal: new AbortController().signal }), 1);
+    } finally {
+      await setup.end();
+    }
+    // A pool whose query() a wrapper replaced runs it, its signal checked before the statement is sent.
+    let wrapped = 0;
+    const Pool: new (config: object) => { query(...args: unknown[]): unknown; end(): Promise<void> } = pg.Pool;
+    const Wrapped = class extends Pool {
+      query(...args: unknown[]) {
+        wrapped++;
+        return super.query(...args);
+      }
+    };
+    const wrapper = new Wrapped({ connectionString: PG, max: 1 });
+    try {
+      assert.deepEqual(await runsToItsEnd((signal) => sleep.run(wrapper as never, { s: 0.3 }, { signal })), [""]);
+      assert.equal(wrapped, 1);
+    } finally {
+      await wrapper.end();
+    }
     // A Client or a PoolClient is its caller's, who may have queued statements behind this one for a late cancel request to stop.
     assert.deepEqual(await runsToItsEnd((signal) => sleep.run(client, { s: 0.3 }, { signal })), [""]);
     await assert.rejects(sleep.run(client, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });

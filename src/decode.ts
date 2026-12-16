@@ -669,27 +669,66 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   // for a binary parser, a write would have committed before its error.
   const pool = typeof c.getTypeParser !== "function";
   if (pool ? c.options?.binary : c.binary) throw refuseBinary();
-  // On pg's own Pool (`pgPool`), a statement with a signal runs on a client checked out for it
-  // alone, which Postgres's cancel request stops (`cancelPg`) and which is then destroyed, so a
-  // request that lands late stops nothing of the next borrower's. pg settles a statement only once
-  // the server has answered, so one that may write takes the signal too: a write the cancel came
-  // too late for resolves. A Client or PoolClient is its caller's, who may have queued more
-  // statements behind this one for a late request to stop, and Neon's Pool sends over a WebSocket
-  // its proxy may not cancel through, so on those the signal is checked before sending alone.
-  const signal = pgPool(c) ? take?.(false) : undefined;
-  if (signal !== undefined) {
-    const client = await checkedOut<AnyClient>(c.connect(), signal, (client) => client.release());
-    let cancel: { end(): void } | undefined;
-    try {
-      const load: Load = async (sql) => (await client.query({ text: sql, rowMode: "array", types: asText })).rows;
-      return await pgFamily(c, (types) => whileRunning(client.query({ text, values, types }), signal, () => void (cancel = cancelPg(c, client))), columns, load, exact);
-    } finally {
-      cancel?.end();
-      client.release(cancel !== undefined);
-    }
-  }
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
-  return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
+  // On pg's own Pool, a statement with a signal runs on a client checked out for it alone
+  // (`cancellable`). pg settles a statement only once the server has answered, so one that may
+  // write takes the signal too: a write the cancel came too late for resolves. A Client or
+  // PoolClient is its caller's, who may have queued more statements behind this one for a late
+  // cancel request to stop; Neon's Pool sends over a WebSocket its proxy may not cancel through;
+  // and a pool whose query() a wrapper replaced runs it: on those the signal is checked before
+  // the statement is sent alone.
+  const signal = cancellable(c) ? take?.(false) : undefined;
+  if (signal === undefined) return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
+  const types = pgTypes(c, exact);
+  const client = await checkedOut<AnyClient>(c.connect(), signal, (client) => client.release());
+  let cancel: { end(): void } | undefined;
+  let failed = false;
+  // A checked-out client the connection drops emits an error, which pool.query() listens for too.
+  const fail = () => void (failed = true);
+  client.on("error", fail);
+  let result: PgResult;
+  try {
+    // A `connect` listener's statement may still run on a new client: Postgres's cancel request
+    // stops whatever the connection runs when it lands, so this one is sent once that is done.
+    if (client.readyForQuery !== true) await drained(client, signal);
+    const running = client.query({ text, values, types: types.table });
+    // An error from here on may leave the connection in any state, so the client goes, as pool.query()'s does.
+    running.catch(fail);
+    result = await whileRunning(running, signal, () => void (cancel = cancelPg(c, client)));
+  } finally {
+    cancel?.end();
+    client.off("error", fail);
+    // Destroyed after a cancel request, so one that lands late stops nothing of the next
+    // borrower's, and after an error, as pool.query() does.
+    client.release(failed || cancel !== undefined);
+  }
+  // What the result needs from the catalog is read on the pool, never on a client a cancel may still reach.
+  return pgFamilyRows(c, types, result, columns, load, exact);
+}
+
+/** pg's own Pool whose query() is pg's own, not one a wrapper replaced, nor in pipeline mode, where more than one statement runs at once. */
+function cancellable(c: AnyClient): boolean {
+  if (!pgPool(c) || c.options?.pipeline) return false;
+  let proto = Object.getPrototypeOf(c);
+  while (proto && !Object.prototype.hasOwnProperty.call(proto, "connect")) proto = Object.getPrototypeOf(proto);
+  return proto != null && c.query === proto.query && c.connect === proto.connect;
+}
+
+/** Once `client` has run every statement queued on it, or the signal's reason when it aborts first. */
+function drained(client: AnyClient, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      client.off("drain", done);
+      reject(signal.reason);
+    };
+    client.once("drain", done);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
 }
 
 /**
