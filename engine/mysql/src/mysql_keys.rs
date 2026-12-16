@@ -899,8 +899,11 @@ pub(crate) fn calls_unvouched(e: &Expr) -> bool {
 /// Whether the server computes a derived table, WITH query or view once and stores its rows,
 /// never merging it into the query that reads it, so that every row reads one value of each of its
 /// columns: one with a LIMIT, a set operation, DISTINCT, GROUP BY, HAVING, an aggregate or a
-/// window function, or no table (https://dev.mysql.com/doc/refman/8.4/en/derived-table-optimization.html). A LATERAL one
-/// is computed again for each row it is joined to.
+/// window function, or no table
+/// (https://dev.mysql.com/doc/refman/8.4/en/derived-table-optimization.html). A LATERAL one is
+/// computed again for each row it is joined to. An aggregate counts only where the walk reads it
+/// as this block's ([`crate::mysql::calls_aggregate_surely`]): one it does not read may be a
+/// subquery's.
 pub(crate) fn materialized(q: &Query) -> bool {
     if q.limit_clause.is_some() {
         return true;
@@ -909,7 +912,7 @@ pub(crate) fn materialized(q: &Query) -> bool {
         SetExpr::Query(inner) => materialized(inner),
         SetExpr::Select(s) => {
             let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
-            s.from.is_empty() || matches!(s.distinct, Some(Distinct::Distinct)) || grouped || s.having.is_some() || crate::mysql::lone_aggregate(s) || s.projection.iter().filter_map(crate::mysql::item_expr).any(crate::mysql::calls_window_anywhere)
+            s.from.is_empty() || matches!(s.distinct, Some(Distinct::Distinct)) || grouped || s.having.is_some() || s.projection.iter().filter_map(crate::mysql::item_expr).any(|e| crate::mysql::calls_aggregate_surely(e) || crate::mysql::calls_window_anywhere(e))
         }
         _ => true,
     }

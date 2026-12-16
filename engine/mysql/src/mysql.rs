@@ -1329,6 +1329,16 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression surely calls an aggregate that is its own query block's: one in a form
+/// [`operands`] reads, outside a subquery. A form it does not read counts as none, where
+/// [`calls_aggregate`] counts its text.
+pub(crate) fn calls_aggregate_surely(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str())) || call_args(f).0.into_iter().any(calls_aggregate_surely),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_aggregate_surely)),
+    }
+}
+
 /// Whether an expression calls a window function anywhere in its own query block.
 pub(crate) fn calls_window_anywhere(e: &Expr) -> bool {
     match e {
@@ -1363,6 +1373,7 @@ pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
         Expr::Interval(i) => vec![&i.value],
         Expr::BinaryOp { left, right, .. } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => vec![left, right],
         Expr::Position { expr, r#in } => vec![expr, r#in],
+        Expr::AtTimeZone { timestamp, time_zone } => vec![timestamp, time_zone],
         Expr::Like { expr, pattern, escape_char, .. } => [&**expr, &**pattern].into_iter().chain(escape_char.as_deref()).collect(),
         Expr::RLike { expr, pattern, .. } => vec![expr, pattern],
         Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
@@ -1371,6 +1382,9 @@ pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
         Expr::Trim { expr, trim_what, trim_characters, .. } => std::iter::once(&**expr).chain(trim_what.as_deref()).chain(trim_characters.iter().flatten()).collect(),
         Expr::MemberOf(m) => vec![&m.value, &m.array],
         Expr::Tuple(items) => items.iter().collect(),
+        // A subquery's own block is its own: the value tested against one is this block's.
+        Expr::InSubquery { expr, .. } => vec![expr],
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => Vec::new(),
         Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect(),
         _ => return None,
     })
