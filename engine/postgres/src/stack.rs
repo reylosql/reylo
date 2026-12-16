@@ -92,6 +92,13 @@ impl Tree {
         let json = serde_json::to_value(&self.parsed.protobuf)?;
         Ok(self.json.get_or_init(|| json))
     }
+
+    /// The first statement's fields as [`Tree::json`] holds them, under the key that names its kind
+    /// (`{"SelectStmt": {…}}`): what a pass reads of the statement as JSON, taken from the tree's
+    /// rather than written out again.
+    pub(crate) fn statement_json(&self) -> Option<&serde_json::Value> {
+        self.json().ok()?.pointer("/stmts/0/stmt/node")?.as_object()?.values().next()
+    }
 }
 
 /// What `read` answers for `sql`, kept with the last answers by the text: a pure reading of a
