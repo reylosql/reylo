@@ -957,8 +957,8 @@ pub fn mysql(plan: &Value, fold: bool) -> MysqlPlan {
 /// whose `lower_case_table_names` is 1 or 2, which compares them without case, in lower case. Such a
 /// server writes each in lower case in a plan's conditions and its rewritten statement, while the
 /// plan's `table_name` keeps the statement's own spelling and the catalog the one the table was made
-/// with, so every name the reader compares is held to this one rule, and none to MySQL's own case
-/// table, which is older Unicode.
+/// with, so every name the reader compares goes through this one rule. The catalog is asked by the
+/// names as the server wrote them ([`MysqlPlan::tables`]), which it compares by its own case table.
 pub fn mysql_name(name: &str, fold: bool) -> String {
     if fold { name.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect() } else { name.to_string() }
 }
@@ -1008,12 +1008,13 @@ impl MysqlPlan {
     }
 
     /// The scans, each table read whole as `aliases` names it, held to its indexes: `leading` maps
-    /// a table's indexes to their first column.
+    /// a table's indexes to their first column, the table and its database as the server compares
+    /// them ([`mysql_name`]).
     pub fn planned(self, aliases: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
         let fold = self.fold;
         let scans = self.whole.into_iter().filter_map(|whole| {
             let key = whole.table(aliases)?;
-            let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
+            let firsts: Vec<&String> = leading.get(&(mysql_name(&key.0, fold), mysql_name(&key.1, fold))).map(|keys| keys.values().collect()).unwrap_or_default();
             // Served as the condition's AND's and OR's nest ([`mysql_served`]).
             if mysql_served(&whole.condition, &whole.name, &firsts, fold) {
                 return None;
@@ -1022,7 +1023,7 @@ impl MysqlPlan {
             let join = whole.refs.iter().any(|(t, _, _)| *t != whole.name);
             // The table, or its alias, as the statement spells it.
             let (_, table) = key;
-            let (table, alias) = if whole.name == table { (whole.written, None) } else { (table, Some(whole.written)) };
+            let (table, alias) = if whole.name == mysql_name(&table, fold) { (whole.written, None) } else { (table, Some(whole.written)) };
             Some(Scan { table, alias, join, condition: None, columns })
         });
         Planned { scans: distinct(scans.collect()), unchecked: self.unchecked }
@@ -1038,7 +1039,10 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan) {
                     read.unchecked = Some("at a key lookup that found no row, so the tables joined after it weren't checked".to_string());
                 }
             }
-            if let (Some(name), Some("ALL" | "index"), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
+            // A derived table or a WITH query that MySQL materializes is none of the catalog's tables,
+            // whatever its name.
+            let derived = node.get("materialized_from_subquery").is_some();
+            if let (Some(name), Some("ALL" | "index"), Some(condition), false) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str(), derived) {
                 let (written, name) = (name.to_string(), mysql_name(name, read.fold));
                 let refs = mysql_columns(condition, read.fold);
                 if refs.iter().any(|(t, _, indexable)| *t == name && *indexable) {
@@ -1183,7 +1187,8 @@ fn mysql_columns(condition: &str, fold: bool) -> Vec<(String, String, bool)> {
 /// off the statement as MySQL rewrote it (the note `explain` leaves), where each table follows
 /// `from`, `join`, `update`, `into` or a comma (or one of those and the parenthesis that opens a
 /// join group) as `` `database`.`table` ``, and then its alias
-/// where it has one; each as the server compares it ([`mysql_name`]).
+/// where it has one: each name as the server compares it ([`mysql_name`]), and its table as the
+/// statement as MySQL rewrote it spells it.
 pub fn mysql_aliases(rewritten: &str, fold: bool) -> HashMap<String, (String, String)> {
     // The text as names between backquotes and what comes between them.
     let mut pieces: Vec<(bool, String)> = Vec::new();
@@ -1224,9 +1229,8 @@ pub fn mysql_aliases(rewritten: &str, fold: bool) -> HashMap<String, (String, St
             (Some((false, space)), Some((true, alias)), next) if space == " " && !next.is_some_and(|(_, t)| t.starts_with('.')) => alias,
             _ => table,
         };
-        let (db, table) = (mysql_name(db, fold), mysql_name(table, fold));
         out.insert(mysql_name(alias, fold), (db.clone(), table.clone()));
-        out.entry(table.clone()).or_insert_with(|| (db, table));
+        out.entry(mysql_name(table, fold)).or_insert_with(|| (db.clone(), table.clone()));
     }
     out
 }
@@ -1623,6 +1627,19 @@ mod tests {
         assert_eq!(planned.scans.iter().map(|s| (s.message("MySQL"), s.named().to_string())).collect::<Vec<_>>(), [("MySQL reads every row of MixedCase: no index serves its filter on n".to_string(), "MixedCase".to_string()), ("MySQL reads every row of other: no index serves its join on k".to_string(), "O".to_string())]);
         assert!(!mysql(&plan, false).reads_whole());
         assert_eq!(mysql_name("Café_É", true), "café_é");
+        // A capital MySQL's own case table leaves as it is: the catalog is asked by the name as
+        // MySQL wrote it, and its answer is read as every other name is.
+        let rewritten = "/* select#1 */ select `s`.`ẞtrasse`.`id` AS `id` from `s`.`ẞtrasse` where (`s`.`ẞtrasse`.`n` = 1)";
+        let plan = json!({"query_block": {"table": {"table_name": "ẞTRASSE", "access_type": "ALL", "attached_condition": "(`s`.`ẞtrasse`.`n` = 1)"}}});
+        let (aliases, read) = (mysql_aliases(rewritten, true), mysql(&plan, true));
+        assert_eq!(read.tables(&aliases), [("s".to_string(), "ẞtrasse".to_string())]);
+        let indexed = HashMap::from([((mysql_name("S", true), mysql_name("ẞTRASSE", true)), HashMap::from([("by_n".to_string(), "n".to_string())]))]);
+        assert_eq!(read.planned(&aliases, &indexed), Planned::default());
+        // A WITH query MySQL materializes, named as the table it reads but for case, is no table of
+        // the catalog's.
+        let with = json!({"query_block": {"table": {"table_name": "Posts", "access_type": "ALL", "attached_condition": "(`posts`.`topic` = 'a')", "materialized_from_subquery": {"query_block": {"table": {"table_name": "posts", "access_type": "ALL", "attached_condition": "(`s`.`posts`.`score` > 1)"}}}}}});
+        let aliases = mysql_aliases("with `posts` as (/* select#2 */ select `s`.`posts`.`id` AS `id` from `s`.`posts` where (`s`.`posts`.`score` > 1)) /* select#1 */ select `posts`.`id` AS `id` from `posts` where (`posts`.`topic` = 'a')", true);
+        assert_eq!(mysql(&with, true).planned(&aliases, &HashMap::new()).scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of posts: no index serves its filter on score"]);
     }
 
     #[test]

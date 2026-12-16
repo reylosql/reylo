@@ -166,7 +166,10 @@ impl Connection {
                     }
                     return lock_wait.map(|n| Settings { lock_wait: Some(n), format });
                 }
+                // Each setting the server refuses is asked no more: the version first, which a server
+                // before MySQL 8.3 lacks, then the case.
                 Err(mysql_async::Error::Server(_)) if self.formats => self.formats = false,
+                Err(mysql_async::Error::Server(_)) if self.fold.is_none() => self.fold = Some(false),
                 Err(_) => return None,
             }
         }
@@ -1070,7 +1073,7 @@ mod tests {
             let url = format!("{}/{name}", base.trim_end_matches('/'));
             let (mut admin, _) = open(&base).await.expect("the test server");
             let mut setup = vec![format!("drop database if exists {name}"), format!("drop database if exists {other}"), format!("create database {name}"), format!("create database {other}")];
-            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&name, "`東京`", "n varchar(20), key by_n (n)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
+            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&name, "`Indexed`", "n varchar(20), key by_n (n)"), (&name, "`東京`", "n varchar(20), key by_n (n)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
                 setup.push(format!("create table {db}.{table} (id int primary key, {columns})"));
                 setup.push(format!("insert into {db}.{table} (id, n) values (1, 'a'), (2, 'b')"));
             }
@@ -1089,11 +1092,14 @@ mod tests {
             let crossed = format!("select c.id from `café` c straight_join {other}.`café` o on o.n = c.m");
             // Each statement, the scans its plan reports, how many times it read the rewritten
             // statement and the indexes, and how many index rows those reads sent.
-            let cases: [(&str, &[&str], u64, u64, u64); 8] = [
+            let cases: [(&str, &[&str], u64, u64, u64); 9] = [
                 ("select n from `café` where id = :id", &[], 0, 0, 0),
                 ("select id from `café` ignore index (by_n) where n = :n", &[], 1, 1, 2),
                 ("select id from `we``ird` ignore index (by_n) where n = :n", &[], 1, 1, 2),
                 ("select id from `MixedCase` where n = :n", &["MySQL reads every row of MixedCase: no index serves its filter on n"], 1, 1, 1),
+                // Found by its name in the catalog, which keeps its case, where the plan writes it in
+                // lower case (`lower_case_table_names` 1 or 2).
+                ("select I.id from `Indexed` I ignore index (by_n) where I.n = :n", &[], 1, 1, 2),
                 // The same table's name in the session's database isn't read for the other one's.
                 (&crossed, &["MySQL reads every row of café: no index serves its join on n"], 1, 1, 2),
                 ("update `we``ird` ignore index (by_n) set n = :v where n = :n", &[], 1, 1, 2),
