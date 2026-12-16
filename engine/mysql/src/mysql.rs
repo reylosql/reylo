@@ -3331,28 +3331,38 @@ pub(crate) struct Keys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Class {
     Text,
-    /// An integer or a decimal, which compare exactly: as a column, a TINYINT to an INT or a YEAR,
-    /// each of whose values a double holds as well.
+    /// An integer or a decimal, which compare exactly: as a column, a TINYINT to an INT, a YEAR, a
+    /// DECIMAL of 15 digits or fewer or a BIT of 53 bits or fewer, each of whose values a double
+    /// holds as well.
     Number,
-    /// A BIGINT, a DECIMAL or a BIT column: exact, but past 2^53 two of its values are one double.
+    /// A BIGINT or a DECIMAL of more than 15 digits: exact, but two of its values may be one
+    /// double, past 2^53 or past a double's 15 digits (`1` and `1.00000000000000000001`).
     Wide,
-    /// A number the statement computes from a placeholder (`? + 0`, `-?`, `abs(?)`), which is a
-    /// DOUBLE where the driver binds the placeholder as one, as mysql2's `execute()` binds every
-    /// number that is no integer of the placeholder's type. A key compares with it as a double,
-    /// which tells a narrow number's values apart and not a wide one's.
+    /// A BIT of more than 53 bits: exact beside an exact number, but the run time binds a
+    /// placeholder beside it as bytes, which a driver that writes values into the statement sends
+    /// as a string, and the server compares a BIT with a string or a double as a double, where two
+    /// of its values past 2^53 are one.
+    Bits,
+    /// A number that may be a DOUBLE, exact by no form ([`exact`]): computed from a placeholder
+    /// (`? + 0`, `-?`, `abs(?)`), which the driver may bind as one, as mysql2's `execute()` binds
+    /// every number that is no integer of the placeholder's type, or computed as one (`cast(1 as
+    /// double)`, `'1' + 0`, `abs('1')`, `1e0`). A key compares with it as a double, which tells a
+    /// narrow number's values apart and not a wide one's. A date or time converts a constant one to
+    /// its own type first, where it is a valid one.
     Computed,
     /// A FLOAT or a DOUBLE column, or a value read from a placeholder through one. An exact
     /// number compared with one compares as a double, where two integers past 2^53 are one value,
-    /// so it pins no exact key. A constant of the kind is converted to the key's own type first,
-    /// and is a number here.
+    /// so it pins no exact key.
     Real,
     /// A date or time, which a constant is converted to, or a value of another class, as a constant
     /// is. A double holds each of its values apart, to a tenth of a second.
     Other,
     /// A DATETIME to a hundredth of a second or finer: a date and time, which a constant is
-    /// converted to, but whose values a double holds apart only to about 0.004 seconds, or 0.016
-    /// past the year 7036, so that `.000001` and `.000002` are one double. A number may be read from
-    /// a placeholder (`cast(? as decimal(20, 6))`), which it is compared with as a double.
+    /// converted to where it is a valid one, but whose values a double holds apart only to about
+    /// 0.004 seconds, or 0.016 past the year 7036, so that `.000001` and `.000002` are one double.
+    /// A number the server cannot convert (`20240229235960`, a second past the minute, or a double
+    /// that rounds there) or reads from a placeholder (`cast(? as decimal(20, 6))`) is compared with
+    /// it as a double.
     Fine,
     /// A JSON, spatial or other column a value is compared with as it is, a string or a double,
     /// unconverted: `g = 0` compares a GEOMETRY's bytes as a double, every one of them 0. No
@@ -3368,7 +3378,7 @@ pub(crate) enum Class {
 impl Class {
     /// Whether a column of this class is an exact number, which another compares with exactly.
     pub(crate) fn exact(self) -> bool {
-        matches!(self, Class::Number | Class::Wide)
+        matches!(self, Class::Number | Class::Wide | Class::Bits)
     }
 }
 
@@ -3839,14 +3849,18 @@ impl Keys {
 fn class_of(column_type: &str) -> Class {
     let lower = column_type.to_ascii_lowercase();
     let data_type = lower.split(['(', ' ']).next().unwrap_or_default();
-    let digits = lower.split_once('(').and_then(|(_, rest)| rest.split_once(')')).and_then(|(n, _)| n.parse::<u32>().ok());
+    // The first number in parentheses: a DATETIME's fractional digits, a DECIMAL's precision, a BIT's width.
+    let digits = lower.split_once('(').and_then(|(_, rest)| rest.split([',', ')']).next()).and_then(|n| n.trim().parse::<u32>().ok());
     if data_type == "datetime" && digits.is_some_and(|fsp| fsp >= 2) {
         return Class::Fine;
     }
     match data_type {
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" | "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Class::Text,
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "year" => Class::Number,
-        "bigint" | "decimal" | "numeric" | "bit" => Class::Wide,
+        "decimal" | "numeric" if digits.is_some_and(|precision| precision <= 15) => Class::Number,
+        "bit" if digits.is_some_and(|bits| bits <= 53) => Class::Number,
+        "bit" => Class::Bits,
+        "bigint" | "decimal" | "numeric" => Class::Wide,
         "float" | "double" | "real" => Class::Real,
         "timestamp" => Class::Instant,
         "date" | "datetime" | "time" => Class::Other,
@@ -3996,31 +4010,48 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 
 /// Whether a key column of this class compared with a value of this one compares the column as
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
-/// class. A date or time column converts a constant to its own type. A FLOAT or DOUBLE key compared
-/// with an exact number converts the number, and its own values stay apart, and so do a narrow
-/// number's beside a number computed from a placeholder, which may be a double; a DATETIME's
-/// hundredths are lost in one. A key column whose class the engine cannot tell, as a derived table's
-/// computed one, compares as it is with a placeholder alone: a wide number's with a double, or a
-/// string's with a number, would not.
+/// class, or a placeholder, which [`crate::mysql_keys`] takes beside a BIGINT or a wide DECIMAL only
+/// where the server folds the comparison. A date or time column converts a constant to its own
+/// type where it is a valid one; a
+/// DATETIME to a hundredth of a second compares any other number as a double, which
+/// [`crate::mysql_keys`] refuses where it reads the value. A BIT of more than 53 bits compares
+/// exactly with an exact number alone. A FLOAT or DOUBLE key
+/// compared with an exact number converts the number, and its own values stay apart, and so do a
+/// narrow number's beside a number that may be a double. A key column whose class the engine cannot
+/// tell, as a derived table's computed one (`coalesce(parent_id, id)`), compares as it is with
+/// nothing: the server converts a value to a column's own type, and not to an expression's, so a
+/// placeholder a driver writes into the statement as a string, or binds as a double, compares with
+/// a BIGINT expression as a double.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
-        (Some(Class::Instant | Class::Opaque), _) => false,
+        (None | Some(Class::Instant | Class::Opaque), _) => false,
+        (Some(Class::Bits), value) => value == Some(Class::Number),
         (_, None) => true,
-        (None, _) => false,
-        // A DATETIME(6) compared with a number read from a placeholder compares as a double, which
-        // its microseconds are lost in: `20200101000000.000001` and `.000002` are one. A constant
-        // number is converted to a DATETIME first.
-        (Some(Class::Fine), Some(Class::Computed | Class::Real)) => false,
         (Some(Class::Other | Class::Fine), _) => true,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
         (Some(k), Some(v)) => k == v,
     }
 }
 
+/// The numeric built-ins a compared value is read through, and of them the ones that answer the
+/// kind of number their first argument is, a double for a double; a length is an integer. The
+/// parser makes `FLOOR(x)` and `CEIL(x)` nodes of their own, which no rule reads.
+const NUMBER: &[&str] = &["abs", "round", "ceiling", "length", "char_length", "character_length"];
+const FOLLOWS: &[&str] = &["abs", "round", "ceiling"];
+
+/// The casts to an exact number, which make any value one.
+const EXACT_CASTS: &[&str] = &["signed", "unsigned", "decimal"];
+
+/// Whether a cast's target type is one of `types`, by its name.
+fn casts_to(data_type: &ast::DataType, types: &[&str]) -> bool {
+    let target = data_type.to_string().to_ascii_lowercase();
+    types.iter().any(|t| target.starts_with(t))
+}
+
 /// What a compared value compares as, where the build can tell; `None` for a placeholder. A value
 /// that reads a placeholder through a FLOAT or DOUBLE (`cast(? as double)`, `? + 0e0`) is a double
-/// the server compares an exact key with as a double; a constant one it converts to the key's type
-/// first.
+/// the server compares an exact key with as a double. Any other number is exact where its form
+/// says so ([`exact`]), and may be a double otherwise.
 pub(crate) fn value_class(e: &Expr) -> Option<Class> {
     if approximate(e) && has_placeholder(e) {
         return Some(Class::Real);
@@ -4035,52 +4066,68 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
         "lower", "upper", "lcase", "ucase", "trim", "ltrim", "rtrim", "concat", "concat_ws", "substring", "substr", "replace", "left", "right", "lpad", "rpad",
         "md5", "sha", "sha1", "sha2", "hex", "to_base64", "from_base64", "date_format", "bin_to_uuid",
     ];
-    const NUMBER: &[&str] = &["abs", "round", "floor", "ceil", "ceiling", "length", "char_length", "character_length"];
-    // Of those, the ones that answer a double for a double.
-    const FOLLOWS: &[&str] = &["abs", "round", "floor", "ceil", "ceiling"];
     use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus, StringConcat};
+    let number = || if exact(e) { Class::Number } else { Class::Computed };
     Some(match e {
         Expr::Value(v) => match &v.value {
             ast::Value::Placeholder(_) => return None,
-            ast::Value::Number(..) | ast::Value::Boolean(_) => Class::Number,
+            ast::Value::Number(..) | ast::Value::Boolean(_) => number(),
             ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_) | ast::Value::NationalStringLiteral(_) | ast::Value::HexStringLiteral(_) => Class::Text,
             _ => Class::Other,
         },
         Expr::Nested(inner) => return value_class(inner),
-        // `-x`, `NOT x` and `~x` are numbers, and `-x` of a placeholder's value the value itself,
-        // a double where it is bound as one.
-        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } if bound_number(expr) => Class::Computed,
-        Expr::UnaryOp { .. } => Class::Number,
-        // DIV answers a BIGINT whatever its operands.
-        Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. } if bound_number(e) => Class::Computed,
-        Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide, .. } => Class::Number,
+        Expr::UnaryOp { .. } | Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide, .. } => number(),
         // `a || b` where it joins strings (PIPES_AS_CONCAT; elsewhere it is OR).
         Expr::BinaryOp { op: StringConcat, .. } => Class::Text,
         Expr::Function(f) => {
             let name = builtin(f);
             if TEXT.contains(&name.as_str()) {
                 Class::Text
-            } else if FOLLOWS.contains(&name.as_str()) && bound_number(e) {
-                Class::Computed
             } else if NUMBER.contains(&name.as_str()) {
-                Class::Number
+                number()
             } else {
                 Class::Other
             }
         }
-        Expr::Cast { data_type, .. } => {
-            let target = data_type.to_string().to_ascii_lowercase();
-            let starts = |prefixes: &[&str]| prefixes.iter().any(|p| target.starts_with(p));
-            if starts(&["char", "nchar", "varchar", "binary", "text"]) {
-                Class::Text
-            } else if starts(&["signed", "unsigned", "int", "bigint", "decimal", "double", "float", "real", "numeric"]) {
-                Class::Number
-            } else {
-                Class::Other
-            }
-        }
+        Expr::Cast { data_type, .. } if casts_to(data_type, &["char", "nchar", "varchar", "binary", "text"]) => Class::Text,
+        Expr::Cast { data_type, .. } if casts_to(data_type, EXACT_CASTS) || casts_to(data_type, &["double", "float", "real"]) => number(),
         _ => Class::Other,
     })
+}
+
+/// Whether a number is exact by its form, an integer or a DECIMAL, which the server compares an
+/// exact key with exactly: a literal with no exponent, `TRUE` and `FALSE`, `NOT x`, a cast to an
+/// integer or a DECIMAL, `DIV`, arithmetic over exact numbers, the negation or a rounding built-in
+/// of one, and a length. Anything else may be a DOUBLE: a literal with an exponent, a string in
+/// arithmetic (`'1' + 0`), a cast to a FLOAT or DOUBLE, a placeholder a driver binds as one, a
+/// built-in not listed. The server converts such a value to a key's type only in part: a literal
+/// (`1e0`) or a placeholder to a BIGINT's or a DECIMAL's where it folds the comparison, in a WHERE
+/// and not in an outer join's ON, which [`crate::mysql_keys`] reads, any constant to a BIGINT's
+/// within its range, and nothing to a BIT's.
+fn exact(e: &Expr) -> bool {
+    use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus};
+    use ast::UnaryOperator as Unary;
+    match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) => !n.contains(['e', 'E']),
+            value => matches!(value, ast::Value::Boolean(_)),
+        },
+        // `~x` is a binary string where `x` is one (`~unhex('ce')`), so it is exact where `x` is.
+        Expr::Nested(inner) | Expr::UnaryOp { op: Unary::Minus | Unary::Plus | Unary::BitwiseNot, expr: inner } => exact(inner),
+        // `NOT x` is an INT and `x DIV y` a BIGINT, whatever `x` is.
+        Expr::UnaryOp { op: Unary::Not | Unary::BangNot, .. } | Expr::BinaryOp { op: MyIntegerDivide, .. } => true,
+        Expr::BinaryOp { left, op: Plus | Minus | Multiply | Divide | Modulo, right } => exact(left) && exact(right),
+        Expr::Cast { data_type, .. } => casts_to(data_type, EXACT_CASTS),
+        Expr::Function(f) => {
+            let name = builtin(f);
+            if FOLLOWS.contains(&name.as_str()) {
+                matches!(&f.args, ast::FunctionArguments::List(list) if matches!(list.args.first(), Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) if exact(x)))
+            } else {
+                NUMBER.contains(&name.as_str())
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Whether an expression is, or reads through the functions and operators that keep its
@@ -4117,22 +4164,6 @@ fn approximate(e: &Expr) -> bool {
         // A numeric built-in returns a double for a double argument.
         Expr::Function(f) if ["abs", "round", "floor", "ceil", "ceiling", "truncate", "sign", "mod", "greatest", "least"].contains(&builtin(f).as_str()) => match &f.args {
             ast::FunctionArguments::List(list) => list.args.iter().any(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if approximate(x))),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Whether an expression reads a placeholder other than through a cast to an exact number, which
-/// makes any value an exact number: a value a driver may bind as a DOUBLE.
-fn bound_number(e: &Expr) -> bool {
-    match e {
-        Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
-        Expr::Cast { data_type, .. } if ["signed", "unsigned", "int", "bigint", "decimal", "numeric"].iter().any(|t| data_type.to_string().to_ascii_lowercase().starts_with(t)) => false,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } => bound_number(inner),
-        Expr::BinaryOp { left, right, .. } => bound_number(left) || bound_number(right),
-        Expr::Function(f) => match &f.args {
-            ast::FunctionArguments::List(list) => list.args.iter().any(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if bound_number(x))),
             _ => false,
         },
         _ => false,
@@ -4419,8 +4450,11 @@ mod tests {
             // A distinct row of an INT and a BIGINT is a BIGINT, which a double does not pin.
             "select * from (select small from posts union select id from posts) s where s.small = ? + 1",
             "select * from (select distinct x from (select small as x from posts union select id from posts) d) u where u.x = ? + 1",
-            // Of a key whose type the engine cannot tell, only a placeholder pins it.
+            // A key whose type the engine cannot tell is an expression, which the server converts
+            // no value to, so nothing pins it: a placeholder bound as a string or a double beside a
+            // BIGINT expression compares as a double.
             "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ? + 1",
+            "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ?",
             "select * from (select distinct x from (select concat(code, '') as x from codes) d) u where u.x = 5",
             "select * from (select code from codes union select label from codes) s where s.code = 'a'",
             // A `*` reads no INVISIBLE column, so the key `k` meets the DOUBLE `y`.
@@ -4671,6 +4705,126 @@ mod tests {
         assert_eq!(card("select id from users where email = @n"), "many");
         assert_eq!(card("select id from users where email = @`n`"), "many");
         assert_eq!(card("select id from users where email = concat(@`n`, '')"), "many");
+    }
+
+    #[test]
+    fn a_wide_key_compares_exactly_only_with_a_number_exact_by_its_form() {
+        let k = keys_of(
+            [("money", "amount", "amount", "decimal(30,20)"), ("posts", "PRIMARY", "id", "bigint"), ("flags", "bits", "bits", "bit(64)"), ("users", "PRIMARY", "id", "int"), ("events", "at", "at", "datetime(6)"), ("scores", "rate", "rate", "double")]
+                .into_iter()
+                .map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)])
+                .collect(),
+        );
+        let rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        // A DECIMAL or a BIT compares a value that may be a DOUBLE as a double, and so does a
+        // BIGINT one past its range, where two of their values are one: `1` and
+        // `1.00000000000000000001`. The server converts only a bare literal, and only where it folds
+        // the comparison, so a literal with an exponent may be a double too.
+        let doubles = [
+            "cast(1 as double)", "cast('1' as float)", "1 + 0e0", "'1' + 0", "-'1'", "abs('1')", "round(1e0)", "abs(cast(1 as real))", "abs(concat('1', ''))",
+            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "-(-1e0)", "~unhex('ce') + 0",
+        ];
+        for value in doubles {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select amount from (select amount from money group by amount) q where amount = ({value})"),
+                format!("select amount from (select amount from money union select amount from money) q where ({value}) = amount"),
+                format!("select amount from money where amount in ({value})"),
+                format!("select amount from money where (amount, 1) = (({value}), 1)"),
+                format!("select m.amount from users u join money m on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select amount, count(*) as n from money where amount = {value} group by amount"),
+                format!("select id from posts where id = {value}"),
+                format!("select bits from flags where bits = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+            // An INT's values are each a double of their own, and so are a DOUBLE's.
+            for sql in [format!("select id from users where id = {value}"), format!("select rate from scores where rate = {value}")] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // An integer or a DECIMAL compares exactly with any exact key, through casts to one,
+        // `DIV`, `NOT`, a length and arithmetic or rounding over exact numbers.
+        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "(-(1))"] {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select id from posts where id = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // Where it folds the comparison, in a WHERE or an inner join's ON, the server converts a
+        // placeholder or a literal to a BIGINT's or a DECIMAL's type; in an outer join's ON, or in a
+        // join inside one, it compares one bound or written as a double as a double.
+        for value in ["?", "1e0", "-1e0", "(+1e0)"] {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select amount, count(*) as n from money where amount = {value} group by amount"),
+                format!("select m.amount from users u join money m on m.amount = {value} where u.id = 1"),
+                format!("select id from posts where id in ({value})"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+            for sql in [
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from money m right join users u on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from users u left join (users v join money m on m.amount = {value}) on v.id = u.id where u.id = 1"),
+                format!("select bits from flags where bits = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+        }
+        // A derived table or a WITH query merged onto an outer join's nullable side has its WHERE
+        // moved into that join's ON, where the server folds nothing; one it computes on its own, or
+        // merges anywhere else, keeps its WHERE where it folds it.
+        for value in ["?", "1e0"] {
+            for sql in [
+                format!("select r.amount from users u left join (select amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("select r.amount from users u left join (select all amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from users u left join c on true where u.id = 1"),
+                format!("select r.amount from users u left join (users v join (select amount from money where amount = {value}) r on true) on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+            for sql in [
+                format!("select r.amount from users u left join (select distinct amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from c"),
+                format!("select r.amount from users u join (select amount from money where amount = {value}) r on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // A BIT of 64 bits compares the bytes the run time binds as a string, so as a double.
+        assert_eq!(rows("select bits from flags where bits = ?"), "many");
+        assert_eq!(rows("select bits from flags where bits = 9007199254740993"), "at_most_one");
+        // A DECIMAL of 15 digits or fewer and a BIT of 53 bits or fewer hold each value as a double of
+        // its own, so a double pins them.
+        let narrow = keys_of([("prices", "amount", "amount", "decimal(15,2) unsigned"), ("masks", "bits", "bits", "bit(53)"), ("costs", "amount", "amount", "decimal(16,2)")].into_iter().map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)]).collect());
+        let narrow_rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &narrow).0.as_str()
+        };
+        assert_eq!(narrow_rows("select amount from prices where amount = cast(1.5 as double)"), "at_most_one");
+        assert_eq!(narrow_rows("select bits from masks where bits = '5' + 0"), "at_most_one");
+        assert_eq!(narrow_rows("select amount from costs where amount = cast(1.5 as double)"), "many");
+        // A DATETIME(6) converts a string or a date, and compares a number it cannot convert, or
+        // reads from a placeholder, as a double.
+        for value in ["?", "'2024-02-29 23:59:59.999'", "cast('2024-02-29 23:59:59.999' as datetime(6))", "timestamp '2024-02-29 23:59:59.999'", "cast(? as char)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "at_most_one", "{value}");
+        }
+        for value in ["20240229235960", "20240229235959.9999e0", "cast(20240229235959 as double)", "coalesce(20240229235960, 0)", "? + 0e0", "abs(?)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "many", "{value}");
+        }
     }
 
     #[test]

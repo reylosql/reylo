@@ -360,7 +360,7 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 }
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
@@ -380,7 +380,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
   if (!Array.isArray(result)) return [];
   if (!result.length) return result;
   const described = (fields ?? []) as Mysql2Column[];
-  const cols = resultColumns(columns, described.map((f) => f.name), result[0]);
+  const cols = resultColumns(columns, described.map((f) => f.name), result[0], row);
   const rows = asObjects(result, cols);
   // A row keeps the last value of each name, so that column's fixes alone apply to it.
   const kept = new Set(lastOfEach(cols.map(([name], i) => [name, i] as const)).map(([, i]) => i));
@@ -631,7 +631,7 @@ const geometryColumns = new WeakMap<Columns, boolean>();
  * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
  * (asWritten).
  */
-export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
+export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
   // A statement whose documents hold a decimal reads every JSON value from its text, with its numbers' texts, where mariadb's own JSON.parse would round them.
   const geometry = columns !== undefined && holdsGeometry(columns);
@@ -703,7 +703,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
     }
   }
   // The module's columns as the result holds them, the last of each name: a row keeps that one's value.
-  const cols = columns && Array.isArray(result[0]) ? resultColumns(columns, meta().map((m) => (typeof m.name === "function" ? m.name() : m.name) as string), result[0]) : (columns ?? []).map(([name, kind]) => [name, kind] as const);
+  const cols = columns && Array.isArray(result[0]) ? resultColumns(columns, meta().map((m) => (typeof m.name === "function" ? m.name() : m.name) as string), result[0], row) : (columns ?? []).map(([name, kind]) => [name, kind] as const);
   const rows = asObjects(result, cols);
   const own = lastOfEach(cols);
   // A DATETIME and a TIMESTAMP with `T`, and a SET's members joined as MySQL writes them: by the
@@ -737,8 +737,10 @@ type Declared = readonly [name: string, kind: Kind | undefined];
  * name, with the kind of the module's last column of that name, which is the one a row keeps.
  * `first` is the result's first row: where it is an array the result's names do not account for
  * (mariadb's callback API hands some rows over with no metadata), the module's stand by position.
+ * Where the result has a name for each value and its columns are still the module's by them, the
+ * module's own builder (`row`) makes its rows (`asObjects`); a result without, in a loop.
  */
-function resultColumns(columns: Columns | undefined, result: string[], first: unknown): readonly Declared[] {
+function resultColumns(columns: Columns | undefined, result: string[], first: unknown, row: RowBuilder | undefined): readonly Declared[] {
   if (!columns) return result.map((name) => [name, undefined] as const);
   const width = Array.isArray(first) ? first.length : result.length;
   // The module's last result's, where this one has the same names and width, as every run of a
@@ -748,8 +750,10 @@ function resultColumns(columns: Columns | undefined, result: string[], first: un
   if (last !== undefined && last.width === width && sameNames(last.result, result)) return last.cols;
   const declared = columns.map(([name]) => name);
   let cols: Declared[];
-  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) cols = columns.map(([name, kind]) => [name, kind] as const);
-  else {
+  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) {
+    cols = columns.map(([name, kind]) => [name, kind] as const);
+    if (row !== undefined && result.length === width) builders.set(cols, row);
+  } else {
     const kinds = new Map(columns.map(([name, kind]) => [name, kind] as const));
     cols = result.map((name) => [name, kinds.get(name)] as const);
   }
@@ -764,7 +768,7 @@ const sameNames = (a: readonly string[], b: readonly string[]): boolean => {
   return true;
 };
 
-/** Rows a driver gave as arrays, as objects under the columns' names; a client that took no such option gives objects already, kept as they are. */
+/** Rows a driver gave as arrays, as objects under the columns' names, by the module's builder where `resultColumns` gave it these columns; a client that took no such option gives objects already, kept as they are. */
 function asObjects(rows: unknown[], cols: readonly Declared[]): Record<string, unknown>[] {
   if (!Array.isArray(rows[0])) return rows as Record<string, unknown>[];
   let build = builders.get(cols);
@@ -840,7 +844,7 @@ function planetscaleCast(field: PlanetscaleField, value: string | null, exact = 
 }
 
 /** PlanetScale's execute(): 1.x binds parameters; 2.0 takes none, and its options come second. */
-export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, exact = false): Promise<unknown[]> {
+export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, built?: SqlMode, exact = false): Promise<unknown[]> {
   if (values.length) scansAsBuilt("@planetscale/database", built);
   // By position where the module declares the columns: the driver writes each value into the statement's text, so MySQL names a column with no alias after it, as on mariadb, and Vitess in front of a PlanetScale database writes such a name its own way.
   const options = { as: columns?.length ? "array" : "object", cast: exact ? exactPlanetscaleCast : planetscaleCast };
@@ -857,7 +861,7 @@ export async function planetscale(m: AnyClient, text: string, values: unknown[],
   // as no rows at all.
   if (!Array.isArray(result?.rows)) throw new TypeError(`reylo ran this statement through execute(), as on PlanetScale's @planetscale/database, and the client answered with ${Array.isArray(result) ? "an array" : result === null || typeof result !== "object" ? String(result) : "an object"} rather than a result with rows. It takes execute(text, values) as on mysql2 and PlanetScale, or a Drizzle database over one of them.`);
   if (!columns?.length || !result.rows.length) return result.rows;
-  const cols = Array.isArray(result.rows[0]) ? resultColumns(columns, ((result.fields ?? []) as { name: string }[]).map((f) => f.name), result.rows[0]) : columns.map(([name, kind]) => [name, kind] as const);
+  const cols = Array.isArray(result.rows[0]) ? resultColumns(columns, ((result.fields ?? []) as { name: string }[]).map((f) => f.name), result.rows[0], row) : columns.map(([name, kind]) => [name, kind] as const);
   const rows = asObjects(result.rows, cols);
   fixRows(rows, keptFixes(cols));
   return rows;
@@ -945,7 +949,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.row, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
   },
 };
 
@@ -958,7 +962,7 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
   },
 };
 
@@ -970,7 +974,7 @@ export const planetscaleDriver: MysqlDriver = {
     const m = promised(c);
     if (typeof m.execute !== "function" || typeof m.query === "function") return undefined;
     noLists("@planetscale/database", bound);
-    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode, readsExactJson(query.nonFinite));
+    return planetscale(m, bound.text, bound.values, query.columns, query.row, query.sqlMode, readsExactJson(query.nonFinite));
   },
 };
 

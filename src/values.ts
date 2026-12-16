@@ -91,43 +91,116 @@ export function holdsDecimal(at: JsonNumbers | false | null): boolean {
 export const readsExactJson = (plans: readonly (JsonNumbers | null)[] | undefined): boolean => plans?.some(holdsDecimal) === true;
 
 /**
- * The text of each number inside a document `exactJson` read whose text JSON.parse changes (more
- * digits than a double holds, a decimal's trailing zeros, an exponent, -0), by the array or object
- * that holds it and its key there.
+ * Each array and object `exactJson` read, with the text of each number in it whose text JSON.parse
+ * changes (more digits than a double holds, a decimal's trailing zeros, an exponent, -0), by its key
+ * there, or null where it holds none.
  */
-const numberTexts = new WeakMap<object, Map<string, string>>();
+const numberTexts = new WeakMap<object, Record<string, string> | null>();
 
-/** The arrays and objects `exactJson` read, the numbers in which it kept the texts of. */
-const readExactly = new WeakSet<object>();
-
-/** Whether this runtime's JSON.parse hands a reviver each value's source text (Node 21 and later, Bun, Deno, workerd). */
+/**
+ * Whether this runtime's JSON.parse hands a reviver each value's source text (Node 21 and later,
+ * Bun, Deno, workerd); on a runtime whose JSON.parse doesn't, `exactJson` keeps no texts, and a
+ * decimal inside JSON is refused.
+ */
 const SOURCE_TEXT = (JSON.parse as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown)("1.50", (_key, _value, context) => context?.source) === "1.50";
 
 /**
  * A document read from its text with each number's text kept where JSON.parse would change it,
- * which a decimal inside it is read from (`numbersInJson`). A reviver slows JSON.parse many times
- * over, so only a query whose documents hold a decimal reads them this way, and it recurses, so a
- * document nested deeper than the stack holds is read without it, and a decimal in it refused.
+ * which a decimal inside it is read from (`numbersInJson`). JSON.parse reads the text and, where it
+ * may change a number, a copy with each such number written as a string of its text; the two are
+ * walked together. Only a query whose documents hold a decimal reads them this way. A document
+ * nested deeper than the walk's stack holds, or whose copy would pass the longest string JavaScript
+ * holds, is read without its texts, and a decimal in it refused.
  */
 export function exactJson(text: string): unknown {
   if (!SOURCE_TEXT) return JSON.parse(text);
+  const v: unknown = JSON.parse(text);
+  if (v === null || typeof v !== "object") return v;
   try {
-    return withTexts(text);
+    const quoted = numbersQuoted(text);
+    keepTexts(v, quoted === undefined ? v : JSON.parse(quoted));
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
+    // Read afresh, since the walk may have marked part of `v` before the stack ran out.
     return JSON.parse(text);
+  }
+  return v;
+}
+
+/**
+ * `text`, a document JSON.parse read, with each number whose text String() may not give back
+ * written as a JSON string of that text: a fraction, an exponent, -0, or sixteen characters or more,
+ * since every integer of fewer is exact in a double and String() writes it back the same. Undefined
+ * where it holds none. Outside a string, JSON holds only numbers, `true`, `false`, `null`,
+ * punctuation and whitespace, so a `-` or a digit there starts a number. Once one is written, each
+ * string after it that is a value, not a key, is written empty, which keeps the copy short.
+ */
+function numbersQuoted(text: string): string | undefined {
+  let quoted = "";
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      const close = closingQuote(text, i);
+      if (from !== 0 && !beforeColon(text, close + 1)) {
+        quoted += `${text.slice(from, i)}""`;
+        from = close + 1;
+      }
+      i = close;
+      continue;
+    }
+    if (c !== 45 && (c < 48 || c > 57)) continue;
+    let end = i + 1;
+    // -0, the only integer whose text starts "-0", is one String() writes as 0.
+    let plain = c !== 45 || text.charCodeAt(end) !== 48;
+    for (; end < text.length; end++) {
+      const d = text.charCodeAt(end);
+      if (d >= 48 && d <= 57) continue;
+      if (d !== 46 && d !== 101 && d !== 69 && d !== 43 && d !== 45) break;
+      plain = false;
+    }
+    if (!plain || end - i >= 16) {
+      quoted += `${text.slice(from, i)}"${text.slice(i, end)}"`;
+      from = end;
+    }
+    i = end - 1;
+  }
+  return from === 0 ? undefined : quoted + text.slice(from);
+}
+
+/** The place of the quote that ends the string `text` opens at `open`: the first one not escaped by an odd run of backslashes. */
+function closingQuote(text: string, open: number): number {
+  for (let at = open; ; ) {
+    at = text.indexOf('"', at + 1);
+    // Text JSON.parse read closes every string it opens.
+    if (at < 0) return text.length;
+    let escapes = at;
+    while (text.charCodeAt(escapes - 1) === 92) escapes--;
+    if ((at - escapes) % 2 === 0) return at;
   }
 }
 
-function withTexts(text: string): unknown {
-  return JSON.parse(text, function (this: object, key: string, x: unknown, context?: { source?: string }) {
-    if (typeof x === "number" && context?.source !== undefined && context.source !== String(x)) {
-      let texts = numberTexts.get(this);
-      if (texts === undefined) numberTexts.set(this, (texts = new Map()));
-      texts.set(key, context.source);
-    } else if (x !== null && typeof x === "object") readExactly.add(x);
-    return x;
-  });
+/** Whether the first character from `at` on that is not whitespace is a colon, as after a key. */
+function beforeColon(text: string, at: number): boolean {
+  let c = text.charCodeAt(at);
+  while (c === 32 || c === 10 || c === 13 || c === 9) c = text.charCodeAt(++at);
+  return c === 58;
+}
+
+/**
+ * Marks `v`, and each array and object in it, as read by `exactJson`, with the text of each number
+ * in it that String() doesn't give back, which `quoted` (`numbersQuoted`, read by JSON.parse) holds
+ * as a string at the same place.
+ */
+function keepTexts(v: object, quoted: object): void {
+  let texts: Record<string, string> | null = null;
+  const keep = (key: string | number, x: unknown, q: unknown) => {
+    if (typeof x === "object" && x !== null) keepTexts(x, q as object);
+    else if (typeof q === "string" && typeof x === "number" && q !== String(x)) (texts ??= Object.create(null) as Record<string, string>)[key] = q;
+  };
+  if (Array.isArray(v)) for (let i = 0; i < v.length; i++) keep(i, v[i], (quoted as unknown[])[i]);
+  else for (const key of Object.keys(v)) keep(key, (v as Record<string, unknown>)[key], (quoted as Record<string, unknown>)[key]);
+  numberTexts.set(v, texts);
 }
 
 /** A document's text read as JSON, with its numbers' texts kept where `exact` (`exactJson`). */
@@ -206,8 +279,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     // infinities is the decimal's, as in a decimal column; any other value is left as it is.
     let text: string;
     if (typeof v === "number") {
-      if (holder === undefined || !readExactly.has(holder)) throw new Refused(v, true);
-      text = numberTexts.get(holder)?.get(key) ?? String(v);
+      const texts = holder === undefined ? undefined : numberTexts.get(holder);
+      if (texts === undefined) throw new Refused(v, true);
+      text = texts?.[key] ?? String(v);
     } else if (typeof v === "string" && NON_FINITE_TEXT.includes(v)) text = v;
     else return v;
     return at !== "decimal" && walk.codec !== undefined ? walk.codec(at, text) : text;
@@ -236,7 +310,6 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     return v;
   }
   const o = v as Record<string, unknown>;
-  const named = new Set<string>();
   const each = (key: string, inner: JsonNumbers) => {
     let value: unknown;
     try {
@@ -249,11 +322,11 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (key === "__proto__") Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
     else o[key] = value;
   };
-  for (const [key, inner] of at.keys) {
-    named.add(key);
-    if (Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
+  for (const [key, inner] of at.keys) if (Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
+  if (at.others !== undefined) {
+    const named = new Set(at.keys.map(([key]) => key));
+    for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);
   }
-  if (at.others !== undefined) for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);
   return v;
 }
 
