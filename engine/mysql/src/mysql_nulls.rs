@@ -1150,23 +1150,179 @@ pub(crate) fn grouped_aggregate(e: &Expr) -> Option<Windowed<'_>> {
     }
 }
 
-/// For a SELECT with a plain GROUP BY: the statement that selects, from the same FROM and WHERE
-/// with no GROUP BY, the argument of each select-list item [`grouped_aggregate`] finds following
-/// its argument, one column each, beside the positions of those items and of the ones never NULL.
-/// Prepared, the copy's flag for a column is the argument's on every row a group aggregates, read
-/// from the rows before they are grouped as the aggregate reads them. `None` for anything but a
-/// plain SELECT with a plain GROUP BY and such an item, and where a wildcard makes the positions
-/// unreadable. A ROLLUP is left to the server's flags, as Postgres leaves a grouping set, though
-/// measured on 8.4 it adds no row over no rows and its summary rows aggregate the rows themselves.
-pub(crate) fn grouped_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)> {
-    let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    if !grouped(&select.group_by) || select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+/// What every group a SELECT's own aggregates read holds, in each row the SELECT returns
+/// ([`input`]).
+#[derive(Default)]
+pub(crate) struct Input<'a> {
+    /// Whether the group holds a row: over none, `sum`, `avg`, `min`, `max`, `json_arrayagg` and
+    /// `json_objectagg` are NULL and `count` is 0.
+    pub(crate) rows: bool,
+    /// Arguments of the SELECT's aggregates that the group holds a row where they are not NULL,
+    /// as its HAVING writes them: a `sum`, `avg`, `min` or `max` of one is not NULL.
+    values: Vec<&'a Expr>,
+}
+
+/// What every group a SELECT's own aggregates read holds ([`Input`]). Each group of a plain GROUP
+/// BY is formed from rows, and so is the one group of an aggregate with no FROM and no WHERE, over
+/// its one row. A HAVING lets through only the groups its test is true of: one strict in an
+/// aggregate NULL over no rows ([`strict_all`], [`grouped_aggregate`]) keeps only groups with a row
+/// where that aggregate's argument is not NULL, and a comparison of `count` with a number that
+/// leaves out 0 keeps only groups with a row where its arguments are not NULL; either term of an
+/// AND keeps what it keeps, and an OR what both its terms keep. A ROLLUP's summary rows are left
+/// to the server's flags, as [`grouped_probe`] leaves them. It says nothing of the rows the SELECT
+/// returns, which a HAVING may leave none of.
+pub(crate) fn input(s: &ast::Select) -> Input<'_> {
+    if !matches!(s.group_by, GroupByExpr::Expressions(..)) || rolls_up(&s.group_by) {
+        return Input::default();
+    }
+    let kept = s.having.as_ref().map(kept).unwrap_or_default();
+    let alone = (s.from.is_empty() || crate::mysql::is_dual(s)) && s.selection.is_none();
+    Input { rows: kept.rows || grouped(&s.group_by) || alone, values: kept.values }
+}
+
+/// What a HAVING keeps of the groups ([`input`]), read in one walk of it.
+fn kept(having: &Expr) -> Input<'_> {
+    match strip(having) {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            let (mut left, right) = (kept(left), kept(right));
+            for value in right.values {
+                if !left.values.iter().any(|v| same(v, value)) {
+                    left.values.push(value);
+                }
+            }
+            Input { rows: left.rows || right.rows, values: left.values }
+        }
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
+            let (left, right) = (kept(left), kept(right));
+            Input { rows: left.rows && right.rows, values: left.values.into_iter().filter(|v| right.values.iter().any(|r| same(r, v))).collect() }
+        }
+        test => {
+            let mut out = Input::default();
+            if let Some(args) = counted(test) {
+                out.rows = true;
+                out.values = args;
+            }
+            for e in strict_all(test) {
+                match grouped_aggregate(e) {
+                    Some(Windowed::Follows(arg)) => {
+                        out.rows = true;
+                        if !out.values.iter().any(|v| same(v, arg)) {
+                            out.values.push(arg);
+                        }
+                    }
+                    Some(Windowed::Always) => out.rows = true,
+                    None => {}
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The arguments of a built-in `count` a test compares with a number, never true of 0 (`count(*)
+/// > 0`, `1 <= count(x)`, `count(x) <> 0`, `count(x) between 1 and 5`): none for `count(*)`, whose
+/// rows are any. `None` for any other test.
+fn counted(test: &Expr) -> Option<Vec<&Expr>> {
+    let number = |e: &Expr| match strip(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) => n.parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (count, kept) = match test {
+        Expr::BinaryOp { left, op, right } => {
+            let (count, n, op) = match (count_args(left), count_args(right)) {
+                (Some(args), _) => (args, number(right)?, op.clone()),
+                // A number on the left mirrors the comparison.
+                (_, Some(args)) => (
+                    args,
+                    number(left)?,
+                    match op {
+                        BinaryOperator::Lt => BinaryOperator::Gt,
+                        BinaryOperator::Gt => BinaryOperator::Lt,
+                        BinaryOperator::LtEq => BinaryOperator::GtEq,
+                        BinaryOperator::GtEq => BinaryOperator::LtEq,
+                        other => other.clone(),
+                    },
+                ),
+                _ => return None,
+            };
+            let kept = match op {
+                BinaryOperator::Gt => true,
+                BinaryOperator::GtEq | BinaryOperator::Eq => n > 0,
+                BinaryOperator::NotEq => n == 0,
+                _ => false,
+            };
+            (count, kept)
+        }
+        Expr::Between { expr, negated: false, low, .. } => (count_args(expr)?, number(low)? > 0),
+        _ => return None,
+    };
+    kept.then_some(count)
+}
+
+/// The arguments of a call of the built-in aggregate `count`, none for `count(*)`; `None` for
+/// anything else, a window call among them.
+fn count_args(e: &Expr) -> Option<Vec<&Expr>> {
+    let Expr::Function(f) = strip(e) else { return None };
+    if crate::mysql::builtin(f) != "count" || f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() || f.null_treatment.is_some() {
         return None;
     }
+    let ast::FunctionArguments::List(list) = &f.args else { return None };
+    if !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => None,
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => Some(Some(x)),
+            _ => Some(None),
+        })
+        .collect()
+}
+
+impl Input<'_> {
+    /// Whether the group holds a row where `arg`, an argument of an aggregate of the select list,
+    /// is not NULL: the HAVING's argument is the same, and reads the same value in both places. So
+    /// it must be [`one_value`], and read only columns that [`tracks`] their rows, as `scope` says:
+    /// never one a merged table recomputes at each read, nor a constant MySQL folds on a row an
+    /// outer join null-extends, where measured on 8.4 `count(p.m) > 0` passes with `count(p.m)`
+    /// 0 beside it. A name inside an aggregate of the HAVING reads a column of the FROM wherever
+    /// one has it, as one of the select list does, and a column of the select list only where
+    /// none has (measured on 8.0.46, 8.4.11 and 26.7.0), so an alias of the name hides nothing.
+    fn holds(&self, arg: &Expr, scope: &Scope) -> bool {
+        self.values.iter().any(|v| strip(v) == strip(arg))
+            && one_value(arg)
+            && {
+                let mut read = Read::default();
+                walk(arg, &mut read) && read.columns.iter().all(|c| scope.tracks(c))
+            }
+    }
+}
+
+/// For a SELECT whose every group holds a row ([`input`]): the statement that selects, from the
+/// same FROM and WHERE with no GROUP BY, the argument of each select-list item
+/// [`grouped_aggregate`] finds following its argument, one column each, beside the positions of
+/// those items and of the ones never NULL. Prepared, the copy's flag for a column is the
+/// argument's on every row a group aggregates, read from the rows before they are grouped as the
+/// aggregate reads them. An item whose argument the HAVING holds a value of ([`Input::holds`])
+/// is never NULL, and needs no column. `None` for anything but a plain SELECT whose groups hold a
+/// row and that has such an item, and where a wildcard makes the positions unreadable. `views`
+/// says what a column read through a view is.
+pub(crate) fn grouped_probe(q: &Query, views: &Views) -> Option<(Query, Vec<usize>, Vec<usize>)> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let input = input(select);
+    if !input.rows || select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    let scope = Scope::of(q, &select.from, views);
     let (mut follows, mut always, mut args) = (Vec::new(), Vec::new(), Vec::new());
     for (i, item) in select.projection.iter().enumerate() {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
         match grouped_aggregate(e) {
+            Some(Windowed::Follows(arg)) if input.holds(arg, &scope) => always.push(i),
             Some(Windowed::Follows(arg)) => {
                 follows.push(i);
                 args.push(SelectItem::UnnamedExpr(arg.clone()));
@@ -1193,7 +1349,7 @@ pub(crate) fn grouped_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)
     Some((probe, follows, always))
 }
 
-/// Whether a SELECT has a plain GROUP BY, where every group has a row.
+/// Whether a SELECT has a plain GROUP BY, where every group is formed from rows.
 pub(crate) fn grouped(group_by: &GroupByExpr) -> bool {
     matches!(group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty()) && !rolls_up(group_by)
 }
@@ -1526,7 +1682,7 @@ mod tests {
 
     #[test]
     fn an_aggregate_under_a_plain_group_by_follows_its_argument() {
-        let probe = |sql: &str| grouped_probe(&query(sql)).map(|(q, follows, always)| (q.to_string(), follows, always));
+        let probe = |sql: &str| grouped_probe(&query(sql), &none()).map(|(q, follows, always)| (q.to_string(), follows, always));
         // The arguments, read from the rows before they are grouped, and the JSON aggregates.
         assert_eq!(
             probe("select distinct user_id, sum(a) as s, max(distinct b), count(*), json_arrayagg(b) as j, json_objectagg(a, b) from t where a > 0 group by user_id having count(*) > 1 order by s limit 2"),
@@ -1546,6 +1702,96 @@ mod tests {
             "select user_id, a from t union all select user_id, max(a) from t group by user_id",
         ] {
             assert_eq!(probe(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_aggregate_whose_group_the_having_keeps_a_row_of_follows_what_it_keeps() {
+        let probe = |sql: &str| grouped_probe(&query(sql), &none()).map(|(q, follows, always)| (q.to_string(), follows, always));
+        // A value the HAVING keeps of an argument makes its aggregates never NULL, with no column
+        // to prepare, under a GROUP BY and without one.
+        let four = "sum(amt), min(amt), max(amt), avg(amt)";
+        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
+            let positions = |sql: &str| probe(sql).map(|(_, follows, always)| (follows, always));
+            assert_eq!(positions(&format!("select store, {four} from sales group by store having {having}")), Some((vec![], vec![1, 2, 3, 4])), "{having}");
+            assert_eq!(positions(&format!("select {four} from sales having {having}")), Some((vec![], vec![0, 1, 2, 3])), "{having}");
+        }
+        // A row the HAVING keeps, and one of no FROM and no WHERE: the arguments' flags decide.
+        for (sql, probed) in [
+            ("select sum(qty), json_arrayagg(id) from sales where qty > 4 having count(*) >= 1", "SELECT qty FROM sales WHERE qty > 4"),
+            ("select sum(qty), json_arrayagg(id) from sales having json_arrayagg(id) is not null", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(tax) > 0", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(1) > 2", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(*) > 0 or sum(amt) > 0", "SELECT qty FROM sales"),
+            ("select sum(1), json_arrayagg(1)", "SELECT 1"),
+            ("select sum(1), json_arrayagg(1) from dual", "SELECT 1 FROM dual"),
+        ] {
+            assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![1])), "{sql}");
+        }
+        // A HAVING that a group with no row passes, or with no row where the argument is not NULL,
+        // a ROLLUP, and a WHERE over no FROM keep nothing of it.
+        for sql in [
+            "select sum(amt), json_arrayagg(id) from sales",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) >= 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) = 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <> 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) < 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between 0 and 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) not between 1 and 2",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) > 1e-4",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) > ?",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) > 0 or true",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) = 0 or avg(amt) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having max(amt) is null",
+            "select sum(amt), json_arrayagg(id) from sales having not (max(amt) is not null)",
+            "select sum(amt), json_arrayagg(id) from sales having avg(amt) is not true",
+            "select sum(amt), json_arrayagg(id) from sales having ifnull(max(amt), 0) >= 0",
+            "select sum(amt), json_arrayagg(id) from sales having coalesce(sum(amt), 42) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having sum(amt) <=> 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) over () > 0",
+            "select sum(amt), json_arrayagg(id) from sales having `count`(*) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having app.count(*) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having group_concat(amt) is not null",
+            "select sum(amt), json_arrayagg(id) from sales having (select count(*) from pending) > 0",
+            "select sum(amt), json_arrayagg(id) from sales group by store with rollup having count(amt) > 0",
+            "select sum(1), json_arrayagg(1) where false",
+            "select sum(1), json_arrayagg(1) from dual where 1 = 1",
+        ] {
+            assert_eq!(probe(sql), None, "{sql}");
+        }
+        // A value the HAVING keeps is one of the argument written the same way, read the same way
+        // in both places: never one of another argument, of a call or a parameter that each read
+        // may answer otherwise, or of a column a merged table computes so, nor of a constant one
+        // on the side an outer join null-extends.
+        for (sql, probed) in [
+            ("select max(amt) from sales having count(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(sales.amt) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(amt) > 0 or count(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(*) > 0 and min(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(if(rand() < 0.5, amt, null)) from sales having count(if(rand() < 0.5, amt, null)) > 0", "SELECT if(rand() < 0.5, amt, NULL) FROM sales"),
+            ("select max(nullif(amt, 0)) from sales having count(nullif(amt, 0)) > 0", "SELECT nullif(amt, 0) FROM sales"),
+            ("select max(?) from sales having count(?) > 0", "SELECT ? FROM sales"),
+            ("select max(@v) from sales having count(@v) > 0", "SELECT @v FROM sales"),
+            ("select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) AS s"),
+            ("select max(s.v) from (select all if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT ALL if(rand() < 0.5, qty, NULL) AS v FROM sales) AS s"),
+            ("with s as (select if(rand() < 0.5, qty, null) as v from sales) select max(v) from s having count(v) > 0", "WITH s AS (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) SELECT v FROM s"),
+            ("select max(p.m) from stores u left join (select store, 1 + 1 as m from sales) p on p.store = u.id having count(p.m) > 0", "SELECT p.m FROM stores u LEFT JOIN (SELECT store, 1 + 1 AS m FROM sales) AS p ON p.store = u.id"),
+        ] {
+            assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![])), "{sql}");
+        }
+        // One read as it is stored, as a materialized table's, an outer join's column that a
+        // count reads NULL on a null-extended row, an expression of such columns, and a select
+        // list's alias of the name, which the HAVING's aggregate does not read.
+        for sql in [
+            "select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales limit 10) s having count(s.v) > 0",
+            "select max(s.v) from (select distinct if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0",
+            "select max(p.amt) from stores u left join sales p on p.store = u.id group by u.id having count(p.amt) > 0",
+            "select max(p.m) from stores u left join (select store, amt + 1 as m from sales) p on p.store = u.id group by u.id having count(p.m) > 0",
+            "select max(qty * 2 + 1) from sales having count(qty * 2 + 1) > 0",
+            "select max(amt) as amt from sales having count(amt) > 0",
+            "select max(1) from sales having count(1) > 0",
+        ] {
+            assert!(probe(sql).is_some_and(|(_, follows, always)| follows.is_empty() && always == [0]), "{sql}");
         }
     }
 }
