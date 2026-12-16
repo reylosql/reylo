@@ -24,6 +24,7 @@ subquery_in_object.sql: many () -> { j: json { owner: string, costs: { *: number
 subquery_outer_key.sql: many () -> { id: int, costs: json { *: number(decimal)? }? }
 subquery_outer_value.sql: many () -> { id: int, names: json { *: string }? }
 subquery_own.sql: many () -> { id: int, costs: json { *: number(decimal)? }? }
+text_default.sql: one () -> { text_default: text, json_default: json { *: number(decimal) } }
 truth.sql: one () -> { big: json { *: (boolean | int64)? }?, nested: json { *: { t: boolean? } }? }
 window_frames.sql: many () -> { id: int, running: json { *: int64? }, previous: json { *: int64? }? }
 with_query.sql: many () -> { bucket: varchar(≤20), totals: json?, j: json { b: string, t: any } }
