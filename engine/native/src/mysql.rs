@@ -1071,7 +1071,9 @@ mod tests {
             }
             let mut connection = Session::open(&url).await.expect("the test server").connection;
             let session = connection.conn.id();
-            let folded: Option<u64> = admin.query_first("select @@lower_case_table_names").await.unwrap();
+            // In the first version of explain's JSON, which a session in another plans each statement
+            // in a second time at first, where the server has the setting (MySQL 8.3 on).
+            let _ = connection.query("set session explain_json_format_version = 1".to_string()).await;
             let wide = (0..70).map(|i| format!("select id from wide_{i}{} where n = :n", if i % 7 == 0 { " ignore index (by_n)" } else { "" })).collect::<Vec<_>>().join(" union all ");
             let unindexed: Vec<String> = (0..70).filter(|i| i % 7 != 0).map(|i| format!("MySQL reads every row of wide_{i}: no index serves its filter on n")).collect();
             let unindexed: Vec<&str> = unindexed.iter().map(String::as_str).collect();
@@ -1091,12 +1093,6 @@ mod tests {
                 (&wide, &unindexed, 1, 2, 80),
             ];
             for (sql, scans, rewritten, reads, rows) in cases {
-                // Where the server compares table names in lower case, its plan names a table the
-                // statement gives no alias as the statement spells it, and its condition by the name
-                // it stores, which the reader takes for another table.
-                if folded != Some(0) && sql.contains("MixedCase") {
-                    continue;
-                }
                 let analysis = connection.analyze(sql).await.expect("analyzed");
                 assert_eq!(analysis.diagnostics.len(), 0, "{sql}");
                 let before = (count(&mut connection, "Com_show_warnings").await, count(&mut connection, "Com_stmt_execute").await, index_rows(&mut admin, session).await);
@@ -1142,7 +1138,9 @@ mod tests {
             }
             let asked = "select @@session.lock_wait_timeout";
             let set = |n: u64| format!("set session lock_wait_timeout = {n}");
-            let writes = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session lock_wait_timeout")).cloned().collect::<Vec<_>>();
+            // What each statement that sets `lock_wait_timeout` sets it to, apart from the version of
+            // explain's JSON that a plan sets beside it on a server that answers in another.
+            let writes = |ran: &[String]| ran.iter().filter_map(|s| s.strip_prefix("set session ")?.split(", ").find(|a| a.starts_with("lock_wait_timeout")).map(|a| format!("set session {a}"))).collect::<Vec<_>>();
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
             let sent = Sent::default();
             let url = relay_into(&base, None, None, sent.clone()).await.replacen('?', &format!("/{name}?"), 1);
@@ -1185,6 +1183,49 @@ mod tests {
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
             assert!(ran.iter().any(|s| s == asked) && writes(&ran).is_empty(), "{ran:?}");
+            admin.query_drop(format!("drop database {name}")).await.unwrap();
+        });
+    }
+
+    /// A session that answers `explain format=json` in another version of its JSON than the first, as
+    /// MySQL 9.0 and later do by default, is planned in the first, the one version that plans a single
+    /// table's update and delete, and put back after. The plan learns the session's version from its
+    /// answer, sets it beside `lock_wait_timeout` while nothing else may have changed it, and leaves a
+    /// session in the first as it is. A server without the setting (before MySQL 8.3) answers in the
+    /// first alone.
+    #[test]
+    fn a_plan_is_read_in_the_first_version_of_explains_json_whatever_the_session_answers_in() {
+        live(|base| async move {
+            let name = format!("reylo_plan_format_{}", std::process::id());
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            if admin.query_first::<u64, _>("select @@session.explain_json_format_version").await.is_err() {
+                eprintln!("skipped: the server has no explain_json_format_version");
+                return;
+            }
+            for sql in [format!("drop database if exists {name}"), format!("create database {name}"), format!("create table {name}.t (id int primary key, n varchar(20))"), format!("insert into {name}.t values (1, 'a'), (2, 'b')")] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let sent = Sent::default();
+            let url = relay_into(&base, None, None, sent.clone()).await.replacen('?', &format!("/{name}?"), 1);
+            let mut session = Session::open(&url).await.expect("the test server");
+            let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
+            let sets = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session")).cloned().collect::<Vec<_>>();
+            // The version the host sets, and what the first plan after it sets and puts back, and what
+            // the plans after that do.
+            let second = (["set session lock_wait_timeout = 1", "set session explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"].as_slice(), ["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"].as_slice());
+            let first = (["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"].as_slice(), ["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"].as_slice());
+            for (version, (at_first, after)) in [(2, second), (1, first), (2, second)] {
+                session.query(&format!("set session explain_json_format_version = {version}, lock_wait_timeout = 8")).await.expect("set");
+                for (at, sql) in ["select id from t where n = :n", "update t set n = :v where n = :n", "delete from t where n = :n"].into_iter().enumerate() {
+                    let analysis = session.analyze(sql).await.expect("analyzed");
+                    let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
+                    let planned = planned.expect("planned");
+                    assert_eq!((planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), planned.unchecked), (vec!["MySQL reads every row of t: no index serves its filter on n".to_string()], None), "{version}: {sql}");
+                    assert_eq!(sets(&ran), if at == 0 { at_first } else { after }, "{version}: {sql}");
+                }
+                let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout").await.expect("rows");
+                assert_eq!((number(&own[0][0]), number(&own[0][1])), (version, 8));
+            }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }
