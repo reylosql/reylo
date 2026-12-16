@@ -746,55 +746,51 @@ pub struct Reached {
 /// the server did not resolve.
 ///
 /// A name, an alias and a setting's text are the statement's, written as they are, a line break
-/// in one included, so what one writes may read as a line or a field of the server's. Every line
-/// is read, then, a query's column names too, and every function a line names is a call: what a
-/// name writes only adds to what the statement runs, since the server begins each node on a line
-/// of its own and writes its own fields after an alias.
+/// in one included, so what one writes may read as a line or a field of the server's, and may
+/// part a line of the server's in two. The server writes each field whole, so each call, table
+/// and table function is read wherever a line holds its field, whatever the line begins with: what
+/// a name writes only adds to what the statement runs.
 pub fn reached(lines: &[&str]) -> Option<Reached> {
     let tree = Tree::read(lines, &[])?;
     let mut out = Reached::default();
     for i in 0..tree.nodes.len() {
         let text = tree.nodes[i].1;
-        // A node's kind, before its id: a section's line, as `TABLE EXPRESSION`, has none.
-        match text.split_once(" id: ").map(|(kind, _)| kind) {
-            Some("FUNCTION") => {
-                // The first argument: the first node of the call's list, where it is a string constant.
-                let first = tree.listed(i, "ARGUMENTS").and_then(|args| args.first().copied()).and_then(|arg| string_constant(tree.nodes[arg].1));
-                for (at, field) in text.match_indices("function_name: ") {
-                    let rest = &text[at + field.len()..];
-                    let (name, after) = rest.split_once(", ").unwrap_or((rest, ""));
-                    let kind = after.strip_prefix("function_type: ").map(|kind| kind.split(", ").next().unwrap_or_default());
-                    out.hidden |= name == "__getScalar";
-                    if !matches!(kind, Some("aggregate" | "window")) {
-                        out.calls.push((name.to_string(), first.clone()));
-                    }
-                }
-            }
-            // The server gives the table an alias of its own before its name, and writes what
-            // modifies it after, opening with whether it reads it with FINAL.
-            Some("TABLE") => {
-                let name = text.split_once(", table_name: ")?.1;
-                if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
-                    out.tables.push(name.to_string());
-                }
-            }
-            Some("TABLE_FUNCTION") => {
-                let name = text.split_once(", table_function_name: ")?.1;
+        let kind = text.split_once(" id: ").map(|(kind, _)| kind);
+        // The first argument of the call the line begins: the first node of its list, where it is
+        // a string constant.
+        let first = (kind == Some("FUNCTION")).then(|| tree.listed(i, "ARGUMENTS").and_then(|args| args.first().copied()).and_then(|arg| string_constant(tree.nodes[arg].1))).flatten();
+        for (at, field) in text.match_indices("function_name: ") {
+            let rest = &text[at + field.len()..];
+            let (name, after) = rest.split_once(", ").unwrap_or((rest, ""));
+            if text[..at].ends_with("table_") {
                 if !out.table_functions.iter().any(|seen| seen == name) {
                     out.table_functions.push(name.to_string());
                 }
+                continue;
             }
-            // An argument a table function reads itself, as a format's or a database's name, which
-            // the server leaves for it: a name anywhere else is one it did not resolve.
-            Some("IDENTIFIER") => {
-                let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-                let list = parent(i).filter(|&j| tree.kind(j) == "LIST");
-                let arguments = list.and_then(parent).filter(|&j| tree.nodes[j].1 == "ARGUMENTS");
-                if !arguments.and_then(parent).is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
-                    return None;
-                }
+            let kind = after.strip_prefix("function_type: ").map(|kind| kind.split(", ").next().unwrap_or_default());
+            out.hidden |= name == "__getScalar";
+            if !matches!(kind, Some("aggregate" | "window")) {
+                out.calls.push((name.to_string(), first.clone()));
             }
-            _ => {}
+        }
+        // A table's name runs to the line's end, but for what modifies it, which the server writes
+        // after it, opening with whether it reads it with FINAL ([`crate::does`] reads it both ways).
+        for (at, field) in text.match_indices("table_name: ") {
+            let name = &text[at + field.len()..];
+            if name != "system.one" && !out.tables.iter().any(|seen| seen == name) {
+                out.tables.push(name.to_string());
+            }
+        }
+        // An argument a table function reads itself, as a format's or a database's name, which
+        // the server leaves for it: a name anywhere else is one it did not resolve.
+        if kind == Some("IDENTIFIER") {
+            let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
+            let list = parent(i).filter(|&j| tree.kind(j) == "LIST");
+            let arguments = list.and_then(parent).filter(|&j| tree.nodes[j].1 == "ARGUMENTS");
+            if !arguments.and_then(parent).is_some_and(|j| tree.kind(j) == "TABLE_FUNCTION") {
+                return None;
+            }
         }
     }
     Some(out)

@@ -847,8 +847,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // rewrites only once a parameter is one shows there, as a tuple compared with a parameter's
     // tuple becomes an `and` of the comparisons of its parts.
     let valued = values.map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
-    // What running it may do, read off the tree of the text the tree above is of, asked with these.
-    let capabilities = crate::does::of_select(&tree_text, host);
+    // What running it may do, read off the tree of the text the tree above is of, asked with these,
+    // and whether the session or the statement gives every result row a filter, which is SQL too.
+    let session_filter = settings.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.first().and_then(as_str) == Some("additional_result_filter") && row.get(1).and_then(as_str).is_some_and(|value| !value.is_empty())));
+    let filtered = session_filter || crate::tree::setting(&parsed_lines, "additional_result_filter") == Some(true);
+    let capabilities = crate::does::of_select(&tree_text, filtered, host);
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {

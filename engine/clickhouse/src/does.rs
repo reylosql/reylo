@@ -35,9 +35,15 @@
 //! what it runs is unread. A write with such a name is refused, since nothing else reads its
 //! values either.
 //!
+//! A filter the statement's or the session's settings give every result row
+//! (`additional_result_filter`) is SQL the tree writes as text, which may call anything: what it
+//! runs is unread.
+//!
 //! What a table or a dictionary is made over is taken as ClickHouse's own: the tables one passes
-//! on the rows of, the source the server loads a dictionary from on its own schedule, and the
-//! default it computes as a read where a column was added after a part's rows were written. A
+//! on the rows of, the source a dictionary reads, whether the server loads it ahead or, for a
+//! direct or cache layout, on a call, and the default it computes as a read where a column was
+//! added after a part's rows were written. Each is made by whoever made the table or the
+//! dictionary, which no statement shows. A
 //! default that writes, as `generateSerialID` does, gives such a column another value on each
 //! read, so it is of use only to the rows an INSERT writes, and a table whose ids come from one
 //! is read as any other.
@@ -152,9 +158,14 @@ pub struct Written {
     pub feeds: bool,
 }
 
-/// What the statement whose SELECT's text, as the server is asked it, is `text` may do.
-pub fn of_select(text: &str, host: &Host) -> Lazy<Capabilities> {
-    reach(vec![text.to_string()], None, host)
+/// What the statement whose SELECT's text, as the server is asked it, is `text` may do, where its
+/// own settings or the session's give every result row a filter (`filtered`) too.
+pub fn of_select(text: &str, filtered: bool, host: &Host) -> Lazy<Capabilities> {
+    let mut capabilities = reach(vec![text.to_string()], None, host)?;
+    if filtered {
+        unread(&mut capabilities);
+    }
+    Some(capabilities)
 }
 
 /// What a write may do: write its target, and what `selects`, the SELECTs it is checked as, read
@@ -176,12 +187,14 @@ pub fn of_write(selects: Option<Vec<String>>, target: Option<Target>, host: &Hos
     }
 }
 
-/// The first name a text writes in quotes that holds a control character, or an escape but a
-/// backslash's or a quote's, which may stand for a line break: where it starts and ends.
+/// The first name a text writes in quotes (`` `…` ``, `"…"` or `“…”`) that holds a control
+/// character, or an escape but a backslash's or a quote's, which may stand for a line break:
+/// where it starts and ends.
 pub fn unreadable_name(text: &str, lexed: &Lexed) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let unread = |&&(start, end): &&(usize, usize)| {
-        if !matches!(b.get(start), Some(b'`' | b'"')) || end > b.len() {
+        let quoted = matches!(b.get(start), Some(b'`' | b'"')) || b.get(start..start + 3) == Some("“".as_bytes());
+        if !quoted || end > b.len() {
             return false;
         }
         let mut i = start + 1;
@@ -541,7 +554,7 @@ mod tests {
     }
 
     fn select(server: &Server, text: &str) -> Capabilities {
-        run(server, |host| of_select(text, host)).0
+        run(server, |host| of_select(text, false, host)).0
     }
 
     /// A query's tree that reads `table` and has each of `nodes`, a node a line, in its list.
@@ -572,7 +585,7 @@ mod tests {
         assert!(reads_only(&capabilities));
         // A query with no FROM reads `system.one`, which is named for none.
         let server = Server::new().tree("SELECT 1", &query("system.one", &["CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8"]));
-        assert_eq!(run(&server, |host| of_select("SELECT 1", host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::TREE)]));
+        assert_eq!(run(&server, |host| of_select("SELECT 1", false, host)), (Capabilities::default(), vec![format!("{}SELECT 1", crate::clickhouse::TREE)]));
     }
 
     #[test]
@@ -581,7 +594,7 @@ mod tests {
         let text = "SELECT (SELECT groupArray(generateSerialID('s')) FROM numbers(1000)) AS ids";
         let mut server = Server::new().tree(text, &hidden).tree(&format!("{text}{SETTINGS}"), SERIAL);
         server.functions.extend([("__getScalar", "System", "Internal"), ("generateSerialID", "System", "Other")]);
-        let (capabilities, asked) = run(&server, |host| of_select(text, host));
+        let (capabilities, asked) = run(&server, |host| of_select(text, false, host));
         assert_eq!(capabilities, Capabilities { external: true, ..Capabilities::default() });
         assert_eq!(asked[..2], [format!("{}{text}", crate::clickhouse::TREE), format!("{}{text}{SETTINGS}", crate::clickhouse::TREE)]);
         // One the tree asked again still leaves out.
@@ -681,7 +694,7 @@ mod tests {
     #[test]
     fn a_join_s_sections_and_exists_are_read_as_the_server_writes_them() {
         let server = Server::new().tree("joined", JOINED).table("app", "users", "MergeTree");
-        let (capabilities, asked) = run(&server, |host| of_select("joined", host));
+        let (capabilities, asked) = run(&server, |host| of_select("joined", false, host));
         assert_eq!(capabilities, Capabilities { tables: tables(&[("app.users", Access::Read)]), ..Capabilities::default() });
         assert!(!asked.iter().any(|sql| sql.contains("'exists'")), "{asked:?}");
     }
@@ -724,9 +737,20 @@ mod tests {
         // A name with a line break, or an escape that may stand for one, may write a line of the
         // tree's own: no tree of the text is asked.
         for text in ["SELECT 1 AS `a\nb`", "SELECT 1 AS \"a\\nb\"", "SELECT * FROM `t\\x0a`"] {
-            let (capabilities, asked) = run(&Server::new(), |host| of_select(text, host));
+            let (capabilities, asked) = run(&Server::new(), |host| of_select(text, false, host));
             assert_eq!((capabilities, asked), (unread_capabilities(), Vec::new()), "{text}");
         }
+        // A line break in an alias inside a lambda parts the call's line in two, and the call is
+        // read where its field stands; a typographic quote is a name's too.
+        let parted = "QUERY id: 0\n  PROJECTION COLUMNS\n    a Array(String)\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: arrayMap, function_type: ordinary, result_type: Array(String)\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            LAMBDA id: 4\n              EXPRESSION\n                FUNCTION id: 6, alias: x\n                  q, function_name: side_effect, function_type: ordinary, result_type: String";
+        let mut server = Server::new().tree("parted", parted);
+        server.functions.extend([("arrayMap", "System", "Arrays"), ("side_effect", "ExecutableUserDefined", "")]);
+        assert_eq!(select(&server, "parted"), unread_capabilities());
+        let (capabilities, asked) = run(&Server::new(), |host| of_select("SELECT 1 AS “a\nb”", false, host));
+        assert_eq!((capabilities, asked), (unread_capabilities(), Vec::new()));
+        // A filter every result row is given is SQL the tree writes as text.
+        let server = Server::new().tree("SELECT 1", &query("system.one", &["CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8"]));
+        assert_eq!(run(&server, |host| of_select("SELECT 1", true, host)).0, unread_capabilities());
         // An identifier the server left unresolved stands only as a table function's own argument.
         let server = Server::new().tree("argument", "QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: numbers\n      SETTINGS\n        IDENTIFIER id: 4, identifier: ex");
         let mut server = server;
