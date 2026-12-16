@@ -13,6 +13,7 @@ grouped.sql: many () -> { bucket: text(¬NUL), totals: jsonb { *: number(decimal
 grouped_empty.sql: many () -> { bucket: text(¬NUL), totals: jsonb { *: number(decimal) | 'NaN' } } key (bucket)
 grouping_sets.sql: many () -> { bucket: text(¬NUL)?, totals: jsonb { *: number(decimal) | 'NaN' }? }
 grouping_sets_empty.sql: many () -> { totals: jsonb { *: number(decimal) | 'NaN' }? }
+guard_in_document.sql: many () -> { bucket: text(¬NUL), other_default: jsonb { k: { *: number(decimal) | 'NaN' } } } key (bucket)
 having.sql: at_most_one () -> { totals: jsonb { *: number(decimal) | 'NaN' }? }
 in_array.sql: one () -> { all_totals: jsonb ({ *: number(decimal) | 'NaN' })[]? }
 in_object.sql: one () -> { summary: jsonb { n: int64, totals: ({ *: number(decimal) | 'NaN' })? } }

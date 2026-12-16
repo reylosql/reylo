@@ -687,13 +687,15 @@ impl Builder<'_> {
                     // never NULL is the value whatever follows it; one that may be NULL keeps its
                     // shape only where every other argument has it too, which the engine knows of
                     // an empty array or object alone: `json_array(null)` has an item that is null,
-                    // a `?` is whatever is bound, and `cast('x' as date)` is NULL.
+                    // a `?` is whatever is bound, and `cast('x' as date)` is NULL. An object
+                    // aggregate keeps its shape under nothing else, NULL or not: MySQL types the
+                    // guard by every argument, and a document holds one typed as text as a string.
                     "coalesce" | "ifnull" => {
                         let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
                         match self.walk(first) {
                             Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
-                            Shape::Record { values, non_null: false } if args.len() > 1 && args[1..].iter().all(|a| is_empty_object(a)) => Shape::Record { values, non_null: true },
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Record { non_null: true, .. }) => shape,
+                            Shape::Record { values, .. } if args.len() > 1 && args[1..].iter().all(|a| is_empty_object(a)) => Shape::Record { values, non_null: true },
+                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. }) => shape,
                             shape if args.len() == 1 => shape,
                             _ => Shape::Unknown,
                         }
@@ -1384,6 +1386,11 @@ mod tests {
             assert_eq!(shape(&format!("coalesce(json_objectagg(u.name, u.id), {guard})")), None, "{guard}");
         }
         assert_eq!(shape("coalesce(json_arrayagg(u.id), json_object())"), None);
+        // Never NULL under a GROUP BY, an object aggregate is still typed by its guard as a whole,
+        // which a text fallback makes text.
+        let grouped = |guard: &str| plan(&query(&format!("select json_object('k', coalesce(json_objectagg(u.name, u.id), {guard})) as o from users u group by u.n")), &Columns::new()).columns.pop().map(|(_, shape)| shape);
+        assert!(matches!(grouped("json_object()"), Some(Shape::Object { fields, .. }) if matches!(fields[0].1, Shape::Record { non_null: true, .. })));
+        assert!(matches!(grouped("'x'"), Some(Shape::Object { fields, .. }) if fields[0].1 == Shape::Unknown));
         // A constructor that is never NULL is the value whatever follows it.
         assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
         // A guard over anything else is one value, of the type the server gives the whole call.
