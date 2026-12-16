@@ -113,7 +113,8 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 ///
 /// MySQL's prepare evaluates what it folds of a statement's constant expressions, a call compared
 /// with an integer column or written in an IN or a scalar subquery among them, so a GET_LOCK there
-/// is taken by the describe itself, on this connection, which the type check keeps open. The
+/// is taken by the describe itself, on this connection, which the type check keeps open, and waited
+/// for where another session holds it, as long as the call says, up to the prepare's deadline. The
 /// connection takes no named lock of its own, so where the statement, or a view it reads, may take
 /// one, or the engine can't say whether it does ([`reylo_engine_core::api::Analysis::does`]), every
 /// named lock it holds is let go of after. A lent connection ([`analyze`]) is its lender's to clean.

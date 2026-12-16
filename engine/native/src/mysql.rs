@@ -30,8 +30,11 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// message rather than stalling the type check until it is released. The usual one is an `alter
 /// table` waiting behind another session's open transaction, behind which every new statement on the
 /// table queues, a prepare included. MySQL's own default waits a year. A shorter one the session
-/// already has is kept.
-const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
+/// already has is kept. And `autocommit` on, whatever the server starts a session with: with it off,
+/// the first read of the catalog opens a transaction that reads one snapshot of it until it ends, so
+/// the schema's fingerprint stops moving, and a plan holds its tables' metadata locks, which stop
+/// another session's ALTER TABLE, for as long as the connection stays open.
+const LOCK_WAIT: &str = "set session autocommit = 1, lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
 /// How many tables a plan's one read of the catalog asks for the indexes of, two parameters each: a
 /// statement that reads more tables whole takes a read for each this many, so that no read's text
@@ -59,11 +62,11 @@ struct Connection {
     /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
     /// connection first ([`Connection::fresh`]).
     stale: bool,
-    /// The session's `lock_wait_timeout` and whether its `autocommit` is on, as the last plan found
-    /// and left them ([`Connection::scans`]), while nothing else may have set them: nothing the
-    /// engine runs between plans does, and the host's own query, the editor's setup, a connection
-    /// opened again and a plan that couldn't put them back each forget them.
-    lock_wait: Option<(u64, bool)>,
+    /// The session's `lock_wait_timeout` and `innodb_lock_wait_timeout`, as the last plan found and
+    /// left them ([`Connection::scans`]), while nothing else may have set them: nothing the engine
+    /// runs between plans does, and the host's own query, the editor's setup, a connection opened
+    /// again and a plan that couldn't put them back each forget them.
+    lock_wait: Option<(u64, u64)>,
 }
 
 impl Connection {
@@ -74,18 +77,20 @@ impl Connection {
     /// whose plan ends at a key lookup that finds no row (`no matching row in const table`) reports
     /// none of the tables joined after it.
     ///
-    /// The plan waits on a lock for a second at most, the least `lock_wait_timeout` MySQL takes: the
-    /// analysis's prepares waited already where they had to, or were answered from what the session
-    /// learned before, so a table another session holds locked stops the plan, and the lock is met
-    /// as on every round. A type check, whose note the plan is, answers without it rather than wait;
+    /// The plan waits on a lock for a second at most, the least `lock_wait_timeout` and
+    /// `innodb_lock_wait_timeout` MySQL takes: the analysis's prepares waited already where they had
+    /// to, or were answered from what the session learned before, so a table another session holds
+    /// locked stops the plan, and the lock is met as on every round. A write's plan reads the rows of
+    /// a table it finds by its key with the write's lock, so a row another session holds locked
+    /// stops it too, rather than holding a place in that row's queue of waiters. A type check, whose note the plan is, answers without it rather than wait;
     /// `reylo lint`, whose finding it is, says the statement wasn't checked.
     ///
     /// The plan runs with no `character_set_results`, as the analysis does ([`Results`], which holds
     /// it already after an analysis), so that every name comes back in its own set, the catalog's
     /// UTF-8, whatever set the host gave the session: in another, a name it can't hold reads as `?`
-    /// and finds no index. The session's own `lock_wait_timeout` is put back after, by its number,
-    /// which the next plan then takes as it is ([`Connection::lock_wait`]); a session at a second
-    /// already is planned as it is.
+    /// and finds no index. The session's own timeouts are put back after, by their numbers, which the
+    /// next plan then takes as they are ([`Connection::lock_wait`]); a session at a second already is
+    /// planned as it is.
     ///
     /// MySQL's optimizer evaluates what it can of a statement's expressions, and of a view's it
     /// reads, as it plans, before anything runs: a GET_LOCK there takes its lock, an assignment
@@ -98,27 +103,18 @@ impl Connection {
             return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
         }
         self.results.hold(&mut self.conn).await;
-        let kept: Option<(u64, bool)> = match self.lock_wait.take() {
+        let kept: Option<(u64, u64)> = match self.lock_wait.take() {
             Some(kept) => Some(kept),
-            None => self.conn.query_first::<(u64, i64), _>("select @@session.lock_wait_timeout, @@session.autocommit").await.ok().flatten().map(|(wait, autocommit)| (wait, autocommit != 0)),
+            None => self.conn.query_first("select @@session.lock_wait_timeout, @@session.innodb_lock_wait_timeout").await.ok().flatten(),
         };
         let bounded = match kept {
-            Some((1, _)) | None => false,
-            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
+            Some((1, 1)) | None => false,
+            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1, innodb_lock_wait_timeout = 1").await.is_ok(),
         };
         let mut planned = plan(&mut self.conn, analysis).await;
         self.lock_wait = kept;
-        // With autocommit off (a server's default, or an init_connect's), the plan's EXPLAIN opens a
-        // transaction that holds its tables' metadata locks until it ends, which stops another
-        // session's ALTER TABLE for as long as this one stays open: it is ended here.
-        if !kept.is_some_and(|(_, autocommit)| autocommit) {
-            if let Err(e) = self.conn.query_drop("rollback").await {
-                self.lock_wait = None;
-                planned = planned.and(Err(answers::failed(e, |m| m)));
-            }
-        }
-        if let (true, Some((kept, _))) = (bounded, kept) {
-            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
+        if let (true, Some((kept, innodb))) = (bounded, kept) {
+            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}, innodb_lock_wait_timeout = {innodb}")).await {
                 self.lock_wait = None;
                 planned = planned.and(Err(answers::failed(e, |m| m)));
             }
@@ -315,7 +311,7 @@ impl Session {
 
     /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement here runs none of its code.
     pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
-        let setup = format!("set session lock_wait_timeout = {seconds}");
+        let setup = format!("set session autocommit = 1, lock_wait_timeout = {seconds}");
         self.connection.lock_wait = None;
         mysql_async::prelude::Queryable::query_drop(&mut self.connection.conn, &setup).await.map_err(|e| e.to_string())?;
         self.connection.setup = Some(setup);
@@ -1108,8 +1104,9 @@ mod tests {
             for sql in [format!("drop database if exists {name}"), format!("create database {name}"), format!("create table {name}.t (id int primary key, n varchar(20))"), format!("insert into {name}.t values (1, 'a'), (2, 'b')")] {
                 admin.query_drop(sql).await.unwrap();
             }
-            let asked = "select @@session.lock_wait_timeout, @@session.autocommit";
-            let set = |n: u64| format!("set session lock_wait_timeout = {n}");
+            let asked = "select @@session.lock_wait_timeout, @@session.innodb_lock_wait_timeout";
+            let restore = |n: u64, m: u64| format!("set session lock_wait_timeout = {n}, innodb_lock_wait_timeout = {m}");
+            let set = |n: u64| restore(n, n);
             let writes = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session lock_wait_timeout")).cloned().collect::<Vec<_>>();
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
             let sent = Sent::default();
@@ -1127,36 +1124,34 @@ mod tests {
                 assert_eq!(writes(&ran), set_around, "{host:?}: {ran:?}");
             }
             assert_eq!(number(&session.query(asked).await.expect("rows")[0][0]), 1);
-            // With autocommit off, the plan's EXPLAIN opens a transaction that holds the table's
-            // metadata lock, which the plan ends: another session's ALTER TABLE goes through.
-            let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
-            assert!(planned.is_ok() && !ran.iter().any(|s| s == "rollback"), "{ran:?}");
-            session.query("set session autocommit = 0").await.expect("set");
-            let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
-            assert!(planned.is_ok() && ran.iter().any(|s| s == "rollback"), "{ran:?}");
-            admin.query_drop("set session lock_wait_timeout = 2").await.unwrap();
-            admin.query_drop(format!("alter table {name}.t comment = 'planned'")).await.expect("the plan left no metadata lock");
-            session.query("set session autocommit = 1").await.expect("set");
             // The editor's setup, which a connection opened again runs too.
             session.for_an_editor(5).await.expect("set up");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             planned.expect("planned");
-            assert!(ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), restore(5, 1)], "{ran:?}");
             session.query(&set(6)).await.expect("set");
             planned_with(&sent, &mut session.connection, &analysis).await.0.expect("planned");
+            // A session that starts with autocommit off, as a server's default or init_connect may
+            // start one: the connection opened again runs with it on.
+            session.query("set session autocommit = 0").await.expect("set");
             admin.query_drop(format!("kill {}", session.connection.conn.id())).await.unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed on a connection opened again");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
-            assert!(ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(ran.iter().any(|s| s == asked) && writes(&ran)[0] == set(1), "{ran:?}");
+            // With autocommit on, the plan's EXPLAIN left no metadata lock on the table: another
+            // session's ALTER TABLE goes through.
+            assert_eq!(number(&session.query("select @@session.autocommit").await.expect("rows")[0][0]), 1);
+            admin.query_drop("set session lock_wait_timeout = 2").await.unwrap();
+            admin.query_drop(format!("alter table {name}.t comment = 'planned'")).await.expect("the plan left no metadata lock");
             // A setting the server won't put back fails the plan, which leaves it at a second, and
             // the next plan asks again.
             let refusing = Sent::default();
             let url = relay_into(&base, Some("lock_wait_timeout = 9"), None, refusing.clone()).await.replacen('?', &format!("/{name}?"), 1);
             let mut refused = Session::open(&url).await.expect("the test server").connection;
             // Spelled so that the relay passes it, as it doesn't the plan's restore.
-            refused.query("set session lock_wait_timeout=9".to_string()).await.expect("set");
+            refused.query("set session lock_wait_timeout=9, innodb_lock_wait_timeout=9".to_string()).await.expect("set");
             let analysis = refused.analyze("select id from t where n = :n").await.expect("analyzed");
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
             assert!(planned.is_err() && ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(9)], "{planned:?}: {ran:?}");

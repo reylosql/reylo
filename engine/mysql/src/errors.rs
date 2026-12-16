@@ -57,10 +57,11 @@ pub(crate) fn walked(query: &str, written: &[String], read: &[String], cascades:
 
 /// One row `('open', why)` for each trigger that may run, for each written table whose triggers
 /// the session cannot see (it holds no TRIGGER privilege there, and `information_schema` shows a
-/// table's triggers only to one that does), for each view that calls a stored function and for
-/// each view whose tables it cannot see, and one `('name', code, field, name)` for each name an
-/// error may carry: of every table the walk ([`WALK_QUERY`]) reaches, whichever schema it is in,
-/// since a MySQL message names a key, a constraint, a table and a column without its schema.
+/// table's triggers only to one that does) and for each view that calls a stored function, and one
+/// `('name', code, field, name)` for each name an error may carry: of every table the walk
+/// ([`WALK_QUERY`]) reaches, whichever schema it is in, since a MySQL message names a key, a
+/// constraint, a table and a column without its schema. A view whose tables the session cannot
+/// see leaves what the statement does unknown ([`views`]), which opens it before this is asked.
 pub(crate) const ERRORS_QUERY: &str = "{walk}, \
     rel(s, t) as (select s, t from w union select s, t from r) \
     select 'open' as kind, 'trigger' as code, cast(g.trigger_name as char) as field, cast(null as char) as name from information_schema.triggers g join w on g.event_object_schema = w.s and g.event_object_table = w.t \
@@ -69,8 +70,6 @@ pub(crate) const ERRORS_QUERY: &str = "{walk}, \
       select 1 from information_schema.user_privileges p where p.privilege_type = 'TRIGGER' and p.grantee = concat('''', substring_index(current_user(), '@', 1), '''@''', substring_index(current_user(), '@', -1), '''') \
       union all select 1 from information_schema.schema_privileges p where p.privilege_type = 'TRIGGER' and p.table_schema = w.s and p.grantee = concat('''', substring_index(current_user(), '@', 1), '''@''', substring_index(current_user(), '@', -1), '''') \
       union all select 1 from information_schema.table_privileges p where p.privilege_type = 'TRIGGER' and p.table_schema = w.s and p.table_name = w.t and p.grantee = concat('''', substring_index(current_user(), '@', 1), '''@''', substring_index(current_user(), '@', -1), '''')) \
-    union all select 'open', 'hidden view', cast(rel.t as char), null from rel join information_schema.tables b on b.table_schema = rel.s and b.table_name = rel.t \
-      where b.table_type = 'VIEW' and not exists (select 1 from information_schema.view_table_usage u where u.view_schema = rel.s and u.view_name = rel.t) \
     union all select 'name', k.code, k.field, k.name from ( \
       select 'ER_DUP_ENTRY' as code, 'key' as field, cast(concat(i.table_name, '.', i.index_name) as char) as name from information_schema.statistics i join w on i.table_schema = w.s and i.table_name = w.t where i.non_unique = 0 \
       union all select 'ER_DUP_ENTRY_WITH_KEY_NAME', 'key', cast(concat(i.table_name, '.', i.index_name) as char) from information_schema.statistics i join w on i.table_schema = w.s and i.table_name = w.t where i.non_unique = 0 \
