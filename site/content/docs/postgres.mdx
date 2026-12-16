@@ -903,7 +903,7 @@ Since a function may raise any code, TypeScript takes any string for `code`. A c
   });
   ```
 
-  It works with `.run()` too, and on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, and postgres.js keeps each such savepoint until the transaction ends.
+  It works with `.run()` too, on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, which postgres.js keeps until the transaction ends.
 
 ## Drivers
 

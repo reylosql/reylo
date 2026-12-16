@@ -346,8 +346,6 @@ With [`.try()`](/docs/typescript#try), an error SQL Server raised comes back as 
 | `table` | The table the message names, as `dbo.users` |
 | `column` | The column a `NULL` is refused for, or a value is cut to fit |
 
-[`{ savepoint: true }`](/docs/typescript#transactions) runs a query in a `save transaction` of its `Transaction`, and rolls back to it when the query fails. A pool is refused. With `xact_abort on`, an error rolls back the whole transaction, savepoint included, and its error comes back as it is.
-
 ## Driver
 
 Reylo runs SQL Server queries on `mssql`. Pass `.run()` a `ConnectionPool`, a `Transaction`, or a `Request`:
