@@ -33,6 +33,11 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
+/// How many tables a plan's one read of the catalog asks for the indexes of, two parameters each: a
+/// statement that reads more tables whole takes a read for each this many, so that no read's text
+/// or parameters grow with the statement.
+const TABLES_AT_ONCE: usize = 64;
+
 #[derive(Default)]
 pub struct Mysql {
     connections: HashMap<u64, Connection>,
@@ -206,29 +211,32 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
         Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
     };
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
+    // Only a table the plan reads whole by a condition an index could serve needs the catalog: a
+    // plan with none, as a key lookup's, is read without it.
+    let mut read = crate::scans::mysql(&plan);
+    if !read.reads_whole() {
+        return Ok(read.planned(&HashMap::new()));
+    }
     let failed = |e: mysql_async::Error| answers::failed(e, |m| m);
     // The statement as MySQL rewrote it, which names each alias's table.
     let notes: Vec<(Vec<u8>, u32, Vec<u8>)> = conn.query("show warnings").await.map_err(failed)?;
     let rewritten = notes.into_iter().find(|(_, code, _)| *code == 1003).map_or_else(String::new, |(_, _, note)| text(note));
-    // Each table with its database, as the rewritten statement names it, and the first column of
-    // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
-    // invisible one), from each of those databases.
-    let tables = crate::scans::mysql_aliases(&rewritten);
-    let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
-    databases.sort();
-    databases.dedup();
+    // Each of those tables with its database, as the rewritten statement names it, and the first
+    // column of each of its indexes MySQL can read a comparison through (not a FULLTEXT or SPATIAL
+    // index, nor an invisible one), [`TABLES_AT_ONCE`] tables to a query.
+    let tables = read.tables(&crate::scans::mysql_aliases(&rewritten));
     let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
-    if !databases.is_empty() {
-        let marks = vec!["?"; databases.len()].join(", ");
+    for some in tables.chunks(TABLES_AT_ONCE) {
+        let named = vec!["(table_schema = ? and table_name = ?)"; some.len()].join(" or ");
         let first: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
-            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
+            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where ({named}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), some.iter().flat_map(|(db, table)| [db.as_str(), table.as_str()]).collect::<Vec<_>>())
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
             leading.entry((text(db), text(table))).or_default().insert(text(index), text(column));
         }
     }
-    Ok(crate::scans::mysql(&plan, &tables, &leading))
+    Ok(read.planned(&leading))
 }
 
 /// A connection to the MySQL server a URL names, as the program opens one, refused where the
@@ -935,6 +943,70 @@ mod tests {
                 assert_eq!(planned, plan(&mut plain, &analysis).await.expect("planned"), "{sql}");
             }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
+        });
+    }
+
+    /// A plan reads the catalog only where it reads a table whole by a condition an index could
+    /// serve, and then the indexes of those tables alone: by each one's name in its own database,
+    /// whatever the name holds, in a write too, and [`TABLES_AT_ONCE`] tables to a read.
+    #[test]
+    fn a_plan_reads_the_indexes_of_the_tables_it_reads_whole_alone() {
+        live(|base| async move {
+            let name = format!("reylo_plan_reads_{}", std::process::id());
+            let other = format!("{name}_other");
+            let url = format!("{}/{name}", base.trim_end_matches('/'));
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            let mut setup = vec![format!("drop database if exists {name}"), format!("drop database if exists {other}"), format!("create database {name}"), format!("create database {other}")];
+            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
+                setup.push(format!("create table {db}.{table} (id int primary key, {columns})"));
+                setup.push(format!("insert into {db}.{table} (id, n) values (1, 'a'), (2, 'b')"));
+            }
+            for i in 0..70 {
+                setup.push(format!("create table {name}.wide_{i} (id int primary key, n int{})", if i % 7 == 0 { ", key by_n (n)" } else { "" }));
+            }
+            for sql in setup {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let mut connection = Session::open(&url).await.expect("the test server").connection;
+            let session = connection.conn.id();
+            let wide = (0..70).map(|i| format!("select id from wide_{i}{} where n = :n", if i % 7 == 0 { " ignore index (by_n)" } else { "" })).collect::<Vec<_>>().join(" union all ");
+            let unindexed: Vec<String> = (0..70).filter(|i| i % 7 != 0).map(|i| format!("MySQL reads every row of wide_{i}: no index serves its filter on n")).collect();
+            let unindexed: Vec<&str> = unindexed.iter().map(String::as_str).collect();
+            let crossed = format!("select c.id from `café` c straight_join {other}.`café` o on o.n = c.m");
+            // Each statement, the scans its plan reports, how many times it read the rewritten
+            // statement and the indexes, and how many index rows its last read of them sent.
+            let cases: [(&str, &[&str], u64, u64, Option<u64>); 8] = [
+                ("select n from `café` where id = :id", &[], 0, 0, None),
+                ("select id from `café` ignore index (by_n) where n = :n", &[], 1, 1, Some(2)),
+                ("select id from `we``ird` ignore index (by_n) where n = :n", &[], 1, 1, Some(2)),
+                ("select id from `MixedCase` where n = :n", &["MySQL reads every row of MixedCase: no index serves its filter on n"], 1, 1, Some(1)),
+                // The same table's name in the session's database isn't read for the other one's.
+                (&crossed, &["MySQL reads every row of café: no index serves its join on n"], 1, 1, Some(2)),
+                ("update `we``ird` ignore index (by_n) set n = :v where n = :n", &[], 1, 1, Some(2)),
+                ("delete from `MixedCase` where n = :n", &["MySQL reads every row of MixedCase: no index serves its filter on n"], 1, 1, Some(1)),
+                (&wide, &unindexed, 1, 2, None),
+            ];
+            for (sql, scans, rewritten, reads, rows) in cases {
+                let analysis = connection.analyze(sql).await.expect("analyzed");
+                assert_eq!(analysis.diagnostics.len(), 0, "{sql}");
+                let before = (count(&mut connection, "Com_show_warnings").await, count(&mut connection, "Com_stmt_execute").await);
+                let planned = connection.scans(&analysis).await.expect("planned");
+                let after = (count(&mut connection, "Com_show_warnings").await, count(&mut connection, "Com_stmt_execute").await);
+                assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), scans, "{sql}");
+                assert_eq!(planned.unchecked, None, "{sql}");
+                // The explain is one execute, and each read of the indexes another.
+                assert_eq!((after.0 - before.0, after.1 - before.1 - 1), (rewritten, reads), "{sql}");
+                if let Some(rows) = rows {
+                    let sent: Option<u64> = admin
+                        .exec_first("select h.rows_sent from performance_schema.events_statements_history h join performance_schema.threads t using (thread_id) where t.processlist_id = ? and h.sql_text like '%information\\_schema.statistics%' order by h.event_id desc limit 1", (session,))
+                        .await
+                        .unwrap();
+                    assert_eq!(sent, Some(rows), "{sql}");
+                }
+            }
+            for db in [&name, &other] {
+                admin.query_drop(format!("drop database {db}")).await.unwrap();
+            }
         });
     }
 
