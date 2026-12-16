@@ -30,78 +30,81 @@ pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
 
 /// Every view the session sees, in any schema but Reylo Migrate's shadows (`reylo_shadow_…`), each
 /// named at random and dropped by the one check that made it, so no statement names one, and which
-/// the schema's fingerprint leaves out; the session's own counts, as a dry run's is. Beside them,
-/// each table of those schemas that a view shares its name with. Asked once for a session, by a
-/// SELECT, which reads each view materialized ([`crate::mysql_derived`]), and by a statement that
-/// returns an integer column of a table or a view ([`settle`]). A table's name is compared in
-/// lower case, since a server that compares names by case still matches a view's loosely
-/// ([`Views::holds`]): `Session` beside `sys`'s view `session`. Each row is a view's or a table's
-/// schema, name and type, then the session's database and how the server compares names ([`Views`]).
-pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, table_type, database(), @@lower_case_table_names from information_schema.tables \
-    where table_type in ('VIEW', 'BASE TABLE') and (table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_') \
-    and lower(table_name) in (select lower(table_name) from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_')";
+/// the schema's fingerprint leaves out; the session's own counts, as a dry run's is. Asked once for
+/// a session, by a SELECT, which reads each one materialized ([`crate::mysql_derived`]), and by a
+/// statement that returns an integer column of a table or a view ([`settle`]). Each row is a view's
+/// schema and name, then the session's database and how the server compares names ([`Views`]).
+pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(), @@lower_case_table_names from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
 
-/// The views [`VIEWS_QUERY`] answered with, and the tables that share a name with one, each by its
-/// schema and name as `information_schema` writes them. A name is a view's only in its own schema,
-/// so a table of the session's database is no view for a view of its name in another database, as
-/// `sys` has `metrics` and `session` on every server.
+/// The views [`VIEWS_QUERY`] answered with, each by its schema and name as `information_schema`
+/// writes them, and the tables of the session's database the statement reads. A name is a view's
+/// only in its own schema, so a table the statement reads is no view for a view of its name in
+/// another database, as `sys` has `metrics` and `session` on every server.
 #[derive(Debug, Default)]
 pub(crate) struct Views {
-    views: Vec<(String, String)>,
-    tables: Vec<(String, String)>,
-    /// The session's database: none where nothing answered, or no database is in use.
+    of: Vec<(String, String)>,
+    /// The session's database and how the server compares names: none where no view answered, or
+    /// no database is in use.
     own: Option<crate::mysql_names::Current>,
+    /// The tables of the session's database the statement reads, as it names them
+    /// ([`crate::mysql_params::tables`]).
+    read: Vec<String>,
 }
 
 impl Views {
-    /// The views and tables of [`VIEWS_QUERY`]'s rows.
-    pub(crate) fn from_rows(rows: &[Vec<Value>]) -> Views {
-        let mut views = Views { own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(3..).unwrap_or_default().to_vec()])), ..Views::default() };
-        for row in rows {
-            let (Some(schema), Some(name), Some(kind)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
-            let list = if kind == "VIEW" { &mut views.views } else { &mut views.tables };
-            list.push((schema.to_string(), name.to_string()));
+    /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
+    pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<String>) -> Views {
+        Views {
+            of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
+            own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
+            read,
         }
-        views
     }
 
-    /// The session's views, asked once for a session; `None` where the server refused the query.
-    fn asked(host: &Host) -> Lazy<Option<Views>> {
-        Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows)))
+    /// The session's views, asked once for a session, for a statement that reads `read`; `None`
+    /// where the server refused the query.
+    fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
+        let read = read.map(|statement| crate::mysql_params::tables(statement).read).unwrap_or_default();
+        Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.views.is_empty()
+        self.of.is_empty()
     }
 
-    /// Whether a table a statement names may be a view: one of its name in the schema the name
-    /// gives, or the session's database where it gives none, matched as loosely as a server may
-    /// fold names ([`crate::mysql_names::may_match`]), since reading a table as a view only claims less.
+    /// Whether two names may be one object's: spelled the same, or the same in lower case on a
+    /// server that folds names or one whose folding is not known.
+    fn one(&self, a: &str, b: &str) -> bool {
+        a == b || self.own.as_ref().is_none_or(crate::mysql_names::Current::folds) && a.to_lowercase() == b.to_lowercase()
+    }
+
+    /// Whether a view of `table`'s name is in `schema`, or in any schema where it is `None`.
+    fn viewed(&self, schema: Option<&str>, table: &str) -> bool {
+        self.of.iter().any(|(s, t)| self.one(t, table) && schema.is_none_or(|schema| self.one(s, schema)))
+    }
+
+    /// Whether a table a statement names is a view: one of its name in the schema the name gives,
+    /// or the session's database where it gives none.
     pub(crate) fn names(&self, name: &ast::ObjectName) -> bool {
         let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
-        let (schema, table) = match parts.as_deref() {
-            Some([table]) => (self.own.as_ref().map(crate::mysql_names::Current::name), *table),
-            Some([.., schema, table]) => (Some(*schema), *table),
-            _ => return false,
-        };
-        use crate::mysql_names::may_match;
-        self.views.iter().any(|(s, t)| may_match(t, table) && schema.is_none_or(|schema| may_match(s, schema)))
+        match parts.as_deref() {
+            Some([table]) => self.viewed(self.own.as_ref().map(crate::mysql_names::Current::name), table),
+            Some([.., schema, table]) => self.viewed(Some(*schema), table),
+            _ => false,
+        }
     }
 
-    /// Whether a result column may be a view's: a view of any schema has the name of the table the
-    /// prepare names, and the schema the prepare names has no table of that name. Through a derived
-    /// table or a WITH query the prepare may name a view another view reads, beside the outer view's
-    /// schema, so the name alone is matched against the views; the table is matched only as the
-    /// server is sure to compare names ([`crate::mysql_names::Current::same`]), since reading a view
-    /// as a table would claim more than its values hold.
+    /// Whether a result column may be a view's: a view has the name of the table the prepare
+    /// names, unless the statement reads a table of that name in the session's database, which has
+    /// no view of it. Through a derived table or a WITH query the prepare may name a view another
+    /// view reads beside the outer view's schema, so a table is trusted only where the statement
+    /// itself reads it.
     pub(crate) fn holds(&self, c: &crate::api::MysqlColumn) -> bool {
         let Some(table) = c.org_table.as_deref().filter(|table| !table.is_empty()) else { return false };
-        if !self.views.iter().any(|(_, name)| crate::mysql_names::may_match(name, table)) {
-            return false;
+        match (c.schema.as_deref(), &self.own) {
+            (Some(schema), Some(own)) if own.is(schema) && self.read.iter().any(|read| own.same(read, table)) => self.viewed(Some(schema), table),
+            _ => self.viewed(None, table),
         }
-        let Some(schema) = c.schema.as_deref().filter(|schema| !schema.is_empty()) else { return true };
-        let same = |a: &str, b: &str| self.own.as_ref().map_or(a == b, |own| own.same(a, b));
-        !self.tables.iter().any(|(s, t)| same(s, schema) && same(t, table))
     }
 }
 
@@ -559,7 +562,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => {
             // The views of every schema, which the copy reads through derived tables of their
             // own; asked once for a session.
-            let views = Views::asked(host)?.unwrap_or_default();
+            let views = Views::asked(host, read.as_ref())?.unwrap_or_default();
             prove(q, Some(&raw), &views, host, &dialect, 0)?
         }
         // An unread query claims no column non-null: the server flags a column of a derived table,
@@ -581,7 +584,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A column of a view may be an expression, which the prepare does not tell from a table's:
     // the views are asked for wherever a column names its table.
     let views: Option<Views> = match raw.columns.iter().any(|c| c.org_table.as_ref().is_some_and(|t| !t.is_empty())) {
-        true => Views::asked(host)?,
+        true => Views::asked(host, read.as_ref())?,
         false => Some(Views::default()),
     };
     let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &raw, views.as_ref());
@@ -5331,7 +5334,7 @@ mod tests {
             for need in host.needs() {
                 let (id, answer) = match need {
                     crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": described })),
-                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "VIEW", "app", 0]] })),
+                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                     crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                 };
                 answers.insert(id, serde_json::from_value(answer).unwrap());
@@ -5363,23 +5366,23 @@ mod tests {
             }
             panic!("the analysis never settled")
         };
-        let others = json!([["sys", "metrics", "VIEW", "app", 0], ["other", "scores", "VIEW", "app", 0], ["app", "metrics", "BASE TABLE", "app", 0], ["app", "scores", "BASE TABLE", "app", 0]]);
-        let own = || vec![column("id", 3, 11, "app", "metrics"), column("ok", 1, 1, "app", "metrics")];
-        assert_eq!(types("select id, ok from metrics", own(), others.clone()), "int, tinyint(1)");
-        assert_eq!(types("select id, ok from metrics", own(), json!([["app", "metrics", "VIEW", "app", 0]])), "int | bigint, tinyint", "the session's own view");
+        let others = json!([["sys", "metrics", "app", 0], ["sys", "session", "app", 0], ["other", "scores", "app", 0], ["other", "客户", "app", 0]]);
+        let own = |table: &str| vec![column("id", 3, 11, "app", table), column("ok", 1, 1, "app", table)];
+        assert_eq!(types("select id, ok from metrics", own("metrics"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from metrics", own("metrics"), json!([["app", "metrics", "app", 0]])), "int | bigint, tinyint", "the session's own view");
         assert_eq!(types("select id from scores where rate = '1' + 0", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
+        // A table whose name differs from a view's elsewhere in case alone, or only past ASCII.
+        assert_eq!(types("select id, ok from `Session`", own("Session"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from 订单", own("订单"), others.clone()), "int, tinyint(1)");
         // Read by its schema, the other database's view is one.
-        assert_eq!(types("select id, ok from sys.metrics", vec![column("id", 3, 11, "sys", "metrics"), column("ok", 1, 1, "sys", "metrics")], others.clone()), "int | bigint, tinyint");
-        // Through a derived table, a view `app.recent` that reads `other.scores` names `other`'s view
-        // beside its own schema, which has no table of that name.
-        let chained = json!([["other", "scores", "VIEW", "app", 0], ["app", "recent", "VIEW", "app", 0]]);
-        assert_eq!(types("select d.id from (select id from recent) d", vec![column("id", 3, 11, "app", "scores")], chained), "int | bigint");
-        // A table whose name differs from a view's elsewhere in case alone, as `Session` from `sys`'s `session`.
-        let pascal = json!([["sys", "session", "VIEW", "app", 0], ["app", "Session", "BASE TABLE", "app", 0]]);
-        assert_eq!(types("select id, ok from `Session`", vec![column("id", 3, 11, "app", "Session"), column("ok", 1, 1, "app", "Session")], pascal), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from sys.metrics", vec![column("id", 3, 11, "sys", "metrics"), column("ok", 1, 1, "sys", "metrics")], others), "int | bigint, tinyint");
+        // Through a derived table, a view `app.report` that reads `other.summary` names `other`'s
+        // view beside its own schema; the statement reads no table `summary`, whatever `app` holds.
+        let chained = json!([["other", "summary", "app", 0], ["app", "report", "app", 0]]);
+        assert_eq!(types("select d.id, d.ok from (select id, ok from report) d", own("summary"), chained), "int | bigint, tinyint");
         // A server that compares names by case keeps a table apart from a view whose name differs in case alone.
-        let cased = json!([["app", "Scores", "VIEW", "app", 0], ["app", "scores", "BASE TABLE", "app", 0]]);
-        assert_eq!(types("select id from Scores", vec![column("id", 3, 11, "app", "Scores")], cased), "int | bigint");
+        assert_eq!(types("select id from scores, Scores", vec![column("id", 3, 11, "app", "scores")], json!([["app", "Scores", "app", 0]])), "int");
+        assert_eq!(types("select id from Scores", vec![column("id", 3, 11, "app", "Scores")], json!([["app", "Scores", "app", 0]])), "int | bigint");
     }
 
     #[test]
@@ -5396,7 +5399,7 @@ mod tests {
                 for need in host.needs() {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": columns.clone(), "params": [] } })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "VIEW", "app", 0]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                         crate::api::Need::Query { id, sql, .. } if sql == crate::mysql_params::TYPES_QUERY => (id, json!({ "rows": [["users", "body", "text", "text", "", "", "utf8mb4"], ["users", "legacy", "text", "text", "", "", "latin1"]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
@@ -5471,7 +5474,7 @@ mod tests {
         let types = |columns: Value, views: &[&str]| {
             let lexed = lex::lex("select 1", Dialect::Mysql).unwrap();
             let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": columns, "params": [] })).unwrap();
-            let views = Views::from_rows(&views.iter().map(|v| vec![json!("app"), json!(v), json!("VIEW"), json!("app"), json!(0)]).collect::<Vec<_>>());
+            let views = Views::from_rows(&views.iter().map(|v| vec![json!("app"), json!(v), json!("app"), json!(2)]).collect::<Vec<_>>(), Vec::new());
             let settled = settle("select 1", &lexed, &lex::rewrite("select 1", &lexed, Target::Question), None, &raw, Some(&views));
             settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" ")
         };
@@ -5657,7 +5660,7 @@ mod tests {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, sql } => (id, describe(&sql)),
                         crate::api::Need::Query { id, sql, .. } if sql == SQL_MODE_QUERY => (id, json!({ "rows": [["ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]] })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "v", "VIEW", "app", 0]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "v", "app", 0]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
                     answers.insert(id, serde_json::from_value(answer).unwrap());

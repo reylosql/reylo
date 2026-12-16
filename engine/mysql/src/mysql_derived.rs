@@ -928,9 +928,10 @@ mod tests {
         }
     }
 
-    /// The views of a host whose session's database is `app`, by their schema and name.
+    /// The views of a host whose session's database is `app`, on a server that folds names, by
+    /// their schema and name.
     fn views(of: &[(&str, &str)]) -> Views {
-        Views::from_rows(&of.iter().map(|(schema, name)| vec![serde_json::json!(schema), serde_json::json!(name), serde_json::json!("VIEW"), serde_json::json!("app"), serde_json::json!(0)]).collect::<Vec<_>>())
+        Views::from_rows(&of.iter().map(|(schema, name)| vec![serde_json::json!(schema), serde_json::json!(name), serde_json::json!("app"), serde_json::json!(2)]).collect::<Vec<_>>(), Vec::new())
     }
 
     fn copy(sql: &str) -> Option<String> {

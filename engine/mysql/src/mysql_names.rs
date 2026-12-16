@@ -179,6 +179,11 @@ impl Current {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    /// Whether the server compares names without regard to case.
+    pub(crate) fn folds(&self) -> bool {
+        self.folds
+    }
 }
 
 /// A database's name written before a table's: in a table's name (`app.users`, in FROM, an
