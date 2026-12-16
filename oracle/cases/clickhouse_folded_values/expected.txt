@@ -25,4 +25,5 @@ server_clock.sql: many () -> { c0: UInt64 }
 table_alone.sql: many (p: Float64) -> { a: unknown? }
 tuple_compared.sql: many (p1: (Int16, Int16)) -> { c0: UInt8 }
 values_apart.sql: many (p: Float64) -> { a: unknown? }
+values_first.sql: many (p: Float64) -> { a: unknown? }
 working_values.sql: many (p: String(UTF-8, ill-formed)) -> { a: unknown? }

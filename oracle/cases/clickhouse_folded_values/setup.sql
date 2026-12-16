@@ -80,3 +80,5 @@ INSERT INTO t2_996 VALUES (1);
 -- base_value.sql (review of reylosql/reylo#996): with every table read as empty, the values the search finds alone describe an array, and the value that works with the tables' rows gives no branch.
 
 -- working_values.sql (review of reylosql/reylo#996): two values work with the tables' rows, and only the second settles the CASE, with every table read as empty, to no branch.
+
+-- values_first.sql (review of reylosql/reylo#996): the server refuses the parameter as a column, so the types are read with a value, and with every table read as empty one value that works gives an array and another no branch.

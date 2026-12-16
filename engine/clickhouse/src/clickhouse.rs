@@ -841,7 +841,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
-    // are: with no value known, and where that fails, with the values the search the statement's
+    // are, with every set of values that worked with the tables' rows too where those are read with
+    // a value: with no value known, and where that fails, with the values the search the statement's
     // own are found with finds for the state ([`searched`]) and every set of them it found with the
     // tables' rows, as it runs with them, since a value lets ClickHouse fold away a branch it
     // otherwise computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN
@@ -856,23 +857,31 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let text = parameters.text(body, &lexed, &typed_with).sql;
     // A state's types, each a describe's that answers, and the error of its describe with no
     // value known where that failed.
+    // Whether the types are read with a parameter written as a value, as one the server refuses
+    // as a column is: then one value's answer is no other's.
+    let valued_types = typed_with.iter().any(Option::is_some);
     let emptied = |names: &[&String]| -> Lazy<(Vec<Rows>, Option<DbError>)> {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
         let describe = |text: &str| own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement));
         match describe(&text)? {
-            Ok(rows) => Some((vec![rows], None)),
+            Ok(rows) if !valued_types => Some((vec![rows], None)),
             Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => Some((Vec::new(), Some(e))),
             Err(e) if lexed.placeholders.is_empty() => Some((Vec::new(), Some(e))),
-            Err(e) => {
-                let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
-                let (first, second) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)));
+            answer => {
                 let known: Vec<_> = worked.iter().map(|text| describe(text)).collect();
-                let tried = searched(&lexed, &parameters, first?, second?, &valued)?;
-                let mut found: Vec<Rows> = tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect();
+                let (mut found, failed) = match answer {
+                    Ok(rows) => (vec![rows], None),
+                    Err(e) => {
+                        let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
+                        let (first, second) = (valued(&parameters.joint(0)), valued(&parameters.joint(1)));
+                        let tried = searched(&lexed, &parameters, first?, second?, &valued)?;
+                        (tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect(), Some(e))
+                    }
+                };
                 for answer in known {
                     found.extend(answer?.ok());
                 }
-                Some((found, Some(e)))
+                Some((found, failed))
             }
         }
     };
