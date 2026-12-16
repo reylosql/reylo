@@ -1271,7 +1271,10 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         }
         let mut more = BTreeSet::new();
         for (k, index) in drops.iter().filter(|(k, i)| i.unique && !deferred.contains(k)) {
-            let again = |m: usize| matches!(&shapes[m], Some(Shape::Built(b)) if b.unique() && b.table == index.table && b.name == index.name);
+            // What makes it again, in whatever shape: a key the plan keeps as written (a deferrable
+            // one) still comes after any build between, which would end the file before it. One
+            // that refuses nothing is built as a new index is.
+            let again = |m: usize| names_made(trees[m].as_ref()).contains(&index.name) && !matches!(&shapes[m], Some(Shape::Built(b)) if !b.unique());
             let Some(j) = (k + 1..shapes.len()).find(|&m| again(m)) else { continue };
             more.extend((k + 1..=j).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
@@ -4415,6 +4418,12 @@ mod tests {
                 strings(&["create index concurrently u_x on u (x)"]),
             ]
         );
+        // A key the plan keeps as it writes it, built after another table's index, the same way.
+        let at = existing(&["t", "u"]).with_index("t_k", "t", 'u');
+        let statements = ["alter table t drop constraint t_k", "alter table t alter column code type bigint", "create index u_x on u (x)", "alter table t add constraint t_k unique (code) deferrable"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
         // A unique index replacing one that refused nothing is built concurrently, as a new one is.
         let files = lock_safe(&plan(&["drop index t_b", "alter table t alter column n type text", "create unique index t_b on t (m)"]), &at).unwrap();
         assert_eq!(files, vec![strings(&["drop index t_b", "alter table t alter column n type text"]), strings(&["create unique index concurrently t_b on t (m)"])]);
