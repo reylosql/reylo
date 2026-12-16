@@ -1034,7 +1034,7 @@ mod tests {
                 assert_eq!(results, Some(None), "{sql}");
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
-                assert_eq!(planned, plan(&mut plain, &analysis).await.expect("planned"), "{sql}");
+                assert_eq!(planned, plan(&mut plain, &analysis, &mut Format { own: None, over: false }, connection.fold).await.expect("planned"), "{sql}");
             }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
