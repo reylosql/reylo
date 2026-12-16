@@ -8,7 +8,7 @@ import { defineQuery, defineSqliteQuery, where } from "../src/index.ts";
 import { syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { lite } from "./descriptors.ts";
 import { whileRunning } from "../src/execute.ts";
-import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, pgLive } from "./helpers.ts";
+import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, PG_TLS, pgLive } from "./helpers.ts";
 
 // What a signal does to a call: an aborted one sends nothing, a driver that takes a signal gets it,
 // a statement it cancels rejects with its reason, and one the database finished first resolves.
@@ -147,16 +147,43 @@ async function cancels(run: (signal: AbortSignal) => Promise<unknown>, after = 1
   assert.equal(listeners(signal), 0);
 }
 
-test("pg: a signal is checked before the statement is sent, and a statement sent runs to its end, on a Pool, a Client and a PoolClient", { skip: pgLive || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
+test("pg: on a Pool, a running statement is cancelled on the server, a write too, and its connection destroyed; on a Client and a PoolClient a signal is checked before the statement is sent", { skip: pgLive || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
   const pg = driver("pg");
   const pool = new pg.Pool({ connectionString: PG, max: 1 });
   const client = new pg.Client(PG);
   await client.connect();
+  const warnings: Error[] = [];
+  const warned = (w: Error) => warnings.push(w);
+  process.on("warning", warned);
   try {
-    for (const c of [pool, client]) {
-      assert.deepEqual(await runsToItsEnd((signal) => sleep.run(c, { s: 0.3 }, { signal })), [""]);
-      await assert.rejects(sleep.run(c, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    await cancels((signal) => sleep.run(pool, { s: 5 }, { signal }));
+    await cancels((signal) => sleep.try(pool, { s: 5 }, { signal }));
+    // The cancelled statement's connection is destroyed, so a request that lands late stops nothing of the next borrower's.
+    assert.equal(pool.totalCount, 0);
+    assert.equal(await one.run(pool), 1);
+    // A statement that finished first resolves, and its connection goes back to the pool.
+    assert.deepEqual(await sleep.run(pool, { s: 0.05 }, { signal: AbortSignal.timeout(2000) }), [""]);
+    assert.equal(pool.totalCount, 1);
+    // A cancelled write writes nothing.
+    await pool.query("create table if not exists reylo_cancelled_write (id int)");
+    try {
+      const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into reylo_cancelled_write select 1 from pg_sleep(5)", params: [], cardinality: "none" });
+      await cancels((signal) => write.run(pool, {}, { signal }));
+      assert.equal((await pool.query("select count(*)::int as n from reylo_cancelled_write")).rows[0].n, 0);
+    } finally {
+      await pool.query("drop table reylo_cancelled_write");
     }
+    // A wait for the pool's one connection ends when the signal aborts, and the connection that comes later goes back unused.
+    const held = await pool.connect();
+    const { ms, error } = await timed(() => one.run(pool, {}, { signal: AbortSignal.timeout(150) }));
+    assert.equal((error as Error)?.name, "TimeoutError");
+    assert.ok(ms < 1000, `took ${ms} ms`);
+    held.release();
+    assert.equal(await one.run(pool), 1);
+    await assert.rejects(sleep.run(pool, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    // A Client or a PoolClient is its caller's, who may have queued statements behind this one for a late cancel request to stop.
+    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(client, { s: 0.3 }, { signal })), [""]);
+    await assert.rejects(sleep.run(client, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
     const checkedOut = await pool.connect();
     try {
       assert.deepEqual(await runsToItsEnd((signal) => sleep.run(checkedOut, { s: 0.3 }, { signal })), [""]);
@@ -170,8 +197,22 @@ test("pg: a signal is checked before the statement is sent, and a statement sent
     const result = await duplicate.try(client, {}, { signal });
     assert.equal(signal.aborted, true);
     assert.equal(result.error?.code, "23505");
+    assert.deepEqual(warnings, []);
   } finally {
+    process.off("warning", warned);
     await client.end();
+    await pool.end();
+  }
+});
+
+test("pg: on a Pool over TLS, the cancel request reaches the server", { skip: pgLive || (!PG_TLS && "REYLO_TEST_PG_TLS names no server") || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: PG_TLS, ssl: { rejectUnauthorized: false }, max: 1 });
+  try {
+    assert.equal((await pool.query("select ssl from pg_stat_ssl where pid = pg_backend_pid()")).rows[0].ssl, true);
+    await cancels((signal) => sleep.run(pool, { s: 5 }, { signal }));
+    assert.equal(await one.run(pool), 1);
+  } finally {
     await pool.end();
   }
 });

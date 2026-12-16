@@ -940,6 +940,8 @@ A client created with `binary: true` isn't supported, and neither is `pg.native`
 
 Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
 
+On a `Pool`, [`{ signal }`](/docs/typescript#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A query that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop the next caller's query. A `Client` or a client taken from the pool checks the signal before sending only.
+
 ### postgres.js
 
 Pass the `sql` function, or a transaction, savepoint or reserved connection taken from it:
