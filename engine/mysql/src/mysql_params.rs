@@ -267,14 +267,22 @@ fn compared(statement: &Statement, names: &Names) -> Vec<(String, String, Target
     let mut out = Vec::new();
     match statement {
         Statement::Query(q) => compared_query(q, &[], false, names, &mut out),
-        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, &[], false, names, &mut out),
+        _ => compared_write(statement, &[], names, &mut out),
+    }
+    out
+}
+
+/// The comparisons of an UPDATE's or a DELETE's WHERE, which sees `ctes`, the WITH queries a WITH
+/// clause before it names: those are never tables.
+fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names, out: &mut Vec<(String, String, Target)>) {
+    match statement {
+        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, ctes, false, names, out),
         Statement::Delete(delete) => {
             let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
-            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, &[], false, names, &mut out);
+            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, ctes, false, names, out);
         }
         _ => {}
     }
-    out
 }
 
 /// The comparisons of a query: its body's, and those inside each of its WITH queries, each read
@@ -318,6 +326,8 @@ fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names:
             compared_body(right, ctes, enclosed, names, out);
         }
         SetExpr::Query(q) => compared_query(q, ctes, enclosed, names, out),
+        // The UPDATE or DELETE a WITH clause leads ([`crate::mysql::write`]).
+        SetExpr::Update(write) | SetExpr::Delete(write) => compared_write(write, ctes, names, out),
         _ => {}
     }
 }
@@ -610,8 +620,8 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 
 /// The tables of the current schema the statement reads and writes, as it names them, for the
 /// errors it may raise ([`crate::errors`]): every table a FROM item reads, in subqueries and WITH
-/// queries too, and the tables an INSERT, an UPDATE or a DELETE writes: a multi-table UPDATE's or
-/// DELETE's every table, any of which it may write. A WITH query is no table, and a table of another
+/// queries too, and the tables an INSERT, an UPDATE or a DELETE writes, a WITH-led one too
+/// ([`crate::mysql::write`]): a multi-table UPDATE's or DELETE's every table, any of which it may write. A WITH query is no table, and a table of another
 /// schema is left out, since the catalog is read from the current one; a write that names one, or
 /// that writes through something that is no table, lists nothing it writes.
 pub(crate) fn tables(statement: &Statement) -> Tables {
@@ -621,20 +631,20 @@ pub(crate) fn tables(statement: &Statement) -> Tables {
         TableFactor::Table { name, .. } => table_name(name),
         _ => None,
     };
-    let write = match statement {
-        Statement::Insert(insert) => match &insert.table {
+    let mut write = match crate::mysql::write(statement) {
+        Some(Statement::Insert(insert)) => match &insert.table {
             ast::TableObject::TableName(name) => table_name(name).into_iter().collect(),
             _ => Vec::new(),
         },
-        Statement::Update(update) if update.table.joins.is_empty() && update.from.is_none() => target(&update.table.relation).into_iter().collect(),
-        Statement::Update(update) => {
+        Some(Statement::Update(update)) if update.table.joins.is_empty() && update.from.is_none() => target(&update.table.relation).into_iter().collect(),
+        Some(Statement::Update(update)) => {
             let from = match &update.from {
                 Some(ast::UpdateTableFromKind::BeforeSet(from) | ast::UpdateTableFromKind::AfterSet(from)) => from.as_slice(),
                 None => &[],
             };
             every_table(std::iter::once(&update.table).chain(from)).unwrap_or_default()
         }
-        Statement::Delete(delete) => {
+        Some(Statement::Delete(delete)) => {
             let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
             match from.as_slice() {
                 [only] if delete.tables.is_empty() && only.joins.is_empty() && delete.using.is_none() => target(&only.relation).into_iter().collect(),
@@ -643,6 +653,11 @@ pub(crate) fn tables(statement: &Statement) -> Tables {
         }
         _ => Vec::new(),
     };
+    // A WITH query a multi-table write joins is read, never written.
+    if let Statement::Query(q) = statement {
+        let ctes: Vec<&str> = q.with.iter().flat_map(|w| &w.cte_tables).map(|cte| cte.alias.name.value.as_str()).collect();
+        write.retain(|t| !matches!(crate::mysql_names::with_query(ctes.iter().copied(), t), Reads::With(_)));
+    }
     Tables { read: walk.tables, write, ..Default::default() }
 }
 
@@ -760,6 +775,9 @@ enum Fill {
 /// Every parameter written whole to a column, as `fill` picks them: (parameter, table as the
 /// statement names it, column).
 fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, String, Target)> {
+    // A write a WITH clause leads writes its columns as the write alone would: its target is a
+    // table, since a WITH query is never updatable.
+    let statement = crate::mysql::write(statement).unwrap_or(statement);
     let direct = |e: &Expr, names: &Names| if fill == Fill::Bare { bare(e, names) } else { direct(e, names) };
     let mut out = Vec::new();
     let column = |target: &ast::AssignmentTarget| match target {

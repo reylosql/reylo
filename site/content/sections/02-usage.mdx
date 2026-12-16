@@ -984,6 +984,22 @@ try {
 await tx.commit();
 ```
 
+Pass `{ savepoint: true }` to run a query in a savepoint of its transaction. When the query fails, Reylo rolls back to the savepoint and the transaction carries on:
+
+```ts twoslash dialect="postgres"
+import postgres from "postgres";
+import createUser from "./create_user.sql";
+
+const db = postgres(process.env.DATABASE_URL!);
+
+await db.begin(async (tx) => {
+  const ada = await createUser.try(tx, { name: "Ada" }, { savepoint: true });
+  await createUser.run(tx, { name: "Grace" }); // runs even when Ada's insert failed
+});
+```
+
+It takes a transaction's client. A pool is refused, except on SQLite, where the query gets [a transaction of its own](/docs/sqlite#database-errors). `.runSync()` and `.trySync()` take it too, and ClickHouse, which has no transactions, doesn't.
+
 #### Cancellation [preview]
 
 Pass `{ signal }` as the third argument to `.run()` or `.try()` to cancel a query or set a timeout:
@@ -1005,6 +1021,44 @@ How cancellation behaves:
 - Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](/docs/postgres#drivers), [MySQL](/docs/mysql#drivers), [SQLite](/docs/sqlite#drivers), [ClickHouse](/docs/clickhouse#client) and [SQL Server](/docs/sqlserver#driver).
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
 - You can't pass a signal to `.runSync()`, `.trySync()` or `.bindClient()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
+
+### `stream()`
+
+To stream rows from a Postgres cursor, install `pg-cursor` alongside `pg`:
+
+```ts twoslash dialect="postgres"
+import pg from "pg";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+for await (const post of stream(pool, userPosts, { user_id: 1 })) {
+  console.log(post);
+}
+```
+
+Reylo fetches 128 rows first, then aims for 4 MiB per page. To set a fixed page size or a timeout, pass options after the parameters:
+
+```ts twoslash dialect="postgres"
+import pg from "pg";
+import { stream } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+const params = { user_id: 1 };
+const options = { pageSize: 512, signal: AbortSignal.timeout(5000) };
+for await (const post of stream(pool, userPosts, params, options)) {
+  console.log(post);
+}
+```
+
+Each cursor holds a pool connection until it closes. Don't wait for another query on an exhausted pool inside the loop.
+
+- Use a read-only query with `many` cardinality and built-in Postgres column types. Reylo rejects unsupported queries rather than buffering the result.
+- For a query without parameters, use `stream(pool, query)` or `stream(pool, query, options)`.
+- Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
+- A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
+- A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
 
 ### `.runSync()`
 
@@ -1151,7 +1205,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
-- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [a savepoint](/docs/postgres#database-errors) lets a transaction carry on after one.
+- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. [`{ savepoint: true }`](#transactions) lets a transaction carry on after one.
 
 ### `.readOnly`
 
@@ -1166,7 +1220,7 @@ getUser.readOnly;
 
 A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
-When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting preserve the original flag. A count drops sorts, even across chained calls, but keeps filters.
+When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
 
 ### `.bindClient()`
 

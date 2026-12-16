@@ -6,7 +6,8 @@
 //! columns nullable, `count(*)` among them. The engine takes it as it is and narrows it where a
 //! rule of its own holds ([`crate::nulls`]); it reads a `sqlparser` tree of the statement for how
 //! many rows it returns ([`crate::cardinality`]) and which parameters may be null
-//! ([`crate::params`]).
+//! ([`crate::params`]), and asks the server whose an aggregate in a subquery is where the tree
+//! cannot tell ([`crate::levels`]).
 //!
 //! A file is a batch: one `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `MERGE`, its rows the
 //! `SELECT`'s or the `OUTPUT` clause's, or several statements with variables, `IF`, `WHILE` and
@@ -136,8 +137,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
-    // computed columns read ([`crate::nulls`]), the unique keys of the tables its row count turns
-    // on ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
+    // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
+    // ([`crate::levels`]), the unique keys of the tables its row count turns on
+    // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
@@ -154,14 +156,20 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Some(result)
     };
     let described = describe(&rewritten.sql);
-    let mut plan = parsed.map(crate::nulls::plan).unwrap_or_default();
+    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    // Whose a subquery's aggregates are, where its text cannot tell: whether the server refuses
+    // them in the subquery's WHERE as no outer reference's, with error 147.
+    let levels = crate::levels::Levels::new(parsed, |asked| {
+        let rows = host.query(FIRST_RESULT_SET, vec![json!(format!("{prelude}{asked}")), declared.clone()], Scope::Statement)?;
+        Some(rows.is_ok_and(|rows| rows.iter().any(|r| int(r.get(13)) == 147)))
+    });
+    let mut plan = parsed.map(|s| crate::nulls::plan(s, &levels)).unwrap_or_default();
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
     let probe = plan.probe.as_deref().map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
-    let json_plan = parsed.map(crate::json::plan).unwrap_or_default();
-    let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
+    let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
@@ -202,7 +210,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len());
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    // Every aggregate a rule asked the server to place, placed: until then each read as the outer
+    // query's, and a rule bounded nothing by it.
+    levels.settled()?;
     // Each item's shape, in the column the item is: a `*` is the columns the others leave.
     let shapes = crate::analysis::by_column(json_plan.columns.clone(), &crate::analysis::places(&json_plan.widths, described.len()), described.len(), None);
     let columns: Vec<Column> = described
@@ -239,7 +250,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let (cardinality, reason) = match (parsed, found, &read) {
         (Some(statement), Some(f), _) => {
-            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), &f.variables);
+            let (cardinality, reason) = crate::cardinality::of(statement, keys.as_ref(), columns.len(), crate::cardinality::Names { params: &rewritten.order, variables: &f.variables });
             match cardinality {
                 // A result that may not come is at most one row where its statement returns one.
                 Cardinality::One if !f.sure => (Cardinality::AtMostOne, Some("the statement that returns the row may not run, as in a branch of an if".into())),
@@ -274,7 +285,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         structured: Vec::new(),
         errors: None,
         capabilities: None,
-        read_only: statements.is_some() && all.iter().all(|s| read_only(s)),
+        read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
         tables: statements.as_ref().map(|_| all_tables(&all)),
         domains: Default::default(),
@@ -441,9 +452,9 @@ fn all_tables(statements: &[&Statement]) -> Tables {
     out
 }
 
-/// The kind of statement the tree is.
+/// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
-    Some(match statement {
+    Some(match write(statement).unwrap_or(statement) {
         Statement::Query(_) => StatementKind::Select,
         Statement::Insert(_) => StatementKind::Insert,
         Statement::Update(_) => StatementKind::Update,
@@ -453,39 +464,38 @@ fn kind(statement: &Statement) -> Option<StatementKind> {
     })
 }
 
-/// A query that makes no table of its rows (`SELECT … INTO`) writes nothing.
-fn read_only(statement: &Statement) -> bool {
+/// The write a statement is: an INSERT, an UPDATE, a DELETE or a MERGE, or the one a WITH clause
+/// leads, which the tree holds as a query whose body is the write. Everything that turns on whether
+/// a statement writes reads it here, never off the tree's top.
+pub(crate) fn write(statement: &Statement) -> Option<&Statement> {
     match statement {
-        Statement::Query(q) => !selects_into(q),
-        // A batch's declarations, its own settings and its messages write nothing.
-        Statement::Declare { .. } | Statement::Set(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) | Statement::RaisError { .. } => true,
-        _ => false,
-    }
-}
-
-fn selects_into(q: &Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => selects_into(q),
-        SetExpr::SetOperation { left, .. } => matches!(left.as_ref(), SetExpr::Select(s) if s.into.is_some()),
-        _ => false,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => Some(statement),
+        Statement::Query(q) => match q.body.as_ref() {
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
 /// The select list, or the `OUTPUT` list, the result's columns are written by.
 pub(crate) fn result_items(statement: &Statement) -> Option<&[SelectItem]> {
-    fn output(o: &Option<OutputClause>) -> Option<&[SelectItem]> {
-        match o {
+    match write(statement).unwrap_or(statement) {
+        Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
+        w => match output(w) {
             Some(OutputClause::Output { select_items, into_table: None, .. }) => Some(select_items.as_slice()),
             _ => None,
-        }
+        },
     }
-    match statement {
-        Statement::Query(q) => first_select(q).map(|s| s.projection.as_slice()),
-        Statement::Insert(i) => output(&i.output),
-        Statement::Update(u) => output(&u.output),
-        Statement::Delete(d) => output(&d.output),
-        Statement::Merge(m) => output(&m.output),
+}
+
+/// A write's `OUTPUT` clause, which sends its rows or fills a table with them.
+pub(crate) fn output(write: &Statement) -> Option<&OutputClause> {
+    match write {
+        Statement::Insert(i) => i.output.as_ref(),
+        Statement::Update(u) => u.output.as_ref(),
+        Statement::Delete(d) => d.output.as_ref(),
+        Statement::Merge(m) => m.output.as_ref(),
         _ => None,
     }
 }
@@ -526,7 +536,28 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
 fn tables(statement: &Statement) -> Tables {
     let mut t = Tables::default();
     let mut ctes: Vec<String> = Vec::new();
-    match statement {
+    // A WITH-led write reads its WITH queries, each with the tables it reads.
+    let mut through: Vec<(String, Vec<String>)> = Vec::new();
+    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            ctes.push(cte.alias.name.value.clone());
+            let mut read = Vec::new();
+            query_tables(&cte.query, &mut read, &mut ctes);
+            t.read.extend(read.iter().cloned());
+            through.push((cte.alias.name.value.clone(), read));
+        }
+    }
+    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
+    // it names, but a table variable, which is the batch's own.
+    let into = match write(statement).unwrap_or(statement) {
+        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
+        w => match output(w) {
+            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
+            _ => None,
+        },
+    };
+    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
+    match write(statement).unwrap_or(statement) {
         Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
         Statement::Insert(i) => {
             if let TableObject::TableName(name) = &i.table {
@@ -570,12 +601,29 @@ fn tables(statement: &Statement) -> Tables {
         }
         _ => {}
     }
-    t.read.retain(|n| !ctes.iter().any(|c| c.eq_ignore_ascii_case(n)));
+    // A write through a WITH query writes the table under it, one of those the query reads, and
+    // through a WITH query it reads, one of that one's.
+    for _ in 0..through.len() {
+        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
+        t.write.extend(under);
+    }
+    t.read.retain(|n| !names_cte(&ctes, n));
+    t.write.retain(|n| !names_cte(&ctes, n));
     t.read.sort();
     t.read.dedup();
     t.write.sort();
     t.write.dedup();
     t
+}
+
+/// The table a `select … into` or an `output … into` fills, as the statement names it; none where
+/// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
+fn filled(target: &Expr) -> Option<String> {
+    let name = match target {
+        Expr::Function(f) => f.name.to_string(),
+        e => e.to_string(),
+    };
+    (!name.starts_with('@')).then_some(name)
 }
 
 fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
@@ -612,6 +660,20 @@ fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<Str
 }
 
 /// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
+/// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
+/// name of one part, bare, in brackets or in double quotes, compared without case.
+pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
+    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
+        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None if !name.contains('.') => name.to_string(),
+            None => return false,
+        },
+    };
+    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
+}
+
 fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
     match f {
         TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
@@ -681,6 +743,72 @@ mod tests {
         assert_eq!((a.columns[0].nullable, a.columns[1].nullable), (false, true));
         assert_eq!(a.kind, Some(StatementKind::Select));
         assert!(a.read_only);
+    }
+
+    #[test]
+    fn a_rollup_over_a_key_returns_its_row_and_the_total() {
+        let customers = |sql: &str| {
+            analyzed(sql, &|query, _| {
+                if query == crate::cardinality::UNIQUE_KEYS {
+                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                }
+                if query == FIRST_RESULT_SET {
+                    return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
+                }
+                Ok(vec![])
+            })
+        };
+        for sql in ["select id, count(*) as n from dbo.customers where id = 1 group by rollup(id)", "select id, count(*) as n from dbo.customers where id = 1 group by cube(id)"] {
+            let a = customers(sql);
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+            assert_eq!(a.cardinality, Cardinality::Many, "{sql}");
+        }
+        assert_eq!(customers("select id, count(*) as n from dbo.customers where id = 1 group by id").cardinality, Cardinality::AtMostOne);
+    }
+
+    #[test]
+    fn a_write_a_with_clause_leads_is_the_write() {
+        // The tree holds a WITH-led write as a query whose body is the write: it writes all the
+        // same, and through a WITH query it writes the table under it.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, kind, written, read) in [
+            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
+            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
+            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
+        ] {
+            let a = analyzed(sql, &nothing);
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.kind, Some(kind), "{sql}");
+            assert!(!a.read_only, "{sql}");
+            let tables = a.tables.unwrap();
+            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
+        }
+        // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
+        let ctes = ["x".to_string()];
+        assert!(["x", "X", "[x]", "\"X\""].iter().all(|n| names_cte(&ctes, n)));
+        assert!(["dbo.x", "[dbo].[x]", "y"].iter().all(|n| !names_cte(&ctes, n)));
+    }
+
+    #[test]
+    fn a_batch_is_read_only_where_its_every_statement_only_reads() {
+        // The rule is the tree's ([`crate::reads`]); here, that the analysis takes it.
+        let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
+        for (sql, read_only) in [
+            ("select id from users with (nolock)", true),
+            ("declare @n int = 1; select id from users where id = @n", true),
+            ("select a into t2 from t union all select a from u union all select a from v", false),
+            ("select top 1 id from q with (updlock, readpast, rowlock) order by id", false),
+            ("set nocount on; select id from users", false),
+            ("select * from openquery(lnk, 'select 1 as a')", false),
+            ("select 1 as a\ncheckpoint", false),
+            ("select next value for dbo.s as id", false),
+        ] {
+            assert_eq!(analyzed(sql, &nothing).read_only, read_only, "{sql}");
+        }
     }
 
     #[test]
@@ -763,5 +891,16 @@ mod tests {
         assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
         let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
         assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
+        // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
+        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
+        assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
+        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
+        assert_eq!(t.write, ["dbo.log", "t"]);
+        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
+        assert_eq!(t.write, ["t"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
+        assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
+        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
+        assert_eq!(t.write, ["dbo.jobs"]);
     }
 }

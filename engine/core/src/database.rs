@@ -53,6 +53,15 @@ pub trait Database {
     fn unbundle(_answers: &mut Answers<Self::Describe>) {}
 }
 
+/// Whether a statement writes nothing, from its database's own rule and its capabilities.
+/// Capabilities that name every table the statement touches are definite, and a statement they say
+/// may write, lock or do anything past reading those tables is never read-only, whatever the rule
+/// found. Where they can't name the tables they are only a bound, and the rule, which may know more
+/// (a function labelled stable reads tables it doesn't name and writes none), decides.
+pub fn read_only_by(rule: bool, capabilities: Option<&crate::types::Capabilities>) -> bool {
+    rule && capabilities.is_none_or(|c| c.tables_unknown() || c.only_reads())
+}
+
 /// The analysis with the errors it may raise, whether it writes nothing and what it may do, read in
 /// one more round ([`crate::errors`]).
 pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, D::Describe>) -> Response {
@@ -62,7 +71,7 @@ pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, 
             analysis.errors = errors;
             match (D::read_only(&analysis, host), D::capabilities(&analysis, host)) {
                 (Some(read_only), Some(capabilities)) => {
-                    analysis.read_only = read_only;
+                    analysis.read_only = read_only_by(read_only, capabilities.as_ref());
                     analysis.capabilities = capabilities;
                     Response::Analysis { analysis }
                 }
@@ -70,5 +79,25 @@ pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, 
             }
         }
         None => Response::Need { needs: host.needs() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_only_by;
+    use crate::types::Capabilities;
+    use serde_json::json;
+
+    #[test]
+    fn named_capabilities_overrule_the_rule_and_unknown_ones_leave_it() {
+        let caps = |value: serde_json::Value| serde_json::from_value::<Capabilities>(value).unwrap();
+        assert!(read_only_by(true, Some(&caps(json!({"tables": {"public.users": "read"}})))));
+        assert!(!read_only_by(true, Some(&caps(json!({"tables": {"public.users": "write"}})))));
+        assert!(!read_only_by(true, Some(&caps(json!({"tables": {"public.jobs": "readlock"}})))));
+        assert!(!read_only_by(true, Some(&caps(json!({"tables": {}, "session": true})))));
+        assert!(read_only_by(true, Some(&caps(json!({"tables": "unknown", "ddl": true, "session": true, "external": true})))));
+        assert!(read_only_by(true, None));
+        assert!(!read_only_by(false, Some(&caps(json!({"tables": {}})))));
+        assert!(!read_only_by(false, None));
     }
 }

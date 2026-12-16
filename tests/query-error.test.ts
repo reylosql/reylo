@@ -11,7 +11,7 @@ import { readMysqlError, readPostgresError, readSqliteError } from "../src/query
 import { queryErrorType } from "../src/module-types.ts";
 import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
-import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
+import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, sqlserverLive, postgresDatabase, mysqlDatabase, sqlserverDatabase, driver, handWritten, languageServer } from "./helpers.ts";
 import { pgPool } from "./stand-ins.ts";
 
 // `.try()` and the database's error it reads from each driver's own (src/query-error.ts). The
@@ -297,6 +297,295 @@ test("Postgres: try reads each constraint, the syntax error's position and a fun
   } finally {
     await client.end();
     await own.drop();
+  }
+});
+
+test("Postgres: { savepoint: true } leaves the transaction usable after the error try returns or run throws, on every client that holds one, and refuses a pool", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_savepoint");
+  const sql = own.sql;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  const pool = new pg.Pool({ connectionString: own.url, max: 2 });
+  const postgres3 = driver("postgres-3")(own.url, { max: 1, onnotice: () => {} });
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  const knex = driver("knex")({ client: "pg", connection: own.url, pool: { min: 0, max: 1 } });
+  await client.connect();
+  const setup = "create table members (team int, member int, primary key (team, member)); create table activity (team int, member int)";
+  try {
+    await sql.unsafe(setup);
+    await lite.exec(setup);
+    const add = defineQuery<{ team: number; member: number }, never, "none", "postgres">({ dialect: "postgres", ...handWritten("insert into members (team, member) values (:team, :member)", "postgres"), cardinality: "none" });
+    const record = defineQuery<{ team: number; member: number }, never, "none", "postgres">({ dialect: "postgres", ...handWritten("insert into activity (team, member) values (:team, :member)", "postgres"), cardinality: "none" });
+    const count = defineQuery<{}, number, "one", "postgres">({ dialect: "postgres", sql: "select count(*)::int as n from activity", params: [], cardinality: "one", value: true });
+    // One invite: a duplicate member is an outcome the transaction carries on after.
+    const invite = async (tx: PostgresClient, team: number) => {
+      assert.deepEqual(await add.try(tx, { team, member: 1 }, { savepoint: true }), { value: undefined });
+      const again = await add.try(tx, { team, member: 1 }, { savepoint: true });
+      assert.equal(again.error?.code, "23505");
+      assert.equal(again.error?.constraint, "members_pkey");
+      await assert.rejects(add.run(tx, { team, member: 1 }, { savepoint: true }), (e: any) => (e.code ?? e.errno) === "23505" || e.cause?.code === "23505");
+      await record.run(tx, { team, member: 1 });
+    };
+    const transactions: [string, () => Promise<unknown>][] = [
+      ["pg", async () => {
+        await client.query("begin");
+        await invite(client, 1);
+        await client.query("commit");
+      }],
+      // postgres.js rejects begin() with any statement that failed in the transaction, unless it failed in a savepoint().
+      ["postgres.js 4", () => sql.begin((tx: PostgresClient) => invite(tx, 2))],
+      ["postgres.js 3", () => postgres3.begin((tx: PostgresClient) => invite(tx, 3))],
+      ["postgres.js, in a savepoint of its own", () => sql.begin((tx: any) => tx.savepoint((sp: PostgresClient) => invite(sp, 4)))],
+      ["Drizzle over postgres.js", () => driver("drizzle-orm/postgres-js").drizzle({ client: sql }).transaction((tx: PostgresClient) => invite(tx, 5))],
+      ["Drizzle over pg", () => driver("drizzle-orm/node-postgres").drizzle({ client: pool }).transaction((tx: PostgresClient) => invite(tx, 6))],
+      ["Knex over pg", () => knex.transaction((trx: PostgresClient) => invite(trx, 7))],
+    ];
+    for (const [label, run] of transactions) {
+      await run().catch((error) => assert.fail(`${label}: ${error.stack}`));
+    }
+    assert.equal(await count.run(sql), transactions.length);
+    await lite.transaction((tx: PostgresClient) => invite(tx, 8));
+    assert.equal(await count.run(lite), 1);
+    // Calls started at once on one transaction take their savepoints in turn: a rollback undoes
+    // every statement since its savepoint, so one inside another's would undo that one's write.
+    const members = defineQuery<{ team: number }, number, "one", "postgres">({ dialect: "postgres", ...handWritten("select count(*)::int as n from members where team = :team", "postgres"), cardinality: "one", value: true });
+    const many = async (tx: PostgresClient, team: number) => {
+      await add.run(tx, { team, member: 1 });
+      const results = await Promise.all([1, 2, 3, 1, 4, 5].map((member) => add.try(tx, { team, member }, { savepoint: true })));
+      assert.deepEqual(results.map((r) => r.error?.code ?? "added"), ["23505", "added", "added", "23505", "added", "added"]);
+    };
+    await client.query("begin");
+    await many(client, 20);
+    await client.query("commit");
+    await sql.begin((tx: PostgresClient) => many(tx, 21));
+    for (const team of [20, 21]) assert.equal(await members.run(sql, { team }), 5);
+    // A call waiting for its turn stops waiting once its signal aborts, and sends nothing.
+    const slow = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select pg_sleep(0.6)", params: [], cardinality: "none" });
+    await client.query("begin");
+    const started = Date.now();
+    const running = slow.try(client, {}, { savepoint: true });
+    await assert.rejects(add.try(client, { team: 30, member: 1 }, { savepoint: true, signal: AbortSignal.timeout(50) }), (e) => e instanceof Error && e.name === "TimeoutError");
+    assert.ok(Date.now() - started < 400, "rejected while the call ahead still ran");
+    assert.deepEqual(await running, { value: undefined });
+    await client.query("commit");
+    assert.equal(await members.run(sql, { team: 30 }), 0);
+    // A savepoint the transaction can't take, as one an earlier error aborted, is never the statement's error.
+    for (const [label, begin] of [["pg", (f: (tx: PostgresClient) => Promise<void>) => client.query("begin").then(() => f(client)).finally(() => client.query("rollback"))], ["postgres.js", (f: (tx: PostgresClient) => Promise<void>) => sql.begin(f).catch(() => {})]] as const) {
+      await begin(async (tx) => {
+        assert.ok((await add.try(tx, { team: 1, member: 1 })).error);
+        await assert.rejects(add.try(tx, { team: 1, member: 2 }, { savepoint: true }), { name: "SavepointError", message: /^The savepoint before the statement failed: current transaction is aborted/ }, label);
+      });
+    }
+    // Outside a transaction there is no savepoint to take: a pool runs each statement on its own.
+    for (const [label, db] of [["pg's Pool", pool], ["postgres.js's sql", sql], ["a Knex instance", knex], ["a pg Client outside a transaction", client]] as const) {
+      for (const method of ["try", "run"] as const) {
+        await assert.rejects((add[method] as Function)(db, { team: 9, member: 1 }, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, `${label}: ${method}`);
+      }
+    }
+    assert.equal(await count.run(sql), transactions.length);
+  } finally {
+    await client.end();
+    await pool.end();
+    await postgres3.end();
+    await knex.destroy();
+    await lite.close();
+    await own.drop();
+  }
+});
+
+test("the option savepoint takes a boolean, on every database but ClickHouse, which has no transactions", async () => {
+  const pg = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "none" });
+  const lite = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "none" });
+  const house = defineQuery<{}, never, "none", "clickhouse">({ dialect: "clickhouse", sql: "select 1", params: [], cardinality: "none" });
+  const never = pgPool(async () => assert.fail("nothing is sent"));
+  // @ts-expect-error ClickHouse has no transactions.
+  await assert.rejects(house.try({} as never, {}, { savepoint: true }), /The option savepoint needs a transaction, and ClickHouse has none\./);
+  // @ts-expect-error A boolean.
+  await assert.rejects(pg.try(never, {}, { savepoint: "yes" }), /The option savepoint takes a boolean; got string\./);
+  await assert.rejects(pg.run(never, {}, { other: true } as never), /The options after the parameters take signal and savepoint; got "other"\./);
+  // The synchronous methods take a savepoint and no signal.
+  const db = new DatabaseSync(":memory:");
+  // @ts-expect-error No signal.
+  assert.throws(() => lite.runSync(db, {}, { signal: new AbortController().signal }), /\.runSync\(\) takes no signal: only \.run\(\) and \.try\(\) do\./);
+  assert.throws(() => lite.trySync(db, {}, { other: true } as never), /The options after the parameters take savepoint alone; got "other"\./);
+  db.exec("begin");
+  assert.deepEqual(lite.trySync(db, {}, { savepoint: true }), { value: undefined });
+  db.close();
+  // An option among the parameters of a statement that takes none of its name is refused, never run without its savepoint.
+  await assert.rejects(pg.try(never, { savepoint: true } as never), /The statement takes no parameter named savepoint: pass it in the options after the parameters, as \.run\(db, \{\}, \{ savepoint: true \}\)\./);
+  assert.throws(() => lite.trySync(new DatabaseSync(":memory:"), { savepoint: true } as never), /The statement takes no parameter named savepoint/);
+  // On Postgres, which never ends a transaction on an error, a rollback to the savepoint that fails is the call's error, never the statement's.
+  const sent: string[] = [];
+  const check = Object.assign(new Error('new row for relation "m" violates check constraint "m_a_check"'), { severity: "ERROR", code: "23514", constraint: "m_a_check" });
+  const failing = pgPool(async (text: string) => {
+    sent.push(text.split(" ").slice(0, 3).join(" "));
+    if (text.startsWith("savepoint")) return { rows: [] };
+    if (text.startsWith("rollback")) throw new Error("Connection terminated");
+    throw check;
+  });
+  await assert.rejects(pg.try(failing, {}, { savepoint: true }), (e: any) => e.name === "SavepointError" && /failed \(new row for relation "m" violates check constraint "m_a_check"\) failed too: Connection terminated/.test(e.message));
+  assert.deepEqual(sent.map((t) => t.split(" ")[0]), ["savepoint", "select", "rollback"]);
+  // The function .bindClient() returns takes none.
+  await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
+});
+
+test("SQLite: { savepoint: true } undoes what a failed statement wrote, leaves the statement's error where the database ended the transaction, and on one connection outside a transaction is a transaction of its own", async () => {
+  const Database = driver("better-sqlite3");
+  const sqlite3 = driver("sqlite3");
+  const { createClient } = driver("@libsql/client");
+  const dir = mkdtempSync(join(tmpdir(), "reylo-savepoint-"));
+  const setup = "create table m (a integer primary key)";
+  const write = (sql: string) => defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql, params: [], cardinality: "none" });
+  const count = defineQuery<{}, number, "one", "sqlite">({ dialect: "sqlite", sql: "select count(*) as n from m", params: [], cardinality: "one", value: true, columns: [["n", "int"]] });
+  // `or fail` keeps the rows a statement wrote before its error, which the savepoint takes back.
+  const partial = write("insert or fail into m values (10), (1)");
+  const one = write("insert into m values (1)");
+  const ending = write("insert or rollback into m values (1)");
+  const other = write("insert into m values (7)");
+  const async3 = new sqlite3.Database(":memory:");
+  const exec3 = (text: string) => new Promise<void>((resolve, reject) => async3.exec(text, (e: Error | null) => (e ? reject(e) : resolve())));
+  for (const [label, db, exec, sync] of [
+    ["node:sqlite", new DatabaseSync(":memory:"), undefined, true],
+    ["better-sqlite3", new Database(":memory:"), undefined, true],
+    ["sqlite3", async3, exec3, false],
+  ] as const) {
+    const run = async (text: string) => (exec ? await exec(text) : (db as any).exec(text));
+    await run(setup);
+    await run("begin");
+    assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
+    const failed = sync ? partial.trySync(db as never, {}, { savepoint: true }) : await partial.try(db, {}, { savepoint: true });
+    assert.equal(failed.error?.code?.startsWith("SQLITE_CONSTRAINT"), true, label);
+    assert.equal(await count.run(db), 1, `${label}: the row before the error is gone`);
+    assert.ok((await partial.try(db)).error, label);
+    assert.equal(await count.run(db), 2, `${label}: without a savepoint, it stays`);
+    // The database rolled the whole transaction back, the savepoint with it: the error stands.
+    assert.ok((await ending.try(db, {}, { savepoint: true })).error, label);
+    assert.equal(await count.run(db), 0, label);
+    // Outside a transaction the savepoint is a transaction of its own, which keeps its statement and nothing of a failed one.
+    assert.deepEqual(await one.try(db, {}, { savepoint: true }), { value: undefined }, label);
+    assert.ok((await partial.try(db, {}, { savepoint: true })).error, label);
+    assert.equal(await count.run(db), 1, label);
+    if (sync) {
+      // A client that answers at once holds the savepoint's statements together, so a write sent beside them stays.
+      const [dup] = await Promise.all([one.try(db, {}, { savepoint: true }), other.run(db)]);
+      assert.ok(dup.error, label);
+      assert.equal(await count.run(db), 2, `${label}: the write beside it stays`);
+      (db as any).close();
+    }
+  }
+  // Outside a transaction the release commits, so a deferred foreign key fails there: the error is the statement's, and no transaction is left open.
+  await exec3("pragma foreign_keys = on; create table child (id integer references m (a) deferrable initially deferred)");
+  const orphan = write("insert into child values (99)");
+  assert.equal((await orphan.try(async3, {}, { savepoint: true })).error?.code?.startsWith("SQLITE_CONSTRAINT"), true);
+  await exec3("begin; commit");
+  const nodeDb = new DatabaseSync(":memory:");
+  nodeDb.exec(`${setup}; pragma foreign_keys = on; create table child (id integer references m (a) deferrable initially deferred)`);
+  assert.equal(orphan.trySync(nodeDb, {}, { savepoint: true }).error?.code?.startsWith("SQLITE_CONSTRAINT"), true);
+  assert.equal(nodeDb.isTransaction, false);
+  nodeDb.close();
+  await new Promise((resolve) => async3.close(resolve));
+  // A commit a reader on another connection holds up is the statement's error, and leaves no transaction for a later write to be lost in.
+  const file = join(dir, "busy.db");
+  const writer = new DatabaseSync(file, { timeout: 0 });
+  writer.exec(setup);
+  const reader = new DatabaseSync(file);
+  reader.exec("begin; select * from m");
+  assert.equal(one.trySync(writer, {}, { savepoint: true }).error?.code, "SQLITE_BUSY");
+  assert.equal((await one.try(writer, {}, { savepoint: true })).error?.code, "SQLITE_BUSY");
+  assert.equal(writer.isTransaction, false);
+  reader.close();
+  writer.close();
+  // A Knex pool lends one connection for the whole of it, whatever else checks one out meanwhile.
+  const knex = driver("knex")({ client: "better-sqlite3", connection: { filename: join(dir, "k.db") }, useNullAsDefault: true, pool: { min: 0, max: 2 } });
+  try {
+    await knex.raw(setup);
+    const results = await Promise.all([one.try(knex, {}, { savepoint: true }), one.try(knex, {}, { savepoint: true }), knex.raw("select 1"), other.try(knex, {}, { savepoint: true })]);
+    assert.deepEqual([results[0], results[1]].map((r) => r.error?.code ?? "added").sort(), ["SQLITE_CONSTRAINT_PRIMARYKEY", "added"]);
+    assert.equal(results[3].error, undefined);
+    assert.equal(await count.run(knex), 2);
+    await knex.transaction(async (trx: any) => assert.ok((await partial.try(trx, {}, { savepoint: true })).error));
+    assert.equal(await count.run(knex), 2);
+  } finally {
+    await knex.destroy();
+  }
+  // libSQL's client runs each statement on its own outside a transaction, so its savepoint is gone by the next.
+  const client = createClient({ url: pathToFileURL(join(dir, "l.db")).href });
+  try {
+    await client.execute(setup);
+    for (const method of ["try", "run"] as const) {
+      await assert.rejects((one[method] as Function)(client, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, method);
+    }
+    assert.equal(await count.run(client), 0);
+    const tx = await client.transaction("write");
+    assert.deepEqual(await one.try(tx, {}, { savepoint: true }), { value: undefined });
+    assert.ok((await partial.try(tx, {}, { savepoint: true })).error);
+    await tx.commit();
+    assert.equal(await count.run(client), 1);
+  } finally {
+    client.close();
+  }
+});
+
+test("MySQL: { savepoint: true } runs in a transaction's savepoint on mysql2 and mariadb, and refuses a pool and a connection outside a transaction, where MySQL keeps no savepoint", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_savepoint", "create table m (a int primary key)");
+  const mysql = driver("mysql2/promise");
+  const mariadb = driver("mariadb");
+  const u = new URL(own.url);
+  const options = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) };
+  const conn = await mysql.createConnection(options);
+  const pool = mysql.createPool({ ...options, connectionLimit: 2 });
+  const maria = await mariadb.createConnection({ ...options, allowPublicKeyRetrieval: true });
+  const write = (sql: string) => defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", ...handWritten(sql, "mysql"), cardinality: "none" });
+  try {
+    for (const [label, db] of [["mysql2", conn], ["mariadb", maria]] as const) {
+      await db.query("delete from m");
+      await db.query("begin");
+      assert.deepEqual(await write("insert into m values (1)").try(db, {}, { savepoint: true }), { value: undefined }, label);
+      assert.equal((await write("insert into m values (2), (1)").try(db, {}, { savepoint: true })).error?.errno, 1062, label);
+      await write("insert into m values (3)").run(db, {}, { savepoint: true });
+      await db.query("commit");
+      // DDL commits the transaction, and its savepoint with it: the statement ran, so the error is never returned as its own.
+      await db.query("begin");
+      await assert.rejects(write(`create table ddl_${label} (a int)`).try(db, {}, { savepoint: true }), { name: "SavepointError", message: /^The statement ran, and releasing its savepoint failed/ }, label);
+      const [rows] = label === "mysql2" ? await db.query("select a from m order by a") : [await db.query("select a from m order by a")];
+      assert.deepEqual([...rows].map((r: any) => r.a), [1, 3], label);
+    }
+    for (const [label, db] of [["a pool", pool], ["a connection outside a transaction", conn]] as const) {
+      await assert.rejects(write("insert into m values (9)").try(db, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, label);
+    }
+    const [rows] = await conn.query("select count(*) as n from m where a = 9");
+    assert.equal(rows[0].n, 0, "the refused statement never ran");
+  } finally {
+    await conn.end();
+    await pool.end();
+    await maria.end();
+    await own.drop();
+  }
+});
+
+test("SQL Server: { savepoint: true } runs in a transaction's savepoint, leaves the statement's error where XACT_ABORT ended the transaction, and refuses a pool", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_savepoint", "create table m (a int primary key)");
+  const write = (sql: string) => defineQuery<{}, never, "none", "sqlserver">({ dialect: "sqlserver", sql, params: [], cardinality: "none" });
+  const count = async () => (await db.pool.request().query("select count(*) as n from m")).recordset[0].n;
+  try {
+    await assert.rejects(write("insert into m values (9)").try(db.pool, {}, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ });
+    const tx = new db.mssql.Transaction(db.pool);
+    await tx.begin();
+    assert.deepEqual(await write("insert into m values (1)").try(tx, {}, { savepoint: true }), { value: undefined });
+    assert.equal((await write("insert into m values (2); insert into m values (1)").try(tx, {}, { savepoint: true })).error?.number, 2627);
+    await write("insert into m values (3)").run(tx, {}, { savepoint: true });
+    await tx.commit();
+    assert.deepEqual((await db.pool.request().query("select a from m order by a")).recordset.map((r: any) => r.a), [1, 3]);
+    // With XACT_ABORT on, the error rolls the whole transaction back, and the savepoint with it.
+    const aborting = new db.mssql.Transaction(db.pool);
+    await aborting.begin();
+    await new db.mssql.Request(aborting).batch("set xact_abort on");
+    assert.equal((await write("insert into m values (1)").try(aborting, {}, { savepoint: true })).error?.number, 2627);
+    await aborting.rollback().catch(() => {});
+    assert.equal(await count(), 2);
+  } finally {
+    await db.drop();
   }
 });
 

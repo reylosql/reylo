@@ -13,7 +13,8 @@ type LoaderContext = {
   resourcePath: string;
   /** The directory the build takes as its root, webpack's `context` (Turbopack's project root): the app whose drivers a module passes. */
   rootContext?: string;
-  _compilation?: object;
+  _compilation?: Compilation;
+  _compiler?: Compiler;
   addDependency(file: string): void;
   addMissingDependency?(file: string): void;
   /** A directory whose files, added or removed, rebuild the module; absent on a host that has none. */
@@ -24,6 +25,45 @@ type LoaderContext = {
   cacheable?(flag: boolean): void;
   async(): (error: Error | null, code?: string, map?: unknown) => void;
 };
+
+type Compilation = { errors?: Error[]; hooks?: { finishModules?: { tap(options: { name: string; stage: number }, callback: () => void): void } } };
+type Compiler = {
+  watching?: { invalidate(): void };
+  hooks?: {
+    shouldEmit?: { tap(options: { name: string; stage: number }, callback: (compilation: Compilation) => false | undefined): void };
+    done?: { tap(name: string, callback: (stats: { compilation: Compilation }) => void): void };
+    watchRun?: { tap(name: string, callback: () => void): void };
+    watchClose?: { tap(name: string, callback: () => void): void };
+  };
+};
+const checked = new WeakSet<object>();
+const compilers = new WeakSet<object>();
+const failed = new WeakSet<object>();
+
+function trackCompiler(compiler: Compiler, finishBuild: (build: object) => boolean): void {
+  if (compilers.has(compiler)) return;
+  compilers.add(compiler);
+  let retry: NodeJS.Timeout | undefined;
+  const cancel = () => { if (retry) clearTimeout(retry); retry = undefined; };
+  compiler.hooks?.shouldEmit?.tap({ name: "reylo", stage: Number.MIN_SAFE_INTEGER }, (compilation) => checked.has(compilation) && !check(compilation, finishBuild) ? false : undefined);
+  compiler.hooks?.done?.tap("reylo", ({ compilation }) => {
+    if (!failed.has(compilation) || !compiler.watching) return;
+    cancel();
+    retry = setTimeout(() => { retry = undefined; compiler.watching?.invalidate(); }, 250).unref();
+  });
+  compiler.hooks?.watchRun?.tap("reylo", cancel);
+  compiler.hooks?.watchClose?.tap("reylo", cancel);
+}
+
+function check(compilation: Compilation, finishBuild: (build: object) => boolean): boolean {
+  if (failed.has(compilation)) return false;
+  if (finishBuild(compilation)) return true;
+  const error = new Error("reylo: project or package inputs changed during the build; try again.");
+  if (!compilation.errors) throw error;
+  failed.add(compilation);
+  compilation.errors.push(error);
+  return false;
+}
 
 /**
  * The rule for webpack's and Rspack's `module.rules`: each `.sql` import becomes a module that runs
@@ -67,7 +107,18 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
   } catch (error) {
     return done(error as Error);
   }
-  tooling(dirname(this.resourcePath)).then((t) => t.bundledModule(this.resourcePath, sql, root, this._compilation)).then(
+  tooling(dirname(this.resourcePath)).then((t) => {
+    const compilation = this._compilation;
+    const finish = compilation?.hooks?.finishModules;
+    if (compilation && finish && !checked.has(compilation)) {
+      checked.add(compilation);
+      if (this._compiler) trackCompiler(this._compiler, t.finishBuild);
+      finish.tap({ name: "reylo", stage: Number.MAX_SAFE_INTEGER }, () => {
+        check(compilation, t.finishBuild);
+      });
+    }
+    return t.bundledModule(this.resourcePath, sql, root, compilation);
+  }).then(
     (result) => {
       // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
       // and so does a change to the project file or a `.env` file, which the module's text reads.

@@ -501,7 +501,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // The unique keys, columns and views of the tables the query reads, which its cardinality
     // reads, and whose views' own calls the flags below may miss.
     let keys = match &parsed {
-        Some(Statement::Query(q)) if !assigns(q) => catalog(host, q).map(|keys| Keys { rebound: crate::mysql_derived::rebound(q), ..keys }),
+        Some(statement @ Statement::Query(q)) if !assigns(q) && write(statement).is_none() => catalog(host, q).map(|keys| Keys { rebound: crate::mysql_derived::rebound(q), ..keys }),
         _ => None,
     };
     let mut never_null = proven.never_null(&raw.columns);
@@ -641,12 +641,13 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let kind = kind(read.as_ref());
     let (cardinality, reason) = match &parsed {
         // Its rows go into variables or a file: it returns none.
+        // MySQL has no RETURNING: a write returns no rows, a WITH-led one too ([`write`]).
+        Some(statement) if write(statement).is_some() => (Cardinality::None, None),
         Some(Statement::Query(q)) if assigns(q) => (Cardinality::None, None),
         Some(Statement::Query(q)) => cardinality(q, keys.as_ref()?),
-        Some(Statement::Insert(_)) | Some(Statement::Update(_)) | Some(Statement::Delete(_)) => (Cardinality::None, None),
         Some(_) => (Cardinality::Many, Some("only a SELECT is proven".into())),
         // MySQL has no RETURNING: a write returns no rows however the server reads it.
-        None if matches!(read, Some(Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))) => (Cardinality::None, None),
+        None if read.as_ref().and_then(write).is_some() => (Cardinality::None, None),
         // A prepare with no columns is a statement with no result set: a write the engine's
         // parser does not read (`delete t1, t2 from …`, `update t1, t2 set …`) or a SELECT whose
         // rows go into variables or a file (`select … into @n`), and it returns no rows. Not a
@@ -677,7 +678,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         order: Vec::new(),
         ordered: false,
         outer: match (&parsed, locks) {
-            (Some(Statement::Query(q)), Some(locks)) => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
+            (Some(statement @ Statement::Query(q)), Some(locks)) if write(statement).is_none() => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
             _ => None,
         },
         value: false,
@@ -2207,7 +2208,8 @@ const PASSED: u8 = 64;
 /// Every kind of placeholder.
 const PLACEHOLDERS: u8 = INTEGER | FLOAT | DECIMAL | TEMPORAL | OTHER;
 
-/// Each parameter alone, in parentheses or under a unary plus (which MySQL's grammar drops), as a key
+/// Each parameter alone, in parentheses, under a unary plus or inside an ODBC escape (`{d ?}`),
+/// all of which MySQL's grammar drops, as a key
 /// of an ORDER BY inside an aggregate or a parenthesized query: where its `?` starts in the text the
 /// tree was read from, and whether it is its ORDER BY's only key. MySQL's prepare counts such a
 /// parameter and, where the aggregate resolves its keys first (`group_concat(x order by ?)`, on
@@ -2245,7 +2247,9 @@ fn unprepared_keys(tree: &syntax::Tree) -> Vec<(usize, bool)> {
         let leaves = leaves(key);
         let mut marks = leaves.iter().filter(|&&l| kind(l) == "\"?\"");
         let (Some(&mark), None) = (marks.next(), marks.next()) else { continue };
-        if leaves.iter().all(|&l| l == mark || matches!(kind(l), "'('" | "')'" | "'+'")) {
+        // An escape's name is the leaf after its `{`.
+        let dropped = |at: usize| matches!(kind(leaves[at]), "'('" | "')'" | "'+'" | "'{'" | "'}'") || at > 0 && kind(leaves[at - 1]) == "'{'";
+        if (0..leaves.len()).all(|at| leaves[at] == mark || dropped(at)) {
             let alone = items.iter().filter(|&&other| clause(other) == Some(order)).count() == 1;
             out.push((tree.node(mark).start as usize, alone));
         }
@@ -2264,7 +2268,7 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     fn param(e: &Expr) -> Option<(u64, u64)> {
         match e {
             Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => Some((v.span.start.line, v.span.start.column)),
-            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } | Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr: inner } => param(inner),
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => param(inner),
             _ => None,
         }
     }
@@ -2298,6 +2302,8 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
                 set(left, out);
                 set(right, out);
             }
+            // The UPDATE or DELETE a WITH clause leads ([`write`]).
+            SetExpr::Update(write) | SetExpr::Delete(write) => statement_keys(write, out),
             _ => {}
         }
     }
@@ -2384,21 +2390,24 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
             _ => {}
         }
     }
-    let mut found = Found::new();
-    match statement {
-        Statement::Query(q) => query(q, &mut found),
-        Statement::Insert(insert) => insert.source.iter().for_each(|q| query(q, &mut found)),
-        Statement::Update(update) => {
-            from(&update.table, &mut found);
-            update.assignments.iter().map(|a| &a.value).chain(&update.selection).for_each(|e| expr(e, &mut found));
-            order(&update.order_by, &mut found);
+    fn statement_keys(statement: &Statement, out: &mut Found) {
+        match statement {
+            Statement::Query(q) => query(q, out),
+            Statement::Insert(insert) => insert.source.iter().for_each(|q| query(q, out)),
+            Statement::Update(update) => {
+                from(&update.table, out);
+                update.assignments.iter().map(|a| &a.value).chain(&update.selection).for_each(|e| expr(e, out));
+                order(&update.order_by, out);
+            }
+            Statement::Delete(delete) => {
+                delete.selection.iter().for_each(|e| expr(e, out));
+                order(&delete.order_by, out);
+            }
+            _ => {}
         }
-        Statement::Delete(delete) => {
-            delete.selection.iter().for_each(|e| expr(e, &mut found));
-            order(&delete.order_by, &mut found);
-        }
-        _ => {}
     }
+    let mut found = Found::new();
+    statement_keys(statement, &mut found);
     // Each `?` of the rewritten text by where the parser finds it (lines and characters from 1),
     // with its place in the author's text.
     let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
@@ -2516,8 +2525,6 @@ impl Flow<'_> {
             Expr::Identifier(i) if i.value.starts_with("@@") => 0,
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => carried,
             Expr::Nested(inner) => self.expr(inner, carried),
-            // A unary plus is not there for the server.
-            Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr } => self.expr(expr, carried),
             Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => self.expr(expr, carried) & !PASSED,
             Expr::UnaryOp { op: ast::UnaryOperator::Not, .. } => 0,
             Expr::BinaryOp { left, op, right } => match op {
@@ -2735,15 +2742,30 @@ fn outer(q: &ast::Query) -> reylo_engine_core::api::Outer {
     }
 }
 
-/// The kind of statement the analysis says it is.
+/// The kind of statement the analysis says it is: a write's, WITH-led or not ([`write`]).
 fn kind(read: Option<&Statement>) -> Option<StatementKind> {
-    Some(match read? {
+    let read = read?;
+    Some(match write(read).unwrap_or(read) {
         Statement::Query(_) => StatementKind::Select,
         Statement::Insert(_) => StatementKind::Insert,
         Statement::Update(_) => StatementKind::Update,
         Statement::Delete(_) => StatementKind::Delete,
         _ => StatementKind::Other,
     })
+}
+
+/// The write a statement is: an INSERT, an UPDATE or a DELETE, or the UPDATE or DELETE a WITH
+/// clause leads, which the tree holds as a query whose body is the write. Everything that turns on
+/// whether a statement writes reads it here, never off the tree's top.
+pub(crate) fn write(statement: &Statement) -> Option<&Statement> {
+    match statement {
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Some(statement),
+        Statement::Query(q) => match q.body.as_ref() {
+            SetExpr::Update(s) | SetExpr::Delete(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// How far a statement's tree may go: 200 levels of nesting, which a call's arguments, a
@@ -3821,6 +3843,30 @@ pub(crate) fn const_limit(q: &Query) -> Option<Option<i64>> {
     })
 }
 
+/// A GROUP BY or ORDER BY item as MySQL's parser leaves it: without the parentheses around it,
+/// which the parser drops, as it drops a unary `+` (the AST has none).
+pub(crate) fn as_parsed(e: &Expr) -> &Expr {
+    match e {
+        Expr::Nested(inner) => as_parsed(inner),
+        e => e,
+    }
+}
+
+/// The select list's position, counting from one, that MySQL reads a GROUP BY or ORDER BY item as:
+/// a whole number written in digits ([`as_parsed`]), never the constant. `GROUP BY (2)` and
+/// `GROUP BY +2` group by the second column, as `GROUP BY 2` does, while `-2`, `2.0`, `0x02` and
+/// `'2'` are constants. MySQL reads the number's low 32 bits (`4294967298` is the second column),
+/// and a number past 64 bits as a constant.
+pub(crate) fn output_position(e: &Expr) -> Option<usize> {
+    match as_parsed(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<u64>().ok().map(|n| n as u32 as usize),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn exactly_one(q: &Query) -> Result<(), String> {
     // A constant LIMIT of a row or more with no OFFSET keeps the one row.
     let keeps = match &q.limit_clause {
@@ -3917,9 +3963,9 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
             _ => Class::Other,
         },
         Expr::Nested(inner) => return value_class(inner),
-        // `-x`, `+x`, `NOT x` and `~x` are numbers, and the first two of a placeholder's value the
-        // value itself, a double where it is bound as one.
-        Expr::UnaryOp { op: ast::UnaryOperator::Minus | ast::UnaryOperator::Plus, expr } if bound_number(expr) => Class::Computed,
+        // `-x`, `NOT x` and `~x` are numbers, and `-x` of a placeholder's value the value itself,
+        // a double where it is bound as one.
+        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } if bound_number(expr) => Class::Computed,
         Expr::UnaryOp { .. } => Class::Number,
         // DIV answers a BIGINT whatever its operands.
         Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. } if bound_number(e) => Class::Computed,
@@ -4509,6 +4555,29 @@ mod tests {
         // WITH ROLLUP adds a row to the one group, and to the one row of an aggregate.
         assert_eq!(card("select id, count(*) as n from users where id = ? group by id with rollup"), "many");
         assert_eq!(card("select count(*) as n from users group by id with rollup limit 1"), "at_most_one");
+        // A GROUP BY position counts each column a `*` before it spreads, which the statement does
+        // not say: it names no item of the list as written, so it pins nothing. MySQL reads
+        // `(2)` and `+2` as the position too.
+        for sql in [
+            "select u.*, 1 as fixed from users u group by 2",
+            "select *, 1 as fixed from users group by 2",
+            "select users.*, 1 as fixed from users group by 2",
+            "select u.*, 1 as fixed, p.* from users u join posts p on p.id = u.id group by 2",
+            "select * from (select u.*, 1 as fixed from users u group by 2) d",
+            "select email, id from users group by (2)",
+            "select email, id from users group by +2",
+        ] {
+            assert_eq!(card(sql), "many", "{sql}");
+        }
+        // Before a `*` a position names its item, and `-2` and `2.0` are constants.
+        for sql in ["select 1 as fixed, u.* from users u group by 1", "select * from (select u.id as k, u.* from users u group by 1) d where d.k = ?", "select count(*) as n from users group by -2", "select count(*) as n from users group by 2.0"] {
+            assert_eq!(card(sql), "at_most_one", "{sql}");
+        }
+        assert_eq!(output_position(&parse_expr("((+02))").unwrap()), Some(2));
+        assert_eq!(output_position(&parse_expr("4294967298").unwrap()), Some(2));
+        for text in ["-2", "2.0", "2e0", "0x02", "'2'", "+'2'", "2 + 0", "18446744073709551618"] {
+            assert_eq!(output_position(&parse_expr(text).unwrap()), None, "{text}");
+        }
         // A WITH query hides the table of its name, and has no key.
         assert_eq!(card("with users as (select 1 as id union all select 1) select id from users where id = 1"), "many");
         // A name in backticks is a stored function's where the grammar names the built-in.
@@ -4678,6 +4747,25 @@ mod tests {
         // A write returns no rows however it is read.
         let (write, _) = analyzed("update users set name = 'a' || 'b' where id = 1", json!({ "columns": [], "params": [] }), default);
         assert_eq!((write.kind, write.cardinality), (Some(StatementKind::Update), Cardinality::None));
+        // A WITH clause leads an UPDATE or a DELETE, and the statement is the write all the same:
+        // its kind, its rows and the tables it writes, a WITH query it joins written by none.
+        let nothing = json!({ "columns": [], "params": [] });
+        for (sql, kind, written) in [
+            ("update users set name = 'a' where id in (select id from x)", StatementKind::Update, "users"),
+            ("update users join x on users.id = x.id set users.name = 'a'", StatementKind::Update, "users"),
+            ("delete from users where id in (select id from x)", StatementKind::Delete, "users"),
+            ("delete users from users join x on users.id = x.id", StatementKind::Delete, "users"),
+        ] {
+            let sql = format!("with x as (select 1 as id) {sql}");
+            let (write, _) = analyzed(&sql, nothing.clone(), default);
+            assert_eq!((write.kind, write.cardinality, write.outer), (Some(kind), Cardinality::None, None), "{sql}");
+            assert_eq!(write.tables.map(|t| t.write), Some(vec![written.to_string()]), "{sql}");
+        }
+        // A parameter as its whole sort key is an error there too.
+        let keyed = json!({ "columns": [], "params": [{ "type": 253, "flags": 0 }] });
+        for sql in ["update users set name = 'a' order by :p limit 1", "with x as (select 1 as id) update users set name = 'a' order by :p limit 1"] {
+            assert_eq!(analyzed(sql, keyed.clone(), default).0.diagnostics.len(), 1, "{sql}");
+        }
         assert_eq!(analyzed("select id from users where id = 1 || 1", one.clone(), default).0.kind, Some(StatementKind::Select));
         // A hint may set the mode for the statement alone.
         assert_eq!(rows("select /*+ SET_VAR(sql_mode = 'PIPES_AS_CONCAT') */ id from users where id = 1", default), "many");
@@ -4796,6 +4884,10 @@ mod tests {
         // GROUP BY, alone and beside another key.
         assert_eq!(keys("select count(*) as n from users group by :g")[0].2, "group by :g puts every row in one group, since a parameter is a value and not a column's name; choose the column with case :g when 'name' then name end");
         assert!(keys("select count(*) as n from users group by name, :g")[0].2.starts_with("group by :g groups every row by the same value"));
+        // MySQL reads a parameter behind a unary plus or inside an ODBC escape as the parameter.
+        for sql in ["select count(*) as n from users group by +:g", "select count(*) as n from users group by {d :g}"] {
+            assert!(keys(sql).first().is_some_and(|(_, _, m)| m.starts_with("group by :g puts every row in one group")), "{sql}");
+        }
         // A window's keys, a named window's, and a write's.
         let sql = "select row_number() over (partition by :p order by :o) as n from users";
         let found = keys(sql);
@@ -5339,6 +5431,7 @@ mod tests {
             "select group_concat(title order by :p) as t from posts",
             "select group_concat(title order by ((:p))) as t from posts",
             "select group_concat(title order by +:p) as t from posts",
+            "select group_concat(title order by {d :p}) as t from posts",
             "select trim(group_concat(title order by :p)) as t from posts",
             "select group_concat(distinct title order by title, :p desc separator ';') as t from posts",
             "select (select group_concat(title order by :p) from posts) as t",
@@ -5355,6 +5448,7 @@ mod tests {
         for sql in [
             "select group_concat(title order by :p + 0) as t from posts",
             "select group_concat(title order by -:p) as t from posts",
+            "select group_concat(title order by id + :p) as t from posts",
             "select group_concat(title order by cast(:p as char)) as t from posts",
             "select group_concat(:p) as t from posts",
             "select title as t from posts order by :p",

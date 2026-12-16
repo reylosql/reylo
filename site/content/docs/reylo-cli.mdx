@@ -276,7 +276,7 @@ How `reylo lint` checks your queries:
 - **SQLite triggers and foreign keys.** On SQLite, the check also covers tables read by triggers and foreign-key actions such as `on delete cascade`. Each finding names the scanned table and sits at the statement's first word when that table isn't named. Postgres and MySQL don't check triggers or foreign-key actions.
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
-Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+Missing-index warnings also show in your editor hover without failing the type check. If a table is locked when it's planned, the hover omits the warning rather than wait more than a second.
 
 ## `reylo generate` [preview]
 

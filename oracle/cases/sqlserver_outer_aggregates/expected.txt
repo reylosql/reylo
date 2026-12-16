@@ -1,0 +1,21 @@
+identical_siblings.sql: many () -> { id: int, a: int, b: int, d: int? }
+outer_count_scalar.sql: many () -> { id: int, n: int? }
+outer_count_scalar_by_key.sql: many () -> { id: int, n: int? }
+outer_count_unwrapped.sql: many () -> { id: int, doc: nvarchar(UTF-16, ill-formed)? }
+outer_max_unwrapped.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
+outer_method.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
+outer_table_name.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
+outer_unqualified.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
+own_count_and_max.sql: many () -> { id: int, doc: json { n?: int32, last?: string }? }
+own_count_beside_outer_max.sql: many () -> { doc: json { n?: int32, m?: int32 }? }
+own_from_a_with_query.sql: many () -> { id: int, doc: json { total?: number(decimal) }? }
+own_in_a_batch.sql: many (skip: int) -> { id: int, doc: json { total?: number(decimal) }? }
+own_isnull_wrapped.sql: many () -> { id: int, doc: json { total?: number(decimal) } }
+own_json_query_wrapped.sql: many () -> { id: int, doc: json { total?: number(decimal) }? }
+own_nested_in_a_document.sql: many () -> { id: int, doc: json ({ id: int32, paid?: { total?: number(decimal) } })[]? }
+own_nested_join.sql: many () -> { doc: json { m?: int32 }? }
+own_shadowed_name.sql: many () -> { doc: json { m?: int32 }? }
+own_sum_beside_outer_max.sql: many () -> { doc: json { s?: int32, m?: int32 }? }
+own_unqualified_count.sql: many () -> { id: int, n: int }
+own_unqualified_sum.sql: many () -> { id: int, doc: json { total?: number(decimal) }? }
+own_values_of_the_row.sql: many () -> { id: int, doc: json { m?: any }? }

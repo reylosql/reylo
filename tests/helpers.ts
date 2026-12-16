@@ -374,9 +374,15 @@ export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   // The methods the server has registered with the client: `workspace/didChangeWatchedFiles` for the files it watches.
   const registered = new Set<string>();
+  // The file watchers it has asked the client for, by registration, as an editor holds them.
+  const watchers = new Map<string, { globPattern: string | { baseUri: string | { uri: string }; pattern: string } }[]>();
   // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
   const answer = (method: string, params: any) => {
-    if (method === "client/registerCapability") for (const registration of params.registrations) registered.add(registration.method);
+    if (method === "client/registerCapability") for (const registration of params.registrations) {
+      registered.add(registration.method);
+      if (registration.method === "workspace/didChangeWatchedFiles") watchers.set(registration.id, registration.registerOptions?.watchers ?? []);
+    }
+    if (method === "client/unregisterCapability") for (const registration of params.unregisterations ?? params.unregistrations ?? []) watchers.delete(registration.id);
     return method === "workspace/configuration" ? params.items.map(() => settings) : null;
   };
   const server = rpc("the language server", child, { answer, errors: "result" });
@@ -397,7 +403,7 @@ export function languageServer(root: string, settings: object | null = null) {
       await server.end();
     }
   };
-  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles") };
+  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles"), watchers: () => [...watchers.values()].flat() };
 }
 
 /**

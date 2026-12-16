@@ -20,6 +20,7 @@ import type { BuildTime } from "./build-time.ts";
 export type Tooling = BuildTime & {
   /** The module a build step writes for a `.sql` file, for the app at `app` (src/loader.ts), and what the build watches: the `reylo/.cache/` entry it was built from, and the project's files its text reads. */
   bundledModule: typeof import("./loader.ts").bundledModule;
+  finishBuild: typeof import("./build-inputs.ts").finishBuild;
   sqlModule: typeof import("./loader.ts").sqlModule;
   /** What a build step puts in place of reylo's src/embedded-migrations.ts: the migrations of the project at `root`, for `migrate(ctx.storage)`, and what the build watches: the files it read, and the directories a file added to or removed from changes it. */
   embeddedModule(root: string): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string }>;

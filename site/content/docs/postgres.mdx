@@ -912,15 +912,17 @@ With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }
 Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
-- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, run the statement in a savepoint and roll back to it:
+- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, pass `{ savepoint: true }`. The query then runs in a savepoint, which is rolled back when it fails:
 
-  ```sql
-  savepoint s;
-  -- the statement
-  rollback to savepoint s; -- when it fails
+  ```ts
+  await sql.begin(async (tx) => {
+    const added = await addMember.try(tx, { teamId, userId }, { savepoint: true });
+    await recordActivity.run(tx, { teamId, userId });
+    return added.error?.constraint === "team_members_pkey";
+  });
   ```
 
-  With postgres.js, run it inside `tx.savepoint()` and catch the rejection.
+  It works with `.run()` too, and on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, and postgres.js keeps each such savepoint until the transaction ends.
 
 ## Drivers
 
@@ -985,7 +987,7 @@ How postgres.js runs queries:
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
 - **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](/docs/inference#dynamic-filtering).
 - **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
-- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. Use postgres.js 4.3.0 or later; on 4.2, a late cancel can stop the connection's next query with `57014`. A cancel can still stop another query already sent on that connection: one the pool queues behind it at `max`, or one run alongside it in a transaction or reserved connection.
+- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. On a pool, Reylo reserves a connection for the query so no other caller's query queues behind it. Waiting for that connection is bounded by the signal and `queue_timeout`, not `query_timeout` (which starts only when the query is sent). Use postgres.js 4.3.0 or later; on 4.2, a late cancel can still stop the connection's next query with `57014`. Inside a transaction or reserved connection, a late cancel can still stop another concurrent query on that connection.
 
 ### `pg-promise`
 

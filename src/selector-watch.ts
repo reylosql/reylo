@@ -3,6 +3,27 @@ import { basename, dirname } from "node:path";
 
 /** Watches exact selectors through their nearest existing directories, without recursive watches. */
 export class SelectorWatch {
+  // libuv restarts the process's shared FSEvents stream as watches come and go.
+  // Recheck all selector sets after that restart, coalescing concurrent changes
+  // without postponing an already scheduled check during sustained churn.
+  private static readonly live = new Set<SelectorWatch>();
+  private static readonly settling = new Map<number, NodeJS.Timeout>();
+  private static settle(): void {
+    if (process.platform !== "darwin" || !this.live.size) return;
+    for (const delay of [100, 1_000]) {
+      const existing = this.settling.get(delay);
+      if (existing && delay === 100) continue;
+      if (existing) clearTimeout(existing);
+      const check = () => {
+        this.settling.delete(delay);
+        for (const watch of this.live) watch.reconcile();
+      };
+      const timer = setTimeout(check, delay);
+      timer.unref();
+      this.settling.set(delay, timer);
+    }
+  }
+
   private readonly inputs = new Map<string, string>();
   private readonly parentsOnly = new Set<string>();
   private readonly watchers = new Map<string, { watcher: FSWatcher; identity: string }>();
@@ -13,6 +34,7 @@ export class SelectorWatch {
 
   constructor(changed: () => void) {
     this.changed = changed;
+    SelectorWatch.live.add(this);
     this.sweep = setInterval(() => this.reconcile(), 30_000);
     this.sweep.unref();
   }
@@ -45,9 +67,15 @@ export class SelectorWatch {
 
   close(): void {
     this.closed = true;
+    SelectorWatch.live.delete(this);
     clearInterval(this.sweep);
     for (const { watcher } of this.watchers.values()) watcher.close();
+    if (this.watchers.size) SelectorWatch.settle();
     this.watchers.clear();
+    if (!SelectorWatch.live.size) {
+      for (const timer of SelectorWatch.settling.values()) clearTimeout(timer);
+      SelectorWatch.settling.clear();
+    }
   }
 
   private stamp(path: string): string {
@@ -69,7 +97,7 @@ export class SelectorWatch {
       parents.add(parent);
     }
     for (const [dir, current] of this.watchers) {
-      if (!parents.has(dir) || this.identity(dir) !== current.identity) { current.watcher.close(); this.watchers.delete(dir); }
+      if (!parents.has(dir) || this.identity(dir) !== current.identity) { current.watcher.close(); this.watchers.delete(dir); SelectorWatch.settle(); }
     }
     for (const dir of parents) this.watchDirectory(dir);
     // Close the gap between the initial stat and installing the directory watch.
@@ -80,8 +108,9 @@ export class SelectorWatch {
     if (this.watchers.has(dir)) return;
     try {
       const watcher = watch(dir, { persistent: false }, (_event, name) => this.event(dir, name?.toString()));
-      watcher.on("error", () => { watcher.close(); this.watchers.delete(dir); this.reconcile(); });
+      watcher.on("error", () => { watcher.close(); this.watchers.delete(dir); SelectorWatch.settle(); this.reconcile(); });
       this.watchers.set(dir, { watcher, identity: this.identity(dir) });
+      SelectorWatch.settle();
     } catch {
       // A directory can disappear while it is being watched; its parent is checked on the next event.
     }
@@ -104,7 +133,10 @@ export class SelectorWatch {
     let changed = false;
     for (const [path, before] of this.inputs) {
       const after = this.stamp(path);
-      if (before !== after) { this.inputs.set(path, after); if (!this.parentsOnly.has(path)) changed = true; }
+      if (before !== after) {
+        this.inputs.set(path, after);
+        if (!this.parentsOnly.has(path)) changed = true;
+      }
     }
     if (changed) this.changed();
   }

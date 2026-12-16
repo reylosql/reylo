@@ -168,7 +168,8 @@ export type Response =
   | { status: "need"; needs: Need[] }
   | { status: "analysis"; analysis: Analysis }
   | { status: "config"; config: unknown }
-  | { status: "configError"; error: { message: string; start: number; end: number } }
+  | { status: "envFiles"; env: string[] | null }
+  | { status: "configError"; error: { message: string; start: number; end: number; unset?: { key: string; names: string[] } } }
   | { status: "error"; message: string };
 
 /** An engine's request function: one JSON request in, its answer out (a WebAssembly build's `call` export, or the native engine's one-shot form). */
