@@ -178,7 +178,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create function stamp(jobs) returns int language plpgsql as $$ begin insert into audit (what) values ('stamp'); return 1; end $$;
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged, domained, lockingView, hidden, shadowed, stamped, jobs, called, xid, into, domless, qualified, booked, document, scalar] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -209,6 +209,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "select u.email from users u",
       "insert into bookings (slot_id) values (:slot::int8)",
       "select d from document",
+      "select x.pg_terminate_backend from unnest(array[1]) x",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -258,6 +259,8 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(booked!.capabilities, { tables: { "public.bookings": "write", "public.slots": "readlock" } });
     // A view that runs a query of a table it names in text may run anything.
     assert.deepEqual(document!.capabilities, unread);
+    // A function in FROM that returns one value is that value under its alias, which column notation passes to the function of its name.
+    assert.deepEqual(scalar!.capabilities, { tables: {}, external: true });
   } finally {
     await db.drop();
   }

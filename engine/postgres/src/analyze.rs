@@ -56,14 +56,18 @@ pub struct Analysis {
     pub named: Vec<String>,
     /// Function names called anywhere in the statement.
     pub functions: Vec<String>,
-    /// The last name of each qualified column, `f` of `t.f`: Postgres calls a function `f` on the
-    /// whole row of `t` where `t` has no column `f` (`transformColumnRef`), so each is a name the
-    /// statement may call, beside [`Analysis::functions`], where the catalog has such a function
-    /// ([`crate::errors::calls`]).
-    pub row_fields: Vec<String>,
-    /// The names an indirection selects, `f` of `(expr).f`: a call of `f` on the value, of any
-    /// type, where that has no field `f` (`transformIndirection`).
+    /// The names a field selection writes, but those of [`Analysis::columns`]: each after a qualified
+    /// column's first (`f` of `t.f`, and `c` and `f` of `t.c.f`), and each an indirection selects (`f`
+    /// of `(x).f`). Postgres calls a function of the name on the row or the value where it has no
+    /// column or field of the name (`transformColumnRef`, `ParseFuncOrColumn`), so each is a name the
+    /// statement may call, beside [`Analysis::functions`], where one argument can call a function of
+    /// it ([`crate::errors::calls`]).
     pub fields: Vec<String>,
+    /// Each `t.f` whose `t` is a relation, as `(t, f)`, the relation as the statement writes it:
+    /// every FROM item and write target the statement calls `t` is that relation, and nothing else
+    /// goes by the name. Where the relation has a column `f`, `t.f` is that column; else a call, as
+    /// [`Analysis::fields`] are.
+    pub columns: Vec<(String, String)>,
     /// Operator names written anywhere in the statement (`=`, `~~` for LIKE, an `ANY`'s and an
     /// `IN`'s operator); the comparisons a statement makes without writing them (a `CASE x WHEN`,
     /// a `USING`, a `BETWEEN`) are not among them.
@@ -209,8 +213,10 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     // How many times the statement reads each relation name, anywhere in it.
     let mut occurrences: HashMap<String, usize> = HashMap::new();
     let mut functions: Vec<String> = Vec::new();
-    let mut row_fields: Vec<String> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
+    // Each `t.f` as `(t, f)`, and what each FROM item and write target goes by: the relation where it is one.
+    let mut qualified: Vec<(String, String)> = Vec::new();
+    let mut bound: Vec<(String, Option<String>)> = Vec::new();
     let mut operators: Vec<String> = Vec::new();
     let mut types: Vec<String> = Vec::new();
     // An UPDATE, a DELETE or a MERGE anywhere, a WITH query's included, or an ON CONFLICT that updates.
@@ -364,6 +370,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
         }
         "JoinExpr" => {
+            bound.extend(node.pointer("/alias/aliasname").and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
             if let Some(jt) = node.get("jointype").and_then(|j| j.as_i64()) {
                 let jt = jt as i32;
                 if outer_joins.contains(&jt) {
@@ -412,9 +419,15 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
         }
         "ColumnRef" => {
-            if let Some([_, .., last]) = node.get("fields").and_then(Value::as_array).map(Vec::as_slice) {
-                push_name(&mut row_fields, last);
+            let parts = node.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            match parts.iter().map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect::<Vec<_>>().as_slice() {
+                [Some(t), Some(f)] => qualified.push((t.to_string(), f.to_string())),
+                _ => parts.iter().skip(1).for_each(|n| push_name(&mut fields, n)),
             }
+        }
+        // What a FROM item that is no relation goes by.
+        "RangeSubselect" | "RangeFunction" | "RangeTableFunc" | "JsonTable" => {
+            bound.extend(node.pointer("/alias/aliasname").and_then(Value::as_str).map(|alias| (alias.to_string(), None)));
         }
         "AIndirection" => node.get("indirection").and_then(Value::as_array).into_iter().flatten().for_each(|n| push_name(&mut fields, n)),
         "AExpr" | "SubLink" => {
@@ -516,7 +529,21 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         }
     });
 
-    let Relations { read: read_set, written: write_set, named } = relations(&tree);
+    let Relations { read: read_set, written: write_set, named, bound: relations_bound } = relations(&tree);
+    bound.extend(relations_bound);
+    // A name a function in FROM goes by where it has no alias is the function's: never a relation.
+    bound.extend(functions.iter().map(|f| (f.clone(), None)));
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for (t, f) in qualified {
+        let mut by = bound.iter().filter(|(name, _)| *name == t).map(|(_, relation)| relation.as_ref());
+        match by.next().flatten().filter(|first| by.all(|other| other == Some(*first))) {
+            Some(relation) => columns.push((relation.clone(), f)),
+            None if !fields.contains(&f) => fields.push(f),
+            None => {}
+        }
+    }
+    columns.sort_unstable();
+    columns.dedup();
 
     Ok(Analysis {
         kind,
@@ -526,8 +553,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         write_set,
         named,
         functions,
-        row_fields,
         fields,
+        columns,
         operators,
         types,
         changes_keys,
@@ -749,6 +776,9 @@ struct Relations {
     read: Vec<String>,
     written: Vec<String>,
     named: Vec<String>,
+    /// What each `RangeVar` and write target goes by, its alias or its name, and the relation it is,
+    /// or `None` for a WITH query's.
+    bound: Vec<(String, Option<String>)>,
 }
 
 /// The relations the statement reads and those it writes, from one walk of the whole parse tree,
@@ -764,6 +794,8 @@ fn relations(tree: &Value) -> Relations {
     struct Found {
         read: Vec<(String, String)>,
         ctes: Vec<String>,
+        /// Every WITH query's name in the statement, gathered before the walk.
+        all_ctes: Vec<String>,
         all: Relations,
     }
     fn part<'v>(v: &'v Value, key: &str) -> &'v str {
@@ -800,6 +832,8 @@ fn relations(tree: &Value) -> Relations {
                 "with_clause" | "locked_rels" => continue,
                 "RangeVar" => {
                     let (schema, relname) = (part(val, "schemaname"), part(val, "relname"));
+                    let relation = (!(schema.is_empty() && found.all_ctes.iter().any(|cte| cte == relname))).then(|| relation_name(schema, relname));
+                    found.all.bound.push((val.pointer("/alias/aliasname").and_then(Value::as_str).unwrap_or(relname).to_string(), relation));
                     found.read.push((schema.to_string(), relname.to_string()));
                     if !(schema.is_empty() && scope.iter().any(|cte| cte == relname)) {
                         found.all.named.push(relation_name(schema, relname));
@@ -807,7 +841,9 @@ fn relations(tree: &Value) -> Relations {
                 }
                 "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt" => {
                     if let Some(rv) = val.get("relation") {
-                        found.all.written.push(relation_name(part(rv, "schemaname"), part(rv, "relname")));
+                        let relation = relation_name(part(rv, "schemaname"), part(rv, "relname"));
+                        found.all.bound.push((rv.pointer("/alias/aliasname").and_then(Value::as_str).unwrap_or(part(rv, "relname")).to_string(), Some(relation.clone())));
+                        found.all.written.push(relation);
                     }
                 }
                 _ => {}
@@ -816,8 +852,13 @@ fn relations(tree: &Value) -> Relations {
         }
     }
     let mut found = Found::default();
+    visit(tree, &mut |key, node| {
+        if key == "CommonTableExpr" {
+            found.all_ctes.extend(node.get("ctename").and_then(Value::as_str).map(String::from));
+        }
+    });
     walk(tree, &[], &mut found);
-    let Found { read, ctes, mut all } = found;
+    let Found { read, ctes, mut all, .. } = found;
     all.read = read.iter().filter(|(schema, relname)| !(schema.is_empty() && ctes.contains(relname))).map(|(schema, relname)| relation_name(schema, relname)).collect();
     for list in [&mut all.read, &mut all.written, &mut all.named] {
         list.sort_unstable();
@@ -1119,19 +1160,42 @@ mod tests {
     #[test]
     fn a_field_selection_names_what_it_may_call() {
         let fields = |sql: &str| {
-            let a = analyze(sql).unwrap();
-            (a.row_fields.join(" "), a.fields.join(" "))
+            let mut fields = analyze(sql).unwrap().fields;
+            fields.sort_unstable();
+            fields
         };
-        let named = |row: &str, value: &str| (row.to_string(), value.to_string());
-        // On the whole row of a FROM item, the last name alone; on a value, each.
-        assert_eq!(fields("SELECT t.touch FROM t"), named("touch", ""));
-        assert_eq!(fields("SELECT public.t.touch FROM public.t"), named("touch", ""));
-        assert_eq!(fields("SELECT (t).touch FROM t"), named("", "touch"));
-        assert_eq!(fields("SELECT (p.home).stamp FROM people p"), named("home", "stamp"));
-        assert_eq!(fields("SELECT ('s'::regclass).nextval"), named("", "nextval"));
-        assert_eq!(fields("SELECT t.*, id, (t.a)[1] FROM t"), named("a", ""));
+        assert!(fields("SELECT t.touch FROM t").is_empty());
+        assert_eq!(analyze("SELECT t.touch FROM t").unwrap().columns, [("t".to_string(), "touch".to_string())]);
+        assert_eq!(fields("SELECT s.touch FROM (SELECT 1) s"), ["touch"]);
+        assert_eq!(fields("SELECT (t).touch FROM t"), ["touch"]);
+        assert_eq!(fields("SELECT x.nextval FROM to_regclass('s') x"), ["nextval"]);
+        assert_eq!(fields("SELECT (p.home).stamp FROM people p"), ["stamp"]);
+        assert_eq!(fields("SELECT p.home.stamp FROM people p"), ["home", "stamp"]);
+        assert_eq!(fields("SELECT ('s'::regclass).nextval"), ["nextval"]);
+        assert!(fields("SELECT t.*, id, (t.a)[1] FROM t").is_empty());
         // What a write sets is a column, and a function never.
-        assert_eq!(fields("UPDATE people SET home.city = 'x', id = 1"), named("", ""));
+        assert!(fields("UPDATE people SET home.city = 'x', id = 1").is_empty());
+    }
+
+    #[test]
+    fn a_qualified_column_of_a_relation_names_the_relation() {
+        let columns = |sql: &str| analyze(sql).unwrap().columns;
+        let pair = |t: &str, f: &str| (t.to_string(), f.to_string());
+        assert_eq!(columns("SELECT t.name, u.path FROM t JOIN app.pages u ON true WHERE (t).x = 1"), [pair("app.pages", "path"), pair("t", "name")]);
+        assert_eq!(columns("UPDATE t AS w SET a = 1 FROM u WHERE w.name = u.name RETURNING w.path"), [pair("t", "name"), pair("t", "path"), pair("u", "name")]);
+        // A FROM item that is no relation, a WITH query, a function, a join's alias, and a name two
+        // FROM items share with different relations.
+        for sql in [
+            "SELECT s.f FROM (SELECT 1 AS f) s",
+            "WITH c AS (SELECT 1 AS f) SELECT c.f FROM c",
+            "SELECT x.f FROM unnest(ARRAY[1]) x",
+            "SELECT unnest.f FROM unnest(ARRAY[1])",
+            "SELECT j.f FROM (t JOIN u USING (id)) j",
+            "SELECT x.f FROM t x WHERE EXISTS (SELECT 1 FROM u x)",
+            "SELECT t.f FROM t, (SELECT 1 AS f) t2 WHERE t2.f = 1 UNION SELECT t.f FROM (SELECT 1 AS f) t",
+        ] {
+            assert!(columns(sql).iter().all(|(_, f)| f != "f"), "{sql}: {:?}", columns(sql));
+        }
     }
 
     #[test]

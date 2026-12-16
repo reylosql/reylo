@@ -4,7 +4,7 @@
 //! each constraint error may name.
 
 use crate::analyze;
-use crate::cardinality::{names, relation_named, FIELD_FUNCTIONS_QUERY, FUNCTIONS_QUERY};
+use crate::cardinality::{names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::errors::Errors;
@@ -294,24 +294,43 @@ pub(crate) struct Request {
     operators: Vec<String>,
 }
 
-/// Every name the statement calls a function by: those it calls, and each a field selection writes
-/// that the catalog has a function for, which `t.f` calls on the row and `(x).f` on the value
-/// ([`crate::cardinality::FIELD_FUNCTIONS_QUERY`]). A field is taken for a call even where the value
-/// has one of the name, since its type is the server's to say.
+/// Every name the statement may call a function by, as far as a call may act: those it calls, and
+/// each a field selection writes that one argument can call a volatile function of, or a user's or an
+/// extension's ([`crate::cardinality::ATTRIBUTE_FUNCTIONS_QUERY`]), but where each `t.f` of the name
+/// is a column of the relation `t` ([`analyze::Analysis::columns`]), as Postgres reads it first, from
+/// the columns the inference asks of each relation. A field is a call where the server will not say.
 pub(crate) fn calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>> {
-    let fields = parsed.row_fields.iter().chain(&parsed.fields);
+    let callable = callable_fields(parsed, host)?;
+    let asked: Vec<&(String, String)> = parsed.columns.iter().filter(|(_, f)| callable.contains(f)).collect();
+    let mut relations: Vec<&str> = asked.iter().map(|(t, _)| t.as_str()).collect();
+    relations.dedup();
+    let columns = if relations.is_empty() { Ok(Vec::new()) } else { host.query_each(COLUMNS_QUERY, relations.iter().map(|t| vec![json!([t]), json!(1)]), Scope::Statement)? };
+    let rows = columns.unwrap_or_default();
+    let has = |t: &str, f: &str| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(t) && row.get(1).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(f))));
     let mut calls = parsed.functions.clone();
-    match host.query_each(FIELD_FUNCTIONS_QUERY, fields.clone().map(|f| vec![json!([f])]), Scope::Statement)? {
-        Ok(rows) => {
-            let called = |f: &str, on_row: bool| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(f) && (!on_row || row.get(1).and_then(reylo_engine_core::host::as_bool) == Some(true)));
-            calls.extend(parsed.row_fields.iter().filter(|f| called(f, true)).cloned());
-            calls.extend(parsed.fields.iter().filter(|f| called(f, false)).cloned());
-        }
-        Err(_) => calls.extend(fields.cloned()),
-    }
+    calls.extend(callable.iter().filter(|f| parsed.fields.contains(f)).cloned());
+    calls.extend(asked.iter().filter(|(t, f)| !has(t, f)).map(|(_, f)| f.clone()));
     calls.sort_unstable();
     calls.dedup();
     Some(calls)
+}
+
+/// The names a field selection writes, a column's of [`analyze::Analysis::columns`] among them, that
+/// one argument can call a function of that may act; each one where the server will not say.
+fn callable_fields(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>> {
+    let mut written: Vec<String> = parsed.fields.iter().cloned().chain(parsed.columns.iter().map(|(_, f)| f.clone())).collect();
+    written.sort_unstable();
+    written.dedup();
+    if written.is_empty() {
+        return Some(written);
+    }
+    Some(match host.query(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
+        Ok(rows) => {
+            let may_act: std::collections::HashSet<&str> = rows.iter().filter(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false)).filter_map(|row| row.first().and_then(Value::as_str)).collect();
+            written.into_iter().filter(|f| may_act.contains(f.as_str())).collect()
+        }
+        Err(_) => written,
+    })
 }
 
 /// Whether the server's function of this name runs SQL it is given as text.
@@ -349,8 +368,10 @@ pub(crate) fn request(parsed: &analyze::Analysis, called: &[String]) -> Option<R
 /// nothing but the parse: asked only once the analysis is done, it would take a round of its own.
 pub fn prefetch(rewritten: &str, host: &Host) {
     let Ok(parsed) = analyze::analyze(rewritten) else { return };
-    // The calls a field selection makes are known a round later, and the analysis takes another.
-    let called = calls(&parsed, host).unwrap_or_else(|| parsed.functions.clone());
+    // Every field one argument can call a function of that may act, asked before the relations'
+    // columns say which are columns, so the verdicts take no round of their own.
+    let mut called = parsed.functions.clone();
+    called.extend(callable_fields(&parsed, host).unwrap_or_default());
     if let Some(request) = request(&parsed, &called) {
         let _ = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
         let _ = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);

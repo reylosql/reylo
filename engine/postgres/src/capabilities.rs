@@ -269,6 +269,8 @@ const EXTERNAL: &[&str] = &[
     "pg_sync_replication_slots",
     "pg_logical_slot_get_changes",
     "pg_logical_slot_get_binary_changes",
+    "pg_logical_slot_peek_changes",
+    "pg_logical_slot_peek_binary_changes",
     "pg_replication_origin_create",
     "pg_replication_origin_drop",
     "pg_replication_origin_advance",
@@ -345,7 +347,8 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
     // Each sequence a call to `nextval` or `setval` names as a constant is written: one named any
     // other way is unknown, as is one a field selection calls (`('s'::regclass).nextval`).
     let (sequences, named_sequences) = sequences_named(node);
-    let named_sequences = named_sequences && !parsed.fields.iter().any(|f| SEQUENCE_WRITES.contains(&f.as_str()) || SEQUENCE_READS.contains(&f.as_str()));
+    let sequence = |f: &str| SEQUENCE_WRITES.contains(&f) || SEQUENCE_READS.contains(&f);
+    let named_sequences = named_sequences && !parsed.fields.iter().chain(parsed.columns.iter().map(|(_, f)| f)).any(|f| sequence(f));
     let written: Vec<&str> = parsed.write_set.iter().map(String::as_str).collect();
     // Every relation the statement names, wherever it stands, is read as far as the catalog finds
     // it, one a WITH query's name shares included (`with users as (select * from users) …`).

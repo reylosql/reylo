@@ -65,13 +65,16 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
     alter table lock_guarded enable row level security;
     create policy lock_guard on lock_guarded using (exists (select 1 from t for update));
     create schema other;
-    create function other.name() returns text language sql as 'select ''x''::text';
-    create function name(text, text) returns text language sql as 'select $1';
+    create function other.id() returns text language sql as 'select ''x''::text';
+    create function id(text, text) returns text language sql as 'select $1';
     create function nanoid() returns text language sql as 'select ''x''::text';
     create table keyed (id text primary key default nanoid());
     create view xid_view as select txid_current() as x;
     create view document_view as select table_to_xml('writing_view', true, false, '') as d;
-    create view default_view as select next_or() as n;`);
+    create view default_view as select next_or() as n;
+    create table codings (system text, code text);
+    create table profiles (id int primary key, is_admin bool);
+    create function is_admin(uid int) returns boolean language sql as 'select true';`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -125,10 +128,14 @@ test("on Postgres, only a SELECT that sets off nothing volatile is read-only", {
       ["select (p.home).stamp from people p", false],
       ["select t.label, t.name from t", true],
       ["select ('s'::regclass).nextval", false],
-      // A column is no call of a function that takes no row.
-      ["select t.name, t.id from t where t.name = 'x'", true],
-      // A read runs no column's default.
-      ["select k.id from keyed k", true],
+      ["select x.nextval from to_regclass('s') x", false],
+      ["select x.pg_advisory_lock from generate_series(1, 1) x", false],
+      // A column is no call where one argument can call no function of its name, and a read runs
+      // no column's default.
+      ["select k.id from keyed k where k.id = 'x'", true],
+      // A relation's column wins over a function of its name, as Postgres reads it.
+      ["select c.system, c.code from codings c", true],
+      ["select p.id, p.is_admin from profiles p", true],
       // SELECT INTO creates its table, from the leftmost SELECT of a set operation too.
       ["select * into t3 from t union all select * from t", false],
       // An argument a call leaves out runs its default.
