@@ -12,6 +12,7 @@
 
 use crate::database::Database;
 use crate::dialect::Dialect;
+use crate::host::{Holding, Host};
 use crate::lex;
 use crate::types::{self, Cardinality, DialectVersion, ResultRows, StatementDescriptor, StatementKind, Type};
 use serde::de::DeserializeOwned;
@@ -400,23 +401,26 @@ impl Analysis {
 /// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
 /// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
-/// none, before the database's own round.
-pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
+/// none, before the database's own round. A replay hands over what its cache holds as `held`, and
+/// gets back with the response how many lookups took a held answer first ([`Host::taken`]).
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<Holding<'_, D::Describe>>) -> (Response, usize) {
     crate::stack::run(|| {
         let sql = unmarked(sql);
         let sql = sql.as_ref();
         if holds_no_statement(sql, D::DIALECT) {
             let mut analysis = crate::analysis::bare_of(sql, D::DIALECT, vec![crate::analysis::diag(lex::no_statement(), 0, sql.trim_end().len(), 10)]);
             finish(&mut analysis, sql, D::DIALECT);
-            return Response::Analysis { analysis };
+            return (Response::Analysis { analysis }, 0);
         }
-        match D::round(sql, answers) {
+        let host = Host::holding(answers, held);
+        let response = match D::round(sql, &host) {
             Response::Analysis { mut analysis } => {
                 finish(&mut analysis, sql, D::DIALECT);
                 Response::Analysis { analysis }
             }
             other => other,
-        }
+        };
+        (response, host.taken())
     })
 }
 
@@ -543,7 +547,7 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                round::<D>(&sql, &answers)
+                round::<D>(&sql, &answers, None).0
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },

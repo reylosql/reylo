@@ -38,12 +38,11 @@ pub trait Database {
         Some(None)
     }
 
-    /// One request's round: the analysis, and then what it reads once the rest is settled. Postgres
-    /// overrides it to settle what a server-side extension offers first.
-    fn round(sql: &str, answers: &Answers<Self::Describe>) -> Response {
-        let host = Host::new(answers);
-        match Self::analyze(sql, &host) {
-            Some(analysis) => with_facts::<Self>(analysis, &host),
+    /// One request's round over what `host` answers: the analysis, and then what it reads once the
+    /// rest is settled. Postgres overrides it to settle what a server-side extension offers first.
+    fn round(sql: &str, host: &Host<'_, Self::Describe>) -> Response {
+        match Self::analyze(sql, host) {
+            Some(analysis) => with_facts::<Self>(analysis, host),
             None => Response::Need { needs: host.needs() },
         }
     }
