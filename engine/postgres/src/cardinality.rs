@@ -772,10 +772,10 @@ pub fn exactly_one(sql: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog
 }
 
 /// The catalog for a proof that starts from a statement's text, with the columns the statement's
-/// own rows may have; a nested statement's are its enclosing statement's too, which the proof does
-/// not see.
-fn with_fields(s: &SelectStmt, catalog: &Catalog) -> Catalog {
-    let row_fields = (!catalog.nested).then(|| infer::row_fields(&serde_json::to_value(s).unwrap_or_default()));
+/// own rows may have, read from its tree's JSON; a nested statement's are its enclosing statement's
+/// too, which the proof does not see.
+fn with_fields(s: &OneSelect, catalog: &Catalog) -> Catalog {
+    let row_fields = (!catalog.nested).then(|| s.0.json().map(infer::row_fields).unwrap_or_default());
     Catalog { row_fields, ..catalog.clone() }
 }
 
