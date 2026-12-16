@@ -1806,10 +1806,10 @@ mod tests {
             ("select max(nullif(amt, 0)) from sales having count(nullif(amt, 0)) > 0", "SELECT nullif(amt, 0) FROM sales"),
             ("select max(?) from sales having count(?) > 0", "SELECT ? FROM sales"),
             ("select max(@v) from sales having count(@v) > 0", "SELECT @v FROM sales"),
-            ("select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) AS s"),
-            ("select max(s.v) from (select all if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT ALL if(rand() < 0.5, qty, NULL) AS v FROM sales) AS s"),
+            ("select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) s"),
+            ("select max(s.v) from (select all if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT ALL if(rand() < 0.5, qty, NULL) AS v FROM sales) s"),
             ("with s as (select if(rand() < 0.5, qty, null) as v from sales) select max(v) from s having count(v) > 0", "WITH s AS (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) SELECT v FROM s"),
-            ("select max(p.m) from stores u left join (select store, 1 + 1 as m from sales) p on p.store = u.id having count(p.m) > 0", "SELECT p.m FROM stores u LEFT JOIN (SELECT store, 1 + 1 AS m FROM sales) AS p ON p.store = u.id"),
+            ("select max(p.m) from stores u left join (select store, 1 + 1 as m from sales) p on p.store = u.id having count(p.m) > 0", "SELECT p.m FROM stores u LEFT JOIN (SELECT store, 1 + 1 AS m FROM sales) p ON p.store = u.id"),
         ] {
             assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![])), "{sql}");
         }
