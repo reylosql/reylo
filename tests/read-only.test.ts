@@ -155,7 +155,8 @@ test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through 
     create view plain_view as select id, name from t;
     create view remote_view as select a from remote_rows;
     create view nested_view as select id from plain_view;
-    create table flags (on UInt8) engine = MergeTree order by tuple()`);
+    create table flags (on UInt8) engine = MergeTree order by tuple();
+    create materialized view remote_feed to remote_rows as select name as a from t`);
   try {
     const cases: [string, boolean][] = [
       ["select id, upper(name) as n from t", true],
@@ -167,6 +168,8 @@ test("on ClickHouse, only a SELECT that reads tables ClickHouse stores, through 
       ["select a from remote_rows", false],
       ["select a from remote_view", false],
       ["select count() as n from url('http://127.0.0.1:9/x.csv', CSV, 'a String')", false],
+      // A materialized view is read as its target is, a URL's here.
+      ["select a from remote_feed", false],
       // merge() reads tables its arguments choose, a URL's among them.
       ["select a from merge(currentDatabase(), '^remote_rows$')", false],
       // A branch the data drops today, where a subquery's answer settles the choice.

@@ -18,7 +18,7 @@
 //!   argument names, and `joinGet` the Join table.
 //! - A table, by its engine. One that keeps its rows in ClickHouse ([`keeps`]), or stands for one
 //!   ClickHouse keeps ([`stands_for`]), is read; a view is read as its query is, which is read in
-//!   turn; one that reads other tables its definition chooses ([`forwards`]), whose engines the
+//!   turn, and a materialized view as its target is, which the round after reads; one that reads other tables its definition chooses ([`forwards`]), whose engines the
 //!   tree does not show, and an `Executable` table, which runs a command, are unread; any other
 //!   reads past ClickHouse: a URL, a file, another database, a queue it consumes.
 //! - A table function, by `system.table_functions`, whose `allow_readonly` is the server's word
@@ -91,10 +91,18 @@ fn keeps(engine: &str) -> bool {
 }
 
 /// Whether a table of `engine` stands for one ClickHouse keeps, read as it: the same table on
-/// each server of a cluster (`Distributed`), a materialized view's target, a dictionary's data, a
-/// time series' tables. Writing it writes those, and whatever they feed.
+/// each server of a cluster (`Distributed`), a dictionary's data, a time series' tables. Writing
+/// it writes those, and whatever they feed.
 fn stands_for(engine: &str) -> bool {
-    matches!(engine, "Distributed" | "MaterializedView" | "Dictionary" | "TimeSeries")
+    matches!(engine, "Distributed" | "Dictionary" | "TimeSeries")
+}
+
+/// The question of the catalog about the table each of the materialized views `views` (each by
+/// its database's name and its own) writes and is read as: rows `('target', view's database,
+/// view's name, target's database, target's name, target's engine, target's query)`.
+fn targets(views: &BTreeSet<(String, String)>) -> String {
+    let listed = views.iter().map(|(database, name)| format!("({}, {})", literal(database), literal(name))).collect::<Vec<_>>().join(", ");
+    format!("SELECT 'target', m.database, m.name, t.database, t.name, t.engine, t.as_select FROM system.tables AS m INNER JOIN system.tables AS t ON t.database = m.target_database AND t.name = m.target_table WHERE (m.database, m.name) IN ({listed})")
 }
 
 /// Whether a table of `engine` reads other tables of the server's that its definition chooses, by
@@ -286,8 +294,11 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
     // The tables and dictionaries a call names, to be asked of the catalog with the next round's.
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut dictionary_names: BTreeSet<String> = BTreeSet::new();
+    // The materialized views read, by database and name, whose targets the next round reads.
+    let mut materialized: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut followed: BTreeSet<(String, String)> = BTreeSet::new();
     for _ in 0..DEPTH {
-        if trees.is_empty() && written.is_none() && named.is_empty() && dictionary_names.is_empty() {
+        if trees.is_empty() && written.is_none() && named.is_empty() && dictionary_names.is_empty() && materialized.is_empty() {
             return Some(capabilities);
         }
         // A text whose names may read as the tree's own lines is asked nothing.
@@ -314,14 +325,20 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
         // The dictionaries the calls of this round name are asked in the next, with what the
         // catalog says the calls are.
         let asked_dictionaries = std::mem::take(&mut dictionary_names);
+        let asked_targets = std::mem::take(&mut materialized);
         let rows = catalog(&reached, &named, written.as_ref()).map(|sql| host.query(&sql, Vec::new(), Scope::Statement));
         let found = (!asked_dictionaries.is_empty()).then(|| host.query(&dictionaries(&asked_dictionaries), Vec::new(), Scope::Statement));
+        let aimed = (!asked_targets.is_empty()).then(|| host.query(&targets(&asked_targets), Vec::new(), Scope::Statement));
         let rows = match rows {
             Some(rows) => rows?,
             None => Ok(Vec::new()),
         };
         let found = match found {
             Some(found) => Some(found?),
+            None => None,
+        };
+        let aimed = match aimed {
+            Some(aimed) => Some(aimed?),
             None => None,
         };
         let Ok(rows) = rows else {
@@ -384,6 +401,10 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 _ => unread(&mut capabilities),
             }
         }
+        // Each table read, by its database, its name, its engine and its query: those the trees
+        // name, and the targets of the materialized views the last round read, a target each read
+        // as it is; a materialized view the server names no target of is unread.
+        let mut read: Vec<(String, String, String, String)> = Vec::new();
         for name in &reached.tables {
             // A name with what the server writes of FINAL after it, which a name may hold too: either.
             let bare = name.rsplit_once(", final: ").map(|(bare, _)| bare);
@@ -391,21 +412,36 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
             if matched.is_empty() {
                 unread(&mut capabilities);
             }
-            for row in matched {
-                let (database, table, engine, query) = (row[1], row[2], row[3], row[4]);
-                capabilities.touch(table_name(database, table), Access::Read);
-                match engine {
-                    _ if database == "system" || keeps(engine) || stands_for(engine) => {}
-                    // A view's query, read in the next round, once however many times it is read.
-                    "View" if query.is_empty() => unread(&mut capabilities),
-                    "View" => {
-                        if views.insert(table_name(database, table)) {
-                            trees.push((query.to_string(), false));
-                        }
-                    }
-                    engine if forwards(engine) || matches!(engine, "Executable" | "ExecutablePool") => unread(&mut capabilities),
-                    _ => capabilities.external = true,
+            read.extend(matched.into_iter().map(|row| (row[1].to_string(), row[2].to_string(), row[3].to_string(), row[4].to_string())));
+        }
+        if !asked_targets.is_empty() {
+            let aimed: Vec<Vec<&str>> = aimed.as_ref().and_then(|aimed| aimed.as_ref().ok()).map(|rows| rows.iter().map(|row| texts(row)).collect()).unwrap_or_default();
+            for (database, name) in &asked_targets {
+                let target = aimed.iter().find(|row| row.len() == 7 && row[1] == database && row[2] == name);
+                match target {
+                    Some(row) => read.push((row[3].to_string(), row[4].to_string(), row[5].to_string(), row[6].to_string())),
+                    None => unread(&mut capabilities),
                 }
+            }
+        }
+        for (database, table, engine, query) in read {
+            capabilities.touch(table_name(&database, &table), Access::Read);
+            match engine.as_str() {
+                _ if database == "system" || keeps(&engine) || stands_for(&engine) => {}
+                // A view's query, read in the next round, once however many times it is read.
+                "View" if query.is_empty() => unread(&mut capabilities),
+                "View" => {
+                    if views.insert(table_name(&database, &table)) {
+                        trees.push((query, false));
+                    }
+                }
+                "MaterializedView" => {
+                    if followed.insert((database.clone(), table.clone())) {
+                        materialized.insert((database, table));
+                    }
+                }
+                engine if forwards(engine) || matches!(engine, "Executable" | "ExecutablePool") => unread(&mut capabilities),
+                _ => capabilities.external = true,
             }
         }
         for name in &reached.table_functions {
@@ -435,7 +471,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
                 engine if keeps(engine) => {}
                 // The tables it passes its rows on to, and the views they feed, are named nowhere here;
                 // a write to a view is the server's error, and one to an Executable table runs its command.
-                engine if stands_for(engine) || forwards(engine) || matches!(engine, "View" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
+                engine if stands_for(engine) || forwards(engine) || matches!(engine, "View" | "MaterializedView" | "Executable" | "ExecutablePool") => unread(&mut capabilities),
                 _ => capabilities.external = true,
             }
             if target.feeds && row[5] != "0" {
@@ -448,7 +484,7 @@ fn reach(trees: Vec<String>, mut written: Option<Written>, host: &Host) -> Lazy<
         }
     }
     // Views nested deeper than the engine reads.
-    if !trees.is_empty() {
+    if !trees.is_empty() || !materialized.is_empty() {
         unread(&mut capabilities);
     }
     Some(capabilities)
@@ -474,6 +510,8 @@ mod tests {
         defaults: Vec<(&'static str, &'static str, &'static str)>,
         table_functions: Vec<(&'static str, &'static str)>,
         dictionaries: Vec<(&'static str, &'static str)>,
+        /// Each materialized view of `app` by its name, with its target's `database.name`.
+        targets: Vec<(&'static str, &'static str)>,
     }
 
     impl Server {
@@ -507,6 +545,17 @@ mod tests {
             let quoted = |text: &str| literal(text);
             if sql.starts_with("SELECT database, name FROM system.dictionaries") {
                 return Ok(self.dictionaries.iter().filter(|(database, name)| sql.contains(&quoted(&format!("{database}.{name}"))) || sql.contains(&quoted(name))).map(|(database, name)| vec![json!(database), json!(name)]).collect());
+            }
+            if sql.starts_with("SELECT 'target'") {
+                return Ok(self
+                    .targets
+                    .iter()
+                    .filter(|(view, _)| sql.contains(&format!("({}, {})", quoted("app"), quoted(view))))
+                    .filter_map(|(view, target)| {
+                        let (database, name, engine, query, _) = self.tables.iter().find(|(database, name, ..)| format!("{database}.{name}") == *target)?;
+                        Some(["target", "app", view, database, name, engine, query.as_str()].iter().map(|value| json!(value)).collect())
+                    })
+                    .collect());
             }
             let mut rows = Vec::new();
             for part in sql.split("\nUNION ALL ") {
@@ -809,6 +858,20 @@ mod tests {
             .table("app", "t, final: 1", "Executable");
         assert_eq!(select(&server, "posing"), unread_capabilities());
         assert_eq!(select(&server, "final"), unread_capabilities());
+        // A materialized view is read as its target is: one ClickHouse keeps, or one that reads a URL.
+        let mut server = Server::new()
+            .tree("kept", &query("app.mv", &[]))
+            .tree("fetched", &query("app.mvu", &[]))
+            .tree("aimless", &query("app.mvx", &[]))
+            .table("app", "mv", "MaterializedView")
+            .table("app", "mvu", "MaterializedView")
+            .table("app", "mvx", "MaterializedView")
+            .table("app", "copies", "MergeTree")
+            .table("app", "rows", "URL");
+        server.targets.extend([("mv", "app.copies"), ("mvu", "app.rows")]);
+        assert_eq!(select(&server, "kept"), Capabilities { tables: tables(&[("app.copies", Access::Read), ("app.mv", Access::Read)]), ..Capabilities::default() });
+        assert_eq!(select(&server, "fetched"), Capabilities { tables: tables(&[("app.mvu", Access::Read), ("app.rows", Access::Read)]), external: true, ..Capabilities::default() });
+        assert_eq!(select(&server, "aimless"), unread_capabilities());
         // Views nested as deep as the engine reads, each over the next and the last over a table,
         // and one deeper.
         let nested = |views: usize| {

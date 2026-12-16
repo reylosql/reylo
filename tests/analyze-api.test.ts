@@ -381,7 +381,7 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
     create table remote_rows (a String) engine = URL('http://127.0.0.1:9/rows.csv', CSV);
     create view plain_view as select id, name from t`);
   try {
-    const [read, view, remote, fetched, generated, merged, inserted, fedInsert, deleted, updated] = await same(db.url, [
+    const [read, view, remote, fetched, generated, merged, inserted, fedInsert, deleted, updated, fed] = await same(db.url, [
       "select id, name from t where id = {id:UInt64}",
       "select id from plain_view",
       "select a from remote_rows",
@@ -392,6 +392,7 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
       "insert into fed (id) values ({id:UInt64})",
       "delete from t where id in (select id from plain_view where name = {name:String})",
       "alter table t update name = {name:String} where id = {id:UInt64}",
+      "select id from feeds",
     ]);
     const t = (table: string) => `${new URL(db.address).pathname.slice(1)}.${table}`;
     assert.deepEqual(read!.capabilities, { tables: { [t("t")]: "read" } });
@@ -408,6 +409,8 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
     assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
     assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
+    // A materialized view is read as the table it writes.
+    assert.deepEqual(fed!.capabilities, { tables: { [t("copies")]: "read", [t("feeds")]: "read" } });
   } finally {
     await db.drop();
   }
