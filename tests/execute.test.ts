@@ -763,7 +763,8 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 2), n: 1 });
   await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: true, n: 1 });
   await execute(mariadb, bits64, { b: Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
-  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1], [0, 1], [258, 1], [true, 1], [18446744073709551615n, 1]]);
+  // mysql2 gets the BIGINT as a BigInt, as every integer parameter (mysql2Driver, `integersAsBigInts`).
+  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1n], [0, 1n], [258, 1n], [true, 1n], [18446744073709551615n, 1]]);
   // mysql2's execute() would bind 2^53 as its digits, which MySQL stores in a BIT as text.
   await assert.rejects(async () => execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e instanceof TypeError && e.message.startsWith('Parameter "b" is a BIT holding 2^53 or more, which mysql2\'s execute() binds as its digits'));
   assert.equal(executed.length, 6);
@@ -775,7 +776,7 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   assert.deepEqual(sent, ["select id from t where b = 1 and n = 1", "select id from t where b = 18374686479671623681 and n = 1"]);
   // Leading zero bytes hold no bits; any other past its width, which a session outside strict mode would store as every bit set, is refused.
   await execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(0, 0, 255), n: 1 });
-  assert.deepEqual(executed.at(-1), [255, 1]);
+  assert.deepEqual(executed.at(-1), [255, 1n]);
   await assert.rejects(async () => execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(1, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(8), and its bytes hold more than 8 bits.');
   // Nine significant bytes fit no BIT, whatever width the engine knows, and are refused before any are added up.
   await assert.rejects(async () => execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(64), and its bytes hold more than 64 bits.');
