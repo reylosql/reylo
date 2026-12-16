@@ -797,26 +797,6 @@ pub fn reached(lines: &[&str]) -> Option<Reached> {
     Some(out)
 }
 
-/// A call as a statement's parse writes it (`EXPLAIN QUERY TREE run_passes = 0`), which the server
-/// builds before it reads any name and runs nothing for ([`written_calls`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WrittenCall {
-    /// The function's name, as the statement writes it.
-    pub name: String,
-    /// Whether no column is among its arguments, so that the server computes it as it reads the
-    /// statement: a constant, a parameter (which the type check gives values), a name a WITH clause
-    /// gives an expression, a lambda's own parameter, and a subquery's value are none, and a column
-    /// the statement reads, or one `materialize(…)` makes of anything, is one.
-    pub constant: bool,
-    /// Whether it stands in a subquery the server runs as it reads the statement: one that is no
-    /// table of a FROM, nor one of a set operation's queries.
-    pub in_subquery: bool,
-}
-
-/// The sections a subquery that is a table stands under, which the server does not run as it
-/// reads the statement.
-const TABLE_SECTIONS: [&str; 5] = ["JOIN TREE", "TABLE EXPRESSION", "LEFT TABLE EXPRESSION", "RIGHT TABLE EXPRESSION", "QUERIES"];
-
 /// A line as far as what it holds may be a field of the server's: a constant's value, which the
 /// server writes in quotes with every quote, backslash and line break in it escaped, left out.
 fn server_fields(line: &str) -> std::borrow::Cow<'_, str> {
@@ -825,96 +805,6 @@ fn server_fields(line: &str) -> std::borrow::Cow<'_, str> {
         Some((start, end)) if start < end => format!("{}{}", &line[..start], &line[end..]).into(),
         _ => line.into(),
     }
-}
-
-/// Each call of a statement's parse ([`WrittenCall`]), `None` where the lines are no tree; with
-/// every name a line writes as a call's, the parse's own calls' or not, since a name with a line
-/// break in it may write one on a line of its own.
-pub fn written_calls(lines: &[&str]) -> (Option<Vec<WrittenCall>>, Vec<String>) {
-    let mut named = Vec::new();
-    for line in lines.iter().map(|line| server_fields(line)) {
-        let line = &*line;
-        for (at, field) in line.match_indices("function_name: ") {
-            if !line[..at].ends_with("table_") {
-                let rest = &line[at + field.len()..];
-                named.push(rest.split_once(", ").map_or(rest, |(name, _)| name).to_string());
-            }
-        }
-    }
-    let Some(tree) = Tree::read(lines, &[]) else { return (None, named) };
-    let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-    let kind = |j: usize| tree.nodes[j].1.split_once(" id: ").map(|(kind, _)| kind);
-    let field = |j: usize, key: &str| tree.nodes[j].1.split(", ").find_map(|f| f.strip_prefix(key)).map(str::to_string);
-    // The names WITH clauses give expressions, each a value the server computes as it reads.
-    let mut values: HashSet<String> = HashSet::new();
-    for j in (0..tree.nodes.len()).filter(|&j| tree.nodes[j].1 == "WITH") {
-        for child in tree.children(j).into_iter().filter(|&c| tree.kind(c) == "LIST").flat_map(|list| tree.children(list)) {
-            values.extend(field(child, "alias: "));
-        }
-    }
-    // The parameters of each lambda the node at `j` stands in.
-    let lambda_parameters = |j: usize| {
-        let mut out = Vec::new();
-        let mut at = parent(j);
-        while let Some(k) = at {
-            if kind(k) == Some("LAMBDA") {
-                for arguments in tree.children(k).into_iter().filter(|&c| kind(c) == Some("ARGUMENTS")) {
-                    out.extend(tree.children(arguments).into_iter().filter_map(|a| field(a, "name: ")));
-                }
-            }
-            at = parent(k);
-        }
-        out
-    };
-    let runs_as_read = |j: usize| j != 0 && matches!(tree.kind(j), "QUERY" | "UNION") && parent(j).is_none_or(|p| !TABLE_SECTIONS.contains(&tree.nodes[p].1));
-    // The engine's stand-in for a parameter: `materialize(defaultValueOfTypeName('T /*reylo k*/'))`,
-    // whose value the type check also gives as a constant. A `materialize` of the statement's own
-    // around one makes a column of it.
-    let stand_in = |j: usize| {
-        let argument = tree.listed(j, "ARGUMENTS").filter(|args| args.len() == 1).map(|args| args[0]);
-        argument.is_some_and(|a| field(a, "function_name: ").as_deref() == Some("defaultValueOfTypeName") && (a + 1..tree.end(a)).any(|d| tree.nodes[d].1.starts_with("CONSTANT id: ") && tree.nodes[d].1.contains(" /*reylo ")))
-    };
-    // Whether a column is among what the node at `i` computes with, a subquery's own left out.
-    let column = |i: usize| {
-        let mut d = i + 1;
-        while d < tree.end(i) {
-            if matches!(tree.kind(d), "QUERY" | "UNION") {
-                d = tree.end(d);
-                continue;
-            }
-            let found = match kind(d) {
-                Some("IDENTIFIER") => field(d, "identifier: ").is_some_and(|name| !values.contains(&name) && !lambda_parameters(d).contains(&name)),
-                Some("FUNCTION") => field(d, "function_name: ").as_deref() == Some("materialize") && !stand_in(d),
-                _ => false,
-            };
-            if found {
-                return true;
-            }
-            d += 1;
-        }
-        false
-    };
-    let mut calls = Vec::new();
-    for i in (0..tree.nodes.len()).filter(|&i| kind(i) == Some("FUNCTION")) {
-        let text = tree.nodes[i].1;
-        let in_subquery = {
-            let mut at = parent(i);
-            let mut found = false;
-            while let Some(k) = at {
-                found |= runs_as_read(k);
-                at = parent(k);
-            }
-            found
-        };
-        let constant = !column(i);
-        for (at, key) in text.match_indices("function_name: ") {
-            if !text[..at].ends_with("table_") {
-                let rest = &text[at + key.len()..];
-                calls.push(WrittenCall { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), constant, in_subquery });
-            }
-        }
-    }
-    (Some(calls), named)
 }
 
 /// The text a `CONSTANT` node of a `String` holds, where it holds no escape but a quote's: the

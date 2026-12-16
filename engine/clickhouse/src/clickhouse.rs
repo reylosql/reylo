@@ -93,7 +93,7 @@ pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// whose condition the server knows still holds both its branches.
 const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
-pub(crate) const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
+const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
 const AST: &str = "EXPLAIN AST\n";
 /// Asks the type the server reads a name as; the name, quoted, and `))` follow.
@@ -777,10 +777,6 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if writes {
         return write(sql, &lexed, &parameters, body, &asked, typed, host);
     }
-    // What checking the statement would set running past the server, refused before anything is described.
-    if let Some(why) = crate::does::runs_while_checked(std::slice::from_ref(&asked.sql), host)? {
-        return refuse(vec![whole(sql, why, 10, None)]);
-    }
 
     let describe = |parameters: &Parameters, choice: &Choice| own_columns(host.query(&format!("{DESCRIBE}{}\n)", parameters.text(body, &lexed, choice).sql), Vec::new(), Scope::Statement));
     // One round: the describe with each parameter a column, the query tree, the session's
@@ -1412,10 +1408,6 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
         (None, None) => None,
     };
-    // What checking the write would set running past the server, refused before anything is described.
-    if let Some(why) = crate::does::runs_while_checked(selects.as_deref().unwrap_or_default(), host)? {
-        return refuse(vec![whole(sql, why, 10, None)]);
-    }
     // What the server is asked of the statement with its parameters written one way: of an
     // INSERT … VALUES, each of `rows` as the SELECT of its values, built into the table, or, where
     // `by_column` says VALUES reads a value by its column's type, described alone, and then the
