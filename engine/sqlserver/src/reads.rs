@@ -113,6 +113,18 @@ impl Walk {
     }
 
     fn into_reading(mut self) -> Reading {
+        // A name in a table's place that is an alias stands for the table (`update a … from t a`).
+        let aliased = |name: &str, aliases: &[(String, String)]| -> Vec<String> { aliases.iter().filter(|(a, n)| crate::sqlserver::names_cte(std::slice::from_ref(a), name) && !crate::sqlserver::names_cte(std::slice::from_ref(a), n)).map(|(_, n)| n.clone()).collect() };
+        for (name, access) in std::mem::take(&mut self.named) {
+            match aliased(&name, &self.aliases).as_slice() {
+                [] => self.touch(name, access),
+                tables => {
+                    for table in tables.to_vec() {
+                        self.touch(table, access);
+                    }
+                }
+            }
+        }
         // A write through a WITH query writes the tables it reads, and through an alias the table
         // the alias stands for.
         let mut written = Vec::new();
@@ -128,11 +140,11 @@ impl Walk {
                 pending.extend(self.ctes.iter().filter(|(n, _)| crate::sqlserver::names_cte(std::slice::from_ref(n), &target)).flat_map(|(_, inner)| inner.iter().cloned()));
                 continue;
             }
-            let aliased: Vec<String> = self.aliases.iter().filter(|(a, _)| crate::sqlserver::names_cte(std::slice::from_ref(a), &target)).map(|(_, n)| n.clone()).collect();
-            if aliased.is_empty() {
+            let tables = aliased(&target, &self.aliases);
+            if tables.is_empty() {
                 written.push(target);
             } else {
-                written.extend(aliased);
+                written.extend(tables);
             }
         }
         for name in written {
