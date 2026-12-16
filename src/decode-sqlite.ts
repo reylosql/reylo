@@ -39,7 +39,7 @@
 //   without safeIntegers) is refused in a column that may hold an INTEGER, where a whole number
 //   past 2^53 may be one, a column with no type included; a BIGINT's number within 2^53, or
 //   libSQL's BigInt or digits, is its BigInt.
-import { namesInResult, rowOf, type RowBuilder } from "./row.ts";
+import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
 import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Batcher, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
@@ -62,45 +62,48 @@ const KEPT = 500;
  * columns are those it was compiled with last. Where the statement counts its compilations
  * (stat("reprepare"), from Node 26.8), the names are read again only when that count moves: a schema
  * change, or a PRAGMA that names columns otherwise, compiles the statement again, and SQLite counts
- * each time. Without it, every read of arrays calls columns(), which costs what four to eight rows
- * save, so the statement reads arrays while one of its last `SHORT_READS` reads returned `MANY_ROWS`
- * rows or more, and objects otherwise; it starts with arrays where its query may return many rows.
+ * each time. Such a statement reads arrays every time, which took seven reads of 1 to 12 rows a
+ * fifth less time. Without the count, every read of arrays calls columns(), which costs what four
+ * to eight rows save, so the statement reads arrays while one of its last `SHORT_READS` reads
+ * returned `MANY_ROWS` rows or more (`shortReads`, the reads since then), and objects otherwise.
  */
-type Arrays = { on: boolean; counts: boolean; short: number; names?: readonly string[] | undefined; compiled?: number | undefined };
+type Arrays = { shortReads: number; names?: readonly string[] | undefined; compiled: number | undefined };
 
-/** The rows a read returns for its statement to read arrays without stat(): a read of fewer costs more in columns() than its rows save. */
+/** A read of this many rows or more pays for the columns() calls of the short reads that follow it as arrays: with 8, runs of reads of 1 to 12 rows took up to a quarter longer. */
 const MANY_ROWS = 16;
 /** A statement without stat() reads arrays while one of its last `SHORT_READS` reads returned `MANY_ROWS` rows or more. */
 const SHORT_READS = 4;
 
-/** How node:sqlite's statement `st` reads arrays, set on it: every read where it counts its compilations, else as `many` says to start. */
-function arraysOf(st: Statement, many: boolean): Arrays {
-  let counts = false;
-  if (typeof st.stat === "function")
-    try {
-      counts = typeof st.stat("reprepare") === "number";
-    } catch {}
-  const on = counts || many;
-  st.setReturnArrays(on);
-  return { on, counts, short: on ? 0 : SHORT_READS };
+/** node:sqlite's statement `st` set to read arrays, as it does from its first read. */
+function arraysOf(st: Statement): Arrays {
+  st.setReturnArrays(true);
+  return { shortReads: 0, compiled: typeof st.stat === "function" ? st.stat("reprepare") : undefined };
 }
 
-/** After a read of `count` rows, whether the statement's next read returns arrays: where it counts its compilations, always. */
-function readArraysNext(arrays: Arrays, st: Statement, count: number): void {
-  if (arrays.counts) return;
-  arrays.short = count >= MANY_ROWS ? 0 : Math.min(arrays.short + 1, SHORT_READS);
-  const on = arrays.short < SHORT_READS;
-  if (on !== arrays.on) st.setReturnArrays((arrays.on = on));
+/** After a read of `count` rows, where the statement doesn't count its compilations, sets whether its next read returns arrays. */
+function afterRead(arrays: Arrays, st: Statement, count: number): void {
+  if (arrays.compiled !== undefined) return;
+  const was = arrays.shortReads < SHORT_READS;
+  arrays.shortReads = count >= MANY_ROWS ? 0 : Math.min(arrays.shortReads + 1, SHORT_READS);
+  const on = arrays.shortReads < SHORT_READS;
+  if (on !== was) st.setReturnArrays(on);
 }
 
-/** The names of the columns of node:sqlite's statement, as it was compiled for its last read: read again unless its count of compilations says they are the same. */
-function columnNames(arrays: Arrays, st: Statement): readonly string[] {
-  const compiled: number | undefined = arrays.counts ? st.stat("reprepare") : undefined;
+/**
+ * The names of the values of a row node:sqlite's statement read as an array, `width` of them: its
+ * columns as it was compiled for that read, read again unless its count of compilations says they
+ * are the same. On Node 24 before 24.20, 25, and 26 before 26.6, node:sqlite counts a statement's
+ * columns before the read that compiles it again after a schema change, and reads that many: the
+ * row holds the first of the columns the statement now has, as its objects name them, and none
+ * past them.
+ */
+function columnNames(arrays: Arrays, st: Statement, width: number): readonly string[] {
+  const compiled: number | undefined = arrays.compiled === undefined ? undefined : st.stat("reprepare");
   if (arrays.names === undefined || compiled === undefined || compiled !== arrays.compiled) {
     arrays.names = (st.columns() as { name: string }[]).map((c) => c.name);
     arrays.compiled = compiled;
   }
-  return arrays.names;
+  return width < arrays.names.length ? arrays.names.slice(0, width) : arrays.names;
 }
 
 /**
@@ -108,7 +111,7 @@ function columnNames(arrays: Arrays, st: Statement): readonly string[] {
  * compat Database (maxWriteReplicationIndex()) gets a new statement per call, closed after it: on
  * 0.4 a statement with a subquery run a second time returned no rows.
  */
-function statementFor(db: AnyClient, text: string, typed: boolean, proto: boolean, many: boolean): Kept {
+function statementFor(db: AnyClient, text: string, typed: boolean, proto: boolean): Kept {
   const keep = typeof db.maxWriteReplicationIndex !== "function";
   let kept = statements.get(db);
   if (!kept && keep) statements.set(db, (kept = new Map()));
@@ -126,7 +129,7 @@ function statementFor(db: AnyClient, text: string, typed: boolean, proto: boolea
   if (typeof st.setReadBigInts === "function") {
     st.setReadBigInts(true);
     if (typeof st.setReturnArrays === "function") {
-      if (keep && typeof st.columns === "function") arrays = arraysOf(st, many);
+      if (keep && typeof st.columns === "function") arrays = arraysOf(st);
       else st.setReturnArrays(false);
     }
     exact = true;
@@ -146,8 +149,8 @@ function statementFor(db: AnyClient, text: string, typed: boolean, proto: boolea
  * compat Database) and returns its normalized rows; a statement that answers through a promise (no
  * such database) gives the promise, which `runSync` refuses.
  */
-export function runSyncSqlite(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row?: RowBuilder, many = true): unknown[] | Promise<unknown[]> {
-  const entry = statementFor(db, text, everyColumnTyped(columns), hasProto(columns), many);
+export function runSyncSqlite(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row?: RowBuilder): unknown[] | Promise<unknown[]> {
+  const entry = statementFor(db, text, everyColumnTyped(columns), hasProto(columns));
   if (entry.kept) return runStatement(entry, values, columns, row);
   try {
     return runStatement(entry, values, columns, row);
@@ -157,7 +160,7 @@ export function runSyncSqlite(db: AnyClient, text: string, values: unknown[], co
 }
 
 /** Rows read as arrays, normalized as objects: under the names the module declares where the result is still its columns (`namesInResult`), else under the driver's. */
-function byPosition(rows: unknown[][], columns: Columns | undefined, driver: () => string[], row: RowBuilder | undefined, reading: Reading): unknown[] {
+function byPosition(rows: unknown[][], columns: Columns | undefined, driver: () => string[], row: RowBuilder | undefined, reading: Reading = {}): unknown[] {
   const names = columns?.length === rows[0]!.length ? namesInResult(layoutOf(columns).names, driver()) : driver();
   return fromArrays(rows, columns, names, row, reading);
 }
@@ -190,6 +193,7 @@ function fromArrays(rows: unknown[][], columns: Columns | undefined, names: read
   return rows;
 }
 
+/** Whether two lists of names hold the same names in the same order. */
 function sameNames(a: readonly string[], b: readonly string[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -216,17 +220,10 @@ function runStatement({ st, exact, arrays }: Kept, values: unknown[], columns: C
   }
   const all = st.all(...values) as unknown[] | Promise<unknown[]>;
   if (!Array.isArray(all)) return Promise.resolve(all).then((rows) => normalize(rows, columns, { exact }));
-  if (arrays !== undefined) readArraysNext(arrays, st, all.length);
+  if (arrays !== undefined) afterRead(arrays, st, all.length);
   if (!all.length || !Array.isArray(all[0])) return normalize(all, columns, { exact });
   // node:sqlite's arrays, under the names SQLite gives its columns, as its objects would hold them.
-  // On Node 24 before 24.20, 25, and 26 before 26.6, node:sqlite counts a statement's columns before
-  // the read that compiles it again after a schema change, and reads that many: the row holds the
-  // first of the columns the statement now has, as its objects name them, and none past them.
-  if (arrays !== undefined) {
-    const names = columnNames(arrays, st);
-    const width = (all[0] as unknown[]).length;
-    return fromArrays(all as unknown[][], columns, width < names.length ? names.slice(0, width) : names, row, { exact });
-  }
+  if (arrays !== undefined) return fromArrays(all as unknown[][], columns, columnNames(arrays, st, (all[0] as unknown[]).length), row, { exact });
   // Turso's rows, or a database opened with returnArrays, on a Node whose statements cannot turn it off.
   return byPosition(all as unknown[][], columns, () => (st.columns() as { name: string }[]).map((c) => c.name), row, { exact });
 }
@@ -353,9 +350,13 @@ function layoutOf(columns: Columns): Layout {
 
 /** Each column's plan (`plan`), by its position: none for a column a later one of its name follows, since a row keeps the last one's value. */
 function plansOf(columns: Columns, exact: boolean, rounds: boolean): readonly (Plan | undefined)[] {
-  const { names, plans } = layoutOf(columns);
+  const { plans } = layoutOf(columns);
   const way = (exact ? 2 : 0) + (rounds ? 1 : 0);
-  return (plans[way] ??= columns.map(([name, kind], i) => (names.lastIndexOf(name) === i ? plan(name, kind, exact, rounds) : undefined)));
+  if (plans[way] === undefined) {
+    const kept = new Set(lastOfEach(columns));
+    plans[way] = columns.map((column) => (kept.has(column) ? plan(column[0], column[1], exact, rounds) : undefined));
+  }
+  return plans[way];
 }
 
 /**
@@ -639,7 +640,7 @@ const tursoBatcher = (c: Client, finite: boolean): Batcher<Prepared> => ({
   run: async (statements) => c.batch((statements as BatchStatement[]).map((s) => s.statement), { mode: batchMode(statements as BatchStatement[]), raw: true }),
   rows(p, result) {
     const { rows, columns } = result as { rows: unknown[]; columns: string[] };
-    return rows.length && Array.isArray(rows[0]) ? byPosition(rows as unknown[][], p.query.columns, () => columns, p.query.row, {}) : normalize(rows, p.query.columns);
+    return rows.length && Array.isArray(rows[0]) ? byPosition(rows as unknown[][], p.query.columns, () => columns, p.query.row) : normalize(rows, p.query.columns);
   },
 });
 
@@ -766,7 +767,7 @@ export const syncSqliteDriver: SqliteDriver = {
     if (typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function") {
       tursoValues(names, values);
     }
-    return runSyncSqlite(c, text, values, query.columns, query.row, query.cardinality === undefined || query.cardinality === "many");
+    return runSyncSqlite(c, text, values, query.columns, query.row);
   },
   // Turso's compat Database, from 0.7, has batch() as its promise API does, which answers at once.
   batch: (c) => (isSyncSqlite(c) && typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function" && typeof c.batch === "function" ? tursoBatcher(c, false) : undefined),
