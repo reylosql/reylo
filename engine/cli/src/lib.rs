@@ -105,13 +105,13 @@ With no -g flag, `reylo generate` runs every generator declared under
 required (using DATABASE_URL or --url).
 
 A command `reylo generate:typescript ...` or `reylo generate:rust-sqlx ...` runs
-that built-in generator, with this reylo, from the project's directory. Every
-other command receives a one-shot NDJSON JSON-RPC 2.0
-`generate` request on stdin carrying `schema` and analyzed `queries` (with
-exact-token `text` parts and `bind` order), writes its own files, and replies
-with one JSON-RPC response line on stdout. Positional paths or globs scope the
-`queries` array to matching .sql files and set `scoped: true`. Exits with 1
-when any statement or generator fails.";
+that built-in generator first, with this reylo, from the project's directory,
+reading the paths in its own arguments. Every other command receives a one-shot
+NDJSON JSON-RPC 2.0 `generate` request on stdin carrying `schema` and analyzed
+`queries` (with exact-token `text` parts and `bind` order), writes its own
+files, and replies with one JSON-RPC response line on stdout. Positional paths
+or globs scope the `queries` array to matching .sql files and set
+`scoped: true`. Exits with 1 when any statement or generator fails.";
 
 pub(crate) const RUST_SQLX_USAGE: &str = "Usage: reylo generate:rust-sqlx [<file.sql | directory | 'glob'> ...]
                       --out <file.rs> [--url <url>]
