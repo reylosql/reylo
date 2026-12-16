@@ -25,6 +25,7 @@ renamed_primary_key.sql: many () -> { id: text(¬NUL)? }
 renamed_right_join.sql: many () -> { name: text(¬NUL)? }
 rollup_in_from.sql: many () -> { name: text(¬NUL)? }
 schema_twin.sql: many () -> { name: text(¬NUL)? }
+schema_twin_elsewhere.sql: many () -> { name: text(¬NUL) }
 star_of_lateral.sql: many () -> { name: text(¬NUL)?, a: int8 }
 two_levels_down.sql: many () -> { name: text(¬NUL)? }
 update_returning.sql: many () -> { name: text(¬NUL)? }

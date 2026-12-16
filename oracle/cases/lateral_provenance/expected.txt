@@ -5,6 +5,7 @@ grouping_sets_beside_union.sql: many () -> { title: text(¬NUL)? }
 insert_union_returning.sql: many () -> { name: text(¬NUL) }
 json_beside_nulled_reading.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string })[] }
 json_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
+json_qualified_star_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
 json_star_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
 left_join_beside_nulled_reading.sql: many () -> { id: text(¬NUL)? }
 left_join_beside_union.sql: many () -> { title: text(¬NUL)? }
