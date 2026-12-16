@@ -118,7 +118,7 @@ type Returns = {
 ```
 
 <Rust>
-With `--format rust`, it prints the module [`reylo generate`](#reylo-generate) writes.
+With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](#reylo-generate) writes.
 
 </Rust>
 The `--format yaml` flag prints a YAML document per statement.
@@ -317,7 +317,7 @@ How `reylo generate` runs custom generators:
 - **Query discovery.** Auto-discovery and explicit paths skip `node_modules`, build folders, and git-ignored files. They also skip Reylo's `dir` folder so migrations aren't treated as queries, unless targeted directly. Projects with zero `.sql` files still run with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
 
-`reylo generate:typescript` writes every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
+Run `reylo generate:typescript` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
 $ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
@@ -325,7 +325,7 @@ $ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
 ```
 
 <Rust>
-`reylo generate:rust-sqlx` writes them for Rust ([Codegen](/docs/rust#codegen)):
+Run `reylo generate:rust-sqlx` to write them for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
 reylo generate:rust-sqlx --out src/queries.rs
@@ -333,7 +333,7 @@ reylo generate:rust-sqlx --out src/queries.rs
 
 </Rust>
 
-A built-in runs beside your other generators when it's the command of a `generators:` entry:
+To run a built-in generator alongside your own, add it under `generators:`:
 
 ```yaml title=".reylo.yaml"
 generators:

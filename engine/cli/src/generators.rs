@@ -144,7 +144,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
         }
         out
     } else {
-        // Catch the pre-`-g` spelling (`reylo generate typescript ...` or `reylo generate zod ...`)
+        // Catch the spellings before `-g` and `generate:<name>` (`reylo generate typescript ...`, `reylo generate zod ...`)
         // when the first positional does not exist on disk and names a built-in or configured generator.
         if let Some(first) = paths.first() {
             if !cwd.join(first).exists() {
@@ -175,16 +175,24 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             .collect()
     };
 
-    // A generator whose command names a variable nothing sets runs nothing, and neither does any other.
-    for name in selected.iter().filter_map(|target| target.name) {
-        if let Err(message) = project.generator(name) {
-            eprintln!("reylo generate: {message}");
-            return 2;
+    // A generator whose command names a variable nothing sets runs nothing, and neither does any other;
+    // nor does one whose command names a built-in that isn't one, or runs it through anything but `reylo`.
+    for target in &selected {
+        if let Some(name) = target.name {
+            if let Err(message) = project.generator(name).and_then(|()| check_builtin(name, target.command)) {
+                eprintln!("reylo generate: {message}");
+                return 2;
+            }
         }
     }
 
-    // A run of built-in entries alone needs no analysis of its own: each built-in reads its own files.
+    // A run of built-in entries alone needs no analysis of its own: each built-in reads the files its
+    // own arguments name, so paths given to the run would scope nothing.
     if selected.iter().all(|target| builtin(target.command).is_some()) {
+        if !paths.is_empty() {
+            eprintln!("reylo generate: paths scope the queries handed to configured generators, and the ones selected are built-ins, which read the paths in their own commands in .reylo.yaml (reylo generate --help)");
+            return 2;
+        }
         let url = match url.as_deref().map(crate::named_url).transpose() {
             Ok(url) => url,
             Err(why) => {
@@ -192,7 +200,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 return 2;
             }
         };
-        let failed = selected.iter().fold(false, |failed, target| run_builtin(target, url.as_deref()) != 0 || failed);
+        let failed = selected.iter().fold(false, |failed, target| run_builtin(target, url.as_deref(), project.file.as_deref()) != 0 || failed);
         return i32::from(failed);
     }
 
@@ -259,6 +267,21 @@ fn available_generators(project: &Project) -> String {
     }
 }
 
+/// Refuses a `generators:` entry that names a built-in generator Reylo lacks, or runs one other than as
+/// `[reylo, generate:<name>, ...]`, as through `npx`: its output would be read as a JSON-RPC reply.
+fn check_builtin(name: &str, command: &[String]) -> Result<(), String> {
+    let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
+    let at = command.iter().position(|arg| arg.starts_with("generate:"));
+    match (command, at) {
+        ([reylo, sub, ..], _) if reylo == "reylo" => match sub.strip_prefix("generate:") {
+            Some(builtin) if BUILTIN_GENERATORS.contains(&builtin) => Ok(()),
+            _ => Err(format!("generator `{name}` runs `reylo {sub}`, which is no generator: a generator that runs reylo runs {}", known.join(" or "))),
+        },
+        (_, Some(_)) => Err(format!("generator `{name}` runs {} through {}: write its command as [reylo, {}, ...], which runs it with this reylo", command[at.unwrap_or(0)], command[0], command[at.unwrap_or(0)])),
+        _ => Ok(()),
+    }
+}
+
 /// The built-in generator a configured command runs, `typescript` for `[reylo, generate:typescript, ...]`.
 fn builtin(command: &[String]) -> Option<&str> {
     match command {
@@ -271,7 +294,7 @@ fn builtin(command: &[String]) -> Option<&str> {
 /// with this reylo, from the entry's directory, the project's root: the run's
 /// positional paths scope only the analysis handed to the other generators, since a built-in writes
 /// one whole file from the files its own arguments name. `url` is the run's `--url`, written out in full.
-fn run_builtin(target: &Target<'_>, url: Option<&str>) -> i32 {
+fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Path>) -> i32 {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -280,7 +303,14 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>) -> i32 {
         }
     };
     let mut command = Command::new(exe);
-    command.args(&target.command[1..]).current_dir(target.work_dir).env(crate::matched::MATCHED, "1");
+    // The child matches the version the project locks as the command typed by hand would, from its own
+    // `--out`; a relative REYLO_CONFIG, read from the working directory, is written out in full.
+    command.args(&target.command[1..]).current_dir(target.work_dir);
+    if std::env::var_os("REYLO_CONFIG").is_some() {
+        if let Some(file) = project_file {
+            command.env("REYLO_CONFIG", file);
+        }
+    }
     if let Some(url) = url {
         command.arg("--url").arg(url);
     }
@@ -468,7 +498,7 @@ async fn run_all(
     let given_url = if given { crate::named_url(url).ok() } else { None };
     for target in selected {
         if builtin(target.command).is_some() {
-            failed |= run_builtin(target, given_url.as_deref()) != 0;
+            failed |= run_builtin(target, given_url.as_deref(), project.file.as_deref()) != 0;
             continue;
         }
         let params = GenerateParams {

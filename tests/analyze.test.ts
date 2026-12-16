@@ -1127,7 +1127,7 @@ test("Postgres: the DateStyle error is no part of another style's entry, so it g
   }
 });
 
-test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type check write one entry, and each reads the other's as its own", { skip: live }, async () => {
+test("Postgres: under another DateStyle, reylo generate:rust-sqlx and the type check write one entry, and each reads the other's as its own", { skip: live }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_datestyle_rust", "create table orders (id int primary key, ships_on date not null)");
   const statement = "select id, ships_on from orders where id = :id\n";
   // A crate whose reylo reads dates as chrono's, and a package, in one directory, which share reylo/.cache/.

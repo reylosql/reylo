@@ -107,7 +107,7 @@ pub struct Js {
     pub codecs: Codecs,
     /// The drivers the app runs on, by the package's name, or `node:sqlite`, `bun:sqlite`, `bun`,
     /// `d1` and `durable-object` for those no package brings: what a bundle and the module
-    /// `reylo generate typescript` writes take, and what the type check prepares a SQLite
+    /// `reylo generate:typescript` writes take, and what the type check prepares a SQLite
     /// statement on, in place of the ones the app declares. The names are checked by the type
     /// check, which knows each dialect's (src/installed-drivers.ts).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
@@ -909,8 +909,9 @@ impl Masked {
     }
 }
 
-/// Checks each entry under `generators:`: a non-empty name, a non-empty command list whose program
-/// (`command[0]`) is non-empty, and, where that program is `reylo`, a built-in generator after it.
+/// Checks each entry under `generators:`: a non-empty name and a non-empty command list whose program
+/// (`command[0]`) is non-empty. Whether a `reylo` command names a built-in generator is checked when
+/// that generator runs, so an entry a later version adds leaves every other command reading the file.
 fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -> Result<(), ConfigError> {
     let section = text.find("generators:").unwrap_or(0);
     let locate = |needle: &str| -> (usize, usize) {
@@ -926,14 +927,6 @@ fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -
         if cmd.is_empty() || cmd[0].trim().is_empty() {
             let (start, end) = locate(name);
             return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end, unset: None });
-        }
-        if cmd[0] == "reylo" {
-            let sub = cmd.get(1).map(String::as_str).unwrap_or("");
-            if !sub.strip_prefix("generate:").is_some_and(|builtin| BUILTIN_GENERATORS.contains(&builtin)) {
-                let (start, end) = locate(if sub.is_empty() { name } else { sub });
-                let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
-                return Err(ConfigError { message: format!("generator `{name}` runs `reylo {sub}`, which is no generator: a generator that runs reylo runs {}", known.join(" or ")), start, end, unset: None });
-            }
         }
     }
     Ok(())
@@ -1108,11 +1101,9 @@ mod tests {
         let p = parse("generators:\n  typescript: [reylo, generate:typescript, src/queries, --out, src/queries.ts]\n  rust: [reylo, generate:rust-sqlx, --out, src/queries.rs]\n").unwrap();
         assert_eq!(p.generators["typescript"][..2], ["reylo", "generate:typescript"]);
         assert_eq!(p.generators["rust"][..2], ["reylo", "generate:rust-sqlx"]);
-        // A reylo command that is no built-in generator, and an empty command, are refused.
-        for (cmd, sub) in [("[reylo, generate:typescipt, --out, q.ts]", "generate:typescipt"), ("[reylo, analyze, q.sql]", "analyze"), ("[reylo]", "")] {
-            let e = parse(&format!("generators:\n  ts: {cmd}\n")).unwrap_err();
-            assert!(e.message.contains(&format!("runs `reylo {sub}`, which is no generator")) && e.message.contains("reylo generate:typescript or reylo generate:rust-sqlx"), "{}", e.message);
-        }
+        // A reylo command that names no built-in is left for `reylo generate` to refuse, so the rest of
+        // Reylo still reads the file; an empty command is refused here.
+        assert!(parse("generators:\n  ts: [reylo, generate:typescipt, --out, q.ts]\n").is_ok());
         let e = parse("generators:\n  empty: []\n").unwrap_err();
         assert!(e.message.contains("non-empty command"), "{}", e.message);
         // Legacy `{ command, options }` mapping form gives a targeted migration error.

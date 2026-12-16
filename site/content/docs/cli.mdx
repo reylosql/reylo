@@ -198,7 +198,7 @@ type Returns = {
 ```
 
 <Rust>
-With `--format rust`, it prints the module [`reylo generate`](#reylo-generate) writes.
+With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](#reylo-generate) writes.
 
 </Rust>
 The `--format yaml` flag prints a YAML document per statement.
@@ -520,7 +520,7 @@ reylo db introspect --schema app
 
 ## `reylo generate` [preview]
 
-Runs the generators [`generators`](/docs/configuration#generators) configures in `.reylo.yaml`, or a command passed after `--` ([details](/docs/reylo/cli#reylo-generate)).
+Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, or a command passed after `--` ([details](/docs/reylo/cli#reylo-generate)).
 
 Run every configured generator, select generators with `-g`, scope `queries` with positional paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
 
@@ -534,7 +534,7 @@ reylo generate --url "$STAGING_DATABASE_URL"
 
 Each [custom generator](/docs/reylo/cli#custom-codegen) receives your schema and analyzed queries over the [JSON-RPC protocol](/docs/protocol#reylo-generate-protocol).
 
-`reylo generate:typescript` writes every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
+Run `reylo generate:typescript` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
 $ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
@@ -542,7 +542,7 @@ $ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
 ```
 
 <Rust>
-`reylo generate:rust-sqlx` writes them for Rust ([Codegen](/docs/rust#codegen)):
+Run `reylo generate:rust-sqlx` to write them for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
 reylo generate:rust-sqlx --out src/queries.rs

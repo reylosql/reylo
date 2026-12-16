@@ -1688,7 +1688,7 @@ export class DecodeError extends TypeError {}
  * a dialect's own define function rather than `defineQuery`, which passes every piece.
  */
 export function stale(source: string | undefined, needs: string): TypeError {
-  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.`);
+  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate:typescript writes the files it wrote), or define it by hand with defineQuery.`);
 }
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */

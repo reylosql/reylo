@@ -210,7 +210,7 @@ test("reylo generate:typescript writes and maintains reylo/.cache/ for offline r
   assert.equal(existsSync(join(root, "after.ts")), false);
 });
 
-test("each .sql file's project is its own directory's, in reylo generate rust-sqlx and typescript, and a project file below its manifest is refused", () => {
+test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a project file below its manifest is refused", () => {
   // A crate (and a package) whose own database types id as an integer, holding a Go module whose .env names one that types it as text.
   const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id from users where id = :id\n", "svc/go.mod": "module example.com/svc\n", "svc/.env": "DATABASE_URL=file:./svc.db\n", "svc/q/get_svc_user.sql": "select id from users where id = :id\n" }, { sqlite: "create table users (id integer primary key)" });
   const svc = new DatabaseSync(join(root, "svc", "svc.db"));
@@ -356,7 +356,7 @@ test("Postgres: a codec's library is found where the module imports it, not only
   }
 });
 
-test("the help reylo generate typescript and reylo play print fits 80 columns, as the native commands' does", () => {
+test("the help reylo generate:typescript and reylo play print fits 80 columns, as the native commands' does", () => {
   const tsHelp = reylo(ROOT, ["generate:typescript", "--help"]);
   assert.equal(tsHelp.status, 0, tsHelp.err);
   for (const help of [tsHelp.out, PLAY_USAGE]) for (const line of help.split("\n")) assert.ok([...line].length <= 80, `${JSON.stringify(line)} is wider than 80 columns`);
@@ -380,7 +380,16 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   const one = reylo(root, ["generate", "-g", "typescript"]);
   assert.equal(one.status, 0, one.err);
   assert.equal(existsSync(join(root, "queries.ts")), true);
-  // A reylo command that is no built-in generator is refused when the project file is read.
+  // Paths given to a run of built-ins alone would scope nothing, so they are refused.
+  const scoped = reylo(root, ["generate", "q", "-g", "typescript"]);
+  assert.equal(scoped.status, 2);
+  assert.match(scoped.err, /the ones selected are built-ins, which read the paths in their own commands/);
+  // A built-in run through anything but reylo would answer with no JSON-RPC reply, so it is refused.
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [npx, reylo, generate:typescript, q, --out, queries.ts]\n");
+  const wrapped = reylo(root, ["generate"]);
+  assert.equal(wrapped.status, 2);
+  assert.match(wrapped.err, /generator `ts` runs generate:typescript through npx: write its command as \[reylo, generate:typescript, \.\.\.\]/);
+  // A reylo command that is no built-in generator is refused when it runs.
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescipt, q, --out, queries.ts]\n");
   const typo = reylo(root, ["generate"]);
   assert.equal(typo.status, 2);

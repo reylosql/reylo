@@ -228,7 +228,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// What a command that reads statements reads: each statement, and the project it is read with and
 /// the database that project names, as `reylo analyze` and `reylo lint` find them. A file's project
-/// is its own directory's, as the type check, a build and `reylo generate typescript` find it, so a
+/// is its own directory's, as the type check, a build and `reylo generate:typescript` find it, so a
 /// workspace's package is read with its own from the workspace's root too; a statement of no file
 /// takes the working directory's.
 pub(crate) struct Target {
