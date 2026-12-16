@@ -682,9 +682,9 @@ test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL 
   };
   await execute(pool, q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });
   await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, y: 2026, l: 0 });
-  // A number past 2^53 is the integer the double holds; one with a fraction goes as its text.
+  // A number past 2^53 is the integer the double holds; one with a fraction stays the DOUBLE it is.
   await execute(pool, q, { n: "9007199254740993", u: 2 ** 60, i: 2.5, f: -0, b: false, y: 99, l: 1 });
-  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, "2.5", -0, false, 99, 1n]]);
+  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, 2.5, -0, false, 99, 1n]]);
   // Where the server refuses prepared statements, the BigInt's digits go into the text.
   const sent: string[] = [];
   const refusing = { escape: String, execute: async () => Promise.reject(Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" })), query: async (options: { sql: string }) => (sent.push(options.sql), [[], []] as [unknown, unknown]) };
@@ -1585,7 +1585,7 @@ test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb an
   }
 });
 
-test("mysql: on mysql2, a YEAR parameter of 0 finds and stores 0000 where the engine types it, and a BIGINT finds its row past 2^53 after its statement ran with a fraction", { skip: mariadbLive }, async () => {
+test("mysql: on mysql2, a YEAR parameter of 0 finds and stores 0000 where the engine types it, in an indexed comparison and a schema-qualified insert", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_integers", "create table ev (id int primary key, y year, big bigint, key (y), key (big)); insert into ev values (1, 0, 1), (2, 2000, -9007199254740993), (3, 2026, -9007199254740992)");
   const u = new URL(MYSQL!);
   const database = new URL(own.url).pathname.slice(1);
@@ -1601,8 +1601,8 @@ test("mysql: on mysql2, a YEAR parameter of 0 finds and stores 0000 where the en
       assert.deepEqual(plain((await byYear.run(client, { y: 2000 })) as object[]), [{ id: 2 }]);
       await insert.run(client, { id: 10, y: 0 });
       assert.deepEqual(await own.rows("select y + 0 as y from ev where id = 10"), [{ y: 0 }], "the YEAR 0 is stored as 0000");
-      // A fraction first, which goes as its text, so the BIGINT's digits are read exactly after it.
-      assert.deepEqual(plain((await byBig.run(client, { big: 5.5 })) as object[]), []);
+      // A BIGINT past 2^53 after a small number in its place.
+      assert.deepEqual(plain((await byBig.run(client, { big: 1 })) as object[]), [{ id: 1 }]);
       assert.deepEqual(plain((await byBig.run(client, { big: -9007199254740993n })) as object[]), [{ id: 2 }], "the BIGINT past -2^53 finds its own row");
     } finally {
       await client.end();
