@@ -1458,8 +1458,8 @@ impl Types {
 
     /// Restores a structured parameter member's declared semantics when the dialect's probe SELECT
     /// loses them: SQLite `CAST(… AS boolean)` carries NUMERIC affinity, and MySQL `JSON_TABLE`
-    /// reports `bit(N)` as `Unknown`, strips `boolean`/`tinyint(1)` to `tinyint`, and reports
-    /// `enum(…)` as `varchar` without its labels.
+    /// strips `boolean`/`tinyint(1)` to `tinyint` and reports `enum(…)` as `varchar` without its
+    /// labels. The engine types a `bit(N)` member itself (engine/core `structured.rs`).
     fn resolve_structured_member_type<'a>(&self, ty: &'a Type, written: &str) -> Cow<'a, Type> {
         let written = written.trim();
         if written.is_empty() {
@@ -1474,15 +1474,6 @@ impl Types {
             Dialect::Mysql => {
                 if is_mysql_bool(written) && matches!(ty.kind, Kind::Integer(_)) {
                     return Cow::Owned(Type::boolean());
-                }
-                if let Some(width) = parse_mysql_bit_width(written) {
-                    if matches!(ty.kind, Kind::Unknown | Kind::Array(_)) {
-                        let array = reylo_engine_core::types::ArrayType {
-                            size: Some(reylo_engine_core::types::Size::exact(width)),
-                            ..reylo_engine_core::types::ArrayType::of(reylo_engine_core::types::Slot::non_null(Type::boolean()))
-                        };
-                        return Cow::Owned(Type { kind: Kind::Array(array), ..Type::boolean() }.named("bit"));
-                    }
                 }
                 if matches!(ty.kind, Kind::String(_)) {
                     if let Some(labels) = parse_mysql_enum_labels(written) {
@@ -2139,17 +2130,6 @@ fn is_mysql_bool(written: &str) -> bool {
     matches!(lower.as_str(), "bool" | "boolean" | "tinyint(1)")
 }
 
-/// A MySQL `bit` or `bit(N)` member's width (default 1 when omitted, valid 1..=64).
-fn parse_mysql_bit_width(written: &str) -> Option<u64> {
-    let lower: String = written.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
-    if lower == "bit" {
-        return Some(1);
-    }
-    let inner = lower.strip_prefix("bit(")?.strip_suffix(')')?;
-    let n: u64 = inner.parse().ok()?;
-    (1..=64).contains(&n).then_some(n)
-}
-
 /// Parses the labels of a MySQL `enum('a', 'b', …)` column type, preserving case and unescaping
 /// doubled quotes and backslash escapes.
 fn parse_mysql_enum_labels(written: &str) -> Option<Vec<String>> {
@@ -2715,11 +2695,16 @@ mod tests {
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains("#[serde(rename=\"active\",skip_serializing_if=\"::core::option::Option::is_none\")]pubactive:::core::option::Option<bool>"), "{all}");
 
-        // MySQL JSON_TABLE loses boolean, bit(N) and enum(...) labels; member.written restores them.
+        // MySQL JSON_TABLE loses boolean and enum(...) labels; member.written restores them. A
+        // bit(N) member comes typed as its BIT from the engine.
+        let bit = |width: u64| {
+            let array = reylo_engine_core::types::ArrayType { size: Some(reylo_engine_core::types::Size::exact(width)), ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::boolean())) };
+            Type { kind: Kind::Array(array), ..Type::boolean() }.named("bit")
+        };
         let mysql_probe_rows = Type::array(Slot::non_null(Type::structure(vec![
             Field::new("active", Type::integer(8).named("tinyint"), false),
-            Field::new("flag", Type::unknown(), false),
-            Field::new("flags", Type::unknown(), true),
+            Field::new("flag", bit(1), false),
+            Field::new("flags", bit(8), true),
             Field::new("status", Type::string().named("varchar"), false),
         ])));
         let mysql_members = vec![

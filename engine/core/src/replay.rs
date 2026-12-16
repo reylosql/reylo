@@ -7,7 +7,8 @@
 //! A host keeps the answers it has across statements in an [`AnswerCache`]: every need is named by
 //! what it asks (`describe:<sql>`, `query:<sql>|<params>`), so a later statement that asks the same
 //! is answered without a round trip, for as long as the answer's [`Scope`] says it stays true and
-//! the cache's bounds keep it.
+//! the cache's bounds keep it. A round reads the cache where a lookup would record its need, so a
+//! statement whose answers are kept settles without a round for each answer it waits on ([`Replay`]).
 
 use crate::api::{Analysis, Answer, Answers, DbError, Need, Response, Scope};
 use crate::database::Database;
@@ -15,15 +16,21 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How many rounds a statement may take before the replay is given up as unsettled. A statement
 /// settles in a handful: each round collects every need that does not wait on another's answer. An
 /// array of rows nested in another waits a few rounds per level, so three levels take about twenty.
 /// It equals the loader's limit, the bound of the replay loop in `src/engine-core.ts`, so a native
-/// host never settles a statement the loader gives up on.
+/// host never settles a statement the loader gives up on, whatever its cache holds ([`Replay`]).
 pub const ROUNDS: usize = 32;
+
+/// How far the bound on a statement's rounds may grow with what its rounds take from the cache
+/// ([`Replay`]): three quarters of [`ROUNDS`], the rest left for the rounds after the last that took
+/// anything. Of the shares measured, from a half to the whole, it ran the fewest analyses over the
+/// oracle's statements and over wider ones built of dozens of binds, subqueries and WITH queries.
+const TAKES: usize = ROUNDS * 3 / 4;
 
 /// What answers the engine's needs as it is called: a database client that blocks.
 pub trait Answerer<D> {
@@ -364,22 +371,123 @@ fn id(need: &Need) -> &str {
     }
 }
 
-/// Where a round left the replay.
-enum Round {
-    Done(Box<Analysis>),
+/// Where a round left a statement's replay: what it still needs, which the caller answers
+/// ([`Replay::give`]), or its end.
+enum Round<E> {
     Needs(Vec<Need>),
+    Ended(Result<Analysis, ReplayError<E>>),
 }
 
-/// One round over the answers so far, its analysis finished, on the engine's stack ([`crate::api::round`]).
-fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
-    Db::unbundle(answers);
-    let answers: &Answers<Db::Describe> = answers;
-    match crate::api::round::<Db>(sql, answers) {
-        Response::Analysis { analysis } => Ok(Round::Done(Box::new(analysis))),
-        Response::Need { needs } => Ok(Round::Needs(needs)),
-        Response::Error { message } => Err(message),
-        other => Err(format!("the engine answered a request for an analysis with {other:?}")),
+/// One statement's replay over a cache. A lookup the statement's answers miss takes what the
+/// cache holds for it ([`crate::host::Holding`]), so a round goes on past it rather than ending to
+/// be replayed with it, and a statement whose answers are all kept settles in one round. What a
+/// round takes from the cache joins the statement's answers, so the cache is read once for each
+/// need, and a later round reads the same answer whatever the cache has dropped or kept since.
+///
+/// A statement settles here only where it would within [`ROUNDS`] with nothing taken inside a
+/// round, as the loader replays it. That replay takes at most one round for each round here and each
+/// lookup in it that took a cached answer first (a `query_each` counting once): from the answers of
+/// the rounds before, each of its rounds reaches the first such lookup it lacks, as this round did,
+/// and asks for all that lookup asks. While that bound is within ROUNDS the statement settles as it
+/// would there, in as many rounds or fewer. Past it, the replay starts again with no answer and
+/// takes nothing inside a round, so its rounds are that replay's, reading what it was given before
+/// ahead of the cache. Where no round took anything, its rounds already were.
+///
+/// A round's lookups mostly don't wait on one another, so the bound runs well past the rounds it
+/// stands for. A round so takes from the cache only while the bound stays within [`TAKES`], which
+/// leaves room for the rounds after it ([`crate::host::Host`] stops it there, and at the first need
+/// the cache doesn't hold), and the caller reads the cache for the rest of its needs at its end, as
+/// for any round's.
+struct Replay<'s, D> {
+    sql: &'s str,
+    /// The statement ([`statement`]) that asks the cache.
+    asker: u64,
+    answers: Answers<D>,
+    /// The rounds run since the replay began, or since it started again.
+    rounds: usize,
+    /// The most rounds the replay with nothing taken inside a round would have taken for the
+    /// answers so far.
+    bound: usize,
+    /// Once the replay has started again, the answers it was given before.
+    given: Option<Answers<D>>,
+}
+
+impl<'s, D: crate::api::Describe> Replay<'s, D> {
+    fn new(sql: &'s str) -> Self {
+        Replay { sql, asker: statement(sql), answers: Answers::new(), rounds: 0, bound: 0, given: None }
     }
+
+    /// The next round, on the engine's stack ([`crate::api::round`]).
+    fn round<Db: Database<Describe = D>, E>(&mut self, cache: &mut AnswerCache<D>) -> Round<E> {
+        loop {
+            if self.rounds == ROUNDS {
+                return Round::Ended(Err(ReplayError::Unsettled));
+            }
+            self.rounds += 1;
+            Db::unbundle(&mut self.answers);
+            let room = if self.given.is_some() { 0 } else { TAKES.saturating_sub(self.bound + 1) };
+            let (response, taken) = from_cache::<Db>(self.sql, &mut self.answers, cache, self.asker, room);
+            self.bound += 1 + taken;
+            match response {
+                Response::Analysis { analysis } if self.bound <= ROUNDS => return Round::Ended(Ok(analysis)),
+                Response::Need { needs } if self.bound < ROUNDS || self.bound == self.rounds => {
+                    let Some(given) = self.given.as_mut() else { return Round::Needs(needs) };
+                    let mut asked = Vec::new();
+                    for need in needs {
+                        match given.remove(id(&need)) {
+                            Some(answer) => {
+                                self.answers.insert(id(&need).to_string(), answer);
+                            }
+                            None => asked.push(need),
+                        }
+                    }
+                    if !asked.is_empty() {
+                        return Round::Needs(asked);
+                    }
+                }
+                Response::Analysis { .. } | Response::Need { .. } => {
+                    self.given = Some(std::mem::take(&mut self.answers));
+                    (self.rounds, self.bound) = (0, 0);
+                }
+                Response::Error { message } => return Round::Ended(Err(ReplayError::Engine(message))),
+                other => return Round::Ended(Err(ReplayError::Engine(format!("the engine answered a request for an analysis with {other:?}")))),
+            }
+        }
+    }
+
+    /// The answer to one of the needs a round returned.
+    fn give(&mut self, need: &Need, answer: Answer<D>) {
+        self.answers.insert(id(need).to_string(), answer);
+    }
+}
+
+/// One round over `answers`, where a lookup they miss takes what `cache` holds for it, as
+/// `asker` asks it ([`AnswerCache::get`]), and takes it once, `room` lookups at most taking one
+/// first (a `query_each` counting once): what the round took joins `answers`. With how many
+/// lookups took a cached answer first ([`crate::host::Host`]). The cache is left past its bounds
+/// where what the round took moved answers there, for the caller to trim once every statement
+/// asking with this one has taken its answers, as it trims after a round's needs.
+fn from_cache<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
+    let mut found = Answers::new();
+    let round = {
+        let state = Mutex::new((&mut *cache, &mut found));
+        let take = |need: &Need, more: bool| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (cache, found) = &mut *state;
+            if let Some(answer) = found.get(id(need)) {
+                return Some((answer.clone(), false));
+            }
+            if !more {
+                return None;
+            }
+            let answer = cache.get(need, asker)?.clone();
+            found.insert(id(need).to_string(), answer.clone());
+            Some((answer, true))
+        };
+        crate::api::round::<Db>(sql, answers, Some((&take, room)))
+    };
+    answers.extend(found);
+    round
 }
 
 fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
@@ -398,16 +506,19 @@ fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<A
 
 /// The analysis of `sql`, each need answered from `cache` or by `answerer`.
 pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut answers: Answers<Db::Describe> = HashMap::new();
-    let asker = statement(sql);
-    for _ in 0..ROUNDS {
-        let needs = match round::<Db>(sql, &mut answers).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
+    let mut replay = Replay::new(sql);
+    loop {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
-        let known: Vec<_> = needs.iter().map(|need| cache.get(need, asker).cloned()).collect();
+        let known: Vec<_> = needs.iter().map(|need| cache.get(need, replay.asker).cloned()).collect();
         cache.trim();
         for (need, known) in needs.into_iter().zip(known) {
             let given = match known {
@@ -417,28 +528,30 @@ pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A,
                         Need::Describe { sql, .. } => answer(answerer.describe(sql))?,
                         Need::Query { sql, params, .. } => rows(answerer.query(sql, params))?,
                     };
-                    cache.put(&need, &fresh, [asker]);
+                    cache.put(&need, &fresh, [replay.asker]);
                     fresh
                 }
             };
-            answers.insert(id(&need).to_string(), given);
+            replay.give(&need, given);
         }
     }
-    Err(ReplayError::Unsettled)
 }
 
 /// [`run`] for an [`AsyncAnswerer`].
 pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut answers: Answers<Db::Describe> = HashMap::new();
-    let asker = statement(sql);
-    for _ in 0..ROUNDS {
-        let needs = match round::<Db>(sql, &mut answers).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
+    let mut replay = Replay::new(sql);
+    loop {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
-        let known: Vec<_> = needs.iter().map(|need| cache.get(need, asker).cloned()).collect();
+        let known: Vec<_> = needs.iter().map(|need| cache.get(need, replay.asker).cloned()).collect();
         cache.trim();
         for (need, known) in needs.into_iter().zip(known) {
             let given = match known {
@@ -448,32 +561,32 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
                         Need::Describe { sql, .. } => answer(answerer.describe(sql).await)?,
                         Need::Query { sql, params, .. } => rows(answerer.query(sql, params).await)?,
                     };
-                    cache.put(&need, &fresh, [asker]);
+                    cache.put(&need, &fresh, [replay.asker]);
                     fresh
                 }
             };
-            answers.insert(id(&need).to_string(), given);
+            replay.give(&need, given);
         }
     }
-    Err(ReplayError::Unsettled)
 }
 
 /// [`run_async`] for a [`ConcurrentAnswerer`]: the needs of a round that the cache does not answer
 /// are asked together, and each is kept in the cache as it would be one at a time.
 pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut answers: Answers<Db::Describe> = HashMap::new();
-    let asker = statement(sql);
-    for _ in 0..ROUNDS {
-        let needs = match round::<Db>(sql, &mut answers).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
+    let mut replay = Replay::new(sql);
+    loop {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         let mut asked: Vec<Need> = Vec::new();
         for need in needs {
-            match cache.get(&need, asker).cloned() {
-                Some(known) => {
-                    answers.insert(id(&need).to_string(), known);
-                }
+            match cache.get(&need, replay.asker).cloned() {
+                Some(known) => replay.give(&need, known),
                 None if asked.iter().all(|other| id(other) != id(&need)) => asked.push(need),
                 None => {}
             }
@@ -483,11 +596,10 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
         let fresh = join_to_first_error(asking, |error| matches!(error, ReplayError::Host(host) if answerer.ends_session(host))).await;
         for (need, fresh) in asked.iter().zip(fresh) {
             let fresh = fresh?;
-            cache.put(need, &fresh, [asker]);
-            answers.insert(id(need).to_string(), fresh);
+            cache.put(need, &fresh, [replay.asker]);
+            replay.give(need, fresh);
         }
     }
-    Err(ReplayError::Unsettled)
 }
 
 async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<Answer<D>, ReplayError<A::Error>> {
@@ -507,36 +619,25 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
 /// another statement's round budget on retries.
 #[doc(hidden)]
 pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
-    let mut answers = vec![Answers::new(); sql.len()];
-    let askers: Vec<u64> = sql.iter().map(|text| statement(text)).collect();
+    let mut replays: Vec<Replay<'_, Db::Describe>> = sql.iter().map(|text| Replay::new(text)).collect();
     let mut results: Vec<_> = sql.iter().map(|_| None).collect();
-    let mut rounds = vec![0; sql.len()];
     let stops = |error: &ReplayError<A::Error>| matches!(error, ReplayError::Host(host) if answerer.ends_session(host));
     loop {
         let mut pending = Vec::new();
         let mut owners = HashMap::<String, Vec<usize>>::new();
-        for (at, &statement) in sql.iter().enumerate() {
+        for (at, replay) in replays.iter_mut().enumerate() {
             while results[at].is_none() {
-                if rounds[at] == ROUNDS {
-                    results[at] = Some(Err(ReplayError::Unsettled));
-                    break;
-                }
-                rounds[at] += 1;
-                let needs = match round::<Db>(statement, &mut answers[at]) {
-                    Ok(Round::Done(analysis)) => {
-                        results[at] = Some(Ok(*analysis));
+                let needs = match replay.round::<Db, A::Error>(cache) {
+                    Round::Needs(needs) => needs,
+                    Round::Ended(ended) => {
+                        results[at] = Some(ended);
                         break;
                     }
-                    Err(message) => {
-                        results[at] = Some(Err(ReplayError::Engine(message)));
-                        break;
-                    }
-                    Ok(Round::Needs(needs)) => needs,
                 };
                 let mut asks = false;
                 for need in needs {
-                    if let Some(known) = cache.get(&need, askers[at]) {
-                        answers[at].insert(id(&need).to_string(), known.clone());
+                    if let Some(known) = cache.get(&need, replay.asker) {
+                        replay.give(&need, known.clone());
                     } else {
                         let waiting = owners.entry(id(&need).to_string()).or_default();
                         if waiting.is_empty() {
@@ -563,9 +664,9 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
                 Some(Ok(given)) => {
                     // A refusal can be the answer a probe expects. Give it to everyone who
                     // asked this round, but never to a later request (AnswerCache::put).
-                    cache.put(need, &given, waiting.iter().map(|&at| askers[at]));
+                    cache.put(need, &given, waiting.iter().map(|&at| replays[at].asker));
                     for &at in waiting {
-                        answers[at].insert(id(need).to_string(), given.clone());
+                        replays[at].give(need, given.clone());
                     }
                 }
                 Some(Err(error)) => {
@@ -1338,5 +1439,145 @@ mod tests {
         assert_eq!(host.queries, 5);
         assert_eq!(cache.schema.order.len(), 2);
         consistent(&cache);
+    }
+
+    #[test]
+    fn statements_in_a_window_take_what_the_cache_holds_before_it_is_trimmed() {
+        // Room for one answer two statements asked for: the second table's columns hold it, and
+        // the first table's are one statement's own.
+        let (mut host, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::new(Duration::MAX, Duration::MAX));
+        cache.schema.bound = ANSWER + 32;
+        for sql in ["t1 #0", "t1 #1", "t0 #0"] {
+            run::<Columns, _>(sql, &mut host, &mut cache).unwrap();
+        }
+        assert_eq!((cache.schema.order.len(), cache.own.order.len()), (1, 1));
+        // The first statement's columns join the schema's past its bound: the second statement
+        // still finds its own before the oldest are dropped.
+        let results = settled(run_window::<Columns, _>(&["t0 #1", "t1 #2"], &pipelined, &mut cache));
+        assert!(results.iter().all(|slot| matches!(slot, Some(Ok(_)))));
+        assert_eq!(pipelined.0.lock().unwrap().queries, 0);
+        consistent(&cache);
+    }
+
+    /// How many rounds [`Chain`] has run.
+    static CHAINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A database that asks for one step of a chain a round, each once the step before it is
+    /// answered: `N` steps settle in `N + 1` rounds where nothing is cached.
+    struct Chain<const N: usize>;
+
+    impl<const N: usize> Database for Chain<N> {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "chain";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            CHAINED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for step in 0..N {
+                let _ = host.query(&format!("step {step}"), vec![], Scope::Session)?;
+            }
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, vec![Diagnostic { message: format!("{N} steps"), start: 0, length: 0, code: 0, server_code: None }]))
+        }
+    }
+
+    /// How a replay answers [`Chain`], with nothing cached and then with every answer cached:
+    /// whether it settled, how many queries it asked, and how many rounds it ran.
+    fn chained<const N: usize>(replay: &str) -> [(bool, usize, usize); 2] {
+        let (mut host, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::until_cleared());
+        [(); 2].map(|_| {
+            let asked = |host: &Counting, pipelined: &Pipelined| host.queries + pipelined.0.lock().unwrap().queries;
+            let before = (asked(&host, &pipelined), CHAINED.load(std::sync::atomic::Ordering::SeqCst));
+            let result = match replay {
+                "run" => run::<Chain<N>, _>("chain", &mut host, &mut cache),
+                "async" => ready(run_async::<Chain<N>, _>("chain", &mut host, &mut cache)),
+                "concurrent" => settled(run_concurrent::<Chain<N>, _>("chain", &pipelined, &mut cache)),
+                "window" => settled(run_window::<Chain<N>, _>(&["chain"], &pipelined, &mut cache)).remove(0).unwrap(),
+                other => unreachable!("no replay named {other}"),
+            };
+            let settles = match result {
+                Ok(analysis) => said(&analysis) == format!("{N} steps"),
+                Err(ReplayError::Unsettled) => false,
+                Err(other) => panic!("{other}"),
+            };
+            (settles, asked(&host, &pipelined) - before.0, CHAINED.load(std::sync::atomic::Ordering::SeqCst) - before.1)
+        })
+    }
+
+    #[test]
+    fn a_statement_settles_from_the_cache_only_where_it_would_settle_without_it() {
+        for replay in ["run", "async", "concurrent", "window"] {
+            // Thirty-one steps settle in the thirty-second round, the last there is. Cached, the
+            // first round takes steps until the bound reaches TAKES, and each round after one more.
+            assert_eq!(chained::<31>(replay), [(true, 31, ROUNDS), (true, 0, 31 + 2 - TAKES)], "{replay}");
+            // Thirty-two would take a thirty-third, so the statement is unsettled however much of it
+            // is cached. Cached, once the bound reaches ROUNDS its rounds are taken again one at a
+            // time, with no answer asked for.
+            assert_eq!(chained::<32>(replay), [(false, 32, ROUNDS), (false, 0, ROUNDS + 1 - TAKES + ROUNDS)], "{replay}");
+        }
+        // Within TAKES, a statement whose answers are all cached settles in one round.
+        assert_eq!(chained::<{ TAKES - 1 }>("run"), [(true, TAKES - 1, TAKES), (true, 0, 1)]);
+    }
+
+    /// A database that asks for the server's version twice and the statement's describe in one round,
+    /// and says what it read.
+    struct Again;
+
+    impl Database for Again {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "again";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let version = host.query("select version()", vec![], Scope::Session);
+            let again = host.query("select version()", vec![], Scope::Session);
+            let described = host.describe(sql)?;
+            let (version, again) = (version?, again?);
+            let said = format!("{} | {} | {}", described.unwrap_or_else(|e| e.message), version.unwrap()[0][0], again.unwrap()[0][0]);
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, vec![Diagnostic { message: said, start: 0, length: 0, code: 0, server_code: None }]))
+        }
+    }
+
+    #[test]
+    fn what_a_round_takes_from_the_cache_reads_the_same_until_the_statement_settles() {
+        let mut cache = AnswerCache::until_cleared();
+        run::<Toy, _>("select 1", &mut Counting::default(), &mut cache).unwrap();
+        let mut replay = Replay::new("select 2");
+        // The version is the cache's, read from it once for both lookups.
+        let clock = cache.clock;
+        let Round::<String>::Needs(needs) = replay.round::<Again, String>(&mut cache) else { panic!("the describe is the statement's own") };
+        assert_eq!(cache.clock, clock + 1);
+        assert_eq!(needs.iter().map(|need| id(need)).collect::<Vec<_>>(), ["describe:select 2"]);
+        replay.give(&needs[0], Answer::Describe { describe: "described select 2".into() });
+        // The cache drops it, as when its time runs out or a schema change clears it: the round
+        // after reads what the first took, and asks for nothing more.
+        cache.clear();
+        let Round::Ended(Ok(analysis)) = replay.round::<Again, String>(&mut cache) else { panic!("the version taken from the cache was asked for again") };
+        assert_eq!(said(&analysis), "described select 2 | \"18.0\" | \"18.0\"");
+    }
+
+    /// A database that reads the server's version only if it is answered already, as a prefetch,
+    /// and settles without it.
+    struct Prefetch;
+
+    impl Database for Prefetch {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "prefetch";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let _ = host.query("select version()", vec![], Scope::Session);
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn a_prefetch_the_cache_answers_changes_neither_the_analysis_nor_what_is_asked() {
+        let (mut host, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        let cold = run::<Prefetch, _>("select 1", &mut host, &mut cache).unwrap();
+        run::<Toy, _>("select 1", &mut host, &mut cache).unwrap();
+        let asked = (host.describes, host.queries);
+        let warm = run::<Prefetch, _>("select 1", &mut host, &mut cache).unwrap();
+        assert_eq!(serde_json::to_value(&cold).unwrap(), serde_json::to_value(&warm).unwrap());
+        assert_eq!((host.describes, host.queries), asked);
     }
 }

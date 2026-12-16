@@ -112,6 +112,12 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
 	}
+	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "array" && t.Label == "bit" {
+		// A row parameter's BIT member is the JSON the program writes, which MySQL reads into the
+		// BIT as the integer its bits make, not the base64 text a document it builds holds.
+		m.file.imports["encoding/json"] = true
+		return "json.RawMessage", nil
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil

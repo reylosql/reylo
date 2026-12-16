@@ -388,6 +388,11 @@ export function queries(d: Dialect, typed = true) {
     farInstants: q(`select '10000-01-01 00:00:00+00'::timestamptz as far, '0002-01-01 00:00:00+00 BC'::timestamptz as bc`, [], "one", { columns: [["far", "timestamptz"], ["bc", "timestamptz"]] }),
     farBack: q(`select :far::timestamptz = '10000-01-01 00:00:00+00'::timestamptz as far, :bc::timestamptz = '0002-01-01 00:00:00+00 BC'::timestamptz as bc`, ["far", "bc"], "one", { inputs: { far: { type: T.timestamptz }, bc: { type: T.timestamptz } }, columns: [["far", "bool"], ["bc", "bool"]] }),
     typedBig: q(`select id, big from ${t("typed")} where id = 1`, [], "one", { columns: [["id", "int"], ["big", d === "sqlite" ? "int" : "int8"]] }),
+    // MySQL: the `typed` row's BITs written into the `bits` table, read back, and found by.
+    bitsInsert: q(`insert into ${t("bits")} (tag, b8, b64) values (:tag, :b8, :b64)`, ["tag", "b8", "b64"], "none", { inputs: { tag: { type: T.text }, b8: { type: MY_BIT(8) }, b64: { type: MY_BIT(64) } } }),
+    bitsUpdate: q(`update ${t("bits")} set b8 = :b8, b64 = :b64 where tag = :tag`, ["b8", "b64", "tag"], "none", { inputs: { tag: { type: T.text }, b8: { type: MY_BIT(8) }, b64: { type: MY_BIT(64) } } }),
+    bitsByTag: q(`select b8, b64 from ${t("bits")} where tag = :tag`, ["tag"], "one", { inputs: { tag: { type: T.text } }, columns: [["b8", "bytes"], ["b64", "bytes"]] }),
+    bitsFound: q(`select tag from ${t("bits")} where b8 = :b8 and b64 = :b64 and tag = :tag`, ["b8", "b64", "tag"], "maybeOne", { inputs: { tag: { type: T.text }, b8: { type: MY_BIT(8) }, b64: { type: MY_BIT(64) } }, columns: [["tag", "text"]] }),
     // A row of no type the catalog has, and an array of them, whose oids say nothing of their fields.
     anonymousRows: q(`select s, array[s] as many from (select id, big from ${t("typed")} where id = 1) s`, [], "one", { columns: [["s", ANONYMOUS_ROW], ["many", `${ANONYMOUS_ROW}[]`]] }),
     // The same rows as a subquery's array, which is empty over no rows.
@@ -439,19 +444,22 @@ const TYPED: Record<Dialect, Record<string, unknown>> = {
   mysql: {
     id: 1, big: -9007199254740993n, ubig: 18446744073709551615n, amount: "1.100000000000000001", day: "2026-10-20", at: "2026-10-20T10:00:00.123", doc: { a: [1, 2] },
     bit1: true, raw: Uint8Array.of(1, 2, 255), tags: new Set(["x", "z"]), kind: "b", flag: true, yr: 2026, f8: 2.5, tm: "10:00:00", s: "hi", zero: -0, tm6: "12:00:00.050000",
+    bit8: Uint8Array.of(0xc8), bit64: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff),
   },
   sqlite: { id: 1, n: 5, r: 1.5, s: "hi", b: Uint8Array.of(1, 2, 255), doc: { a: [1, 2] }, flag: true, x: 7, inf: Infinity, zx: -0 },
 };
 const TYPED_COLUMNS: Record<Dialect, ([string, string] | [string, string, string])[]> = {
   postgres: [["id", "int"], ["big", "int8"], ["amount", "decimal"], ["day", "date"], ["at", "timestamp"], ["stamp", "timestamptz"], ["doc", "json"], ["docb", "json"], ["raw", "bytes"], ["flag", "bool"], ["f8", "float"], ["tags", "text[]"], ["ints", "int[]"], ["moods", "text[]"], ["span", "interval"], ["uid", "text"], ["pr", '(["a","int"],["b","text"])'], ["pt", "point"], ["bxs", "box[]", ";"], ["seats", "range:int"], ["many", "multirange:int8"], ["zero", "float"], ["nan", "float"], ["ninf", "float"], ["tm", "text"], ["blb", "bytes"]],
   // A BIT(1) and a TINYINT(1) column are truth values, as the engine types them (engine/mysql).
-  mysql: [["id", "int"], ["big", "int8"], ["ubig", "int8"], ["amount", "decimal"], ["day", "date"], ["at", "timestamp"], ["doc", "json"], ["bit1", "bool"], ["raw", "bytes"], ["tags", "set"], ["kind", "enum"], ["flag", "bool"], ["yr", "int"], ["f8", "float"], ["tm", "text"], ["s", "text"], ["zero", "float"], ["tm6", "text"]],
+  mysql: [["id", "int"], ["big", "int8"], ["ubig", "int8"], ["amount", "decimal"], ["day", "date"], ["at", "timestamp"], ["doc", "json"], ["bit1", "bool"], ["raw", "bytes"], ["tags", "set"], ["kind", "enum"], ["flag", "bool"], ["yr", "int"], ["f8", "float"], ["tm", "text"], ["s", "text"], ["zero", "float"], ["tm6", "text"], ["bit8", "bytes"], ["bit64", "bytes"]],
   // A SQLite JSON column and truth value as the engine types them where it can tell, a column with no type unknown.
   sqlite: [["id", "int"], ["n", "int"], ["r", "float"], ["s", "text"], ["b", "bytes"], ["doc", "json"], ["flag", "bool"], ["x", "unknown"], ["inf", "float"], ["zx", "unknown"]],
 };
 
 const mood = { kind: "enum", type: { kind: "string" }, values: [{ value: "ok" }, { value: "sad" }], label: "driver_matrix.mood" };
 const my = (kind: EngineType["kind"], label: string, more: object = {}) => ({ kind, ...more, label });
+/** A MySQL BIT(n), as the engine types the column and a parameter compared with it or written to it. */
+const MY_BIT = (n: number) => my("array", "bit", { size: { exact: n }, element: { type: { kind: "boolean" } } });
 /** The parameter types the engine gives `c = :c` for each `typed` column (tests/render.test.ts, ROUND_TRIPS): on MySQL by the column it is compared with (engine/mysql `mysql_params.rs`), on SQLite by the column's affinity. */
 const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   postgres: {
@@ -468,6 +476,7 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
     bit1: { kind: "union", members: [{ kind: "boolean" }, my("array", "bit", { element: { type: { kind: "boolean" } } })] }, raw: my("bytes", "blob"), tags: my("array", "set", { distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "x" }, { value: "y" }, { value: "z" }] } } }), kind: my("enum", "enum", { type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] }),
     flag: my("integer", "tinyint(1)", { bits: 8 }), yr: my("integer", "year", { bits: 16, min: "0", max: "2155" }), f8: my("float", "double", { exponent_bits: 11, mantissa_bits: 52 }), tm: my("duration", "time", { max: "PT838H59M59S", tick: "1/1000000" }), s: my("string", "varchar"),
     zero: my("float", "double", { exponent_bits: 11, mantissa_bits: 52 }), tm6: my("duration", "time", { max: "PT838H59M59S", tick: "1/1000000" }),
+    bit8: MY_BIT(8), bit64: MY_BIT(64),
   },
   sqlite: {
     n: { kind: "integer", bits: 64 }, r: { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }, s: { kind: "string", encoding: "UTF-8", ill_formed: true }, b: { kind: "bytes" },
@@ -1181,7 +1190,10 @@ export const SCENARIOS: Scenario[] = [
         }
         params.inf = null;
       }
-      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : true])), "each column equal to the value it returned");
+      // mariadb and PlanetScale write a -0 parameter into the statement as 0, and Reylo leaves the
+      // text a driver writes to the driver, so the DOUBLE's -0 goes back in as 0.
+      const signless = d === "mysql" && /^(mariadb|@planetscale\/database|drizzle-orm \(planetscale-serverless\))$/.test(ctx.job.pkg);
+      eq(await call(ctx, q.roundTrip, client, params), Object.fromEntries(Object.keys(ROUND_TRIP[d]).map((c) => [c, (d1Json(ctx) && c in D1_JSON && D1_JSON[c] === null) || (noInfinity && c === "inf") ? null : !(signless && c === "zero")])), "each column equal to the value it returned");
       const withNulls = Object.keys(ROUND_TRIP[d]).find((c) => ROUND_TRIP_ARRAYS.has(c) && Array.isArray(row[c]) && (row[c] as unknown[]).includes(null));
       if (withNulls) {
         try {
@@ -1230,6 +1242,36 @@ export const SCENARIOS: Scenario[] = [
       } else {
         typedEq(await call(ctx, q.zeroBack, client, { doc: { z: -0 } }), { doc: true }, "-0 inside the document");
       }
+    },
+  },
+  {
+    id: "S11d round trip into a write: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, which store their bits, and find the row they are in; so does a BIT(64) past 2^53, which Reylo refuses on mysql2's execute()",
+    on: "client",
+    dialects: ["mysql"],
+    async run(ctx, client, q) {
+      const { bit8, bit64 } = (await call(ctx, q.typed, client)) as { bit8: unknown; bit64: unknown };
+      const tag = newTag(ctx, "S11d");
+      await call(ctx, q.bitsInsert, client, { tag, b8: bit8, b64: bit64 });
+      typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: TYPED.mysql.bit64 }, "the bits an insert stored");
+      eq(await call(ctx, q.bitsFound, client, { tag, b8: bit8, b64: bit64 }), { tag }, "the row they are in");
+      const zeros = { b8: Uint8Array.of(0), b64: new Uint8Array(8) };
+      await call(ctx, q.bitsUpdate, client, { tag, ...zeros });
+      typedEq(await call(ctx, q.bitsByTag, client, { tag }), zeros, "the zeros an update stored");
+      // Past 2^53, with its top and bottom bits set: mysql2's execute() would bind it as its digits,
+      // which MySQL stores in a BIT as text, so Reylo refuses it there.
+      const wide = { b8: bit8, b64: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1) };
+      if (/^(mysql2|drizzle-orm \(mysql2\))$/.test(ctx.job.pkg)) {
+        try {
+          await call(ctx, q.bitsUpdate, client, { tag, ...wide });
+        } catch (e) {
+          if (e instanceof TypeError && /Parameter "b64" is a BIT holding 2\^53 or more, which mysql2's execute\(\) binds as its digits/.test(e.message)) return "a BIT(64) past 2^53 refused";
+          throw new Mismatch(`not Reylo's refusal of a BIT past 2^53: ${describe(e)}`);
+        }
+        throw new Mismatch("mysql2's execute() took a BIT past 2^53");
+      }
+      await call(ctx, q.bitsUpdate, client, { tag, ...wide });
+      typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: wide.b64 }, "the bits past 2^53 an update stored");
+      eq(await call(ctx, q.bitsFound, client, { tag, ...wide }), { tag }, "the row the bits past 2^53 are in");
     },
   },
   {

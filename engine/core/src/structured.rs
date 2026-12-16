@@ -1064,6 +1064,11 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
         if out.iter().any(|m| m.name == name) {
             return error(format!("The column list names `{name}` twice."), name_span.0, name_span.1);
         }
+        // The expansion's own columns and tables are named under `reylo.`, in any case, beside the
+        // members.
+        if name.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("reylo.")) {
+            return error(format!("The column list names `{name}`: a name under `reylo.` is the expansion's own. Name the column another way."), name_span.0, name_span.1);
+        }
         out.push(Member { name, ty, schema, not_null, optional, span, name_span, type_span });
     }
     Ok(out)
@@ -1343,6 +1348,19 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
     }
 }
 
+/// A MySQL `BIT` member's width: `bit` is one bit, `bit(n)` is `n` (`mysql_type`).
+fn bit_width(m: &Member, dialect: Dialect) -> Option<u64> {
+    if dialect != Dialect::Mysql || m.schema.is_some() {
+        return None;
+    }
+    mysql_type(&m.ty).strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
+}
+
+/// MySQL's `BIT(n)`, typed as the MySQL engine types a table's: `n` bits, each a truth value.
+fn bits(width: u64) -> Type {
+    Type::new(Kind::Array(crate::types::ArrayType { size: Some(crate::types::Size::exact(width)), ..crate::types::ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit")
+}
+
 /// The JSON column type of a JSON member in each dialect's reader.
 fn json_type(member: &Member, dialect: Dialect) -> String {
     match dialect {
@@ -1605,6 +1623,14 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 Some((charset, collation)) if m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => Some(collation),
                 _ => None,
             };
+            // A read's BIT member whose width a byte doesn't divide is read twice from its JSON: at
+            // its own width, which refuses a value past it, and in whole bytes, which the statement
+            // compares, since MySQL's lookup into a materialized BIT of any other width finds the
+            // wrong rows (as a derived table's does), and a wider BIT compares as the same integer.
+            let whole_bytes = |m: &Member| bit_width(m, dialect).filter(|width| width % 8 != 0).map(|width| width.div_ceil(8) * 8);
+            // Named under `reylo.`, as the expansion's own columns are, by the member's place, so it
+            // is short whatever the member's name.
+            let in_bytes = |k: usize| format!("reylo.{k}");
             let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
@@ -1628,6 +1654,9 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         m.ty.clone()
                     };
                     w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
+                    if let Some(bytes) = whole_bytes(m).filter(|_| read) {
+                        w.push(&format!(", {} bit({bytes}) PATH {} ERROR ON ERROR", q(&in_bytes(k)), path(&m.name)));
+                    }
                 }
                 w.push(&format!(")) AS {alias}"));
             };
@@ -1688,6 +1717,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     }
                     let read = match own(m) {
                         Some((_, collation)) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
+                        None if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(k))),
                         None => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
@@ -1987,7 +2017,11 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     // Binary data, whatever the reader's unhex() is typed: SQLite's analysis types
                     // no such call.
                     None if binary(m, dialect) => Type::bytes().named(m.ty.split('(').next().unwrap_or(&m.ty).trim()),
-                    None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
+                    // A MySQL BIT, which the probe's JSON_TABLE column is of no known type for.
+                    None => match bit_width(m, dialect) {
+                        Some(width) => bits(width),
+                        None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
+                    },
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -2520,6 +2554,9 @@ fn mysql_type(written: &str) -> String {
     if t == "char" {
         t = "char(1)".into();
     }
+    if t == "bit" {
+        t = "bit(1)".into();
+    }
     if t == "real" {
         t = "double".into();
     }
@@ -2732,6 +2769,9 @@ mod tests {
         assert!(err("insert into t :p::rows(a int8 primary key)", pg).contains("belongs to the table"));
         assert!(err("insert into t :p::rows(a? text)", pg).contains("may be left out already"));
         assert!(err("insert into t :p::rows(a text, a int8)", pg).contains("twice"));
+        for (name, dialect) in [("`reylo.0`", Dialect::Mysql), ("`REYLO.n`", Dialect::Mysql), ("\"reylo.e\"", pg), ("\"reylo.v\"", Dialect::Sqlite)] {
+            assert!(err(&format!("select * from :p::rows({name} int) as p"), dialect).contains("is the expansion's own"), "{name}");
+        }
         assert!(err("insert into t :p::rows()", pg).contains("empty"));
         assert!(err("insert into t :p::rows(a)", pg).contains("has no type"));
         assert!(err("insert into t :p::rows(a jsonb('{'))", pg).contains("is not JSON"));
@@ -2758,6 +2798,28 @@ mod tests {
         let sql = "insert into users :user::row(email text not null)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "insert into users (\"email\") SELECT \"user\".\"email\" FROM json_to_record(:user::json) AS \"user\"(\"email\" text)");
+    }
+
+    #[test]
+    fn a_mysql_bit_member_is_typed_by_its_width_as_written() {
+        let f = one("select * from :p::rows(a bit, b BIT (8), c bit(64), d bigint, e varbinary(8)) as p", Dialect::Mysql);
+        let widths: Vec<Option<u64>> = f.members.iter().map(|m| bit_width(m, Dialect::Mysql)).collect();
+        assert_eq!(widths, [Some(1), Some(8), Some(64), None, None]);
+        assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
+        let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
+        assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
+        // A read takes a BIT member at its own width, which refuses a value past it, and compares
+        // it in whole bytes; an insert takes it as written.
+        let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
+        assert_eq!(
+            expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql,
+            "select t.id from t join (SELECT `reylo.j`.`reylo.0` AS `a`, `reylo.j`.`b` AS `b` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`a` bit PATH '$.\"a\"' ERROR ON ERROR, `reylo.0` bit(8) PATH '$.\"a\"' ERROR ON ERROR, `b` bit(8) PATH '$.\"b\"' ERROR ON ERROR)) AS `reylo.j`) AS p on p.a = t.a"
+        );
+        let sql = "select t.id from t join :p::rows(c bit(63)) as p on p.c = t.c";
+        assert!(expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql.contains("`c` bit(63) PATH '$.\"c\"' ERROR ON ERROR, `reylo.0` bit(64) PATH"));
+        let sql = "insert into t :p::rows(a bit, c bit(63))";
+        let insert = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
+        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH") && !insert.contains("`reylo.0`"), "{insert}");
     }
 
     #[test]
@@ -2960,6 +3022,8 @@ mod tests {
         assert_eq!(mysql_type("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(mysql_type("boolean"), "tinyint(1)");
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
+        assert_eq!(mysql_type("bit"), "bit(1)");
+        assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("numeric"), "decimal(10,0)");
         assert_eq!(mysql_type("DECIMAL( 12 , 2 )"), "decimal(12,2)");
         assert_eq!(mysql_type("dec(5)"), "decimal(5,0)");

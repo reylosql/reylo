@@ -721,6 +721,41 @@ test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare 
   await assert.rejects(async () => execute({ ...pool, execute: async () => Promise.reject(other) }, my, { id: 1, name: "ada" }), (e: unknown) => e === other);
 });
 
+test("mysql: a BIT wider than one bit is bound as the integer its bits make, a number below 2^53 and a BigInt from there, which mysql2's execute() refuses, and bytes past its width are refused", async () => {
+  const executed: unknown[][] = [];
+  const pool = { query: async () => [[], []] as [unknown, unknown], execute: async (_options: unknown, values: unknown[]) => (executed.push(values), [[], []] as [unknown, unknown]) };
+  // mariadb's execute(), which binds a BigInt as an integer.
+  const mariadb = { query: async () => [], batch: async () => [], execute: async (_sql: string, values: unknown[]) => (executed.push(values), []) };
+  const text = "select id from t where b = ? and n = ?";
+  const marks = [...text.matchAll(/\?/g)].map((m): [number, number] => [m.index, m.index + 1]);
+  const by = (type: EngineType): QueryModule<"mysql"> => ({ dialect: "mysql", sql: "select id from t where b = :b and n = :n", params: ["b", "n"], text, order: ["b", "n"], marks, inputs: { b: { type }, n: { type: myType("bigint") } } });
+  const bits64 = by(myType("bit", 64));
+  await execute(pool, bits64, { b: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 200), n: 9007199254740993n });
+  await execute(pool, bits64, { b: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
+  await execute(pool, bits64, { b: new Uint8Array(0), n: 1 });
+  // A BIT the engine knows only as some BIT, beside a truth value, of no stated width.
+  await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 2), n: 1 });
+  await execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: true, n: 1 });
+  await execute(mariadb, bits64, { b: Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), n: 1 });
+  assert.deepEqual(executed, [[200, 9007199254740993n], [2 ** 53 - 1, 1], [0, 1], [258, 1], [true, 1], [18446744073709551615n, 1]]);
+  // mysql2's execute() would bind 2^53 as its digits, which MySQL stores in a BIT as text.
+  await assert.rejects(async () => execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e instanceof TypeError && e.message.startsWith('Parameter "b" is a BIT holding 2^53 or more, which mysql2\'s execute() binds as its digits'));
+  assert.equal(executed.length, 6);
+  // Where the server refuses prepared statements, the digits go into the text, which MySQL reads as an integer.
+  const sent: string[] = [];
+  const refusing = { escape: String, execute: async () => Promise.reject(Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" })), query: async (options: { sql: string }) => (sent.push(options.sql), [[], []] as [unknown, unknown]) };
+  await execute(refusing, bits64, { b: Uint8Array.of(1), n: 1 });
+  await execute(refusing, bits64, { b: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1), n: 1 });
+  assert.deepEqual(sent, ["select id from t where b = 1 and n = 1", "select id from t where b = 18374686479671623681 and n = 1"]);
+  // Leading zero bytes hold no bits; any other past its width, which a session outside strict mode would store as every bit set, is refused.
+  await execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(0, 0, 255), n: 1 });
+  assert.deepEqual(executed.at(-1), [255, 1]);
+  await assert.rejects(async () => execute(pool, by(myType("bit", 8)), { b: Uint8Array.of(1, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(8), and its bytes hold more than 8 bits.');
+  // Nine significant bytes fit no BIT, whatever width the engine knows, and are refused before any are added up.
+  await assert.rejects(async () => execute(pool, by(oneOf({ kind: "boolean" }, myType("bit"))), { b: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === 'Parameter "b" is a BIT(64), and its bytes hold more than 64 bits.');
+  await assert.rejects(async () => execute(pool, bits64, { b: new Uint8Array(65536).fill(1), n: 1 }), /is a BIT\(64\), and its bytes hold more than 64 bits/);
+});
+
 // A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:
 // a client's command is a packet with sequence id 0, and COM_STMT_PREPARE (0x16) gets an error
 // packet with Hyperdrive's message. Clients connect without TLS, so the proxy reads their packets.
@@ -1447,6 +1482,109 @@ test("mysql: through a server that refuses prepared statements, a built statemen
   } finally {
     await client.end();
     await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb and through a server that refuses prepared statements: a comparison finds its row, and a structured parameter, an insert and an update store its bits, and mysql2's execute() refuses one of 2^53 or more", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_bits", "create table bits (id int primary key, b8 bit(8), b64 bit(64))");
+  const proxy = await refusingPrepares();
+  const u = new URL(MYSQL!);
+  const at = (port: number) => ({ host: "127.0.0.1", port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) });
+  // Each row's BIT(8) and BIT(64): a byte's top bit set, and 2^53 and past it, where a number stops being exact.
+  const values: [number, bigint, bigint][] = [[1, 5n, 5n], [2, 200n, 2n ** 53n], [3, 0n, 2n ** 53n + 1n], [4, 255n, 2n ** 63n], [5, 128n, 2n ** 64n - 1n]];
+  const bytes = (n: bigint, width: number) => Uint8Array.from({ length: width }, (_, i) => Number((n >> BigInt(8 * (width - 1 - i))) & 0xffn));
+  const hex = (n: bigint | null) => (n === null ? null : n.toString(16).toUpperCase());
+  const stored = (rows: [number, bigint | null, bigint | null][]) => rows.map(([id, b8, b64]) => ({ id, b8: hex(b8), b64: hex(b64) }));
+  const mysql2 = driver("mysql2/promise");
+  const mariadb = driver("mariadb");
+  // mysql2's execute() would bind a BigInt as its digits, which MySQL stores in a BIT as text: Reylo refuses a BIT of 2^53 or more there.
+  const refusal = /Parameter "b64" is a BIT holding 2\^53 or more, which mysql2's execute\(\) binds as its digits/;
+  const clients: [string, () => Promise<any>, boolean][] = [
+    ["mysql2", () => mysql2.createConnection(at(Number(u.port))), true],
+    ["a mysql2 pool", async () => mysql2.createPool({ ...at(Number(u.port)), connectionLimit: 1 }), true],
+    ["mariadb", () => mariadb.createConnection(at(Number(u.port))), false],
+    ["mysql2 refused prepared statements", () => mysql2.createConnection(at(proxy.port)), false],
+    ["mariadb refused prepared statements", () => mariadb.createConnection(at(proxy.port)), false],
+  ];
+  try {
+    const insert = await builtModule(own.url, "insert_bits", "insert into bits (id, b8, b64) values (:id, :b8, :b64)\n");
+    const update = await builtModule(own.url, "update_bits", "update bits set b8 = :b8, b64 = :b64 where id = :id\n");
+    const rows = await builtModule(own.url, "insert_bit_rows", "insert into bits :r::rows(id int not null, b8 bit(8), b64 bit(64))\n");
+    const read = await builtModule(own.url, "read_bits", "select b8, b64 from bits where id = :id\n");
+    const by8 = await builtModule(own.url, "bits_by_b8", "select id from bits where b8 = :b8\n");
+    const by64 = await builtModule(own.url, "bits_by_b64", "select id from bits where b64 = :b64\n");
+    const joined = await builtModule(own.url, "bits_joined", "select b.id from bits b join :keys::rows(b64 bit(64) not null) k on b.b64 = k.b64 order by b.id\n");
+    for (const [name, open, digits] of clients) {
+      const client = await open();
+      try {
+        // Every value through a structured parameter, whose JSON MySQL reads into the BIT as an integer; each row comes back as its bytes and is found by them.
+        await own.db.query("delete from bits");
+        await rows.run(client, { r: values.map(([id, b8, b64]) => ({ id, b8: bytes(b8, 1), b64: bytes(b64, 8) })) });
+        assert.deepEqual(await own.rows("select id, hex(b8) as b8, hex(b64) as b64 from bits order by id"), stored(values), `${name}: a structured insert stores the bits`);
+        for (const [id, b8, b64] of values) {
+          const row = (await read.run(client, { id })) as { b8: Uint8Array; b64: Uint8Array };
+          assert.deepEqual([[...row.b8], [...row.b64]], [[...bytes(b8, 1)], [...bytes(b64, 8)]], `${name}: row ${id} comes back as its bytes`);
+          assert.deepEqual(plain((await by8.run(client, { b8: row.b8 })) as object[]), [{ id }], `${name}: the BIT(8) of row ${id} finds it`);
+          if (digits && b64 >= 2n ** 53n) await assert.rejects(by64.run(client, { b64: row.b64 }), refusal, `${name}: the BIT(64) of row ${id}`);
+          else assert.deepEqual(plain((await by64.run(client, { b64: row.b64 })) as object[]), [{ id }], `${name}: the BIT(64) of row ${id} finds it`);
+        }
+        const keys = values.map(([, , b64]) => ({ b64: bytes(b64, 8) }));
+        assert.deepEqual(plain((await joined.run(client, { keys })) as object[]), values.map(([id]) => ({ id })), `${name}: a structured parameter's BIT(64) finds each row`);
+        // An insert and an update, each value as its own parameter.
+        for (const write of ["insert", "update"] as const) {
+          await own.db.query("delete from bits");
+          if (write === "update") await own.db.query(`insert into bits (id) values ${values.map(([id]) => `(${id})`).join(", ")}`);
+          const kept: [number, bigint | null, bigint | null][] = [];
+          for (const [id, b8, b64] of values) {
+            const run = (write === "insert" ? insert : update).run(client, { id, b8: bytes(b8, 1), b64: bytes(b64, 8) });
+            if (digits && b64 >= 2n ** 53n) {
+              await assert.rejects(run, refusal, `${name}: an ${write} of row ${id}'s BIT(64)`);
+              if (write === "update") kept.push([id, null, null]);
+              continue;
+            }
+            await run;
+            kept.push([id, b8, b64]);
+          }
+          assert.deepEqual(await own.rows("select id, hex(b8) as b8, hex(b64) as b64 from bits order by id"), stored(kept), `${name}: an ${write} stores the bits`);
+        }
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: a structured parameter's BIT member finds its rows at a width a byte doesn't divide, which MySQL's lookup into a materialized BIT of that width misses", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_bit_members", "create table flags (id int primary key, b1 bit(1), b3 bit(3)); insert into flags values (1, b'1', 5), (2, b'0', 2), (3, null, null)");
+  const u = new URL(MYSQL!);
+  const at = { host: "127.0.0.1", port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  try {
+    const one = await builtModule(own.url, "flag_by_b1", "select f.id from flags f join :key::row(b1 bit not null) as k on k.b1 = f.b1\n");
+    const many = await builtModule(own.url, "flags_by_b3", "select f.id from flags f join :keys::rows(b3 bit(3) not null) as k on k.b3 = f.b3 order by f.id\n");
+    const within = await builtModule(own.url, "flags_in_b1", "select id from flags where b1 in (select b1 from :keys::rows(b1 bit not null) as k) order by id\n");
+    // A member named as long as MySQL allows, whose byte-wide column is named apart from it.
+    const long = "m".repeat(64);
+    const named = await builtModule(own.url, "flags_by_long", `select f.id from flags f join :keys::rows(${long} bit(3) not null) as k on k.${long} = f.b3 order by f.id\n`);
+    for (const [name, open] of [["mysql2", () => driver("mysql2/promise").createConnection(at)], ["mariadb", () => driver("mariadb").createConnection(at)]] as const) {
+      const client = await open();
+      try {
+        assert.deepEqual(plain((await one.run(client, { key: { b1: true } })) as object[]), [{ id: 1 }], `${name}: true finds the set bit`);
+        assert.deepEqual(plain((await one.run(client, { key: { b1: false } })) as object[]), [{ id: 2 }], `${name}: false finds the clear bit`);
+        assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(5) }, { b3: Uint8Array.of(2) }] })) as object[]), [{ id: 1 }, { id: 2 }], `${name}: each BIT(3) finds its row`);
+        assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(7) }] })) as object[]), [], `${name}: a BIT(3) no row holds finds none`);
+        assert.deepEqual(plain((await within.run(client, { keys: [{ b1: 1 }] })) as object[]), [{ id: 1 }], `${name}: IN finds the set bit`);
+        assert.deepEqual(plain((await named.run(client, { keys: [{ [long]: Uint8Array.of(2) }] })) as object[]), [{ id: 2 }], `${name}: a member of a 64-character name finds its row`);
+        // The statement itself still refuses a value past the member's width, which the run time refuses before it, and a code generator that checks no width may send.
+        await assert.rejects(client.query(many.sql, [JSON.stringify([{ b3: 8 }])]), /out of range/i, `${name}: the statement refuses 8 for a BIT(3)`);
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
     await own.drop();
   }
 });

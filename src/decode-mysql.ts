@@ -25,11 +25,11 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, bitsInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
 import { driversOf, knexDriver, takeSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
-import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
+import { bareName, isMysqlBits, isMysqlSet, membersOf, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
 type AnyClient = Record<string, any>;
@@ -360,13 +360,14 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 }
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false, wideBit?: string): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
   if (refusesPrepares.has(preparesKey(m))) {
     answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
   } else {
+    if (wideBit !== undefined) throw new ParameterError(`Parameter "${wideBit}" is a BIT holding 2^53 or more, which mysql2's execute() binds as its digits: MySQL stores them in a BIT as text, and where the statement ran before with a number there, reads them through a DOUBLE, which rounds them. Pass the bits in a structured parameter (\`:p::rows(b bit(64))\`), whose JSON MySQL reads as an integer, or run the statement on mariadb.`);
     try {
       // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
       answer = await m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values);
@@ -962,9 +963,18 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite), wideBit(query, bound)) : undefined;
   },
 };
+
+/** The first BIT parameter holding 2^53 or more, which `mysqlValue` makes a BigInt, and which mysql2's execute() binds as its digits. */
+function wideBit(query: QueryModule<"mysql">, { values, names }: Bound): string | undefined {
+  const at = values.findIndex((v, i) => {
+    const type = query.inputs?.[names[i]!]?.type;
+    return typeof v === "bigint" && type !== undefined && membersOf(type).some(isMysqlBits);
+  });
+  return at < 0 ? undefined : names[at];
+}
 
 /** PlanetScale's Connection, Client and transaction from 1.x, which have execute() and no query(). */
 export const planetscaleDriver: MysqlDriver = {
@@ -999,8 +1009,19 @@ function mysqlDecoder(name: string, kind: Kind, _delim: string | undefined, _inJ
 // left to themselves sent an array as the text "1,2,3" (mysql2's execute() before 3.24) or expanded
 // it into a list of values (mysql2's query(), mariadb). So did a SET given an array, which an
 // execute() compares as no SET's text and stores as none, and which js.codecs.set's Array has made
-// a Set before it reaches here.
+// a Set before it reaches here. A BIT's bytes go as the integer their bits make, which MySQL reads
+// alike in a comparison and a write (src/values.ts, `bitsInteger`): a number below 2^53, which
+// mysql2's execute() binds as a DOUBLE, exact there, and a BigInt from there, which it would bind
+// as its digits (`wideBit`). Bytes past the BIT's width are refused, which a session outside
+// strict mode would store as every bit set.
 function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): unknown {
+  const bits = v instanceof Uint8Array ? membersOf(type).find(isMysqlBits) : undefined;
+  if (bits !== undefined) {
+    const width = (bits.kind === "array" ? bits.size?.exact : undefined) ?? 64;
+    const n = bitsInteger(v as Uint8Array, width);
+    if (n === undefined) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold more than ${width} bits.`);
+    return n;
+  }
   if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);
   if (type.kind === "array" && isMysqlSet(type) && v instanceof Set) {
     const labels = type.element.type.kind === "enum" ? type.element.type.values.map((l) => l.value) : undefined;

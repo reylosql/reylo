@@ -168,7 +168,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
     let Some((targets, from, with)) = top_context(top) else { return Plan::default() };
     // A write whose WITH clause has a query named like its target writes the table, where a probe
     // carrying the clause would read the query by that name: its shapes are left as they are.
-    if target_named_by_with(top, with.as_ref()) {
+    if target_named_by_with(top, with) {
         return Plan::default();
     }
     // Every row the select list reads passed the WHERE, so the top context's probe filters by it.
@@ -176,8 +176,10 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         NodeEnum::SelectStmt(s) => s.where_clause.as_deref().cloned(),
         _ => None,
     };
-    let withs = vec![Withs::default().with(with.as_ref(), columns)];
+    let withs = vec![Withs::default().with(with, columns)];
     let fields = parsed.json().map(crate::infer::row_fields).unwrap_or_default();
+    // The statement as the tree's JSON holds it, which the rules that read it as JSON read there.
+    let statement = parsed.statement_json();
     // A plain GROUP BY, which a probe of the select list's own expressions can carry.
     let grouping_sets = matches!(top, NodeEnum::SelectStmt(s) if has_grouping_sets(s));
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if !s.group_clause.is_empty() && !grouping_sets);
@@ -187,8 +189,8 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
     // select list ([`names_output`]) would name one of the probe's own, so it is none a probe can
     // carry.
     let group: Option<Vec<Node>> = match top {
-        NodeEnum::SelectStmt(s) if grouped && !s.group_clause.iter().any(|g| names_output(g, &targets)) => Some(s.group_clause.clone()),
-        NodeEnum::SelectStmt(s) if s.group_clause.is_empty() && aggregating(&targets, dialect, trust, &fields, &Level::of(&from, &withs[0], columns), columns) => Some(Vec::new()),
+        NodeEnum::SelectStmt(s) if grouped && !s.group_clause.iter().any(|g| names_output(g, targets)) => Some(s.group_clause.clone()),
+        NodeEnum::SelectStmt(s) if s.group_clause.is_empty() && aggregating(targets, dialect, trust, &fields, &Level::of(&from, &withs[0], columns), columns) => Some(Vec::new()),
         _ => None,
     };
     let windows = match top {
@@ -196,11 +198,11 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => Vec::new(),
     };
     let untested = match top {
-        NodeEnum::SelectStmt(s) if crate::infer::untested(s, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
+        NodeEnum::SelectStmt(s) if crate::infer::untested(s, statement, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -221,10 +223,10 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
     // A probe that reads one of the statement's own CTEs carries them, so a constructor reading
     // one still resolves ([`select_text`]).
     let text = |from: &[Node], inner: Option<usize>, d: &Draft| match inner {
-        Some(at) => wrapped_text(version, &d.items, &from[..at], &from[at..], d.filter.as_ref(), with.as_ref()),
+        Some(at) => wrapped_text(version, &d.items, &from[..at], &from[at..], d.filter.as_ref(), with),
         None => {
             let group = builder.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
-            grouped_select_text(version, &d.items, from, d.filter.as_ref(), group, with.as_ref())
+            grouped_select_text(version, &d.items, from, d.filter.as_ref(), group, with)
         }
     };
     // A probe that reads the wider FROM wraps the FROM where its constructor stands where that
@@ -1237,7 +1239,7 @@ impl Builder<'_> {
     /// row its WHERE never passed ([`crate::infer::untested`]), and with its WHERE where it is a
     /// FROM item (`from_item`).
     fn enter(&mut self, select: &SelectStmt, level: &Level, from_item: bool) {
-        if crate::infer::untested(select, self.trust, Some(level)) {
+        if crate::infer::untested(select, None, self.trust, Some(level)) {
             self.untested.insert(self.next_ctx);
         }
         let filter = select.where_clause.as_deref().filter(|_| from_item).cloned();
@@ -1351,30 +1353,31 @@ impl Builder<'_> {
     }
 }
 
-/// The target list, `FROM` context, and `WITH` clause the top statement's result columns live in.
-pub fn top_context(top: &NodeEnum) -> Option<(Vec<Node>, Vec<Node>, Option<protobuf::WithClause>)> {
+/// The target list, `FROM` context, and `WITH` clause the top statement's result columns live in:
+/// the statement's own lists, but for a write's `FROM`, which holds its target too.
+pub fn top_context(top: &NodeEnum) -> Option<(&[Node], Vec<Node>, Option<&protobuf::WithClause>)> {
     match top {
         NodeEnum::SelectStmt(s) => {
             // A set operation hides which arm produced a column; the build degrades there anyway.
             if s.op != protobuf::SetOperation::SetopNone as i32 && s.op != 0 {
                 return None;
             }
-            Some((s.target_list.clone(), s.from_clause.clone(), s.with_clause.clone()))
+            Some((&s.target_list, s.from_clause.clone(), s.with_clause.as_ref()))
         }
         NodeEnum::InsertStmt(s) => {
-            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &[]), s.with_clause.clone()))
+            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &[]), s.with_clause.as_ref()))
         }
         NodeEnum::UpdateStmt(s) => {
-            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &s.from_clause), s.with_clause.clone()))
+            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &s.from_clause), s.with_clause.as_ref()))
         }
         NodeEnum::DeleteStmt(s) => {
-            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &s.using_clause), s.with_clause.clone()))
+            Some((returning(&s.returning_clause), relation_from(s.relation.as_ref(), &s.using_clause), s.with_clause.as_ref()))
         }
         // A MERGE's RETURNING reads the target and the source, and the source is no row at all
         // where the MERGE acts on a target row the source does not match.
         NodeEnum::MergeStmt(s) => {
             let source: Vec<Node> = s.source_relation.as_deref().cloned().into_iter().collect();
-            Some((returning(&s.returning_clause), Rows::of(top)?.from(s.relation.as_ref()?, &source), s.with_clause.clone()))
+            Some((returning(&s.returning_clause), Rows::of(top)?.from(s.relation.as_ref()?, &source), s.with_clause.as_ref()))
         }
         _ => None,
     }
@@ -1396,8 +1399,8 @@ pub(crate) fn target_named_by_with(top: &NodeEnum, with: Option<&protobuf::WithC
 
 /// A RETURNING clause's expressions: PostgreSQL 18 holds them beside the clause's `WITH (OLD AS …,
 /// NEW AS …)` options, where earlier parsers had the bare list.
-pub(crate) fn returning(clause: &Option<protobuf::ReturningClause>) -> Vec<Node> {
-    clause.as_ref().map(|c| c.exprs.clone()).unwrap_or_default()
+pub(crate) fn returning(clause: &Option<protobuf::ReturningClause>) -> &[Node] {
+    clause.as_ref().map_or(&[], |c| &c.exprs)
 }
 
 /// A DML statement's `RETURNING` reads the target relation plus whatever it joined in.
@@ -1717,7 +1720,7 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
         let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
         let Some((targets, from, with)) = top_context(top) else { return Vec::new() };
         // A write whose target goes by a WITH query's name: the probe would read the query.
-        if target_named_by_with(top, with.as_ref()) {
+        if target_named_by_with(top, with) {
             return Vec::new();
         }
         let rows = Rows::of(top);
@@ -1729,7 +1732,7 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
                 // a call, of another width (`(f($1)).*`): such a `*`'s width is left unknown.
                 let val = rt.val.as_deref().filter(|v| crate::infer::spreads(v) && !contains_param(*v))?;
                 let val = rows.as_ref().map_or_else(|| val.clone(), |rows| rows.returned(val).0);
-                select_text(version, &[val], &from, None, with.as_ref())
+                select_text(version, &[val], &from, None, with)
             })
             .collect()
     })
@@ -1743,10 +1746,10 @@ pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         let (_, from, with) = top_context(top)?;
         // A write whose target goes by a WITH query's name: the probe would read the query.
-        if target_named_by_with(top, with.as_ref()) {
+        if target_named_by_with(top, with) {
             return None;
         }
-        select_text(parsed.protobuf.version, &[star_of(name)], &from, None, with.as_ref())
+        select_text(parsed.protobuf.version, &[star_of(name)], &from, None, with)
     })
 }
 
@@ -1759,7 +1762,7 @@ pub(crate) fn column_probe(sql: &str, name: &str, column: &str) -> Option<String
         let NodeEnum::SelectStmt(select) = top else { return None };
         let (_, from, with) = top_context(top)?;
         let reference = Node { node: Some(NodeEnum::ColumnRef(ColumnRef { fields: vec![string_node(name), string_node(column)], location: -1 })) };
-        select_text(parsed.protobuf.version, &[reference], &from, select.where_clause.as_deref(), with.as_ref())
+        select_text(parsed.protobuf.version, &[reference], &from, select.where_clause.as_deref(), with)
     })
 }
 

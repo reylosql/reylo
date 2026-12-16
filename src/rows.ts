@@ -6,10 +6,10 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { asList, holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, holdsWholeArrays, isMysqlBits, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./execute.ts";
 import { validate, withDefaults } from "./json-schema.ts";
-import { columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
 
 export { describe, zoned } from "./values.ts";
 
@@ -278,6 +278,20 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
     if (dialect === "postgres") return n.toString();
     const exact = Number(n);
     return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
+  }
+  // A MySQL BIT goes as the integer its bits make, as a parameter does (src/values.ts,
+  // `bitsInteger`): JSON_TABLE reads a BIT column's value as an integer, and a string's as the
+  // number its text spells. A BIT(1) takes the truth value `.run()` returns, or 1 or 0.
+  if (dialect === "mysql" && type.kind === "array" && type.label === "bit") {
+    if (!isMysqlBits(type)) {
+      if (typeof v === "boolean" || v === 0 || v === 1) return v;
+      return fail(`is ${written}, true or false, or 1 or 0; got ${describe(v)}.`);
+    }
+    if (!(v instanceof Uint8Array)) return fail(`is ${written}, its bits' bytes, a Uint8Array; got ${describe(v)}.`);
+    const width = type.size?.exact ?? 64;
+    const bits = bitsInteger(v, width);
+    if (bits === undefined) return fail(`is ${written}, at most ${width} bits; got bytes holding more, which the database would refuse.`);
+    return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
   }
   if (type.kind === "uuid") {
     if (typeof v === "string" && /^\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i.test(v)) return v;
