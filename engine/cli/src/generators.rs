@@ -189,28 +189,29 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
         }
     }
 
-    // Built-ins run first, each as its own command reading the paths its own arguments name; every
-    // other generator then shares one analysis, which a failure in it can't keep a built-in from.
-    let (builtins, selected): (Vec<Target<'_>>, Vec<Target<'_>>) = selected.into_iter().partition(|target| builtin(target.command).is_some());
-    if !paths.is_empty() && selected.is_empty() {
+    // A built-in reads the paths its own arguments name, so paths given to a run of built-ins alone
+    // would scope nothing; and the run's --url would replace one a built-in names itself.
+    let label = |target: &Target<'_>| target.name.map_or_else(|| "the command after --".to_string(), |name| format!("generator `{name}`"));
+    let only_builtins = selected.iter().all(|target| builtin(target.command).is_some());
+    if !paths.is_empty() && only_builtins {
         eprintln!("reylo generate: paths scope the queries handed to configured generators, and the ones selected are built-ins, which read the paths in their own commands (reylo generate --help)");
         return 2;
     }
     if url.is_some() {
-        if let Some(target) = builtins.iter().find(|target| target.command.iter().any(|arg| arg == "--url" || arg.starts_with("--url="))) {
-            eprintln!("reylo generate: --url would replace the --url {} names in its own command; leave one of them out (reylo generate --help)", target.name.map_or_else(|| "the command after --".to_string(), |name| format!("generator `{name}`")));
+        if let Some(target) = selected.iter().find(|t| builtin(t.command).is_some() && t.command.iter().any(|arg| arg == "--url" || arg.starts_with("--url="))) {
+            eprintln!("reylo generate: --url would replace the --url {} names in its own command; leave one of them out, or name the other generators with -g (reylo generate --help)", label(target));
             return 2;
         }
     }
-    let builtin_url = match url.as_deref().map(crate::named_url).transpose() {
+    let builtin_url = match url.as_deref().filter(|_| !selected.iter().all(|t| builtin(t.command).is_none())).map(crate::named_url).transpose() {
         Ok(url) => url,
         Err(why) => {
             eprintln!("reylo generate: {why} (reylo generate --help)");
             return 2;
         }
     };
-    let failed = builtins.iter().fold(false, |failed, target| run_builtin(target, builtin_url.as_deref(), project.file.as_deref()) != 0 || failed);
-    if selected.is_empty() {
+    if only_builtins {
+        let failed = selected.iter().fold(false, |failed, target| run_builtin(target, builtin_url.as_deref(), project.file.as_deref()) != 0 || failed);
         return i32::from(failed);
     }
 
@@ -266,10 +267,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
     }
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    match rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected)) {
-        0 => i32::from(failed),
-        code => code,
-    }
+    rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected, builtin_url.as_deref()))
 }
 
 fn available_generators(project: &Project) -> String {
@@ -318,6 +316,10 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Pat
             return 1;
         }
     };
+    if let Some(version) = crate::matched::other_version(&target.command[1..], target.work_dir) {
+        eprintln!("{} {}: the module it writes is for a package that installs reylo {version}, and this is reylo {}: run reylo generate:typescript from that package, or install one version", paint("bold red", "✗"), target.name.unwrap_or("generator"), env!("CARGO_PKG_VERSION"));
+        return 1;
+    }
     let mut command = Command::new(exe);
     // The child is this reylo, the version the run resolved; a relative REYLO_CONFIG, read from the
     // working directory, is written out in full.
@@ -410,6 +412,9 @@ async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure>
     }
 }
 
+/// Runs the selected generators in order. The analysis the JSON-RPC generators share is made when the
+/// first of them runs, so a built-in before it reads the `.sql` files as the run found them, and one
+/// that fails stops only the generators after it.
 #[allow(clippy::too_many_arguments)]
 async fn run_all(
     project: &Project,
@@ -421,104 +426,34 @@ async fn run_all(
     sql_paths: &[PathBuf],
     scoped: bool,
     selected: &[Target<'_>],
+    builtin_url: Option<&str>,
 ) -> i32 {
-    let mut session = match open_session(project, dialect, url, given, base).await {
-        Ok(session) => session,
-        Err(message) => {
-            eprintln!("reylo generate: {message}");
-            return 2;
-        }
-    };
-
-    let dialect_version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-
-    // 1. Analyze every query first; abort before invoking generators if any query fails.
-    let mut queries = Vec::with_capacity(sql_paths.len());
-    let mut referenced_domains: BTreeMap<String, String> = BTreeMap::new();
-    let mut has_errors = false;
-    for path in sql_paths {
-        let rel = shown(&project.root, path);
-        let raw = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("{} cannot read {rel}: {e}", paint("bold red", "✗"));
-                has_errors = true;
-                continue;
-            }
-        };
-        // A statement's diagnostics are those `reylo analyze` reports, with its untyped parameters.
-        let (descriptor, analysis) = match check(&mut session, &raw, &dialect_version, dialect, project).await {
-            Ok(pair) => pair,
-            Err(failure) => {
-                eprintln!("reylo generate: {}", failed_at(Some(&rel), &failure));
-                return 2;
-            }
-        };
-        if !descriptor.diagnostics.is_empty() {
-            for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
-                eprintln!("{line}");
-            }
-            has_errors = true;
-            continue;
-        }
-        let Some(analysis) = analysis else {
-            continue;
-        };
-        if has_dynamic_mysql_rows_insert(dialect, &analysis) {
-            eprintln!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", paint("bold red", "✗"));
-            has_errors = true;
-            continue;
-        }
-        for (domain, base) in &analysis.domains {
-            referenced_domains.entry(domain.clone()).or_insert_with(|| base.clone());
-        }
-        let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
-            Ok(pair) => pair,
-            Err(message) => {
-                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
-                has_errors = true;
-                continue;
-            }
-        };
-        let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
-        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
-    }
-    if has_errors {
-        if !scoped {
-            eprintln!("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
-        }
-        return 1;
-    }
-    // Sort deterministically by normalized forward-slash `file` path across all platforms.
-    queries.sort_by(|a, b| a.file.cmp(&b.file));
-
-    // 2. Introspect the schema once and share it across every generator.
-    let mut schema = match read_schema(&mut session).await {
-        Ok(schema) => schema,
-        Err(failure) => {
-            eprintln!("reylo generate: cannot read database schema: {failure}");
-            return 2;
-        }
-    };
-    if let Session::Postgres(pg) = &mut session {
-        if let Err(failure) = schema::merge_postgres_domains(pg, &mut schema, &referenced_domains).await {
-            eprintln!("reylo generate: cannot read referenced domains: {failure}");
-            return 2;
-        }
-    }
-
-    // 3. Invoke each selected generator over one-shot NDJSON JSON-RPC 2.0 on stdio.
+    // Each selected generator runs in order: a built-in as its own command, every other over one-shot
+    // NDJSON JSON-RPC 2.0 on stdio, with the analysis made when the first of those runs.
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
     let mut failed = false;
+    let mut prepared: Option<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor)> = None;
     for target in selected {
+        if builtin(target.command).is_some() {
+            failed |= run_builtin(target, builtin_url, project.file.as_deref()) != 0;
+            continue;
+        }
+        if prepared.is_none() {
+            match prepare(project, dialect, url, given, base, sql_paths, scoped).await {
+                Ok(analysis) => prepared = Some(analysis),
+                // The analysis every generator after this one shares failed: none of them runs.
+                Err(code) => return code,
+            }
+        }
+        let Some((dialect_version, queries, schema)) = &prepared else { unreachable!("the analysis was just made") };
         let params = GenerateParams {
             version: env!("CARGO_PKG_VERSION"),
-            dialect: &dialect_version,
+            dialect: dialect_version,
             root: root_str.clone(),
             scoped,
-            schema: &schema,
-            queries: &queries,
+            schema,
+            queries,
         };
         let label = target.name.unwrap_or_else(|| {
             target
@@ -559,6 +494,97 @@ async fn run_all(
         }
     }
     i32::from(failed)
+}
+
+/// The analysis the JSON-RPC generators share: every query, and the schema; or the exit code of the
+/// failure, which is already reported.
+async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path, sql_paths: &[PathBuf], scoped: bool) -> Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32> {
+    let mut session = match open_session(project, dialect, url, given, base).await {
+        Ok(session) => session,
+        Err(message) => {
+            eprintln!("reylo generate: {message}");
+            return Err(2);
+        }
+    };
+
+    let dialect_version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
+
+    // 1. Analyze every query first; abort before invoking generators if any query fails.
+    let mut queries = Vec::with_capacity(sql_paths.len());
+    let mut referenced_domains: BTreeMap<String, String> = BTreeMap::new();
+    let mut has_errors = false;
+    for path in sql_paths {
+        let rel = shown(&project.root, path);
+        let raw = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("{} cannot read {rel}: {e}", paint("bold red", "✗"));
+                has_errors = true;
+                continue;
+            }
+        };
+        // A statement's diagnostics are those `reylo analyze` reports, with its untyped parameters.
+        let (descriptor, analysis) = match check(&mut session, &raw, &dialect_version, dialect, project).await {
+            Ok(pair) => pair,
+            Err(failure) => {
+                eprintln!("reylo generate: {}", failed_at(Some(&rel), &failure));
+                return Err(2);
+            }
+        };
+        if !descriptor.diagnostics.is_empty() {
+            for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
+                eprintln!("{line}");
+            }
+            has_errors = true;
+            continue;
+        }
+        let Some(analysis) = analysis else {
+            continue;
+        };
+        if has_dynamic_mysql_rows_insert(dialect, &analysis) {
+            eprintln!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", paint("bold red", "✗"));
+            has_errors = true;
+            continue;
+        }
+        for (domain, base) in &analysis.domains {
+            referenced_domains.entry(domain.clone()).or_insert_with(|| base.clone());
+        }
+        let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
+            Ok(pair) => pair,
+            Err(message) => {
+                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
+                has_errors = true;
+                continue;
+            }
+        };
+        let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
+        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
+    }
+    if has_errors {
+        if !scoped {
+            eprintln!("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
+        }
+        return Err(1);
+    }
+    // Sort deterministically by normalized forward-slash `file` path across all platforms.
+    queries.sort_by(|a, b| a.file.cmp(&b.file));
+
+    // 2. Introspect the schema once and share it across every generator.
+    let mut schema = match read_schema(&mut session).await {
+        Ok(schema) => schema,
+        Err(failure) => {
+            eprintln!("reylo generate: cannot read database schema: {failure}");
+            return Err(2);
+        }
+    };
+    if let Session::Postgres(pg) = &mut session {
+        if let Err(failure) = schema::merge_postgres_domains(pg, &mut schema, &referenced_domains).await {
+            eprintln!("reylo generate: cannot read referenced domains: {failure}");
+            return Err(2);
+        }
+    }
+
+    Ok((dialect_version, queries, schema))
 }
 
 /// Whether a MySQL statement uses a `::row` or `::rows` insert parameter with at least one

@@ -380,6 +380,13 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   const one = reylo(root, ["generate", "-g", "typescript"]);
   assert.equal(one.status, 0, one.err);
   assert.equal(existsSync(join(root, "queries.ts")), true);
+  // A built-in that fails fails the run, and the generators beside it still run.
+  rmSync(join(root, "names.txt"));
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  bad: [reylo, generate:typescript, missing, --out, bad.ts]\n  names: [node, gen.mjs]\n");
+  const partly = reylo(root, ["generate"]);
+  assert.equal(partly.status, 1);
+  assert.equal(readFileSync(join(root, "names.txt"), "utf8"), "q/get_user.sql");
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  typescript: [reylo, generate:typescript, q, --out, queries.ts]\n  names: [node, gen.mjs]\n");
   // Paths given to a run of built-ins alone would scope nothing, so they are refused.
   const scoped = reylo(root, ["generate", "q", "-g", "typescript"]);
   assert.equal(scoped.status, 2);
