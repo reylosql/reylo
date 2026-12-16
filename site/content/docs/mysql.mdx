@@ -698,15 +698,10 @@ export default {
 };
 ```
 
-Through `query()`, as there and on `mariadb` 2, the driver writes each value into the statement itself. For a value holding a quote, a backslash or a non-ASCII character, Reylo reads the session's `sql_mode` and charset first. It refuses a value the session would read otherwise:
+Through `query()`, as there and on `mariadb` 2, Reylo writes each value into the statement itself and hands the finished SQL to the driver. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
 
-- A character outside ASCII, where the driver or the session uses a charset other than UTF-8.
-- A quote or a backslash, where the session reads a backslash otherwise than the driver writes it. A stored routine that sets `sql_mode` can cause this, so set `sql_mode` again after calling one.
-- A double quote or a control character, on a session with `NO_BACKSLASH_ESCAPES`, from a driver older than 3.2.5, 3.3.4, 3.4.7 or 3.5.4 in its line. Those versions write a backslash before it that the session keeps.
-- A binary value with a quote, a double quote, a backslash or NUL right after a byte of 0x80 or above, on some charsets. A session in Big5, CP932, GB18030, GBK or SJIS reads that byte and the driver's backslash as one character.
-- A binary value with a backslash right after a byte of 0x80 or above, where the driver writes in one of those charsets and the session reads another.
-
-The driver also finds the placeholders itself, reading the statement as a server without `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` does. So a statement whose strings those modes read otherwise runs only where the server Reylo read it on had neither, and the session has neither too. It refuses an array as well, which the driver writes as a list of values.
+- A non-ASCII value where the driver or the session uses a charset other than UTF-8.
+- An array, a stream parameter (pass its bytes instead), or a hand-written query without `marks`.
 
 ### PlanetScale
 
@@ -725,7 +720,7 @@ await db.transaction((tx) => getUser.run(tx, { id: 1 }));
 
 Use `@planetscale/database` 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
 
-The driver finds the placeholders itself, as `mariadb` does. So a statement whose strings `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` read otherwise is refused where the server Reylo read it on has either. So is an array, which the driver writes as a list of values.
+The driver finds the placeholders itself. So a statement whose strings `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` read otherwise is refused where the server Reylo read it on has either. So is an array, which the driver writes as a list of values.
 
 ### `Bun.sql`
 
