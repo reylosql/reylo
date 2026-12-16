@@ -1018,7 +1018,9 @@ impl MysqlWhole {
     /// none of its blocks binds the name in its database though another does, as where MySQL's
     /// rewritten statement leaves a merged subquery's table out.
     fn table(&self, aliases: &MysqlAliases, fold: bool) -> Result<Option<(String, String)>, ()> {
-        let [] | [_] = self.dbs.as_slice() else { return Err(()) };
+        if self.dbs.len() > 1 {
+            return Err(());
+        }
         let fits = |(db, _): &&(String, String)| self.dbs.first().is_none_or(|own| mysql_name(db, fold) == *own);
         for block in self.blocks.iter().chain([&0]) {
             let mut tables = aliases.get(block).and_then(|names| names.get(&self.name)).into_iter().flatten().filter(fits);
