@@ -1274,9 +1274,8 @@ fn counted(test: &Expr) -> Option<Vec<&Expr>> {
             (args, holds)
         }
         Expr::Between { expr, negated, low, high } => {
-            let args = count_args(expr)?;
-            let within = number(low)? == 0 && number(high).is_some();
-            (args, within != *negated)
+            let (args, low, _) = (count_args(expr)?, number(low)?, number(high)?);
+            (args, (low == 0) != *negated)
         }
         _ => return None,
     };
@@ -1771,6 +1770,9 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having count(amt) <= 3",
             "select sum(amt), json_arrayagg(id) from sales having 2 > count(amt)",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) <=> 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between 0 and ?",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between ? and 5",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) not between 1 and ?",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) > 1e-4",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) > ?",
             "select sum(amt), json_arrayagg(id) from sales having count(*) > 0 or true",
