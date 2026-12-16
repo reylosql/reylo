@@ -187,7 +187,7 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // MySQL types each `?` on its own.
     crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
-        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &crate::mysql_types::member_type, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
     })
 }
 

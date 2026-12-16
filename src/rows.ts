@@ -189,6 +189,8 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
       return check(asList(type), written, v, dialect, fail);
     case "enum":
       if (type.type.kind === "string") {
+        // Exactly a label: MySQL's JSON_TABLE reads other text as a label's position where it spells
+        // a number, and stores one it can't match as the empty error value with a warning alone.
         const labels = type.values.map((l) => l.value);
         if (typeof v === "string" && labels.includes(v)) return v;
         return fail(`is the enum ${type.label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
@@ -252,6 +254,12 @@ function integerRange(type: EngineType, dialect: Dialect): readonly [bigint, big
 }
 
 function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
+  // A SQLite BOOLEAN takes the truth value it returns or a number, as its parameter does
+  // (src/render.ts): the cast its reader writes would read text as the number its digits begin.
+  if (type.kind === "union" && columnKind(type, dialect) === "bool") {
+    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
+    return fail(`is ${written}, true or false, or a number; got ${describe(v)}.`);
+  }
   // A union is either, where the database decides by the value.
   if (type.kind === "union") {
     // -0 tries a float member first, which keeps its sign, where an integer member would write 0.

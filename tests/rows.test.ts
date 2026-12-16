@@ -243,6 +243,22 @@ test("a MySQL BIT member goes into the JSON as the integer its bits make, past 2
   assert.throws(() => prepareRows("r", one(8), [{ b: 5 }], "mysql", true), /"b" is bit\(8\), its bits' bytes, a Uint8Array; got 5\./);
 });
 
+test("an enum member takes exactly one of its labels, which MySQL would read as a position or store as its empty error value otherwise", () => {
+  const labels = (label: string) => ({ kind: "enum", type: { kind: "string" }, values: [{ value: "ready" }, { value: "done" }], label }) as EngineType;
+  const mysqlRows = structured(false, [["s", labels("enum"), "enum('ready','done')", false, false]]).rows;
+  assert.equal(prepareRows("r", mysqlRows, [{ s: "ready" }, { s: "done" }], "mysql", true).value, `[{"s":"ready"},{"s":"done"}]`);
+  for (const s of ["READY", "2", "0", "archived"]) assert.throws(() => prepareRows("r", mysqlRows, [{ s }], "mysql", true), new RegExp(`is the enum enum, one of "ready", "done"; got "${s}"\\.`));
+  const postgresRows = structured(false, [["s", labels("public.state"), "state", false, false]]).rows;
+  assert.throws(() => prepareRows("r", postgresRows, [{ s: "READY" }], "postgres", true), /is the enum public\.state, one of "ready", "done"; got "READY"\./);
+});
+
+test("a SQLite BOOLEAN member takes a truth value or a number, never text or bytes, which its cast would read as the number they begin with", () => {
+  const boolean = { kind: "union", members: [{ kind: "integer", bits: 64 }, { kind: "float" }, { kind: "string" }, { kind: "bytes" }], label: "boolean" } as EngineType;
+  const flags = structured(false, [["on_off", boolean, "boolean", false, false]]).rows;
+  assert.equal(prepareRows("r", flags, [{ on_off: true }, { on_off: false }, { on_off: 1 }, { on_off: 0 }, { on_off: 2.5 }], "sqlite", true).value, `[{"on_off":true},{"on_off":false},{"on_off":1},{"on_off":0},{"on_off":2.5}]`);
+  for (const on_off of ["true", "1abc", Uint8Array.of(0x12, 0x34), NaN]) assert.throws(() => prepareRows("r", flags, [{ on_off }], "sqlite", true), /"on_off" is boolean, true or false, or a number; got /);
+});
+
 test("a pgvector vector member takes an array of finite numbers, written as the text pgvector reads", () => {
   const itemsOf = structured(false, [
     ["embedding", pg("vector"), "vector(3)", false, false],

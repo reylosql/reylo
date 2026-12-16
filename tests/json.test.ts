@@ -526,15 +526,17 @@ test("MySQL: an insert's text member compares in the database's collation, from 
   }
 });
 
-test("MySQL: an insert's enum member matches its labels as the connection's collation does, in a database of any collation", { skip: mysqlLive }, async () => {
+test("MySQL: an insert's enum member takes exactly its labels, in a database of any collation, and other text is refused before it is sent", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_enum_labels", "create table e (id int primary key, s enum('ready','done') not null)");
   const root = project(own.url, "mysql2");
   try {
     await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
     const one = await built(root, "one", "insert into e :n::row(id int not null, s enum('ready','done') not null)\n");
     const many = await built(root, "many", "insert into e :n::rows(id int not null, s enum('ready','done') not null)\n");
-    await one.run(own.db, { n: { id: 1, s: "READY" } });
-    await many.run(own.db, { n: [{ id: 2, s: "Done" }] });
+    await one.run(own.db, { n: { id: 1, s: "ready" } });
+    await many.run(own.db, { n: [{ id: 2, s: "done" }] });
+    // MySQL would store "2" as the second label and "READY" as the first: the run time refuses each.
+    for (const s of ["READY", "2"]) await assert.rejects(one.run(own.db, { n: { id: 3, s } }), new RegExp(`one of "ready", "done"; got "${s}"`));
     assert.deepEqual(await own.rows("select id, s from e order by id"), [{ id: 1, s: "ready" }, { id: 2, s: "done" }]);
   } finally {
     await closeSessions();
