@@ -56,17 +56,15 @@ pub struct Reading {
     /// Whether it deletes or updates rows, which a foreign key's action carries to the rows that
     /// refer to them.
     pub cascades: bool,
+    /// Whether it writes rows of any table but its own variables', named or not: one a WITH query
+    /// or a derived table reads from another server, which no name of its says, too.
+    pub writes: bool,
 }
 
 impl Reading {
     /// Whether, as far as its tree says, it only reads.
     pub fn only_reads(&self) -> bool {
-        self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && self.made.is_empty() && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
-    }
-
-    /// Whether it writes rows of any table.
-    pub fn writes(&self) -> bool {
-        self.named.iter().chain(&self.called).chain(&self.temporary).any(|(_, a)| *a == Access::Write) || !self.made.is_empty()
+        !self.writes && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
     }
 }
 
@@ -104,6 +102,7 @@ struct Walk {
     /// Whether it may touch tables no name of its says: another server's, or another database's.
     unknown: bool,
     cascades: bool,
+    writes: bool,
     /// Whether an isolation level that holds its read locks is set: every read locks then.
     holds_reads: bool,
 }
@@ -177,6 +176,8 @@ impl Walk {
     /// alias or a WITH query is no table read.
     fn write(&mut self, target: &str, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
         let written = self.written(target, factors, &mut Vec::new());
+        // A target that stands for nothing named still writes a table.
+        self.writes |= written.is_empty() || written.iter().any(|n| n.called || !n.name.starts_with('@'));
         if let Some(f) = factor {
             if !(written.len() == 1 && written[0].name == target && !written[0].called) {
                 self.stand_ins.push(f as *const TableFactor);
@@ -194,7 +195,7 @@ impl Walk {
     fn into_reading(self) -> Reading {
         let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
         let hold = |access: Access| if self.holds_reads { access.max(Access::Readlock) } else { access };
-        let mut reading = Reading { made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, ..Reading::default() };
+        let mut reading = Reading { made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, writes: self.writes, ..Reading::default() };
         for (name, access) in self.named.iter().chain(&self.called).filter(|(n, _)| temporary(n)) {
             match reading.temporary.iter_mut().find(|(n, _)| n == name) {
                 Some((_, a)) => *a = (*a).max(hold(*access)),
@@ -207,7 +208,7 @@ impl Walk {
         // reach past the database, and on a write its triggers may do anything.
         if reading.unknown {
             reading.external = true;
-            if reading.writes() {
+            if reading.writes {
                 (reading.ddl, reading.transaction, reading.session) = (true, true, true);
             }
         }
@@ -363,6 +364,7 @@ impl Visitor for Walk {
                 self.ddl = true;
                 self.made.push(name.clone());
             }
+            self.writes = true;
             self.touch(name, Access::Write);
         }
         ControlFlow::Continue(())
@@ -681,7 +683,14 @@ mod tests {
         assert_eq!(flags(&reading("begin tran; select 1 as a; commit")), (false, true, false, false, false));
         assert_eq!(flags(&reading("use otherdb; select 1 as a")), (false, false, true, true, false));
         // A write to a table no name says may set off its triggers.
-        for sql in ["use otherdb; update dbo.jobs set n = 1", "update lnk.app.dbo.jobs set n = 1", "insert into openquery(lnk, 'select n from t') values (1)", "update openquery(lnk, 'select n from t') set n = 1"] {
+        for sql in [
+            "use otherdb; update dbo.jobs set n = 1",
+            "update lnk.app.dbo.jobs set n = 1",
+            "insert into openquery(lnk, 'select n from t') values (1)",
+            "update openquery(lnk, 'select n from t') set n = 1",
+            "with q as (select n from lnk.app.dbo.jobs) update q set n = 1",
+            "update d set n = 1 from (select n from lnk.app.dbo.jobs) d",
+        ] {
             assert_eq!(flags(&reading(sql)), (true, true, true, true, false), "{sql}");
         }
         assert_eq!(flags(&reading("exec dbo.p")), (true, true, true, true, true));

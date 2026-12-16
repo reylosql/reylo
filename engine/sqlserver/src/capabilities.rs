@@ -133,11 +133,11 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .collect();
     if !roots.is_empty() {
         match host.query(CATALOG, vec![json!(reading.cascades), json!(roots.concat())], Scope::Statement)? {
-            Ok(rows) => unknown |= reached(&rows, reading.ddl, reading.writes(), &mut capabilities),
+            Ok(rows) => unknown |= reached(&rows, reading.ddl, reading.writes, &mut capabilities),
             // A catalog the session may not read says nothing of what the names are.
             Err(_) => {
                 unknown = true;
-                unseen(reading.writes(), &mut capabilities);
+                unseen(reading.writes, &mut capabilities);
             }
         }
     }
