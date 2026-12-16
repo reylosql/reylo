@@ -1623,7 +1623,9 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
             // compares, since MySQL's lookup into a materialized BIT of any other width finds the
             // wrong rows (as a derived table's does), and a wider BIT compares as the same integer.
             let whole_bytes = |m: &Member| bit_width(m, dialect).filter(|width| width % 8 != 0).map(|width| width.div_ceil(8) * 8);
-            let in_bytes = |m: &Member| format!("reylo.bytes.{}", m.name);
+            // Named under `reylo.`, as the expansion's own columns are, by the member's place, so it
+            // is short whatever the member's name.
+            let in_bytes = |k: usize| format!("reylo.{k}");
             let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
@@ -1648,7 +1650,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     };
                     w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
                     if let Some(bytes) = whole_bytes(m).filter(|_| read) {
-                        w.push(&format!(", {} bit({bytes}) PATH {} ERROR ON ERROR", q(&in_bytes(m)), path(&m.name)));
+                        w.push(&format!(", {} bit({bytes}) PATH {} ERROR ON ERROR", q(&in_bytes(k)), path(&m.name)));
                     }
                 }
                 w.push(&format!(")) AS {alias}"));
@@ -1710,7 +1712,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     }
                     let read = match own(m) {
                         Some((_, collation)) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
-                        None if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(m))),
+                        None if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(k))),
                         None => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
@@ -2803,13 +2805,13 @@ mod tests {
         let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
         assert_eq!(
             expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql,
-            "select t.id from t join (SELECT `reylo.j`.`reylo.bytes.a` AS `a`, `reylo.j`.`b` AS `b` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`a` bit PATH '$.\"a\"' ERROR ON ERROR, `reylo.bytes.a` bit(8) PATH '$.\"a\"' ERROR ON ERROR, `b` bit(8) PATH '$.\"b\"' ERROR ON ERROR)) AS `reylo.j`) AS p on p.a = t.a"
+            "select t.id from t join (SELECT `reylo.j`.`reylo.0` AS `a`, `reylo.j`.`b` AS `b` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`a` bit PATH '$.\"a\"' ERROR ON ERROR, `reylo.0` bit(8) PATH '$.\"a\"' ERROR ON ERROR, `b` bit(8) PATH '$.\"b\"' ERROR ON ERROR)) AS `reylo.j`) AS p on p.a = t.a"
         );
         let sql = "select t.id from t join :p::rows(c bit(63)) as p on p.c = t.c";
-        assert!(expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql.contains("`c` bit(63) PATH '$.\"c\"' ERROR ON ERROR, `reylo.bytes.c` bit(64) PATH"));
+        assert!(expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql.contains("`c` bit(63) PATH '$.\"c\"' ERROR ON ERROR, `reylo.0` bit(64) PATH"));
         let sql = "insert into t :p::rows(a bit, c bit(63))";
         let insert = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default()).sql;
-        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH") && !insert.contains("reylo.bytes"), "{insert}");
+        assert!(insert.contains("`a` bit PATH") && insert.contains("`c` bit(63) PATH") && !insert.contains("`reylo.0`"), "{insert}");
     }
 
     #[test]

@@ -1566,6 +1566,9 @@ test("mysql: a structured parameter's BIT member finds its rows at a width a byt
     const one = await builtModule(own.url, "flag_by_b1", "select f.id from flags f join :key::row(b1 bit not null) as k on k.b1 = f.b1\n");
     const many = await builtModule(own.url, "flags_by_b3", "select f.id from flags f join :keys::rows(b3 bit(3) not null) as k on k.b3 = f.b3 order by f.id\n");
     const within = await builtModule(own.url, "flags_in_b1", "select id from flags where b1 in (select b1 from :keys::rows(b1 bit not null) as k) order by id\n");
+    // A member named as long as MySQL allows, whose byte-wide column is named apart from it.
+    const long = "m".repeat(64);
+    const named = await builtModule(own.url, "flags_by_long", `select f.id from flags f join :keys::rows(${long} bit(3) not null) as k on k.${long} = f.b3 order by f.id\n`);
     for (const [name, open] of [["mysql2", () => driver("mysql2/promise").createConnection(at)], ["mariadb", () => driver("mariadb").createConnection(at)]] as const) {
       const client = await open();
       try {
@@ -1574,6 +1577,7 @@ test("mysql: a structured parameter's BIT member finds its rows at a width a byt
         assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(5) }, { b3: Uint8Array.of(2) }] })) as object[]), [{ id: 1 }, { id: 2 }], `${name}: each BIT(3) finds its row`);
         assert.deepEqual(plain((await many.run(client, { keys: [{ b3: Uint8Array.of(7) }] })) as object[]), [], `${name}: a BIT(3) no row holds finds none`);
         assert.deepEqual(plain((await within.run(client, { keys: [{ b1: 1 }] })) as object[]), [{ id: 1 }], `${name}: IN finds the set bit`);
+        assert.deepEqual(plain((await named.run(client, { keys: [{ [long]: Uint8Array.of(2) }] })) as object[]), [{ id: 2 }], `${name}: a member of a 64-character name finds its row`);
         // The statement itself still refuses a value past the member's width, which the run time refuses before it, and a code generator that checks no width may send.
         await assert.rejects(client.query(many.sql, [JSON.stringify([{ b3: 8 }])]), /out of range/i, `${name}: the statement refuses 8 for a BIT(3)`);
       } finally {
