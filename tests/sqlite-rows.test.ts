@@ -131,7 +131,7 @@ test("sqlite: a migration between reads of a module on node:sqlite is read on th
   }
 });
 
-test("sqlite: node:sqlite's reads of many rows and of few hold the same values in the same rows, read as arrays where one of a statement's last four reads returned 16 rows or more", async () => {
+test("sqlite: node:sqlite's reads of many rows and of few hold the same values in the same rows, read as arrays where a statement's reads may be large", async () => {
   const setup = "create table big (id integer primary key, name text not null, price real, flag boolean not null, data blob); with recursive n(k) as (select 1 union all select k + 1 from n where k < 200) insert into big select k, 'item ' || k, case when k % 3 > 0 then k * 0.25 end, k % 2, case when k % 4 = 0 then zeroblob(k % 7) end from n";
   const { db, built, clients } = sqliteProject("reylo-rows-reads-", setup);
   try {
@@ -146,13 +146,23 @@ test("sqlite: node:sqlite's reads of many rows and of few hold the same values i
         for (const row of got) if (row.data !== null) assert.ok(row.data instanceof Uint8Array, name);
       }
     }
-    // Without a count of compilations, arrays from the first read, and objects from the fifth short read in a row until a read of 16 rows or more, after which arrays again.
+    // Without a count of compilations, a query that may return many rows reads arrays from its first read, and objects from the fifth short read in a row until a read of 16 rows or more, after which arrays again.
     const A = "arrays";
     const O = "objects";
     assert.deepEqual(clients["without stat()"].forms, [A, A, A, A, A, O, O, A, A, A, A, O, O, O, A, A, A]);
     assert.deepEqual(clients["counting its compilations"].forms, sizes.map(() => A));
     assert.deepEqual(clients["without setReturnArrays()"].forms, sizes.map(() => O));
     assert.deepEqual(clients["without columns()"].forms, sizes.map(() => O));
+    // A query that returns one row at most reads objects from its first read, which pay no columns() call, where its statement doesn't count its compilations.
+    const one = await built("one", "select id, name, price, flag, data from big where id = :n::int");
+    for (const [name, client] of Object.entries(clients)) {
+      const before = client === db ? 0 : (client as { forms: string[] }).forms.length;
+      for (const n of [1, 2, 3, 4, 5, 6]) {
+        const { doc: _, ...row } = expected(n).at(-1)!;
+        assert.deepEqual(one.runSync(client, { n }), row, name);
+      }
+      if (client !== db) assert.deepEqual((client as { forms: string[] }).forms.slice(before), Array(6).fill(name === "counting its compilations" ? A : O), name);
+    }
   } finally {
     db.close();
     await closeSessions();
