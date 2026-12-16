@@ -855,7 +855,13 @@ pub fn written_calls(lines: &[&str]) -> (Option<Vec<WrittenCall>>, Vec<String>) 
         out
     };
     let runs_as_read = |j: usize| j != 0 && matches!(tree.kind(j), "QUERY" | "UNION") && parent(j).is_none_or(|p| !TABLE_SECTIONS.contains(&tree.nodes[p].1));
-    let stand_in = |j: usize| (j + 1..tree.end(j)).any(|d| tree.nodes[d].1.starts_with("CONSTANT id: ") && tree.nodes[d].1.contains(" /*reylo "));
+    // The engine's stand-in for a parameter: `materialize(defaultValueOfTypeName('T /*reylo k*/'))`,
+    // whose value the type check also gives as a constant. A `materialize` of the statement's own
+    // around one makes a column of it.
+    let stand_in = |j: usize| {
+        let argument = tree.listed(j, "ARGUMENTS").filter(|args| args.len() == 1).map(|args| args[0]);
+        argument.is_some_and(|a| field(a, "function_name: ").as_deref() == Some("defaultValueOfTypeName") && (a + 1..tree.end(a)).any(|d| tree.nodes[d].1.starts_with("CONSTANT id: ") && tree.nodes[d].1.contains(" /*reylo ")))
+    };
     // Whether a column is among what the node at `i` computes with, a subquery's own left out.
     let column = |i: usize| {
         let mut d = i + 1;
