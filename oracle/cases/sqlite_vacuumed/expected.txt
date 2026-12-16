@@ -1,0 +1,9 @@
+add_word.sql: one (word: unknown) -> { rowid: INTEGER }
+boxes_at.sql: many (at: float(11,52)) -> { id: INT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, min_x: REAL(float(11,52) | string(UTF-8, ill-formed) | bytes), max_x: REAL(float(11,52) | string(UTF-8, ill-formed) | bytes) }
+search_notes.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER, excerpt: string(UTF-8, ill-formed)? }
+search_posts.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER, title: TEXT(string(UTF-8, ill-formed) | bytes) }
+search_published.sql: many (q: string(UTF-8, ill-formed)) -> { body: unknown? }
+search_quotes.sql: many (q: string(UTF-8, ill-formed)) -> { said: unknown?, who: unknown? }
+search_words.sql: many (q: string(UTF-8, ill-formed)) -> { rowid: INTEGER, word: unknown? }
+shapes.sql: many () -> { rowid: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes)?, area: unknown? }
+title.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(string(UTF-8, ill-formed) | bytes) }

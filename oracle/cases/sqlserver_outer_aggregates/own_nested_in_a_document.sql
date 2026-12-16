@@ -1,0 +1,1 @@
+select u.id, (select p.id, json_query((select sum(amount) as total from payments where user_id = p.user_id for json path, without_array_wrapper)) as paid from posts p where p.user_id = u.id for json path) as doc from users u

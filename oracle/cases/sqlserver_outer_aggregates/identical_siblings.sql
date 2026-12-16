@@ -1,0 +1,1 @@
+select c.id, (select count(amount) from orders where customer_id = c.id) as a, (select count(amount) from orders where customer_id = c.id) as b, (select count(c.id) from orders o where o.id = c.id) as d from customers c group by c.id

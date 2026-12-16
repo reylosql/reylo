@@ -61,7 +61,9 @@ impl Results {
             return;
         }
         match conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
+            // NULL already, which TiDB writes as an empty name.
             Ok(Some(None)) => self.0 = Held::Yes(None),
+            Ok(Some(Some(name))) if name.is_empty() => self.0 = Held::Yes(None),
             // A character set's name is letters, digits and underscores.
             Ok(Some(Some(name))) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
                 if conn.query_drop("set session character_set_results = NULL").await.is_ok() {
@@ -307,5 +309,47 @@ mod tests {
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 8), json!(12));
         assert_eq!(decoded(My::Bytes(b"12".to_vec()), 253), json!("12"));
         assert_eq!(decoded(My::NULL, 253), Value::Null);
+    }
+
+    /// A connection a caller lends, on the server `REYLO_TEST_MYSQL` names: its session keeps its
+    /// `character_set_results`, a set's name, NULL, or one the analysis can't read, and is sent a SET
+    /// only where there is a name to put back.
+    #[test]
+    fn a_lent_session_keeps_its_character_set_results() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else {
+            eprintln!("skipped: REYLO_TEST_MYSQL is not set");
+            return;
+        };
+        // Each with its own limit, which `sql_select_limit` leaves.
+        async fn setting(conn: &mut Conn) -> Option<String> {
+            conn.query_first("select @@session.character_set_results limit 1").await.unwrap().expect("a row")
+        }
+        async fn sets(conn: &mut Conn) -> u64 {
+            conn.query_first("select count_star from performance_schema.events_statements_summary_by_thread_by_event_name where thread_id = ps_current_thread_id() and event_name = 'statement/sql/set_option' limit 1").await.unwrap().expect("a row")
+        }
+        // Text in a set that only a prepare with no `character_set_results` names.
+        const SQL: &str = "select json_object('v', convert('a' using ucs2)) as v";
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut conn = Conn::from_url(&url).await.expect("the test server");
+            for (own, expected) in [(None, 0), (Some("latin1"), 2), (Some("utf8mb4"), 2)] {
+                conn.query_drop(format!("set session character_set_results = {}", own.unwrap_or("NULL"))).await.unwrap();
+                for _ in 0..2 {
+                    let before = sets(&mut conn).await;
+                    let analysis = analyze(&mut conn, SQL, &mut AnswerCache::default()).await.unwrap_or_else(|e| panic!("{own:?}: {e}"));
+                    assert!(analysis.diagnostics.iter().any(|d| d.message.contains("UTF-16")), "{own:?}: {:?}", analysis.diagnostics);
+                    assert_eq!(sets(&mut conn).await - before, expected, "{own:?}");
+                    assert_eq!(setting(&mut conn).await.as_deref(), own);
+                }
+            }
+            // The setting's read answers no row: nothing is set.
+            conn.query_drop("set session sql_select_limit = 0").await.unwrap();
+            let read: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.unwrap();
+            assert_eq!(read, None);
+            let before = sets(&mut conn).await;
+            let _ = analyze(&mut conn, SQL, &mut AnswerCache::default()).await;
+            assert_eq!(sets(&mut conn).await - before, 0);
+            assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
+            conn.disconnect().await.unwrap();
+        });
     }
 }

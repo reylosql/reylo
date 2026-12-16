@@ -206,7 +206,12 @@ export type Schema = { fingerprint: string; stamp: number | null };
 export interface Connection {
   /** The server's version, as the engine read it when the connection opened: `18.1`, `8.4.11`, and on SQLite the engine's own SQLite's, `3.50.2`. */
   readonly version: string;
-  analyze(sql: string): Promise<Analysis>;
+  /**
+   * A statement's analysis. With `scans: false`, the engine leaves out the plan of the tables the
+   * statement reads every row of, and the notes it gives a hover, which a descriptor has no place
+   * for (engine/native/src/lib.rs, `plans`).
+   */
+  analyze(sql: string, options?: { scans?: boolean }): Promise<Analysis>;
   /**
    * A statement's analysis, and whether `reylo/.cache/` may keep it under `label`, the fingerprint
    * the caller would keep it under: not where its answers came from replicas that did not show that
@@ -328,7 +333,7 @@ export class Engine extends EngineCore {
     }
     return {
       version,
-      analyze: async (sql) => (await ask({ op: "run", conn, sql })).analysis,
+      analyze: async (sql, options) => (await ask({ op: "run", conn, sql, ...(options?.scans === false && { scans: false }) })).analysis,
       analyzeFor: async (sql, label) => {
         const { analysis, kept, after, again } = await ask({ op: "run", conn, sql, ...(label !== undefined && { label }) });
         return { analysis, kept: kept !== false, ...(typeof after === "string" && { after }), ...(again === false && { again }) };

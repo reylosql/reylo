@@ -20,9 +20,10 @@
 //! A value written as a number, a string or `true` and `false` is typed by the SQL type it was
 //! written from, as on the other databases, and the run time reads the document as it is.
 
+use crate::levels::Levels;
 use crate::sqlserver::Described1;
 use reylo_engine_core::types::{Field, Kind, Slot, TupleType, Type};
-use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value};
+use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableWithJoins, Value};
 
 /// How many probes one statement may cost; past it its JSON is left untyped rather than turning
 /// one describe into dozens.
@@ -79,20 +80,21 @@ struct Level {
     outer: Vec<(String, Vec<String>)>,
 }
 
-#[derive(Default)]
-struct Builder {
+struct Builder<'a> {
     /// Per probe: its level and its value expressions.
     probes: Vec<(Level, Vec<Expr>)>,
     /// A value found no probe to go to, past [`MAX_PROBES`].
     too_many: bool,
+    /// Whose each subquery's aggregates are, which says whether it returns one row.
+    levels: &'a Levels<'a>,
 }
 
-/// Reads the JSON a statement's result columns build.
-pub fn plan(statement: &Statement) -> Plan {
+/// Reads the JSON a statement's result columns build, `levels` placing its subqueries' aggregates.
+pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Statement::Query(q) = statement else { return Plan::default() };
     let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
     let widths = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
-    let mut b = Builder::default();
+    let mut b = Builder { probes: Vec::new(), too_many: false, levels };
     let top = level(&select.from, &select.group_by, Vec::new());
     let mut top_probe = None;
     let columns: Vec<Option<Json>> = select.projection.iter().map(|item| item_expr(item).and_then(|e| b.shape(e, &top, &mut top_probe, true))).collect();
@@ -113,27 +115,12 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 
 /// A `SELECT`'s scope, from its `FROM` and `GROUP BY`.
 fn level(from: &[TableWithJoins], group_by: &GroupByExpr, outer: Vec<(String, Vec<String>)>) -> Level {
-    let mut names = Vec::new();
-    for t in from {
-        names.push(table_name(&t.relation));
-        for j in &t.joins {
-            names.push(table_name(&j.relation));
-        }
-    }
+    let names = crate::levels::names(from).iter().map(|n| n.to_ascii_lowercase()).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
     Level { from: from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", "), names, group_by, outer }
-}
-
-/// The name a `FROM` item gives its rows: its alias, else its table's last name.
-fn table_name(t: &TableFactor) -> String {
-    match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } => a.name.value.to_ascii_lowercase(),
-        TableFactor::Table { name, .. } => name.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()).unwrap_or_default(),
-        _ => String::new(),
-    }
 }
 
 /// The probe of a level's values: them, over its `FROM` and grouped as it is, and over the `FROM`s
@@ -163,7 +150,7 @@ fn probe_sql(l: &Level, values: &[Expr]) -> String {
     }
 }
 
-impl Builder {
+impl Builder<'_> {
     /// The value `e` adds to `level`'s probe, which this call makes where the level has none yet.
     fn value(&mut self, e: &Expr, level: &Level, probe: &mut Option<usize>) -> Json {
         let at = match *probe {
@@ -210,10 +197,6 @@ impl Builder {
                     FunctionArguments::List(list) => list.clauses.as_slice(),
                     _ => &[],
                 };
-                let arg = |a: &FunctionArg| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
-                    _ => None,
-                };
                 match name.as_str() {
                     "json_object" => {
                         let absent = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
@@ -228,15 +211,15 @@ impl Builder {
                     }
                     "json_array" => {
                         let skips_nulls = !clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull)));
-                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(&v, level, probe))).collect();
+                        let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level, probe))).collect();
                         Some(Json::Tuple { items: items?, skips_nulls })
                     }
                     // `json_query(x)` is the document `x` holds; a path picks part of it, which may be
                     // missing or no object or array, so NULL.
                     "json_query" => {
                         let inner = args.first().and_then(|a| arg(a))?;
-                        let whole = args.len() == 1 || args.get(1).and_then(|a| arg(a)).and_then(|p| text(&p)).is_some_and(|p| p.trim() == "$");
-                        match self.shape(&inner, level, probe, true) {
+                        let whole = args.len() == 1 || args.get(1).and_then(|a| arg(a)).and_then(text).is_some_and(|p| p.trim() == "$");
+                        match self.shape(inner, level, probe, true) {
                             Some(s) if whole => Some(s),
                             _ => Some(Json::Any { nullable: true }),
                         }
@@ -248,15 +231,15 @@ impl Builder {
                         let (first, empty) = (arg(args[0])?, arg(args[1])?);
                         // Inside a document a `without_array_wrapper` subquery stays text, and so
                         // does `isnull` of it.
-                        let mut inner = &first;
+                        let mut inner = first;
                         while let Expr::Nested(e) = inner {
                             inner = e;
                         }
                         if !top && matches!(inner, Expr::Subquery(q) if is_for_json(q) && unwrapped(q)) {
-                            return Some(Json::Text { nullable: text(&empty).is_none() });
+                            return Some(Json::Text { nullable: text(empty).is_none() });
                         }
-                        let mut s = self.shape(&first, level, probe, true)?;
-                        match (&mut s, text(&empty).as_deref()) {
+                        let mut s = self.shape(first, level, probe, true)?;
+                        match (&mut s, text(empty).as_deref()) {
                             (Json::Array { .. }, Some("[]")) => {}
                             (Json::Object { keys, .. }, Some("{}")) => keys.iter_mut().for_each(|k| k.absent = true),
                             _ => return None,
@@ -282,7 +265,7 @@ impl Builder {
     /// document, as `without_array_wrapper` over several rows writes objects one after another.
     fn for_json(&mut self, q: &Query, around: &Level) -> Option<Json> {
         let Some(ForClause::Json { for_json, root, include_null_values, without_array_wrapper }) = &q.for_clause else { return Some(Json::Any { nullable: true }) };
-        if *without_array_wrapper && !one_row(q) {
+        if *without_array_wrapper && !one_row(q, self.levels) {
             return None;
         }
         let SetExpr::Select(select) = q.body.as_ref() else { return Some(Json::Any { nullable: true }) };
@@ -344,11 +327,19 @@ fn unwrapped(q: &Query) -> bool {
     matches!(q.for_clause, Some(ForClause::Json { without_array_wrapper: true, .. }))
 }
 
-/// Whether a subquery returns at most one row on its face: `top 1`, an aggregate with no
-/// `GROUP BY`, or no `FROM`.
-fn one_row(q: &Query) -> bool {
+/// Whether a subquery returns at most one row on its face ([`crate::cardinality::on_face`]).
+fn one_row(q: &Query, levels: &Levels) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
-    crate::cardinality::at_most_one_row(q, s)
+    crate::cardinality::on_face(q, s, levels) != reylo_engine_core::types::Cardinality::Many
+}
+
+/// An argument written as an expression, as the statement holds it: a subquery among them is the
+/// statement's own, whose place [`crate::levels`] finds it by.
+fn arg(a: &FunctionArg) -> Option<&Expr> {
+    match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// A string literal's text, as a key or an empty document is written.
@@ -437,7 +428,7 @@ mod tests {
     use sqlparser::parser::Parser;
 
     fn planned(sql: &str) -> Plan {
-        plan(&Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap())
+        plan(&Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap(), &Levels::text())
     }
 
     #[test]
@@ -488,6 +479,35 @@ mod tests {
         assert!(matches!(p.columns[2], Some(Json::Object { nullable: false, .. })));
         // The empty object has none of the keys.
         assert!(matches!(&p.columns[3], Some(Json::Object { keys, nullable: false, .. }) if keys.iter().all(|k| k.absent)));
+    }
+
+    #[test]
+    fn an_aggregate_of_the_query_around_returns_no_one_object() {
+        // The server refusing the subquery's aggregates in its WHERE as `refuses` says.
+        let unwrapped = |sql: &str, refuses: bool| {
+            let statement = Parser::parse_sql(&MsSqlDialect {}, &format!("select ({sql} for json path, without_array_wrapper) as doc from users u")).unwrap().pop().unwrap();
+            let levels = Levels::new(Some(&statement), |_| Some(refuses));
+            plan(&statement, &levels).columns.pop().unwrap()
+        };
+        // Its own aggregates: one row, one object, whatever the server says.
+        assert!(matches!(unwrapped("select count(*) as n, max(p.at) as last from posts p where p.user_id = u.id", false), Some(Json::Object { .. })));
+        // The query around's: a row per post, an object each, no one document.
+        assert_eq!(unwrapped("select count(u.id) as n from posts p where p.user_id = u.id", false), None);
+        // A bare column only the server places: in the subquery's FROM, or not.
+        let sum = "select sum(score) as total from posts where user_id = u.id";
+        assert!(matches!(unwrapped(sum, true), Some(Json::Object { .. })));
+        assert_eq!(unwrapped(sum, false), None);
+        // The subquery inside `isnull` and `json_query` is the one the server is asked of.
+        for sql in ["select isnull((select sum(score) as total from posts where user_id = u.id for json path, without_array_wrapper), '{}') as doc from users u", "select json_query((select sum(score) as total from posts where user_id = u.id for json path, without_array_wrapper)) as doc from users u"] {
+            let statement = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
+            let asked = std::cell::Cell::new(0);
+            let levels = Levels::new(Some(&statement), |_| {
+                asked.set(asked.get() + 1);
+                Some(true)
+            });
+            assert!(matches!(plan(&statement, &levels).columns.as_slice(), [Some(Json::Object { .. })]), "{sql}");
+            assert_eq!(asked.get(), 1, "{sql}");
+        }
     }
 
     #[test]

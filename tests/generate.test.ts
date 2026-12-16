@@ -3,10 +3,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { build } from "esbuild";
 import { PLAY_USAGE } from "../src/play.ts";
 import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
@@ -99,7 +100,9 @@ test("reylo generate typescript writes one module that type-checks with no conte
   const text = readFileSync(join(root, "src", "queries.ts"), "utf8");
   assert.match(text, /^\/\/ Written by `reylo generate -g typescript` from src\/\*\*\/\*\.sql: edit the queries and run it again, never this file\.\n/);
   // The statement's leading comment documents its export, as it does an import's.
-  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = reylo\.defineSqliteQuery\(\{\n  sql: /);
+  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.defineSqliteQuery\(\{\n  sql: /);
+  // The cast references the namespace members declared right below rather than repeating the same types inline.
+  assert.match(text, /\}\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
   // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
   assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
@@ -354,6 +357,70 @@ test("Postgres: a codec's library is found where the module imports it, not only
     await closeSessions();
     await drop();
   }
+});
+
+test("reylo generate typescript marks definitions pure so bundlers drop unused queries, and compiles with declarations", async () => {
+  const root = project(
+    {
+      "src/queries/get_user.sql": "select id, name from users where id = :id\n",
+      "src/queries/list_users.sql": "select id, name, bio from users where bio is not null order by id\n",
+      "src/app.ts": [
+        `import { getUser } from "./queries.ts";`,
+        `export type UserParams = getUser.Params;`,
+        `export type UserRow = getUser.Row;`,
+        `export type UserError = getUser.QueryError;`,
+        `export const run = (db: import("node:sqlite").DatabaseSync, id: number) => getUser.runSync(db, { id });`,
+        ``,
+      ].join("\n"),
+    },
+    { sqlite: SQLITE },
+  );
+  const r = reylo(root, ["generate", "-g", "typescript", "src/queries", "--out", "src/queries.ts"]);
+  assert.equal(r.status, 0, r.err);
+  // Declaration emit succeeds when the generated cast references namespace members.
+  writeFileSync(join(root, "tsconfig.decl.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", strict: true, rootDir: "src", declaration: true, emitDeclarationOnly: true, outDir: "types", skipLibCheck: true, allowImportingTsExtensions: true, erasableSyntaxOnly: true, verbatimModuleSyntax: true, noUnusedLocals: true, typeRoots: [join(ROOT, "node_modules", "@types")], types: ["node"] }, include: ["src/**/*.ts"], exclude: ["node_modules"] }));
+  const decl = spawnSync(process.execPath, [TSC, "-p", "tsconfig.decl.json", "--pretty", "false"], { cwd: root, encoding: "utf8" });
+  assert.equal((decl.stdout + decl.stderr).trim(), "");
+  // Bundling an entry that imports only getUser drops listUsers completely.
+  const bundled = await build({
+    entryPoints: [join(root, "src", "app.ts")],
+    bundle: true,
+    minify: true,
+    platform: "node",
+    format: "esm",
+    write: false,
+    alias: { "reylo/module": join(ROOT, "src", "module.ts"), reylo: join(ROOT, "src", "index.ts") },
+    logLevel: "silent",
+  });
+  const code = bundled.outputFiles[0]!.text;
+  assert.match(code, /get_user\.sql/);
+  assert.doesNotMatch(code, /list_users\.sql|bio is not null/);
+});
+
+test("reylo generate typescript omits EXPLAIN scan notes while keeping them in the cache and preserving non-scan notes", () => {
+  // Filtering on unindexed `name` produces a `reads every row` warning in `reylo lint`,
+  // which must stay out of committed generated `.ts` output while still populating `reylo/.cache/`
+  // so editor hovers continue to show it.
+  const root = project({ "src/by_name.sql": "select id from users where name = :name\n" }, { sqlite: SQLITE });
+  const online = reylo(root, ["generate", "-g", "typescript", "src", "--out", "src/queries.ts"]);
+  assert.equal(online.status, 0, online.err);
+  assert.doesNotMatch(readFileSync(join(root, "src", "queries.ts"), "utf8"), /reads every row/);
+  const cacheDir = join(root, "reylo", ".cache", "queries");
+  const entryFile = readdirSync(cacheDir).find((f) => f.endsWith(".json"));
+  assert.ok(entryFile);
+  const entryPath = join(cacheDir, entryFile);
+  const entry = JSON.parse(readFileSync(entryPath, "utf8")) as { analysis: { notes?: string[] } };
+  assert.ok(entry.analysis.notes?.some((n) => n.includes("SQLite reads every row of users:")), JSON.stringify(entry.analysis.notes));
+  // Deterministic non-scan notes (such as nesting-depth caveats) stay in generated doc comments,
+  // while cached scan notes remain omitted on offline runs too.
+  entry.analysis.notes = [...(entry.analysis.notes ?? []), "Statement nests past the analysis depth limit."];
+  writeFileSync(entryPath, JSON.stringify(entry));
+  writeFileSync(join(root, ".env"), "");
+  const offline = reylo(root, ["generate", "-g", "typescript", "src", "--out", "src/offline.ts"]);
+  assert.equal(offline.status, 0, offline.err);
+  const offlineText = readFileSync(join(root, "src", "offline.ts"), "utf8");
+  assert.doesNotMatch(offlineText, /reads every row/);
+  assert.match(offlineText, /Statement nests past the analysis depth limit\./);
 });
 
 test("the help reylo generate typescript and reylo play print fits 80 columns, as the native commands' does", () => {
