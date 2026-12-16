@@ -292,20 +292,27 @@ test("importing only sql from a bundler .sql module drops definePostgresQuery an
       join(dir, "q.mjs"),
       `import { definePostgresQuery, readNumber, pgDriver } from "reylo/module";\nexport const sql = "select 1 as n";\nexport const raw = "select 1 as n\\n";\nexport const params = [];\nexport default /* @__PURE__ */ definePostgresQuery({ sql: raw, params, cardinality: "one", text: sql, columns: [["n", "int"]], readers: { int: readNumber }, drivers: [pgDriver] });\n`,
     );
-    const { metafile, outputFiles } = await build({
-      stdin: { contents: `import { sql } from "./q.mjs";\nexport { sql };\n`, resolveDir: dir },
-      bundle: true,
-      minify: true,
-      platform: "node",
-      format: "esm",
-      write: false,
-      metafile: true,
-      alias: ALIAS,
-      logLevel: "silent",
-    });
-    const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
-    assert.deepEqual(files, []);
-    assert.match(outputFiles[0]!.text, /select 1 as n/);
+    writeFileSync(
+      join(dir, "mssql_q.mjs"),
+      `import { defineSqlserverQuery } from "reylo/module";\nimport ReyloMssql from "mssql";\nexport const sql = "select @p1 as n";\nexport const raw = "select :id as n\\n";\nexport const params = ["id"];\nexport default /* @__PURE__ */ defineSqlserverQuery({ sql: raw, params, cardinality: "one", text: sql, order: ["id"], columns: [["n", "int"]], libraries: { get mssql() { return ReyloMssql.TYPES; } } });\n`,
+    );
+    for (const [file, pattern] of [["./q.mjs", /select 1 as n/], ["./mssql_q.mjs", /select @p1 as n/]] as const) {
+      const { metafile, outputFiles } = await build({
+        stdin: { contents: `import { sql } from ${JSON.stringify(file)};\nexport { sql };\n`, resolveDir: dir },
+        bundle: true,
+        minify: true,
+        platform: "node",
+        format: "esm",
+        external: ["mssql"],
+        write: false,
+        metafile: true,
+        alias: ALIAS,
+        logLevel: "silent",
+      });
+      const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
+      assert.deepEqual(files, [], file);
+      assert.match(outputFiles[0]!.text, pattern, file);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

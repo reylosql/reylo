@@ -1464,8 +1464,9 @@ mod tests {
 
     #[test]
     fn is_note_matches_only_scan_notes() {
-        for db in ["Postgres", "MySQL", "SQLite"] {
-            let mut analysis = reylo_engine_core::api::Analysis::default();
+        for dialect in [crate::Dialect::Postgres, crate::Dialect::Mysql, crate::Dialect::Sqlite] {
+            let db = dialect.title();
+            let mut analysis = reylo_engine_core::analysis::bare_of("select 1", dialect, Vec::new());
             let scan = Scan { table: "calls".into(), alias: None, join: false, condition: Some("status = :status".into()), columns: vec![] };
             note(&mut analysis, &[scan], db);
             assert_eq!(analysis.notes.len(), 1);

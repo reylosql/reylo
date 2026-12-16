@@ -845,7 +845,9 @@ pub(crate) fn module_definition(m: &ModuleInput<'_>, names: &DefinitionNames<'_>
         handed.push("inet: ReyloIpAddress");
     }
     if m.dialect == Dialect::Sqlserver && !items(&m.analysis["params"]).is_empty() {
-        handed.push("mssql: ReyloMssql.TYPES");
+        // Defer reading `ReyloMssql.TYPES` until execution so bundlers treat the call as pure and
+        // can tree-shake unused SQL Server queries when `mssql` is external.
+        handed.push("get mssql() { return ReyloMssql.TYPES; }");
     }
     let text = compiled_text(m.analysis);
     let structured: Vec<Value> = items(&m.analysis["structured"])
