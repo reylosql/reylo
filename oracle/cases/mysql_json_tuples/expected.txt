@@ -9,6 +9,7 @@ division.sql: many () -> { doc: json [number(decimal)?, number(decimal)?, int64?
 duplicate_key.sql: one () -> { doc: json [{ a: any }] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 empty.sql: many () -> { doc: json never[], again: json never[] }
 fallback.sql: many () -> { doc: json [int32, number(decimal)], other: json [string] }
+guard_column_top.sql: at_most_one () -> { doc: json number(decimal)[], pair: text }
 guard_json.sql: many () -> { doc: json [string, int32[], int32[], [int32][]] }
 guard_text.sql: many () -> { doc: json [string, any] }
 guard_text_object.sql: many () -> { doc: json { pair: any, ids: any } }

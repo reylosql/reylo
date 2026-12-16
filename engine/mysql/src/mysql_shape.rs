@@ -66,7 +66,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone() };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), in_document: false };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -460,6 +460,10 @@ struct Builder<'a> {
     rowless: HashSet<usize>,
     /// The statement's WINDOW clause, which an OVER clause of its own SELECT names windows of.
     windows: Vec<ast::NamedWindowDefinition>,
+    /// Whether the walk stands inside a document a constructor writes, where a value is written by
+    /// the type MySQL gives it, which nothing but the engine's reading of it says: outside one, the
+    /// statement's own column type is checked ([`crate::mysql`]).
+    in_document: bool,
 }
 
 /// How a JSON function reads the value it writes, which decides whether a truth value is
@@ -673,23 +677,26 @@ impl Builder<'_> {
                         let window = usize::from(f.over.is_some());
                         self.in_aggregate += 1;
                         self.in_window += window;
+                        let in_document = std::mem::replace(&mut self.in_document, true);
                         let items = self.walk_as(args[0], Reads::Copy);
+                        self.in_document = in_document;
                         self.in_aggregate -= 1;
                         self.in_window -= window;
                         Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
                     }
                     // The value is the first argument that is not NULL, of the type MySQL gives all
                     // of them together: text where one of them is no JSON, which a document holds as
-                    // a string ([`json_typed`]). A constructor that is never NULL is the value
-                    // whatever follows it, where all of it is JSON; one that may be NULL keeps its
-                    // shape only where every other argument has it too, which the engine knows of
-                    // an empty array alone: `json_array(null)` has an item that is null, a `?` is
-                    // whatever is bound, and `cast('x' as date)` is NULL.
+                    // a string ([`json_typed`]), and the statement's column type shows at the top. A
+                    // constructor that is never NULL is the value whatever follows it, inside a
+                    // document where all of that is JSON; one that may be NULL keeps its shape only
+                    // where every other argument has it too, which the engine knows of an empty
+                    // array alone: `json_array(null)` has an item that is null, a `?` is whatever is
+                    // bound, and `cast('x' as date)` is NULL.
                     "coalesce" | "ifnull" => {
                         let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
                         match self.walk(first) {
                             Shape::Array { items, non_null: false, distinct } if args.len() > 1 && args[1..].iter().all(|a| is_empty_array(a)) => Shape::Array { items, non_null: true, distinct },
-                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }) if args[1..].iter().all(|a| json_typed(a)) => shape,
+                            shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }) if !self.in_document || args[1..].iter().all(|a| json_typed(a)) => shape,
                             shape if args.len() == 1 => shape,
                             _ => Shape::Unknown,
                         }
@@ -864,7 +871,10 @@ impl Builder<'_> {
     /// among the call's arguments ([`Reads::Split`]).
     fn values<'e>(&mut self, e: &Expr, values: impl IntoIterator<Item = &'e Expr>) -> Vec<Shape> {
         let reads = if self.splits(e) { Reads::Split } else { Reads::Itself };
-        values.into_iter().map(|v| self.walk_as(v, reads)).collect()
+        let in_document = std::mem::replace(&mut self.in_document, true);
+        let shapes = values.into_iter().map(|v| self.walk_as(v, reads)).collect();
+        self.in_document = in_document;
+        shapes
     }
 
     /// Walk a value that the function writing it reads as `reads`.
@@ -1242,7 +1252,7 @@ fn json_typed(e: &Expr) -> bool {
         Expr::Nested(inner) => json_typed(inner),
         Expr::Cast { data_type: DataType::JSON, .. } => true,
         Expr::Function(f) => match name(f).as_str() {
-            "json_object" | "json_array" | "json_arrayagg" => true,
+            "json_object" | "json_array" | "json_arrayagg" | "json_objectagg" => true,
             "coalesce" | "ifnull" => args(f).is_some_and(|a| a.iter().all(|x| json_typed(x))),
             _ => false,
         },
@@ -1449,13 +1459,23 @@ mod tests {
             assert_eq!(shape(&format!("coalesce(json_arrayagg(u.id), {guard})")), None, "{guard}");
         }
         assert_eq!(shape("coalesce((select json_object('id', p.id) from posts p limit 1), json_object())"), None);
-        // A constructor that is never NULL is the value whatever follows it, where that is JSON too:
-        // any other argument makes the guard text, and a parameter may be sent as text.
-        assert!(matches!(shape("coalesce(json_object('id', u.id), json_object())"), Some(Shape::Object { non_null: true, .. })));
-        assert!(matches!(shape("ifnull(json_array(u.id), cast('[]' as json))"), Some(Shape::Tuple { non_null: true, .. })));
+        // A constructor that is never NULL is the value whatever follows it. At the top, the
+        // statement's column type says whether MySQL keeps the guard JSON; inside a document only
+        // JSON after it does, since any other argument makes the guard text, and a parameter may
+        // be sent as text.
+        assert!(matches!(shape("coalesce(json_object('id', u.id), ?)"), Some(Shape::Object { non_null: true, .. })));
+        assert!(matches!(shape("coalesce(json_object('id', u.id), u.name)"), Some(Shape::Object { non_null: true, .. })));
+        let inner = |guard: &str| match shape(&format!("json_array({guard})")) {
+            Some(Shape::Tuple { items, .. }) => items.into_iter().next(),
+            other => panic!("{guard}: {other:?}"),
+        };
+        assert!(matches!(inner("coalesce(json_object('id', u.id), json_object())"), Some(Shape::Object { non_null: true, .. })));
+        assert!(matches!(inner("ifnull(json_array(u.id), cast('[]' as json))"), Some(Shape::Tuple { non_null: true, .. })));
         for fallback in ["?", "'{}'", "u.name", "null", "coalesce(json_object(), '{}')"] {
-            assert_eq!(shape(&format!("coalesce(json_object('id', u.id), {fallback})")), None, "{fallback}");
+            assert_eq!(inner(&format!("coalesce(json_object('id', u.id), {fallback})")), Some(Shape::Unknown), "{fallback}");
         }
+        let aggregated = shape("json_arrayagg(coalesce(json_object('id', u.id), '{}'))");
+        assert!(matches!(&aggregated, Some(Shape::Array { items, .. }) if **items == Shape::Unknown), "{aggregated:?}");
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");
