@@ -6,12 +6,14 @@ import { test } from "node:test";
 import { tracingChannel } from "node:diagnostics_channel";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import type { QueryTrace } from "../src/index.ts";
-import { closeSessions, driver, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
+import { DecodeError } from "../src/values.ts";
+import { defineQuery, type QueryTrace } from "../src/index.ts";
+import { closeSessions, driver, handWritten, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
 
 // Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
@@ -481,5 +483,175 @@ test("mysql: a migration between two runs of a module on one client is read on t
     for (let i = 0; i < 2; i++) assert.deepEqual(await things.run(own.db), [{ id: 1, label: "a", extra: null, flag: false }]);
   } finally {
     await own.drop();
+  }
+});
+
+/**
+ * A node:sqlite database whose statements answer `changed` of StatementSync's methods otherwise
+ * (undefined: they lack it), as a wrapper around one or an older Node may, whose reads hand back
+ * `rows` of what node:sqlite read, and that records the form, arrays or objects, each read returned.
+ */
+function nodeSqliteWith(db: DatabaseSync, changed: Record<string, unknown>, rows = (read: unknown[]) => read) {
+  const forms = new Set<"arrays" | "objects">();
+  const prepare = (text: string) => {
+    const st = db.prepare(text);
+    let arrays = false;
+    return new Proxy(st, {
+      get(target, key) {
+        if (typeof key === "string" && Object.hasOwn(changed, key)) return changed[key];
+        if (key === "setReturnArrays") return (on: boolean) => target.setReturnArrays((arrays = on));
+        if (key === "all")
+          return (...values: SQLInputValue[]) => {
+            forms.add(arrays ? "arrays" : "objects");
+            return rows(target.all(...values));
+          };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  return { prepare, forms };
+}
+
+/** A SQLite project on `app.db` in a directory of its own, with `setup` run there, and the module a build step writes for a statement, imported. */
+function sqliteProject(prefix: string, setup: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec(setup);
+  const built = async (name: string, sql: string) => {
+    writeFileSync(join(root, `${name}.sql`), sql);
+    const { code } = await sqlModule(join(root, `${name}.sql`), sql);
+    writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+  };
+  // Each way a node:sqlite database's statements may read: its own, which count their compilations from Node 26; without that count, as on Node 24; with a count that throws; and with no way to read arrays, or to name their columns.
+  const clients = {
+    "node:sqlite": db,
+    "without stat()": nodeSqliteWith(db, { stat: undefined }),
+    "with a stat() that throws": nodeSqliteWith(db, { stat: () => { throw new TypeError("no such statistic"); } }),
+    "without setReturnArrays()": nodeSqliteWith(db, { setReturnArrays: undefined }),
+    "without columns()": nodeSqliteWith(db, { columns: undefined }),
+  };
+  return { db, built, clients };
+}
+
+test("sqlite: a migration between runs of a module on node:sqlite is read on the next, under the names node:sqlite gives, by a generated module and by queries defined by hand on its text", async () => {
+  const { db, built, clients } = sqliteProject("reylo-drift-sqlite-", "create table items (id integer primary key, name text, price real); insert into items values (1, 'a', 1.5), (2, null, 2.5)");
+  try {
+    const items = await built("items", "select * from items order by id");
+    // The same text defined by hand, sharing Reylo's statement with the module's: with columns of its own, which read the id as text, and with none.
+    const asText = defineQuery({ dialect: "sqlite", ...handWritten(items.sql, "sqlite"), cardinality: "many", columns: [["id", "text"], ["name", "text"], ["price", "float"]] } as never) as any;
+    const untyped = defineQuery({ dialect: "sqlite", ...handWritten(items.sql, "sqlite"), cardinality: "many" } as never) as any;
+    // node:sqlite's own rows, as plain objects, its integers read as BigInts as Reylo's statement reads them: what each query returns, with each column it declares, by name, read by that column's kind (the id a number, or its text), and a column it declares none of as read. A query that declares none reads each integer as a number.
+    const read = (declared: Record<string, (v: bigint) => unknown> | undefined) => () => {
+      const st = db.prepare(items.sql);
+      st.setReadBigInts(true);
+      return (st.all() as Record<string, unknown>[]).map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v !== "bigint" ? v : declared === undefined ? Number(v) : (declared[k] ?? ((x: bigint) => x))(v)])));
+    };
+    const expected = new Map<any, () => Record<string, unknown>[]>([
+      [items, read({ id: Number })],
+      [asText, read({ id: String })],
+      [untyped, read(undefined)],
+    ]);
+    const migrations = [
+      "",
+      "alter table items add column qty integer default 7",
+      "alter table items rename column name to label",
+      "alter table items drop column qty",
+      "alter table items rename column label to name",
+      "pragma full_column_names = on; pragma short_column_names = off",
+      "pragma full_column_names = off; pragma short_column_names = on",
+      "create table moved (id integer primary key, price real, name text); insert into moved select id, price, name from items; drop table items; alter table moved rename to items",
+    ];
+    for (const migration of migrations) {
+      db.exec(migration);
+      for (const [name, client] of Object.entries(clients)) {
+        for (const [query, rows] of expected) {
+          for (let i = 0; i < 2; i++) {
+            const got = query.runSync(client) as Record<string, unknown>[];
+            const want = rows();
+            assert.deepEqual(got, want, `${name}, after ${JSON.stringify(migration)}`);
+            assert.deepEqual(Object.keys(got[0]!), Object.keys(want[0]!), `${name}, after ${JSON.stringify(migration)}`);
+          }
+        }
+      }
+    }
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("sqlite: node:sqlite's reads of many rows and of few, as arrays or as objects, hold the same values in the same rows", async () => {
+  const setup = "create table big (id integer primary key, name text not null, price real, flag boolean not null, data blob); with recursive n(k) as (select 1 union all select k + 1 from n where k < 200) insert into big select k, 'item ' || k, case when k % 3 > 0 then k * 0.25 end, k % 2, case when k % 4 = 0 then zeroblob(k % 7) end from n";
+  const { db, built, clients } = sqliteProject("reylo-reads-sqlite-", setup);
+  try {
+    const big = await built("big", "select id, name, price, flag, data, json_object('id', id, 'on', json(case when flag then 'true' else 'false' end)) as doc from big where id <= :n::int order by id");
+    const expected = (n: number) =>
+      (db.prepare("select id, name, price, flag, data from big where id <= ? order by id").all(n) as Record<string, any>[]).map((r) => ({ id: r.id, name: r.name, price: r.price, flag: r.flag === 1, data: r.data, doc: { id: r.id, on: r.flag === 1 } }));
+    // Reads that switch a statement without a count of its compilations between arrays and objects, and back.
+    const sizes = [100, 1, 2, 0, 3, 1, 50, 1, 1, 1, 1, 1, 1, 64, 2, 200, 0];
+    for (const [name, client] of Object.entries(clients)) {
+      for (const n of sizes) {
+        const got = big.runSync(client, { n }) as Record<string, unknown>[];
+        assert.deepEqual(got, expected(n), `${name}, ${n} rows`);
+        for (const row of got) if (row.data !== null) assert.ok(row.data instanceof Uint8Array, name);
+      }
+    }
+    assert.deepEqual([...clients["without stat()"].forms].sort(), ["arrays", "objects"]);
+    assert.deepEqual([...clients["without setReturnArrays()"].forms], ["objects"]);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("sqlite: node:sqlite's rows read by position keep the last column of each name at the first's place, a column named __proto__ as their own, refuse what its objects refuse, and run a write once", async () => {
+  const setup = "create table t (flag boolean, n integer, big integer); insert into t values (2, 1, 9007199254740993); create table log (id integer primary key, at text not null)";
+  const { db, built, clients } = sqliteProject("reylo-shapes-sqlite-", setup);
+  try {
+    // The first `b` is a truth value holding 2, which Reylo refuses where a row keeps it: the row keeps the second.
+    const shadowed = await built("shadowed", `select flag as b, n as b, n as "__proto__", n as c from t`);
+    const huge = await built("huge", "select big from t");
+    const write = await built("write", "insert into log (at) values (:at) returning id, at");
+    let written = 0;
+    let refused: Error | undefined;
+    for (const [name, client] of Object.entries(clients)) {
+      for (let i = 0; i < 2; i++) {
+        const [row] = shadowed.runSync(client) as Record<string, unknown>[];
+        assert.deepEqual(Object.keys(row!), ["b", "__proto__", "c"], name);
+        assert.equal(row!.b, 1, name);
+        assert.equal(Object.getOwnPropertyDescriptor(row, "__proto__")?.value, 1, name);
+        assert.equal(Object.getPrototypeOf(row), Object.prototype, name);
+        assert.throws(() => huge.runSync(client), (e: Error) => {
+          refused ??= e;
+          return e instanceof DecodeError && /: Column "big" holds 9007199254740993, /.test(e.message) && e.message === refused.message;
+        }, name);
+        const at = `${name} ${i}`;
+        assert.deepEqual(write.runSync(client, { at }), { id: ++written, at }, name);
+        assert.equal((db.prepare("select count(*) as n from log").get() as { n: number }).n, written, name);
+      }
+    }
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("sqlite: a node:sqlite row as wide as its statement's columns were before a schema change compiled it again, as some Nodes read one, holds the first of its columns now, under their names", async () => {
+  const { db, built } = sqliteProject("reylo-width-sqlite-", "create table items (id integer primary key, name text, price real); insert into items values (1, 'a', 1.5)");
+  try {
+    const items = await built("items", "select id, name, price from items order by id");
+    // Node 24 before 24.20, 25, and 26 before 26.6 count the columns before the read that compiles the statement again: a row one narrower, as after a column was added, and one wider, its last value past the columns, as after one was dropped.
+    const narrower = nodeSqliteWith(db, {}, (read) => read.map((row) => (Array.isArray(row) ? row.slice(0, -1) : row)));
+    const wider = nodeSqliteWith(db, {}, (read) => read.map((row) => (Array.isArray(row) ? [...row, null] : row)));
+    assert.deepEqual(items.runSync(narrower), [{ id: 1, name: "a" }]);
+    assert.deepEqual([...narrower.forms], ["arrays"]);
+    assert.deepEqual(items.runSync(wider), [{ id: 1, name: "a", price: 1.5 }]);
+  } finally {
+    db.close();
+    await closeSessions();
   }
 });
