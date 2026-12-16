@@ -29,17 +29,17 @@ use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWi
 
 /// Which names are views' ([`crate::mysql::Views`]), and the queries the engine holds of those of
 /// the session's database, by name in lower case: what a column read through a view is.
-pub struct Views<'a> {
-    pub viewed: &'a crate::mysql::Views,
-    pub definitions: HashMap<String, Query>,
+pub(crate) struct Views<'a> {
+    pub(crate) viewed: &'a crate::mysql::Views,
+    pub(crate) definitions: HashMap<String, Query>,
     /// Each view's columns in order, in lower case, which name its query's select list by place:
     /// the server stores a view's column list apart from its query.
-    pub columns: HashMap<String, Vec<String>>,
+    pub(crate) columns: HashMap<String, Vec<String>>,
 }
 
 impl<'a> Views<'a> {
     /// The views `viewed` names, with no query of any held.
-    pub fn over(viewed: &'a crate::mysql::Views) -> Views<'a> {
+    pub(crate) fn over(viewed: &'a crate::mysql::Views) -> Views<'a> {
         Views { viewed, definitions: HashMap::new(), columns: HashMap::new() }
     }
 }
@@ -107,7 +107,7 @@ fn strict_args(name: &str, count: usize) -> Option<Strict> {
 /// and the ON clause of each inner join, which rejects such rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
 /// Only a column qualified with the name of a FROM item counts, and only in a plain SELECT; and
 /// only one that [`tracks`] its row, as `views` says of a view's. `None` when no join changes.
-pub fn reduce(q: &Query, views: &Views) -> Option<Query> {
+pub(crate) fn reduce(q: &Query, views: &Views) -> Option<Query> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     let scope = Scope::of(q, &select.from, views);
     let quals = select.selection.as_ref().map(|e| qualifiers(e, &scope)).unwrap_or_default();
@@ -620,7 +620,7 @@ fn names(factor: &TableFactor) -> Vec<String> {
 /// doc->>'$.name' IS NOT NULL`. Nothing where a wildcard makes the positions
 /// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns. A test proves only
 /// what reads columns that [`tracks`] their rows, as `views` says of a view's.
-pub fn tested(q: &Query, views: &Views) -> Vec<usize> {
+pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     let Some(selection) = select.selection.as_ref() else { return Vec::new() };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
