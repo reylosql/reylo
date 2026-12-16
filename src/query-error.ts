@@ -272,6 +272,9 @@ const record = (e: unknown): Record<string, unknown> | undefined => (typeof e ==
 export function readPostgresError(error: unknown): PostgresQueryError | undefined {
   // Slonik wraps pg's error in its own (InputSyntaxError, UniqueIntegrityConstraintViolationError),
   // keeping pg's as its cause.
+  // An error about the savepoint `{ savepoint: true }` runs a statement in is never the statement's
+  // own, whatever its cause (src/savepoint.ts).
+  if (record(error)?.name === "SavepointError") return undefined;
   const read = postgresError(error) ?? postgresError(record(error)?.cause);
   if (!read) return undefined;
   return new DatabaseError(read.message, error, { code: read.code, ...read.fields }) as PostgresQueryError;

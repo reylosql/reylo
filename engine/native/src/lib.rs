@@ -194,6 +194,16 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3))
 }
 
+/// The answers a program keeps for a connection it opens for its host (`open`), which serves
+/// statements for as long as the host runs, as an editor's type check does: until the host says the
+/// schema changed (`forget`), within the cache's bounds ([`AnswerCache::new`]). A command line's
+/// session, which lives for one run or forgets before each statement, as the language server's does,
+/// keeps every answer ([`AnswerCache::until_cleared`]).
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
+fn lasting<D>() -> AnswerCache<D> {
+    AnswerCache::new(std::time::Duration::MAX, std::time::Duration::MAX)
+}
+
 /// A program's answer for a round that failed with `e` over a connection, `gone` where the
 /// connection is: a lock given up on, which [`Failure::Locked`] reads, a connection lost, by its
 /// message's first line (a catalog query's text is under it), and anything else as an error. Every
@@ -211,7 +221,8 @@ fn failed(e: &ReplayError<HostError>, gone: bool) -> Value {
 }
 
 /// A request a program answers over one of its connections, by the name the host gives it in `op`:
-/// open a connection, analyze a statement over it (its plan's note included), describe a statement
+/// open a connection, analyze a statement over it (its plan's note included, unless the request
+/// asks for none: [`plans`]), describe a statement
 /// (Postgres), run a host's own query, read the schema's fingerprint, forget what was learned of the
 /// schema, close it. Every program matches on all of them, so that one added here is one each
 /// program answers or leaves to the core, and one the walk of every request under another session's
@@ -247,6 +258,14 @@ impl Op {
             Op::Close => "close",
         }
     }
+}
+
+/// Whether a `run` request has its statement planned for the tables it reads every row of, which
+/// the analysis then carries as notes for the type check's hover ([`scans::note`]): every one but
+/// one that says `"scans": false`, as a statement's descriptor asks (src/analyze-api.ts), which
+/// holds no notes and so has no use for the plan's round trips.
+pub fn plans(request: &Value) -> bool {
+    request["scans"].as_bool() != Some(false)
 }
 
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.

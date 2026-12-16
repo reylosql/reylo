@@ -4,7 +4,8 @@
 //! nullability included, which outer joins and aggregates already null ([`sqlserver`]). The engine
 //! reads a `sqlparser` tree of the statement for what the server does not say: how many rows it
 //! returns ([`cardinality`]), the computed columns that are never NULL, which the server calls
-//! nullable ([`nulls`]), and which parameters may be null ([`params`]).
+//! nullable ([`nulls`]), which parameters may be null ([`params`]), and whether the batch only reads
+//! ([`reads`]).
 //!
 //! Its hosts are the facade, `reylo-engine`, which the oracle links, and the program built from it,
 //! `engine/native`, which the `reylo` binary serves. Every need is a catalog query: SQL Server's
@@ -13,10 +14,13 @@
 pub mod api;
 pub mod batch;
 pub mod cardinality;
+pub mod grouping;
 pub mod host;
 pub mod json;
+pub mod levels;
 pub mod nulls;
 pub mod params;
+pub mod reads;
 pub mod schema_fingerprint;
 pub mod sqlserver;
 pub mod types;

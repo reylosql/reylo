@@ -44,10 +44,10 @@ test("an aborted signal rejects with its reason and touches nothing: .run() and 
   await assert.rejects(one.run(untouchable, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
 
-test("the options are { signal } alone, and anything else is refused before the statement runs", async () => {
+test("the options are { signal }, and on Postgres { savepoint }, and anything else is refused before the statement runs", async () => {
   const signal = new AbortController().signal;
   await assert.rejects(one.run(untouchable, {}, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got an AbortSignal itself: pass { signal }." });
-  await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal alone; got "sginal".' });
+  await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal and savepoint; got "sginal".' });
   await assert.rejects(one.run(untouchable, {}, { signal: "soon" } as never), { name: "TypeError", message: "The option signal takes an AbortSignal; got string." });
   await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got null." });
   // A signal among the parameters, which a statement that takes none would otherwise ignore.

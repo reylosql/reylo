@@ -26,6 +26,16 @@ Upgrading a monorepo from env-based ownership:
 - **Root env files only:** Nested packages without their own project or migration files now use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
 - **Nested env files under a configured ancestor:** A nested package with only `.env` or `.env.local` now inherits the ancestor's Reylo config or migration files. CLI commands can then target the ancestor's database and migrations instead, along with its schema and cache. Add an empty `.reylo.yaml` beside each affected nested manifest before upgrading to keep it separate.
 
+Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files after YAML parsing. Each expanded value takes its key's type (text, boolean, list, or codec name), with empty leaving a non-text key unset:
+
+```yaml title=".reylo.yaml"
+allow_untyped_params: ${LOOSE:-false}
+migrate:
+  strict_checks: ${STRICT_CHECKS:-true}
+```
+
+An unset variable with no fallback fails only when a command reads that key. A variable that is a whole boolean, list, or codec name fails on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
+
 ## `direct_url`
 
 The dev database Reylo reads your schema from. It defaults to `DATABASE_URL`, and its scheme names the dialect:
@@ -122,7 +132,7 @@ The `.env` files Reylo reads, relative to `.reylo.yaml`. The first file that set
 env: [.env.development, .env]
 ```
 
-Watch builds track changes to the selected project's environment files and to project ownership markers.
+Variables in `env` itself come from the process environment alone, as in `env: [.env.${APP_ENV:-local}, .env]`. Watch builds track changes to the selected project's environment files and to project ownership markers.
 
 Reylo reads them as `dotenv` does. A `#` outside quotes starts a comment, so quote a value that holds one:
 
@@ -318,7 +328,7 @@ generators:
 How `generators` behaves:
 
 - **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators (`-g typescript`<Rust> and `-g rust-sqlx`</Rust>).
-- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment and passes arguments verbatim without expanding `${VAR}` placeholders.
+- **Command lists.** Every entry needs a non-empty command list. Reylo expands `${VAR}` and `${VAR:-fallback}` in command arguments, refusing an unset variable only when that generator runs. Each command spawns from your project root with your resolved `.env` environment.
 - **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name (or only those named with `-g`).
 - **Protocol.** Each generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
 
@@ -335,7 +345,7 @@ On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow
 
 ## `migrate.schema` [preview]
 
-The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
+The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. Like [`direct_url`](#direct_url), it also runs `$(command)` substitutions and keeps their output in memory:
 
 ```yaml title=".reylo.yaml"
 migrate:

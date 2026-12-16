@@ -24,7 +24,7 @@ impl Database for Sqlserver {
         crate::sqlserver::analyze_text(sql, host)
     }
 
-    /// A SELECT that puts its rows in no table writes nothing: a function it calls cannot either.
+    /// Whether the batch only reads, as its tree says ([`crate::reads`]).
     fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
         Some(analysis.read_only)
     }

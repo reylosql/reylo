@@ -33,6 +33,7 @@ pub mod schema_type;
 pub mod shape;
 pub mod stack;
 pub mod structured;
+pub mod substitute;
 pub mod types;
 pub mod url;
 pub mod uses;

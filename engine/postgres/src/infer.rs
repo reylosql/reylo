@@ -2713,10 +2713,15 @@ pub fn row_fields(tree: &serde_json::Value) -> HashSet<String> {
     /// The columns a query a FROM or a WITH reads shows: its targets', each arm's of a set
     /// operation, and a write's RETURNING list's.
     fn shown(v: &Value, out: &mut HashSet<String>) {
-        let Some(map) = v.get("node").and_then(Value::as_object).and_then(|n| n.values().next()) else { return };
+        if let Some(statement) = v.get("node").and_then(Value::as_object).and_then(|n| n.values().next()) {
+            shown_by(statement, out);
+        }
+    }
+    /// [`shown`] of the statement itself, which a set operation's arm is, with no node around it.
+    fn shown_by(map: &Value, out: &mut HashSet<String>) {
         for arm in ["larg", "rarg"] {
             if let Some(arm) = map.get(arm).filter(|a| !a.is_null()) {
-                shown(&serde_json::json!({ "node": { "SelectStmt": arm } }), out);
+                shown_by(arm, out);
             }
         }
         let returning = map.get("returning_clause").and_then(|c| c.get("exprs"));
@@ -6132,6 +6137,21 @@ mod tests {
         assert!(!f.contains("total") && !f.contains("max") && !f.contains("x"));
         assert!(fields("WITH d AS (DELETE FROM t RETURNING min(1) OVER () , id AS bool_and) SELECT 1").contains("bool_and"));
         assert!(fields("SELECT sum(n) FROM t").is_empty());
+    }
+
+    #[test]
+    fn a_set_operation_s_rows_have_the_columns_of_each_of_its_arms() {
+        let fields = |sql: &str| row_fields(&serde_json::to_value(&crate::stack::parse(sql).unwrap().protobuf).unwrap());
+        // Every arm a FROM or a WITH reads names its columns: one in parentheses, one of another
+        // operation, and an unnamed target by every name in it.
+        let f = fields("WITH w AS (SELECT 1 AS a UNION (SELECT b FROM t INTERSECT SELECT 2 AS c) EXCEPT SELECT t.d FROM t) SELECT * FROM (SELECT 1 AS e UNION ALL SELECT 2 AS f) s, w");
+        for name in ["a", "b", "c", "t", "d", "e", "f"] {
+            assert!(f.contains(name), "{name}");
+        }
+        // However many arms a chain of them has.
+        let arms: Vec<String> = (0..300).map(|i| format!("SELECT {i} AS c{i}")).collect();
+        let f = fields(&format!("SELECT * FROM ({}) u", arms.join(" UNION ALL ")));
+        assert!((0..300).all(|i| f.contains(&format!("c{i}"))));
     }
 
     /// The first column's answer with no leaf probe.
