@@ -146,7 +146,8 @@ pub struct VirtualTable {
 /// an UPDATE runs; where `deletes`, in an index or a generated column, which a DELETE runs too; and
 /// where `checks`, in a CHECK, an index or a generated column, which `PRAGMA integrity_check` and
 /// `quick_check` run; and in each of `columns`, a VIRTUAL generated column, which SQLite computes
-/// wherever a statement reads it.
+/// wherever a statement reads it, itself or through another VIRTUAL one (an upsert's DO UPDATE's
+/// reads are [`Tree::host_calls`]: SQLite resolves it after the INSERT's tree is written).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostTable {

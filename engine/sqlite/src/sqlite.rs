@@ -57,7 +57,7 @@ pub const DDL_QUERY: &str = "select sql from sqlite_schema where sql is not null
 /// hands the rows to [`Extras::host`] through [`host_functions`]. A SQLite that cannot answer (an
 /// old one whose pragma lacks these columns, or a service that refuses the pragma) is taken to
 /// have what the embedded one has.
-pub const FUNCTIONS_QUERY: &str = "select name, narg, type from pragma_function_list";
+pub const FUNCTIONS_QUERY: &str = "select name, narg, type, builtin from pragma_function_list";
 
 /// One row of [`FUNCTIONS_QUERY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,10 @@ pub struct HostFunction {
     pub arity: i32,
     /// `s` for a scalar function, `a` for an aggregate, `w` for a window function.
     pub kind: char,
+    /// Whether it is one SQLite builds in, rather than one the host's connection registers or an
+    /// extension loads, which may stand in for a built-in of the same name (an application's own
+    /// `lower()`).
+    pub builtin: bool,
 }
 
 /// The rows of [`FUNCTIONS_QUERY`] as the host's function list; `None` when there is none to
@@ -78,7 +82,8 @@ pub fn host_functions(rows: &[Vec<serde_json::Value>]) -> Option<Vec<HostFunctio
             let name = row.first().and_then(as_str)?.to_string();
             let arity = row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(-1) as i32;
             let kind = row.get(2).and_then(as_str).and_then(|k| k.chars().next()).unwrap_or('s');
-            Some(HostFunction { name, arity, kind })
+            let builtin = row.get(3).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).is_none_or(|b| b != 0);
+            Some(HostFunction { name, arity, kind, builtin })
         })
         .collect();
     (!listed.is_empty()).then_some(listed)
@@ -498,9 +503,10 @@ fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
     analysis.diagnostics.extend(found);
 }
 
-/// The host's functions as the walker takes them.
+/// The host's functions as the walker takes them, the kind of one SQLite does not build in in
+/// capitals.
 fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
-    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
+    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, if f.builtin { f.kind } else { f.kind.to_ascii_uppercase() })).collect())
 }
 
 /// Whether a row an INSERT writes may change a key a foreign key refers to, as the embedded SQLite
@@ -5434,12 +5440,22 @@ mod tests {
         assert_eq!(analyze_ddl("select s from slugs", &schema, &registered).analysis.capabilities.unwrap(), unread());
         // A function the host's SQLite lists that this one lacks is the host's, load_extension
         // among them, which this SQLite leaves out: without the host's list, a call to it is refused.
-        let listing = |names: &[&str]| Extras { total: vec![], host: Some(names.iter().map(|&name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) };
+        let listing = |names: &[&str]| Extras { total: vec![], host: Some(names.iter().map(|&name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) };
         assert_eq!(capabilities_of("select load_extension('x') as e", &listing(&["load_extension"])), unread());
         let refused = analyze_ddl("select load_extension('x') as e", &[], &Extras::default()).analysis;
         assert!(refused.diagnostics.iter().any(|d| d.message.contains("no such function: load_extension")), "{:?}", refused.diagnostics);
-        // One both have is this SQLite's.
+        // One both have is this SQLite's, but where the host's SQLite lists one of the name that it
+        // does not build in, which the host's connection registers in the built-in's place.
         assert_eq!(capabilities_of("select lower(name) as n from t", &listing(&["lower"])), named(&[("t", crate::types::Access::Read)]));
+        let mut replaced = listing(&["lower"]);
+        replaced.host.as_mut().unwrap().push(HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false });
+        assert_eq!(capabilities_of("select lower(name) as n from t", &replaced), unread());
+        assert!(!read_only("select lower(name) as n from t", &replaced));
+        // An extension's function the host lists as not built in, as SQLite lists FTS5's, is one
+        // this build has too, and no stand-in.
+        let mut extension = listing(&["match"]);
+        extension.host.as_mut().unwrap().push(HostFunction { name: "match".into(), arity: 2, kind: 's', builtin: false });
+        assert!(read_only("select body from docs where docs match 'x'", &extension));
         // A default, a CHECK or an index that calls one runs it as a row is written, and a read does not.
         let schema = [
             "create table ids (id text default (app_id()), n integer)",
@@ -5473,18 +5489,23 @@ mod tests {
         // A VIRTUAL generated column is computed where a statement reads it, through another
         // generated column and a view too; a STORED one where a row is written.
         let generated = [
-            "create table docs (body text, valid int generated always as (app_valid(body)) virtual, flag int generated always as (valid + 1) virtual, slug text generated always as (lower(body)) virtual, kept int generated always as (app_valid(body)) stored)",
+            "create table docs (id integer primary key, body text, valid int generated always as (app_valid(body)) virtual, flag int generated always as (valid + 1) virtual, slug text generated always as (lower(body)) virtual, kept int generated always as (app_valid(body)) stored, kept_flag int generated always as (kept + 1) virtual)",
+            "create table marks (id integer primary key, x int)",
             "create view checked_docs as select valid from docs",
         ]
         .map(String::from);
         for extras in [&calls, &Extras::default()] {
-            for (sql, runs) in [("select valid from docs", true), ("select flag from docs", true), ("select * from docs", true), ("select valid from checked_docs", true), ("select slug, kept, body from docs", false), ("select count(*) as n from docs", false)] {
+            // A VIRTUAL column that reads a STORED one reads its stored value.
+            for (sql, runs) in [("select valid from docs", true), ("select flag from docs", true), ("select * from docs", true), ("select valid from checked_docs", true), ("select slug, kept, kept_flag, body from docs", false), ("select count(*) as n from docs", false)] {
                 let analysis = analyze_ddl(sql, &generated, extras).analysis;
                 assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
                 let expected = if runs { unread() } else { named(&[("docs", crate::types::Access::Read)]) };
                 assert_eq!(analysis.capabilities.unwrap(), expected, "{sql}");
                 assert_eq!(analysis.read_only, !runs, "{sql}");
             }
+            // So is one an upsert's DO UPDATE reads.
+            let upsert = "insert into marks (id, x) values (1, 2) on conflict (id) do update set x = (select valid from docs limit 1)";
+            assert_eq!(analyze_ddl(upsert, &generated, extras).analysis.capabilities.unwrap(), unread(), "{upsert}");
         }
         // A check of the tables runs no default.
         let defaults = ["create table ids (id text default (app_id()), n integer)".to_string()];
@@ -5666,7 +5687,7 @@ mod tests {
 
     /// The SQLite that reads the file lists none of libSQL's functions, as the engine's program's does.
     fn sqlite_host() -> Extras {
-        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).to_vec()) }
+        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).to_vec()) }
     }
 
     /// A schema as Turso's own engine (`@tursodatabase/database` 0.8.4) writes it into
@@ -5690,7 +5711,7 @@ mod tests {
         if libsql_too {
             names.push("libsql_vector_idx");
         }
-        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) }
+        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) }
     }
 
     #[test]
@@ -5882,7 +5903,7 @@ mod tests {
         // sqlite-jsonschema's function, which the application's connection loads and the type
         // check's does not: CREATE TABLE resolves the CHECK, and the table was left out.
         let ddl = vec!["create table docs (id integer primary key, doc text check (doc is null or jsonschema_matches('{\"type\":\"object\"}', doc)))".to_string()];
-        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's' }]) };
+        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: true }]) };
         for extras in [Extras::default(), without.clone()] {
             let read = analyze_ddl("select id, doc from docs", &ddl, &extras).analysis;
             assert!(read.diagnostics.is_empty(), "{:?}", read.diagnostics);
@@ -6352,7 +6373,8 @@ mod tests {
         assert_eq!(col(&on_host("select reylo_html(name) as h from users", &ddl(), &[], html), "h"), ("text".into(), false));
         // No list at all is no list: every SQLite has functions.
         assert_eq!(host_functions(&[]), None);
-        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's' }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's', builtin: true }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("lower"), serde_json::json!(1), serde_json::json!("s"), serde_json::json!(0)]]), Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false }]));
     }
 
     #[test]
@@ -7155,7 +7177,7 @@ mod tests {
         let sql = "select json_object('id', id, 'name') as j from users";
         let odd = |extras: &Extras| analyze_ddl(sql, &ddl(), extras).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
         assert_eq!(odd(&Extras::default()), 1);
-        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's' }).collect()) };
+        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's', builtin: true }).collect()) };
         assert_eq!(odd(&listed(&[-1])), 1);
         // A function of the name the host registers is called in the built-in's place.
         assert_eq!(odd(&listed(&[-1, 3])), 0);
