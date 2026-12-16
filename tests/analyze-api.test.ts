@@ -179,9 +179,39 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     go
     create security policy sec.notes_policy add filter predicate sec.allowed(id) on dbo.notes with (state = on);
     go
+    create table members (id int primary key, email nvarchar(100) null);
+    go
+    create unique index ux_members_email on members (email) where email is not null;
+    go
+    create function member_count() returns int as begin return (select count(*) from dbo.members); end
+    go
+    alter table members add total as dbo.member_count();
+    go
+    create table boxes (id int primary key);
+    go
+    create function box_count() returns int as begin return (select count(*) from dbo.boxes with (updlock)); end
+    go
+    alter table boxes add n as dbo.box_count();
+    go
+    create table spots (id int primary key, g geography);
+    go
+    create view places as select id, g.STDistance(g) as d from dbo.spots;
+    go
+    create table docs (id int primary key, doc xml);
+    go
+    create view doc_ids as select id, doc.value('(/a/@id)[1]', 'int') as aid from dbo.docs;
+    go
+    create function as_owner(@u int) returns int with execute as owner as begin return (select count(*) from dbo.posts where author_id = @u); end
+    go
+    create table person (id int primary key) as node;
+    go
+    create table likes (since int) as edge;
+    go
+    alter table likes add constraint ec_likes connection (person to person) on delete cascade;
+    go
   `);
   try {
-    const [read, view, locked, triggered, cascaded, ticket, synonym, called, secret, history, deleted, filtered, set, begin, made, builtIn, otherDatabase] = await same(db.url, [
+    const [read, view, locked, triggered, cascaded, ticket, synonym, called, secret, history, deleted, filtered, set, begin, made, builtIn, otherDatabase, cycle, lockedCycle, methods, xmlMethods, owner, graph] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "select id from locked_jobs",
@@ -199,6 +229,12 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
       "select id into users_copy from users",
       "select value from string_split('a,b', ',')",
       "select number from master.dbo.spt_values",
+      "select id, total from members where email = :e",
+      "select id, n from boxes",
+      "select id, d from places",
+      "select id, aid from doc_ids",
+      "select dbo.as_owner(1) as n",
+      "delete from person where $node_id = :n",
     ]);
     const tables = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).map(([n, a]) => [`dbo.${n}`, a]));
     assert.deepEqual(read!.capabilities, { tables: tables({ users: "read" }) });
@@ -226,6 +262,30 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
     assert.deepEqual(made!.capabilities, { tables: tables({ users: "read", users_copy: "write" }), ddl: true });
     assert.deepEqual(builtIn!.capabilities, { tables: {} });
     assert.deepEqual(otherDatabase!.capabilities, { tables: "unknown", external: true });
+    // A filtered index, and a computed column whose function reads its own table, read it once.
+    assert.deepEqual(cycle!.capabilities, { tables: tables({ members: "read" }) });
+    // A function a computed column calls that locks its own table locks it, through the cycle.
+    assert.deepEqual(lockedCycle!.capabilities, { tables: tables({ boxes: "readlock" }) });
+    // A column's method, which the catalog records as a name, reads nothing.
+    assert.deepEqual(methods!.capabilities, { tables: tables({ places: "read", spots: "read" }) });
+    assert.deepEqual(xmlMethods!.capabilities, { tables: tables({ doc_ids: "read", docs: "read" }) });
+    // `execute as` names whom a function runs as, and executes nothing.
+    assert.deepEqual(owner!.capabilities, { tables: tables({ posts: "read" }) });
+    // A graph edge constraint's ON DELETE CASCADE deletes the edges.
+    assert.deepEqual(graph!.capabilities, { tables: tables({ likes: "write", person: "write" }) });
+    // A login that may not see every definition sees no security policy: any table.
+    const login = `reylo_reader_${process.pid}`;
+    await db.pool.request().batch(`create login [${login}] with password = 'Pw-Reader-2026x'; create user [${login}] for login [${login}]; grant select on users to [${login}];`);
+    try {
+      const reader = new URL(db.url);
+      reader.username = login;
+      reader.password = "Pw-Reader-2026x";
+      const [unseen] = await same(reader.href, ["select id from users"]);
+      assert.deepEqual(unseen!.capabilities, { tables: "unknown" });
+    } finally {
+      // A session the analysis left open on the login would refuse the drop.
+      await db.pool.request().batch(`declare @k nvarchar(max) = N''; select @k += concat(N'kill ', session_id, N'; ') from sys.dm_exec_sessions where login_name = N'${login}'; exec (@k); drop user [${login}]; drop login [${login}];`);
+    }
   } finally {
     await db.drop();
   }

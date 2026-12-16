@@ -41,10 +41,14 @@ use std::collections::{HashMap, HashSet};
 /// object's type is the catalog's, and a system object's, which the database's catalog does not
 /// list, its base type, which for a synonym would be its object's.
 ///
-/// Catalog rows are read uncommitted, so that a session's DDL holds up no analysis, and each edge
-/// once: a schema-bound module's references are one per column.
-pub const CATALOG: &str = "set nocount on; set transaction isolation level read uncommitted; \
-    declare @edges table (from_id int, to_id int, unread nvarchar(16), carries int, on_write int); \
+/// Each edge is walked once (a schema-bound module's references are one per column), and each path
+/// ends where it would visit an object again, with the row that reaches it. A user's object is read
+/// off the catalog's views rather than its metadata functions, which wait on another session's DDL
+/// on it whatever the isolation level; only a schema's name and id are read by function. A
+/// reference whose database does not exist is a column's method only where the session may see
+/// every database (`VIEW ANY DATABASE`), or on Azure SQL Database, which names no other.
+pub const CATALOG: &str = "set nocount on; \
+    declare @edges table (from_id int, to_id int, unread nvarchar(16), carries int, on_write int, index ix clustered (from_id)); \
     insert into @edges select distinct e.from_id, e.to_id, e.unread, e.carries, e.on_write from ( \
       select case when o.type in ('D', 'C') then o.parent_object_id else d.referencing_id end as from_id, d.referenced_id as to_id, \
         cast(case when d.referenced_server_name is not null then 'server' when d.referenced_database_name is not null then 'database' \
@@ -52,12 +56,14 @@ pub const CATALOG: &str = "set nocount on; set transaction isolation level read 
         case when o.type in ('V', 'IF') then 0 when o.type = 'D' then 2 else 1 end as carries, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
       from sys.sql_expression_dependencies d join sys.objects o on o.object_id = d.referencing_id \
       where d.referencing_class = 1 and d.referenced_class = 1 and o.type in ('V', 'FN', 'IF', 'TF', 'D', 'C', 'U', 'SP') \
-        and not (d.referenced_id is null and d.referenced_server_name is null and ((d.referenced_database_name is not null and db_id(d.referenced_database_name) is null) \
+        and not (d.referenced_id is null and d.referenced_server_name is null and ((d.referenced_database_name is not null and db_id(d.referenced_database_name) is null \
+            and (has_perms_by_name(null, null, 'VIEW ANY DATABASE') = 1 or serverproperty('EngineEdition') = 5)) \
           or (d.referenced_database_name is null and d.referenced_schema_name is not null and schema_id(d.referenced_schema_name) is null))) \
-      union all select s.object_id, object_id(s.base_object_name), \
+      union all select s.object_id, b.object_id, \
         cast(case when parsename(s.base_object_name, 4) is not null then 'server' when parsename(s.base_object_name, 3) is not null then 'database' \
-          when object_id(s.base_object_name) is null then 'unresolved' end as nvarchar(16)), 0, 0 \
-      from sys.synonyms s \
+          when b.object_id is null then 'unresolved' end as nvarchar(16)), 0, 0 \
+      from sys.synonyms s left join sys.objects b on b.schema_id = schema_id(coalesce(parsename(s.base_object_name, 2), schema_name())) \
+        and b.name = parsename(s.base_object_name, 1) and parsename(s.base_object_name, 3) is null \
       union all select t.parent_id, t.object_id, null, 2, 1 from sys.triggers t where t.parent_class = 1 and t.is_disabled = 0 \
       union all select f.referenced_object_id, f.parent_object_id, null, case when @P1 = 1 and (f.delete_referential_action > 0 or f.update_referential_action > 0) then 2 else 1 end, 1 \
       from sys.foreign_keys f where f.is_disabled = 0 \
@@ -70,8 +76,8 @@ pub const CATALOG: &str = "set nocount on; set transaction isolation level read 
       union all select p.target_object_id, p.object_id, null, 1, 0 \
       from sys.security_predicates p join sys.security_policies s on s.object_id = p.object_id where s.is_enabled = 1 \
       union all select d.referenced_id, d.referencing_id, null, 3, 1 \
-      from sys.sql_expression_dependencies d join sys.indexes i on i.object_id = d.referencing_id and i.index_id = 1 \
-      where d.referencing_class = 1 and d.referenced_class = 1 and d.referenced_id is not null and objectproperty(d.referencing_id, 'IsView') = 1 \
+      from sys.sql_expression_dependencies d join sys.indexes i on i.object_id = d.referencing_id and i.index_id = 1 join sys.objects v on v.object_id = d.referencing_id and v.type = 'V' \
+      where d.referencing_class = 1 and d.referenced_class = 1 and d.referenced_id is not null \
     ) e where e.to_id is null or e.to_id <> e.from_id; \
     with roots as ( \
       select x.value('@n', 'nvarchar(4000)') as name, x.value('@a', 'int') as access, x.value('@k', 'int') as kind \
@@ -79,20 +85,25 @@ pub const CATALOG: &str = "set nocount on; set transaction isolation level read 
     named as ( \
       select name, access, kind, case when parsename(name, 3) is not null or parsename(name, 4) is not null then null else object_id(name) end as id, \
         cast(case when parsename(name, 4) is not null then 'server' \
-          when parsename(name, 3) is not null and (kind <> 2 or db_id(parsename(name, 3)) is not null) then 'database' end as nvarchar(16)) as unread \
+          when parsename(name, 3) is not null and (kind <> 2 or db_id(parsename(name, 3)) is not null \
+            or not (has_perms_by_name(null, null, 'VIEW ANY DATABASE') = 1 or serverproperty('EngineEdition') = 5)) then 'database' end as nvarchar(16)) as unread \
       from roots), \
     walk as ( \
-      select r.id, cast(null as int) as via, r.access, r.unread, cast(r.name as nvarchar(4000)) as root, r.kind, 0 as depth, cast(concat(',', r.id, ',') as varchar(max)) as path from named r \
+      select r.id, cast(null as int) as via, r.access, r.unread, cast(r.name as nvarchar(4000)) as root, r.kind, 0 as depth, \
+        cast(concat(',', r.id, ',') as varchar(max)) as path, 0 as closed from named r \
       union all select e.to_id, w.id, case e.carries when 0 then case when w.access = 3 then 0 else w.access end when 1 then 0 else e.carries end, \
-        e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1, cast(concat(w.path, e.to_id, ',') as varchar(max)) \
+        e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1, cast(concat(w.path, e.to_id, ',') as varchar(max)), \
+        case when charindex(concat(',', e.to_id, ','), w.path) > 0 then 1 else 0 end \
       from walk w join @edges e on e.from_id = w.id \
-      where w.depth < 16 and (e.on_write = 0 or w.access = 2) and (e.to_id is null or charindex(concat(',', e.to_id, ','), w.path) = 0)) \
-    select w.id, w.via, w.access, w.unread, w.root, w.kind, t.type, object_schema_name(w.id), object_name(w.id), \
-      case when t.type in ('V', 'FN', 'IF', 'TF') then object_definition(w.id) end, objectproperty(w.id, 'IsMSShipped'), \
+      where w.closed = 0 and w.depth < 16 and (e.on_write = 0 or w.access = 2)) \
+    select w.id, w.via, w.access, w.unread, w.root, w.kind, t.type, \
+      case when o.object_id is null then object_schema_name(w.id) else schema_name(o.schema_id) end, case when o.object_id is null then object_name(w.id) else o.name end, \
+      case when t.type in ('V', 'FN', 'IF', 'TF') then m.definition end, case when o.object_id is null then objectproperty(w.id, 'IsMSShipped') else o.is_ms_shipped end, \
       coalesce(parsename(w.root, 2), schema_name()), parsename(w.root, 1), w.depth, has_perms_by_name(db_name(), 'DATABASE', 'VIEW DEFINITION'), \
       (select count(*) from sys.triggers d where d.parent_class = 0 and d.is_disabled = 0) \
     from (select distinct id, via, access, unread, root, kind, depth from walk) w left join sys.objects o on o.object_id = w.id \
-      cross apply (select cast(coalesce(o.type, cast(objectpropertyex(w.id, 'BaseType') as char(2))) as nvarchar(4)) as type) t \
+      left join sys.sql_modules m on m.object_id = w.id \
+      cross apply (select cast(case when o.object_id is null then cast(objectpropertyex(w.id, 'BaseType') as char(2)) else o.type end as nvarchar(4)) as type) t \
     option (maxrecursion 64)";
 
 /// What the batch may do, or `None` for a statement the engine refused, of which it says nothing.
