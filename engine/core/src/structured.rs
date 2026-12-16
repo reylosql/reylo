@@ -1343,6 +1343,23 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
     }
 }
 
+/// A MySQL `BIT` member's width: `bit` is one bit, `bit(n)` is `n`.
+fn bit_width(m: &Member, dialect: Dialect) -> Option<u64> {
+    if dialect != Dialect::Mysql || m.schema.is_some() {
+        return None;
+    }
+    let t: String = m.ty.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
+    if t == "bit" {
+        return Some(1);
+    }
+    t.strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
+}
+
+/// MySQL's `BIT(n)`, typed as the MySQL engine types a table's: `n` bits, each a truth value.
+fn bits(width: u64) -> Type {
+    Type::new(Kind::Array(crate::types::ArrayType { size: Some(crate::types::Size::exact(width)), ..crate::types::ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit")
+}
+
 /// The JSON column type of a JSON member in each dialect's reader.
 fn json_type(member: &Member, dialect: Dialect) -> String {
     match dialect {
@@ -1987,7 +2004,11 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     // Binary data, whatever the reader's unhex() is typed: SQLite's analysis types
                     // no such call.
                     None if binary(m, dialect) => Type::bytes().named(m.ty.split('(').next().unwrap_or(&m.ty).trim()),
-                    None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
+                    // A MySQL BIT, which the probe's JSON_TABLE column is of no known type for.
+                    None => match bit_width(m, dialect) {
+                        Some(width) => bits(width),
+                        None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
+                    },
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -2758,6 +2779,16 @@ mod tests {
         let sql = "insert into users :user::row(email text not null)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "insert into users (\"email\") SELECT \"user\".\"email\" FROM json_to_record(:user::json) AS \"user\"(\"email\" text)");
+    }
+
+    #[test]
+    fn a_mysql_bit_member_is_typed_by_its_width_as_written() {
+        let f = one("select * from :p::rows(a bit, b BIT (8), c bit(64), d bigint, e varbinary(8)) as p", Dialect::Mysql);
+        let widths: Vec<Option<u64>> = f.members.iter().map(|m| bit_width(m, Dialect::Mysql)).collect();
+        assert_eq!(widths, [Some(1), Some(8), Some(64), None, None]);
+        assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
+        let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
+        assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
     }
 
     #[test]

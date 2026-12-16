@@ -94,6 +94,8 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
+		// A row parameter's BIT member, which MySQL reads from JSON as the integer its bits make.
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "flags", Type: &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}}}}, false, "column \"c\"'s key \"flags\" is bit, which has no Go type yet"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect

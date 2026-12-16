@@ -279,6 +279,20 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
     const exact = Number(n);
     return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
   }
+  // A MySQL BIT goes as the integer its bits make, as a parameter does (src/values.ts,
+  // `bitsInteger`): JSON_TABLE reads a BIT column's value as an integer, and a string's as the
+  // number its text spells. A BIT(1) takes the truth value `.run()` returns, or its integer.
+  if (dialect === "mysql" && type.kind === "array" && type.label === "bit") {
+    if (!isMysqlBits(type)) {
+      if (typeof v === "boolean" || Number.isSafeInteger(v)) return v;
+      return fail(`is ${written}, true or false; got ${describe(v)}.`);
+    }
+    if (!(v instanceof Uint8Array)) return fail(`is ${written}, its bits' bytes, a Uint8Array; got ${describe(v)}.`);
+    const bits = bitsInteger(v);
+    const width = type.size?.exact;
+    if (width !== undefined && BigInt(bits) >> BigInt(width) !== 0n) fail(`is ${written}, at most ${width} bits; got bytes holding ${bits}, which the database would refuse.`);
+    return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
+  }
   if (type.kind === "uuid") {
     if (typeof v === "string" && /^\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i.test(v)) return v;
     return fail(`is ${written}, a UUID in hexadecimal; got ${describe(v)}.`);
@@ -333,14 +347,6 @@ function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect,
       // Binary data travels as hexadecimal text: Postgres's own `\x` form, and bare digits that
       // MySQL's and SQLite's readers decode with unhex().
       if (!(v instanceof Uint8Array)) return fail(`is ${written}, binary data, a Uint8Array; got ${describe(v)}.`);
-      // A MySQL BIT's bytes go as the integer their bits make, as a parameter's do: JSON_TABLE reads
-      // a BIT column's value as an integer, a string's as the number its text spells.
-      if (dialect === "mysql" && type.kind === "array" && isMysqlBits(type)) {
-        const bits = bitsInteger(v);
-        const width = type.size?.exact;
-        if (width !== undefined && BigInt(bits) >> BigInt(width) !== 0n) fail(`is ${written}, at most ${width} bits; got bytes holding ${bits}, which the database would refuse.`);
-        return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
-      }
       const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
       if (n !== undefined && v.length > Number(n)) fail(`is ${written}, at most ${n} bytes; got ${v.length}, which the database would refuse or cut.`);
       let hex = dialect === "postgres" ? "\\x" : "";
