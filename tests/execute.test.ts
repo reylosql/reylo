@@ -692,17 +692,17 @@ test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare 
   await execute(pool, my, { id: 4, name: new Uint8Array([1, 2]) });
   assert.equal(executes, 1);
   assert.deepEqual(sent, [
-    "select 1 as id, 'it''s' as name, 1 as again",
+    "select 1 as id, ('it''s') as name, 1 as again",
     "select @@session.sql_mode",
-    "select 2.5e0 as id, 'C:\\\\' as name, 2.5e0 as again",
+    "select 2.5e0 as id, ('C:\\\\') as name, 2.5e0 as again",
     "select @@session.sql_mode",
-    "select 3 as id, 'C:\\' as name, 3 as again",
-    "select 4 as id, _binary X'0102' as name, 4 as again",
+    "select 3 as id, ('C:\\') as name, 3 as again",
+    "select 4 as id, (_binary X'0102') as name, 4 as again",
   ]);
   // The comment naming the file ends the statement, after every value.
   sent.length = 0;
   await execute(pool, { ...my, sqlcommenter: true, source: "queries/my.sql" }, { id: 5, name: "?" });
-  assert.deepEqual(sent, ["select 5 as id, '?' as name, 5 as again /*file='queries%2Fmy.sql'*/"]);
+  assert.deepEqual(sent, ["select 5 as id, ('?') as name, 5 as again /*file='queries%2Fmy.sql'*/"]);
   // A query defined by hand without its placeholders' places is refused, rather than given a value at a place nobody found.
   sent.length = 0;
   await assert.rejects(async () => execute(pool, { ...my, text: "select ? as id, ? as name, ? as again", order: ["id", "name", "id"] }, { id: 1, name: "ada" }), (e: Error) => e instanceof TypeError && e.message.includes("a query defined by hand needs `marks` there"));
@@ -1038,26 +1038,36 @@ test("mysql: mariadb's query() gets each statement with its values written in by
   await execute(mariadb as never, ins, { s: "C:\\dir" });
   session = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES";
   await execute(mariadb as never, ins, { s: "C:\\dir" });
-  assert.deepEqual(sent, [`insert into t (s) values ('say "hi", it''s')`, `insert into t (s) values ('{"a":"b"}')`, SESSION_READ, "insert into t (s) values ('C:\\\\dir')", SESSION_READ, "insert into t (s) values ('C:\\dir')"]);
+  assert.deepEqual(sent, [`insert into t (s) values (('say "hi", it''s'))`, `insert into t (s) values (('{"a":"b"}'))`, SESSION_READ, "insert into t (s) values (('C:\\\\dir'))", SESSION_READ, "insert into t (s) values (('C:\\dir'))"]);
   // A statement whose strings the sql_mode moves runs only on a session that reads them as its build did, with its value at the placeholder that reading found.
   sent.length = 0;
   await execute(mariadb as never, scannedOtherwise, { n: LEAK });
   session = "STRICT_TRANS_TABLES";
   await assert.rejects(execute(mariadb as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, /which the build found as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES, and this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/);
-  assert.deepEqual(sent, [SESSION_READ, `select 'a\\', 'x?', 'b\\', '${LEAK}' as n -- '`, SESSION_READ]);
-  // A stream goes as the bytes it gives, which execute() would send as long data.
+  assert.deepEqual(sent, [SESSION_READ, `select 'a\\', 'x?', 'b\\', ('${LEAK}') as n -- '`, SESSION_READ]);
+  // A stream goes as the bytes it gives, which execute() would send as long data, read once however
+  // many placeholders take it, and within the run's turn, so that a run called after it follows it.
   sent.length = 0;
   await execute(mariadb as never, ins, { s: Readable.from(["hel", Buffer.from("lo")]) });
-  assert.deepEqual(sent, ["insert into t (s) values (_binary X'68656c6c6f')"]);
+  const twice: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (a, b) values (:s, :s)", params: ["s"] };
+  const slow = Readable.from((async function* () {
+    for (const chunk of ["a", "b", "c"]) yield await new Promise((resolve) => setImmediate(() => resolve(chunk)));
+  })());
+  const wrote = execute(mariadb as never, twice, { s: slow });
+  const read = execute(mariadb as never, { dialect: "mysql", sql: "select 1", params: [] }, {});
+  await Promise.all([wrote, read]);
+  assert.deepEqual(sent, ["insert into t (s) values ((_binary X'68656c6c6f'))", "insert into t (a, b) values ((_binary X'616263'), (_binary X'616263'))", "select 1"]);
   // A query defined by hand without the places of its placeholders is refused.
   await assert.rejects(execute(mariadb as never, { dialect: "mysql", sql: "select :n as n", params: ["n"], text: "select ? as n", order: ["n"] }, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
-  // A literal stands apart from a word beside it, as a bound value does, and a string beside another quoted string, which MySQL would join to it, is refused.
+  // A literal stands apart from what is beside it, as a bound value does: a space keeps a number from
+  // a word, and a quoted literal is one expression in parentheses, which MySQL joins to no quoted
+  // string beside it.
   const at = (text: string): QueryModule<"mysql"> => ({ dialect: "mysql", sql: text, params: ["v"], text, order: ["v"], marks: [[text.indexOf("?"), text.indexOf("?") + 1]] });
   sent.length = 0;
   await execute(mariadb as never, at("select ?e1, 1"), { v: 5 });
   await execute(mariadb as never, at("select ?abc"), { v: "x" });
-  await assert.rejects(execute(mariadb as never, at("select ? 'alias'"), { v: "x" }) as Promise<unknown>, /beside another quoted string, which MySQL would join to it/);
-  assert.deepEqual(sent, ["select 5 e1, 1", "select 'x' abc"]);
+  await execute(mariadb as never, at("select ? /* cost */ 'alias'"), { v: "x" });
+  assert.deepEqual(sent, ["select 5 e1, 1", "select ('x') abc", "select ('x') /* cost */ 'alias'"]);
   // On a Pool, a Date takes the driver's literal from a connection the pool hands out: a Pool's own escape() may have none to ask.
   sent.length = 0;
   const conn = { escape: (v: unknown) => (v instanceof Date ? "'1970-01-01 00:00:00.000'" : "'?'"), query: async (options: { sql: string }) => (sent.push(options.sql), []), release: async () => void sent.push("released") };
@@ -1070,7 +1080,7 @@ test("mysql: mariadb's query() gets each statement with its values written in by
     query: async () => Promise.reject(new Error("the pool ran the statement itself")),
   };
   await execute(pool as never, ins, { s: new Date(0) });
-  assert.deepEqual(sent, ["insert into t (s) values ('1970-01-01 00:00:00.000')", "released"]);
+  assert.deepEqual(sent, ["insert into t (s) values (('1970-01-01 00:00:00.000'))", "released"]);
 });
 
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs a statement whose build read its strings under NO_BACKSLASH_ESCAPES on a session that reads them so, with its value at its own placeholder, where the driver's own scan would write the value into one of its strings", { skip: mariadbLive }, async () => {
@@ -1467,7 +1477,7 @@ test("mysql: where values are written into the text, they are written only on a 
           await run;
           // The value stands at the placeholder the session reads, a string whose quotes are doubled.
           const [start, end] = q.marks![0] ?? [0, 0];
-          assert.deepEqual(sent, ["select @@session.sql_mode", built ? `${q.text!.slice(0, start)}''' or 1=1 -- '${q.text!.slice(end)}` : sql]);
+          assert.deepEqual(sent, ["select @@session.sql_mode", built ? `${q.text!.slice(0, start)}(''' or 1=1 -- ')${q.text!.slice(end)}` : sql]);
         } else {
           await assert.rejects(run, (e: Error) => e.message.includes(`which the build found as a session reads them whose sql_mode ${MODE_WORDS[built]}, and this session's sql_mode ${MODE_WORDS[session]}`));
           // Nothing but the read of its mode reached the session.
@@ -1996,7 +2006,7 @@ test("mysql: mariadb's callback API answers through the callback, and its errors
     // The callback query() returns a command object, not a promise.
     query: (options: { sql: string }, _values: unknown, done: (e: Error | null, rows?: unknown) => void) => (setImmediate(() => (options.sql.startsWith("insert") ? done(failure) : done(null, [{ sql: options.sql }]))), { on() {} }),
   };
-  assert.deepEqual(await execute(conn as never, my, { id: 1, name: "ada" }), [{ sql: "select 1 as id, 'ada' as name, 1 as again" }]);
+  assert.deepEqual(await execute(conn as never, my, { id: 1, name: "ada" }), [{ sql: "select 1 as id, ('ada') as name, 1 as again" }]);
   await assert.rejects(() => execute(conn as never, { dialect: "mysql", sql: "insert into t values (:a)", params: ["a"] }, { a: 1 }) as Promise<unknown>, (e) => e === failure);
 });
 
