@@ -22,6 +22,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The error a server answers a refused login with.
 const ACCESS_DENIED: u16 = 1045;
 
+/// The error a server answers a setting it doesn't have with.
+const UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
+
 /// The connection attribute that carries the token of the host's bridge to a Unix socket.
 const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 
@@ -144,8 +147,8 @@ impl Connection {
 
     /// The session's settings a plan sets for itself ([`Settings`]), in one query, and on the first
     /// plan the server's `lower_case_table_names` ([`Connection::fold`]) with them; none where the
-    /// server didn't answer. A server that refuses `explain_json_format_version`, as one before MySQL
-    /// 8.3 does, is asked without it from then on.
+    /// server didn't answer. A server without `explain_json_format_version`, one before MySQL 8.3,
+    /// is asked without it from then on.
     async fn settings(&mut self) -> Option<Settings> {
         loop {
             let mut asked = vec!["@@session.lock_wait_timeout"];
@@ -166,10 +169,11 @@ impl Connection {
                     }
                     return lock_wait.map(|n| Settings { lock_wait: Some(n), format });
                 }
-                // Each setting the server refuses is asked no more: the version first, which a server
-                // before MySQL 8.3 lacks, then the case.
-                Err(mysql_async::Error::Server(_)) if self.formats => self.formats = false,
-                Err(mysql_async::Error::Server(_)) if self.fold.is_none() => self.fold = Some(false),
+                // A setting the server doesn't have is asked no more: the version first, which a
+                // server before MySQL 8.3 lacks, then the case. Any other failure is asked again
+                // at the next plan.
+                Err(mysql_async::Error::Server(e)) if e.code == UNKNOWN_SYSTEM_VARIABLE && self.formats => self.formats = false,
+                Err(mysql_async::Error::Server(e)) if e.code == UNKNOWN_SYSTEM_VARIABLE && self.fold.is_none() => self.fold = Some(false),
                 Err(_) => return None,
             }
         }
