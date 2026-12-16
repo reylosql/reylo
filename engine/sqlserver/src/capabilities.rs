@@ -262,3 +262,88 @@ pub fn qualified(schema: &str, name: &str) -> String {
     };
     format!("{}.{}", part(schema), part(name))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reylo_engine_core::types::CapabilityTables;
+
+    /// A row of [`CATALOG`]: the object, the one it was reached through, the access, why it is
+    /// unread, the root and its kind, the object's type, schema, name and body.
+    fn row(id: Option<i64>, via: Option<i64>, access: i64, unread: Option<&str>, root: Option<(&str, i64)>, ty: Option<&str>, name: Option<&str>, definition: Option<&str>) -> Vec<Value> {
+        vec![json!(id), json!(via), json!(access), json!(unread), json!(root.map(|r| r.0)), json!(root.map_or(-1, |r| r.1)), json!(ty), json!(name.map(|_| "dbo")), json!(name), json!(definition), json!(0), json!("dbo"), json!(root.map(|r| r.0))]
+    }
+
+    fn caps(rows: &[Vec<Value>]) -> (Capabilities, bool) {
+        let mut c = Capabilities::default();
+        let unknown = reached(rows, &mut c);
+        (c, unknown)
+    }
+
+    fn tables(c: &Capabilities) -> Vec<(String, Access)> {
+        match &c.tables {
+            CapabilityTables::Named(t) => t.iter().map(|(n, a)| (n.clone(), *a)).collect(),
+            CapabilityTables::Unknown(_) => panic!("unknown"),
+        }
+    }
+
+    #[test]
+    fn a_view_reads_its_tables_and_its_hints_lock_them() {
+        let plain = [row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some("create view v as select id from t")), row(Some(20), Some(10), 0, None, None, Some("U"), Some("t"), None)];
+        let (c, unknown) = caps(&plain);
+        assert_eq!((tables(&c), unknown), (vec![("dbo.t".to_string(), Access::Read), ("dbo.v".to_string(), Access::Read)], false));
+        assert!(c.only_reads());
+        // A hint that holds its locks in a view's body locks what the view reads, and what it reads through another.
+        let locking = [
+            row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some("create view v as select id from w with (updlock)")),
+            row(Some(11), Some(10), 0, None, None, Some("V"), Some("w"), Some("create view w as select id from t")),
+            row(Some(20), Some(11), 0, None, None, Some("U"), Some("t"), None),
+        ];
+        let (c, _) = caps(&locking);
+        assert_eq!(tables(&c), vec![("dbo.t".to_string(), Access::Readlock), ("dbo.v".to_string(), Access::Read), ("dbo.w".to_string(), Access::Readlock)]);
+        // A word in a comment or a string is no hint.
+        let quiet = [row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), Some("create view v as select 'updlock' as a, id from t -- xlock")), row(Some(20), Some(10), 0, None, None, Some("U"), Some("t"), None)];
+        assert!(caps(&quiet).0.only_reads());
+    }
+
+    #[test]
+    fn what_the_walk_cannot_read_may_touch_any_table() {
+        // A name no object has, a body the server does not show, another database's object, a trigger, a CLR function.
+        for rows in [
+            vec![row(None, None, 0, None, Some(("missing", 0)), None, None, None)],
+            vec![row(Some(10), None, 0, None, Some(("v", 0)), Some("V"), Some("v"), None)],
+            vec![row(None, None, 0, Some("database"), Some(("other.dbo.t", 0)), None, None, None)],
+            vec![row(Some(10), None, 2, None, Some(("t", 0)), Some("U"), Some("t"), None), row(Some(30), Some(10), 2, None, None, Some("TR"), Some("t_audit"), None)],
+            vec![row(Some(10), None, 0, None, Some(("dbo.clr", 2)), Some("FS"), Some("clr"), None)],
+        ] {
+            assert!(caps(&rows).1, "{rows:?}");
+        }
+        let (c, unknown) = caps(&[row(None, None, 0, Some("server"), Some(("lnk.db.dbo.t", 0)), None, None, None)]);
+        assert!(unknown && c.external);
+        let (c, _) = caps(&[row(Some(10), None, 2, None, Some(("t", 0)), Some("U"), Some("t"), None), row(Some(30), Some(10), 2, None, None, Some("TR"), Some("t_audit"), None)]);
+        assert!(c.ddl && c.transaction && c.session && c.external);
+        let (c, _) = caps(&[row(Some(10), None, 0, None, Some(("dbo.f", 2)), Some("FN"), Some("f"), Some("create function f() returns int as begin return (select count(*) from openquery(lnk, 'select 1 as a')) end"))]);
+        assert!(c.external);
+    }
+
+    #[test]
+    fn a_built_in_function_reads_nothing_and_a_made_table_is_written() {
+        let (c, unknown) = caps(&[row(None, None, 0, None, Some(("string_split", 2)), None, None, None), row(None, None, 2, None, Some(("t2", 1)), None, None, None)]);
+        assert_eq!((tables(&c), unknown), (vec![("dbo.t2".to_string(), Access::Write)], false));
+        // A synonym names its object, and a function's tables are read whatever reached it.
+        let (c, _) = caps(&[
+            row(Some(10), None, 2, None, Some(("s", 0)), Some("SN"), Some("s"), None),
+            row(Some(20), Some(10), 2, None, None, Some("U"), Some("t"), None),
+            row(Some(40), None, 0, None, Some(("dbo.f", 2)), Some("FN"), Some("f"), Some("create function f() returns int as begin return 1 end")),
+        ]);
+        assert_eq!(tables(&c), vec![("dbo.t".to_string(), Access::Write)]);
+    }
+
+    #[test]
+    fn a_name_is_qualified_as_the_catalog_holds_it() {
+        assert_eq!(qualified("dbo", "users"), "dbo.users");
+        assert_eq!(qualified("sales", "order lines"), "sales.[order lines]");
+        assert_eq!(qualified("dbo", "a]b"), "dbo.[a]]b]");
+        assert_eq!(qualified("dbo", "1st"), "dbo.[1st]");
+    }
+}

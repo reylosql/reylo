@@ -142,8 +142,10 @@ impl Walk {
         let held = self.holds_reads;
         let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
         // A temporary table with its hints as arguments (`#t (nolock)`) is the table.
-        let (called_temporary, called): (Vec<_>, Vec<_>) = self.called.into_iter().partition(|(name, _)| temporary(name));
-        self.named.extend(called_temporary);
+        let (called_temporary, called): (Vec<_>, Vec<_>) = std::mem::take(&mut self.called).into_iter().partition(|(name, _)| temporary(name));
+        for (name, access) in called_temporary {
+            self.touch(name, access);
+        }
         let mut reading = Reading { called, made: self.made, ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, cascades: self.cascades, ..Reading::default() };
         for (name, access) in self.named {
             let access = if held { access.max(Access::Readlock) } else { access };
@@ -459,5 +461,71 @@ mod tests {
         }
         // SQL Server ends the comment at the carriage return, and runs the update.
         more("select id from accounts where id = @p_1 -- one account\rupdate accounts set balance = balance - @p_2 where id = @p_1");
+    }
+    fn reading(sql: &str) -> Reading {
+        read(&crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it")))
+    }
+
+    fn sorted(mut names: Vec<(String, Access)>) -> Vec<(String, Access)> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn names_what_a_batch_reads_locks_and_writes() {
+        use Access::*;
+        let cases: &[(&str, &[(&str, Access)])] = &[
+            ("select u.id from users u join orders o with (updlock) on o.user_id = u.id where u.id in (select user_id from bans)", &[("bans", Read), ("orders", Readlock), ("users", Read)]),
+            // A write through an alias, a WITH query or a WITH query over another writes the table under it.
+            ("update a set name = 'x' from dbo.users a join orders o on o.user_id = a.id", &[("dbo.users", Write), ("orders", Read)]),
+            ("delete o from orders o where o.id = 1", &[("orders", Write)]),
+            ("with x as (select id from users where id = 1) delete from x", &[("users", Write)]),
+            ("with x as (select id from users), y as (select id from x) delete from y", &[("users", Write)]),
+            ("merge into dbo.t as tgt using s on tgt.id = s.id when matched then delete;", &[("dbo.t", Write), ("s", Read)]),
+            ("delete from t output deleted.id into audit where id = 1", &[("audit", Write), ("t", Write)]),
+            // A table variable is the batch's own, and no table.
+            ("declare @t table (id int); insert into @t select id from users; select id from @t", &[("users", Read)]),
+            // Under an isolation level that holds its read locks, every read locks.
+            ("set transaction isolation level serializable; select id from users", &[("users", Readlock)]),
+            ("select 1 as a", &[]),
+        ];
+        for (sql, expected) in cases {
+            let r = reading(sql);
+            assert_eq!(sorted(r.named.clone()), expected.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>(), "{sql}");
+        }
+        let r = reading("declare @t table (id int); insert into @t select id from users; select id from @t");
+        assert!(r.only_reads());
+        assert!(reading("update users set name = 'x'").cascades && reading("delete from users").cascades && !reading("insert into users (id) values (1)").cascades);
+    }
+
+    #[test]
+    fn names_the_tables_a_batch_makes_and_its_temporary_tables() {
+        let r = reading("select a into t2 from t");
+        assert_eq!((r.made.clone(), sorted(r.named.clone()), r.ddl, r.session), (vec!["t2".to_string()], vec![("t".to_string(), Access::Read)], true, false));
+        let r = reading("select a into #t2 from t; select a from #t2 (nolock)");
+        assert_eq!((sorted(r.temporary.clone()), r.made.is_empty(), r.ddl, r.session), (vec![("#t2".to_string(), Access::Write)], true, false, true));
+    }
+
+    #[test]
+    fn names_the_functions_a_batch_calls() {
+        let r = reading("select dbo.f(c.id) as a, c.doc.value('x', 'int') as b from users c cross apply dbo.tvf(c.id) t cross apply string_split(c.tags, ',') s");
+        let called: Vec<String> = r.called.iter().map(|(n, _)| n.clone()).collect();
+        assert!(["dbo.f", "c.doc.value", "dbo.tvf", "string_split"].iter().all(|f| called.contains(&f.to_string())), "{called:?}");
+        assert_eq!(r.named, [("users".to_string(), Access::Read)]);
+        // Hints as arguments make a table's name read as a call, with what the hints do.
+        assert_eq!(reading("select id from users (nolock)").called, [("users".to_string(), Access::Read)]);
+        assert_eq!(reading("select id from users (updlock)").called, [("users".to_string(), Access::Readlock)]);
+    }
+
+    #[test]
+    fn says_what_a_batch_does_beyond_rows() {
+        let flags = |r: &Reading| (r.ddl, r.transaction, r.session, r.external, r.unread);
+        assert_eq!(flags(&reading("select * from openquery(lnk, 'select 1 as a')")), (false, false, false, true, false));
+        assert_eq!(flags(&reading("select id from lnk.app.dbo.users")), (false, false, false, true, false));
+        assert!(reading("select id from lnk.app.dbo.users").named.is_empty());
+        assert_eq!(flags(&reading("begin tran; select 1 as a; commit")), (false, true, false, false, false));
+        assert_eq!(flags(&reading("use otherdb; select 1 as a")), (false, false, true, false, false));
+        assert_eq!(flags(&reading("exec dbo.p")), (true, true, true, true, true));
+        assert_eq!(flags(&reading("raiserror('x', 10, 1) with log")), (false, false, false, true, false));
     }
 }
