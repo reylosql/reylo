@@ -67,7 +67,7 @@ json_scalar_having.sql: at_most_one () -> { j: json { s: int64, hi: int32, every
 json_scalar_outer_grouped.sql: many () -> { tier: int4, j: json { s: int64, m: int32 } } key (tier)
 json_scalar_values.sql: one () -> { j: jsonb { s: int64, m: int32 } }
 json_scalar_where.sql: one (n: int4) -> { j: json { s: int64?, m: int32? } }
-json_sub_aggregates.sql: one () -> { j: json { a: int32[]?, every: boolean?, either: int32?, next: int32?, o: any, median: (number(double) | 'NaN' | 'Infinity' | '-Infinity')?, names: string? } }
+json_sub_aggregates.sql: one () -> { j: json { a: int32[]?, every: boolean?, either: int32?, next: int32?, o: { *: int32 }?, median: (number(double) | 'NaN' | 'Infinity' | '-Infinity')?, names: string? } }
 json_sub_correlated.sql: many () -> { id: int4, j: json { lowest: int32? } } key (id)
 json_sub_cte_stats.sql: one () -> { j: json { avg: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
 json_sub_derived_count.sql: one () -> { j: json { largest: int64? } }
