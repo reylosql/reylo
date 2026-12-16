@@ -2231,8 +2231,8 @@ impl ResolveCtx<'_> {
                 let (right, right_non_null) = self.node(right, path, &mut over_lost);
                 let fields = keys(left).zip(keys(right)).map(|(mut fields, over)| {
                     let replaced: HashSet<&str> = over.iter().map(|f| f.name.as_str()).collect();
+                    lost.retain(|p| field_of(p, path, &fields).is_none_or(|name| !replaced.contains(name)));
                     fields.retain(|f| !replaced.contains(f.name.as_str()));
-                    lost.retain(|p| under(p, path, &fields));
                     lost.append(&mut over_lost);
                     fields.extend(over);
                     fields
@@ -2243,8 +2243,8 @@ impl ResolveCtx<'_> {
                 let mut lost = Vec::new();
                 let (object, non_null) = self.node(object, path, &mut lost);
                 let fields = keys(object).map(|mut fields| {
+                    lost.retain(|p| field_of(p, path, &fields) != Some(key.as_str()));
                     fields.retain(|f| f.name != *key);
-                    lost.retain(|p| under(p, path, &fields));
                     fields
                 });
                 self.edited(fields, non_null, lost, unresolved)
@@ -2276,10 +2276,12 @@ fn keys(ty: Type) -> Option<Vec<Field>> {
     }
 }
 
-/// Whether `lost`, a path an operand of an edit could not type, lies under one of the `fields` of
-/// the object at `path`: a key the edit took off or replaced holds none of what is lost.
-fn under(lost: &str, path: &str, fields: &[Field]) -> bool {
-    fields.iter().any(|f| lost.strip_prefix(display_path(&join(path, &f.name)).as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("[]")))
+/// The field of the object at `path`, one of `fields`, that `lost` lies under, a path an operand of
+/// an edit could not type, which goes with its field where the edit takes that key off or replaces
+/// it. A key may hold a `.` itself, so of the fields whose paths begin `lost` it is the longest.
+fn field_of<'f>(lost: &str, path: &str, fields: &'f [Field]) -> Option<&'f str> {
+    let begins = |at: &str| lost.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("[]"));
+    fields.iter().map(|f| (f.name.as_str(), display_path(&join(path, &f.name)))).filter(|(_, at)| begins(at)).max_by_key(|(_, at)| at.len()).map(|(name, _)| name)
 }
 
 fn join(path: &str, key: &str) -> String {
@@ -3516,6 +3518,8 @@ mod tests {
         assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'n' AS doc"), vec!["k"]);
         assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'k' AS doc"), Vec::<String>::new());
         assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1)) || jsonb_build_object('k', 2) AS doc"), Vec::<String>::new());
+        // A key with a `.` in it is no path into the key before the `.`.
+        assert_eq!(lost("SELECT jsonb_build_object('k', 1, 'k.id', to_jsonb(2)) - 'k.id' AS doc"), Vec::<String>::new());
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
         let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
         assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
