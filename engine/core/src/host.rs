@@ -23,8 +23,10 @@ pub struct Host<'a, D> {
     /// once, since it asks all of its parameters before any is read: what bounds the rounds the
     /// same answers would take with nothing held ([`crate::replay`]).
     taken: Cell<usize>,
-    /// How many may: a lookup past them takes only what the round took already.
-    room: usize,
+    /// How many may, and none past the first need `held` doesn't hold: the round then ends to ask
+    /// the database whatever else it takes, and what it reads after that it reads again in the
+    /// next. A lookup past them takes only what the round took already.
+    room: Cell<usize>,
 }
 
 /// What a host holds beyond the answers it gave, read where a lookup would record its need, with
@@ -42,7 +44,7 @@ impl<'a, D: Describe> Host<'a, D> {
 
     /// A host that also reads what `held` holds, for as many lookups as its room.
     pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>) -> Host<'a, D> {
-        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: held.map_or(0, |(_, room)| room) }
+        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)) }
     }
 
     /// The answers the host gave.
@@ -50,19 +52,20 @@ impl<'a, D: Describe> Host<'a, D> {
         self.answers
     }
 
-    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with the needs it
-    /// records recorded here.
+    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with what it held,
+    /// how many lookups took what it held and the needs it records carried back here.
     pub fn on_engine_stack<T: Send>(&self, f: impl FnOnce(&Host<'_, D>) -> T + Send) -> T {
-        let (answers, held, taken, room) = (self.answers, self.held, self.taken.get(), self.room);
-        let (value, needs, taken) = crate::stack::run(move || {
-            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room };
+        let (answers, held, taken, room) = (self.answers, self.held, self.taken.get(), self.room.get());
+        let (value, needs, taken, room) = crate::stack::run(move || {
+            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room) };
             let value = f(&host);
-            (value, host.needs.into_inner(), host.taken.get())
+            (value, host.needs.into_inner(), host.taken.get(), host.room.get())
         });
         for need in needs {
             self.record(need);
         }
         self.taken.set(taken);
+        self.room.set(room);
         value
     }
 
@@ -74,7 +77,7 @@ impl<'a, D: Describe> Host<'a, D> {
         !self.needs.borrow().is_empty()
     }
 
-    /// How many lookups took a held answer first ([`Host::taken`]).
+    /// How many lookups took a held answer first, a `query_each` counting once.
     pub(crate) fn taken(&self) -> usize {
         self.taken.get()
     }
@@ -93,9 +96,11 @@ impl<'a, D: Describe> Host<'a, D> {
             return (Some(answer.clone()), false);
         }
         let need = need(id);
-        let more = self.taken.get() < self.room;
-        if let Some((answer, first)) = self.held.and_then(|held| held(&need, more)) {
-            return (Some(answer), first);
+        let more = self.taken.get() < self.room.get();
+        match self.held.and_then(|held| held(&need, more)) {
+            Some((answer, first)) => return (Some(answer), first),
+            None if more => self.room.set(self.taken.get()),
+            None => {}
         }
         self.record(need);
         (None, false)

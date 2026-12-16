@@ -17,7 +17,10 @@ pub trait Database {
     type Describe: Describe;
 
     /// The analysis of the statement as its author wrote it, from what the host has answered so
-    /// far, or `None` with the missing needs recorded on `host`.
+    /// far, or `None` with the missing needs recorded on `host`. An analysis it returns reads
+    /// nothing through a lookup left unanswered (a prefetch drops what it asks for), so whether the
+    /// host answered that lookup, as one that keeps answers may already have ([`crate::replay`]),
+    /// changes nothing.
     fn analyze(sql: &str, host: &Host<'_, Self::Describe>) -> Lazy<Analysis>;
 
     /// The names each error the statement may raise can carry ([`crate::errors`]): `Some(None)`

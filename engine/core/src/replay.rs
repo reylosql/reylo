@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 pub const ROUNDS: usize = 32;
 
 /// How far the bound on a statement's rounds may grow with what its rounds take from the cache
-/// ([`Replay`]): three quarters of [`ROUNDS`], which a statement of a few joins or subqueries stays
-/// within, the rest left for the rounds after the last that took anything.
+/// ([`Replay`]): three quarters of [`ROUNDS`], the rest left for the rounds after the last that took
+/// anything. Of the shares measured, from a half to the whole, it settled the oracle's statements
+/// and longer ones in the fewest analyses.
 const TAKES: usize = ROUNDS * 3 / 4;
 
 /// What answers the engine's needs as it is called: a database client that blocks.
@@ -370,11 +371,11 @@ fn id(need: &Need) -> &str {
     }
 }
 
-/// Where a round left a statement's replay.
-enum Round {
-    Done(Box<Analysis>),
+/// Where a round left a statement's replay: what it still needs, which the caller answers
+/// ([`Replay::give`]), or its end.
+enum Round<E> {
     Needs(Vec<Need>),
-    Unsettled,
+    Ended(Result<Analysis, ReplayError<E>>),
 }
 
 /// One statement's replay over a cache. A lookup the statement's answers miss takes what the
@@ -382,24 +383,21 @@ enum Round {
 /// be replayed with it, and a statement whose answers are all kept settles in one round. What a
 /// round takes from the cache joins the statement's answers, so the cache is read once for each
 /// need, and a later round reads the same answer whatever the cache has dropped or kept since.
-/// Once a round meets a need the cache doesn't hold, it will end to ask the database whatever else
-/// it takes, and all it reads past that point it reads again in the next round: it takes nothing
-/// more, and the caller reads the cache for the rest of its needs at its end, as for any round's.
 ///
 /// A statement settles here only where it would within [`ROUNDS`] with nothing taken inside a
 /// round, as the loader replays it. That replay takes at most one round for each round here and each
 /// lookup in it that took a cached answer first (a `query_each` counting once): from the answers of
 /// the rounds before, each of its rounds reaches the first such lookup it lacks, as this round did,
 /// and asks for all that lookup asks. While that bound is within ROUNDS the statement settles as it
-/// would there, in as many rounds or fewer. Past it, the replay starts again with no answer, one
-/// round at a time with nothing taken inside a round, and counts its rounds against ROUNDS, reading
-/// what it was given before ahead of the cache. Where no round took anything from the cache, its
-/// rounds were already those, and it goes on from them.
+/// would there, in as many rounds or fewer. Past it, the replay starts again with no answer and
+/// takes nothing inside a round, so its rounds are that replay's, reading what it was given before
+/// ahead of the cache. Where no round took anything, its rounds already were.
 ///
 /// A round's lookups mostly don't wait on one another, so the bound runs well past the rounds it
 /// stands for. A round so takes from the cache only while the bound stays within [`TAKES`], which
-/// leaves room for the rounds after it, and a lookup past that waits for its round's end, when the
-/// caller reads the cache as it does for every need a round returns.
+/// leaves room for the rounds after it ([`crate::host::Host`] stops it there, and at the first need
+/// the cache doesn't hold), and the caller reads the cache for the rest of its needs at its end, as
+/// for any round's.
 struct Replay<'s, D> {
     sql: &'s str,
     /// The statement ([`statement`]) that asks the cache.
@@ -409,8 +407,7 @@ struct Replay<'s, D> {
     /// The most rounds the replay with nothing taken inside a round would have taken for the
     /// answers so far.
     bound: usize,
-    /// Once that bound reaches ROUNDS, the answers given before the replay went on one round at a
-    /// time, which it reads ahead of the cache.
+    /// Once the replay has started again, the answers it was given before.
     given: Option<Answers<D>>,
 }
 
@@ -419,37 +416,21 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
         Replay { sql, asker: statement(sql), answers: Answers::new(), rounds: 0, bound: 0, given: None }
     }
 
-    /// The next round, on the engine's stack ([`crate::api::round`]): the analysis, or what it
-    /// still needs, which the caller answers with [`Replay::give`].
-    fn round<Db: Database<Describe = D>>(&mut self, cache: &mut AnswerCache<D>) -> Result<Round, String> {
+    /// The next round, on the engine's stack ([`crate::api::round`]).
+    fn round<Db: Database<Describe = D>, E>(&mut self, cache: &mut AnswerCache<D>) -> Round<E> {
         loop {
-            Db::unbundle(&mut self.answers);
-            if self.given.is_none() {
-                self.rounds += 1;
-                let room = TAKES.saturating_sub(self.bound + 1);
-                let (response, taken) = held::<Db>(self.sql, &mut self.answers, cache, self.asker, room);
-                self.bound += 1 + taken;
-                match settled(response)? {
-                    Round::Done(analysis) if self.bound <= ROUNDS => return Ok(Round::Done(analysis)),
-                    Round::Needs(needs) if self.bound < ROUNDS => return Ok(Round::Needs(needs)),
-                    Round::Needs(needs) if self.bound == self.rounds => {
-                        self.given = Some(Answers::new());
-                        return Ok(Round::Needs(needs));
-                    }
-                    _ => {
-                        self.given = Some(std::mem::take(&mut self.answers));
-                        self.rounds = 0;
-                        continue;
-                    }
-                }
-            }
-            let given = self.given.as_mut().expect("the replay goes on one round at a time");
             if self.rounds == ROUNDS {
-                return Ok(Round::Unsettled);
+                return Round::Ended(Err(ReplayError::Unsettled));
             }
             self.rounds += 1;
-            match settled(crate::api::round::<Db>(self.sql, &self.answers, None).0)? {
-                Round::Needs(needs) => {
+            Db::unbundle(&mut self.answers);
+            let room = if self.given.is_some() { 0 } else { TAKES.saturating_sub(self.bound + 1) };
+            let (response, taken) = from_cache::<Db>(self.sql, &mut self.answers, cache, self.asker, room);
+            self.bound += 1 + taken;
+            match response {
+                Response::Analysis { analysis } if self.bound <= ROUNDS => return Round::Ended(Ok(analysis)),
+                Response::Need { needs } if self.bound < ROUNDS || self.bound == self.rounds => {
+                    let Some(given) = self.given.as_mut() else { return Round::Needs(needs) };
                     let mut asked = Vec::new();
                     for need in needs {
                         match given.remove(id(&need)) {
@@ -460,10 +441,15 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
                         }
                     }
                     if !asked.is_empty() {
-                        return Ok(Round::Needs(asked));
+                        return Round::Needs(asked);
                     }
                 }
-                done => return Ok(done),
+                Response::Analysis { .. } | Response::Need { .. } => {
+                    self.given = Some(std::mem::take(&mut self.answers));
+                    (self.rounds, self.bound) = (0, 0);
+                }
+                Response::Error { message } => return Round::Ended(Err(ReplayError::Engine(message))),
+                other => return Round::Ended(Err(ReplayError::Engine(format!("the engine answered a request for an analysis with {other:?}")))),
             }
         }
     }
@@ -475,55 +461,32 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
 }
 
 /// One round over `answers`, where a lookup they miss takes what `cache` holds for it, as
-/// `asker` asks it ([`AnswerCache::get`]), and takes it once, in `room` lookups at most and none
-/// after the first need the cache doesn't hold ([`Replay`]): what the round took joins `answers`.
-/// With how many lookups took a cached answer first ([`crate::host::Host::taken`]). The cache is
-/// left past its bounds where what the round took moved answers there, for the caller to trim once
-/// every statement asking with this one has taken its answers, as it trims after a round's needs.
-fn held<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
+/// `asker` asks it ([`AnswerCache::get`]), and takes it once, `room` lookups at most taking one
+/// first (a `query_each` counting once): what the round took joins `answers`. With how many
+/// lookups took a cached answer first ([`crate::host::Host`]). The cache is left past its bounds
+/// where what the round took moved answers there, for the caller to trim once every statement
+/// asking with this one has taken its answers, as it trims after a round's needs.
+fn from_cache<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
     let mut found = Answers::new();
     let round = {
-        let state = Mutex::new((&mut *cache, &mut found, false));
-        let held = |need: &Need, more: bool| {
+        let state = Mutex::new((&mut *cache, &mut found));
+        let take = |need: &Need, more: bool| {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (cache, found, missed) = &mut *state;
+            let (cache, found) = &mut *state;
             if let Some(answer) = found.get(id(need)) {
                 return Some((answer.clone(), false));
             }
-            if *missed || !more {
+            if !more {
                 return None;
             }
-            let Some(answer) = cache.get(need, asker).cloned() else {
-                *missed = true;
-                return None;
-            };
+            let answer = cache.get(need, asker)?.clone();
             found.insert(id(need).to_string(), answer.clone());
             Some((answer, true))
         };
-        crate::api::round::<Db>(sql, answers, Some((&held, room)))
+        crate::api::round::<Db>(sql, answers, Some((&take, room)))
     };
     answers.extend(found);
     round
-}
-
-/// The end of a statement's replay alone, the cache trimmed of what the last round moved past its
-/// bounds ([`held`]).
-fn finished<D, E>(round: Round, cache: &mut AnswerCache<D>) -> Result<Analysis, ReplayError<E>> {
-    cache.trim();
-    match round {
-        Round::Done(analysis) => Ok(*analysis),
-        Round::Unsettled => Err(ReplayError::Unsettled),
-        Round::Needs(_) => unreachable!("a round that needs more has not finished"),
-    }
-}
-
-fn settled(response: Response) -> Result<Round, String> {
-    match response {
-        Response::Analysis { analysis } => Ok(Round::Done(Box::new(analysis))),
-        Response::Need { needs } => Ok(Round::Needs(needs)),
-        Response::Error { message } => Err(message),
-        other => Err(format!("the engine answered a request for an analysis with {other:?}")),
-    }
 }
 
 fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
@@ -544,9 +507,13 @@ fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<A
 pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
     let mut replay = Replay::new(sql);
     loop {
-        let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
-            settled => return finished(settled, cache),
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
@@ -573,9 +540,13 @@ pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A,
 pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
     let mut replay = Replay::new(sql);
     loop {
-        let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
-            settled => return finished(settled, cache),
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
@@ -603,9 +574,13 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
 pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
     let mut replay = Replay::new(sql);
     loop {
-        let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
+        let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
-            settled => return finished(settled, cache),
+            // What the last round took may have moved answers past the cache's bounds.
+            Round::Ended(ended) => {
+                cache.trim();
+                return ended;
+            }
         };
         let mut asked: Vec<Need> = Vec::new();
         for need in needs {
@@ -651,20 +626,12 @@ pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: 
         let mut owners = HashMap::<String, Vec<usize>>::new();
         for (at, replay) in replays.iter_mut().enumerate() {
             while results[at].is_none() {
-                let needs = match replay.round::<Db>(cache) {
-                    Ok(Round::Done(analysis)) => {
-                        results[at] = Some(Ok(*analysis));
+                let needs = match replay.round::<Db, A::Error>(cache) {
+                    Round::Needs(needs) => needs,
+                    Round::Ended(ended) => {
+                        results[at] = Some(ended);
                         break;
                     }
-                    Ok(Round::Unsettled) => {
-                        results[at] = Some(Err(ReplayError::Unsettled));
-                        break;
-                    }
-                    Err(message) => {
-                        results[at] = Some(Err(ReplayError::Engine(message)));
-                        break;
-                    }
-                    Ok(Round::Needs(needs)) => needs,
                 };
                 let mut asks = false;
                 for need in needs {
@@ -1523,7 +1490,8 @@ mod tests {
                 "run" => run::<Chain<N>, _>("chain", &mut host, &mut cache),
                 "async" => ready(run_async::<Chain<N>, _>("chain", &mut host, &mut cache)),
                 "concurrent" => settled(run_concurrent::<Chain<N>, _>("chain", &pipelined, &mut cache)),
-                _ => settled(run_window::<Chain<N>, _>(&["chain"], &pipelined, &mut cache)).remove(0).unwrap(),
+                "window" => settled(run_window::<Chain<N>, _>(&["chain"], &pipelined, &mut cache)).remove(0).unwrap(),
+                other => unreachable!("no replay named {other}"),
             };
             let settles = match result {
                 Ok(analysis) => said(&analysis) == format!("{N} steps"),
@@ -1575,14 +1543,14 @@ mod tests {
         let mut replay = Replay::new("select 2");
         // The version is the cache's, read from it once for both lookups.
         let clock = cache.clock;
-        let Round::Needs(needs) = replay.round::<Again>(&mut cache).unwrap() else { panic!("the describe is the statement's own") };
+        let Round::<String>::Needs(needs) = replay.round::<Again, String>(&mut cache) else { panic!("the describe is the statement's own") };
         assert_eq!(cache.clock, clock + 1);
         assert_eq!(needs.iter().map(|need| id(need)).collect::<Vec<_>>(), ["describe:select 2"]);
         replay.give(&needs[0], Answer::Describe { describe: "described select 2".into() });
         // The cache drops it, as when its time runs out or a schema change clears it: the round
         // after reads what the first took, and asks for nothing more.
         cache.clear();
-        let Round::Done(analysis) = replay.round::<Again>(&mut cache).unwrap() else { panic!("the version taken from the cache was asked for again") };
+        let Round::Ended(Ok(analysis)) = replay.round::<Again, String>(&mut cache) else { panic!("the version taken from the cache was asked for again") };
         assert_eq!(said(&analysis), "described select 2 | \"18.0\" | \"18.0\"");
     }
 

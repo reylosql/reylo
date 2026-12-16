@@ -213,7 +213,10 @@ mod tests {
 
     #[test]
     fn a_statement_reads_the_same_through_the_extension_whatever_the_host_keeps() {
-        let sql = "select 1 as n";
+        // A set operation's arms are asked for once a round has read which of the session's
+        // built-ins a statement may trust, an answer a host keeps on its own: taken inside the
+        // round, it would change which needs the round's bundle holds.
+        let sql = "select 1 as n union all select 2";
         let read = |analysis: Analysis| serde_json::to_value(analysis).unwrap();
         let builds = [(json!({ "fingerprint": "another" }), true), (json!({ "fingerprint": "another" }), false), (json!({ "fingerprint": crate::FINGERPRINT }), false), (json!({}), false)];
         for (version, bundles) in builds {
