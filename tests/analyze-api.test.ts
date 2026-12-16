@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
+import { descriptor } from "../src/descriptor.ts";
+import { engine, type Analysis } from "../src/engine.ts";
 import { analyze, type TypeDefs } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
@@ -286,6 +288,73 @@ test("analyze opens its connection again where the server closed it between call
   } finally {
     await pg.drop();
     await my.drop();
+  }
+});
+
+/**
+ * Holds that `analyze` reads the descriptor of a statement that reads every row of `posts` with no
+ * plan of it, whose notes a descriptor has no place for, while every other read keeps them: the
+ * type check's hover, kept under a label or not (`store: false`), and a plain analysis. `target` is
+ * the database as the engine opens it, and `name` the database's name in a note.
+ */
+async function leavesOutThePlan(dialect: "sqlite" | "postgres" | "mysql", url: string, target: string, name: string): Promise<void> {
+  const sql = "select p.id, p.topic from posts p where p.topic = :topic";
+  const e = await engine(dialect);
+  const open = e.open;
+  const read: Analysis[] = [];
+  e.open = async (...args) => {
+    const c = await open.apply(e, args);
+    return {
+      ...c,
+      analyze: async (...asked) => {
+        const analysis = await c.analyze(...asked);
+        read.push(analysis);
+        return analysis;
+      },
+    };
+  };
+  let found: StatementDescriptor;
+  try {
+    found = await analyze({ url, sql });
+  } finally {
+    e.open = open;
+  }
+  const c = await e.open(target);
+  try {
+    const planned = await c.analyze(sql);
+    assert.ok(planned.notes?.some((note) => note.startsWith(`${name} reads every row of posts: no index serves its filter`)), JSON.stringify(planned.notes));
+    assert.deepEqual((await c.analyzeFor(sql)).analysis.notes, planned.notes);
+    assert.deepEqual((await c.analyzeFor(sql, "a label")).analysis.notes, planned.notes);
+    const { notes: _, ...unplanned } = planned;
+    assert.deepEqual(read, [unplanned]);
+    assert.deepEqual(found, descriptor(sql, dialect, c.version, planned));
+  } finally {
+    await c.close();
+  }
+}
+
+const POSTS = "create table posts (id integer primary key, author_id integer not null, topic varchar(60) not null)";
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on SQLite", async () => {
+  const file = sqliteFile(POSTS);
+  await leavesOutThePlan("sqlite", `file:${file}`, file, "SQLite");
+});
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on Postgres", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_api_plan", POSTS);
+  try {
+    await leavesOutThePlan("postgres", db.url, db.url, "Postgres");
+  } finally {
+    await db.drop();
+  }
+});
+
+test("analyze leaves out the plan that gives the hover its note of a table read whole, which a descriptor has no place for: on MySQL", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_plan", POSTS);
+  try {
+    await leavesOutThePlan("mysql", db.url, db.url, "MySQL");
+  } finally {
+    await db.drop();
   }
 });
 

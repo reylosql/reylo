@@ -238,7 +238,7 @@ impl Program for Sqlite {
                         self.next += 1;
                         // The project's directory, where the host names it (src/analyze.ts).
                         let functions = request["project"].as_str().map(|dir| engine_functions(std::path::Path::new(dir))).unwrap_or_default();
-                        self.connections.insert(self.next, Connection { file, answers: AnswerCache::until_cleared(), functions });
+                        self.connections.insert(self.next, Connection { file, answers: crate::lasting(), functions });
                         json!({ "status": "opened", "conn": self.next, "version": crate::engines::sqlite::sqlite_tree::version() })
                     }
                     // A file that cannot be opened is a database that cannot be reached: a build runs on `reylo/.cache/`.
@@ -252,7 +252,7 @@ impl Program for Sqlite {
                     Ok(db) => match answers::analyze_with(&db, sql, &mut c.answers, &c.functions) {
                         Ok(mut analysis) => {
                             // A table read whole is a note of the analysis, for the type check's hover.
-                            if analysis.diagnostics.is_empty() {
+                            if analysis.diagnostics.is_empty() && crate::plans(request) {
                                 let scans = sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default();
                                 crate::scans::note(&mut analysis, &scans, "SQLite");
                             }

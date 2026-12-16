@@ -26,8 +26,6 @@ pub enum Request<D> {
     Ping,
     /// Placeholders only; no database.
     Lex { sql: String, dialect: Dialect },
-    /// The project file's text, `.reylo.yaml`.
-    Config { text: String },
     /// The whole analysis, given what the host has answered so far.
     Analyze {
         sql: String,
@@ -502,6 +500,8 @@ pub enum Response {
     Lexed { lexed: lex::Lexed },
     Config { config: crate::config::Project },
     ConfigError { error: crate::config::ConfigError },
+    /// The `.env` files the project file names, `None` where it names none.
+    EnvFiles { env: Option<Vec<String>> },
     Need { needs: Vec<Need> },
     Analysis { analysis: Analysis },
     Error { message: String },
@@ -531,6 +531,7 @@ pub fn call<D: Database>(request: &str) -> String {
 fn call_here<D: Database>(request: &str) -> String {
     let head = serde_json::from_str::<Head>(request).ok();
     let response = match head {
+        Some(Head { op, .. }) if op == "config" || op == "envFiles" => return project_file(request),
         Some(Head { op, dialect: Some(other) }) if op == "analyze" && other != D::DIALECT => {
             Response::Error { message: format!("this engine reads {} statements, not {} ones", D::DIALECT.name(), other.name()) }
         }
@@ -539,10 +540,6 @@ fn call_here<D: Database>(request: &str) -> String {
             Ok(Request::Lex { sql, dialect }) => match lex::lex(&unmarked(&sql), dialect) {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
-            },
-            Ok(Request::Config { text }) => match crate::config::parse(&text) {
-                Ok(config) => Response::Config { config },
-                Err(error) => Response::ConfigError { error },
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
@@ -554,9 +551,59 @@ fn call_here<D: Database>(request: &str) -> String {
     serde_json::to_string(&response).expect("response serializes")
 }
 
+/// A request about the project file, which every artifact answers alike ([`project_file`]): the
+/// variables are the host's to read, the process environment and the env files the file names.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum ProjectFile {
+    /// The file read with those variables ([`crate::config::read`]).
+    Config {
+        text: String,
+        #[serde(default)]
+        environment: HashMap<String, String>,
+        #[serde(default)]
+        files: HashMap<String, String>,
+    },
+    /// The env files it names, which its `env` key reads from the environment alone
+    /// ([`crate::config::env_files`]).
+    EnvFiles {
+        text: String,
+        #[serde(default)]
+        environment: HashMap<String, String>,
+    },
+}
+
+/// One request about the project file in, one response out, both JSON text: what [`call`] answers
+/// `config` and `envFiles` with, and what the migrations' WebAssembly host answers them with.
+pub fn project_file(request: &str) -> String {
+    let response = match serde_json::from_str::<ProjectFile>(request) {
+        Ok(ProjectFile::Config { text, environment, files }) => match crate::config::read(&text, crate::config::Variables { environment: Some(&environment), files: Some(&files) }) {
+            Ok(config) => Response::Config { config },
+            Err(error) => Response::ConfigError { error },
+        },
+        Ok(ProjectFile::EnvFiles { text, environment }) => match crate::config::env_files(&text, &environment) {
+            Ok(env) => Response::EnvFiles { env },
+            Err(error) => Response::ConfigError { error },
+        },
+        Err(e) => Response::Error { message: format!("bad request: {e}") },
+    };
+    serde_json::to_string(&response).expect("response serializes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_the_project_file_with_the_hosts_variables() {
+        let ask = |request: Value| serde_json::from_str::<Value>(&project_file(&request.to_string())).unwrap();
+        let text = "env: [.env.${STAGE}]\nmigrate:\n  strict_checks: ${STRICT}\n";
+        assert_eq!(ask(serde_json::json!({ "op": "envFiles", "text": text, "environment": { "STAGE": "test" } })), serde_json::json!({ "status": "envFiles", "env": [".env.test"] }));
+        let read = ask(serde_json::json!({ "op": "config", "text": text, "environment": { "STAGE": "test" }, "files": { "STRICT": "false" } }));
+        assert_eq!(read, serde_json::json!({ "status": "config", "config": { "env": [".env.test"], "migrate": { "strict_checks": false } } }));
+        let refused = ask(serde_json::json!({ "op": "config", "text": text, "environment": { "STAGE": "test" } }));
+        assert_eq!((refused["status"].as_str(), &refused["error"]["unset"]), (Some("configError"), &serde_json::json!({ "key": "migrate.strict_checks", "names": ["STRICT"] })));
+    }
 
     #[test]
     fn a_byte_order_mark_is_blank_space_in_its_own_bytes() {

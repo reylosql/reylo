@@ -304,7 +304,7 @@ impl Program for Mysql {
                     Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup, stale: false });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, stale: false });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -316,7 +316,7 @@ impl Program for Mysql {
                     Ok(mut analysis) => {
                         // A table read whole is a note of the analysis, for the type check's hover.
                         // A plan that fails says nothing, and fails nothing.
-                        if analysis.diagnostics.is_empty() {
+                        if analysis.diagnostics.is_empty() && crate::plans(request) {
                             if let Ok(planned) = c.scans(&analysis).await {
                                 crate::scans::note(&mut analysis, &planned.scans, "MySQL");
                             }

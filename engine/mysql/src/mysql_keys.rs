@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -1144,16 +1144,13 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
     let mut out = Vec::new();
     // The output column a GROUP BY expression is: a column, a column by its position, or an alias.
     let part = |g: &Expr| -> Option<Part> {
-        let placed = match g {
-            Expr::Value(v) => match &v.value {
-                ast::Value::Number(..) => from.place_expr(grouped_by(s, g)?)?,
-                _ => return None,
-            },
+        let placed = match output_position(g) {
+            Some(_) => from.place_expr(grouped_by(s, g)?)?,
             // A bare name is a column of the FROM first, and else an alias of the select list.
-            _ => match from.place_expr(g)? {
+            None => match from.place_expr(g)? {
                 Placed::Item(i, c) => Placed::Item(i, c),
                 _ => {
-                    let Expr::Identifier(name) = g else { return None };
+                    let Expr::Identifier(name) = crate::mysql::as_parsed(g) else { return None };
                     let aliased = s.projection.iter().find_map(|item| match item {
                         SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&name.value) => Some(expr),
                         _ => None,
@@ -1441,15 +1438,17 @@ fn at_most_one_anew(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Re
     Err(from.why_not(&determined))
 }
 
-/// What a GROUP BY expression groups by: MySQL reads a whole number as the select list's item at
-/// that position, never as the constant. None for a position past the list or at a wildcard.
+/// What a GROUP BY expression groups by: the select list's item at the position MySQL reads it as
+/// ([`output_position`]). A `*` spreads as many columns as its FROM items have, which the
+/// statement does not say, so only the items before the first one have a position here: None for
+/// a position at or past a `*`, or past the list.
 fn grouped_by<'a>(s: &'a Select, g: &'a Expr) -> Option<&'a Expr> {
-    let Expr::Value(v) = g else { return Some(g) };
-    let ast::Value::Number(n, _) = &v.value else { return Some(g) };
-    match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
+    let Some(n) = output_position(g) else { return Some(g) };
+    let mut counted = s.projection.iter().map_while(|item| match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
-    }
+    });
+    counted.nth(n.checked_sub(1)?)
 }
 
 /// Every table a query reads anywhere in its FROM trees, as written: every name but one that each
