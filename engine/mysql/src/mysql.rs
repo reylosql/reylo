@@ -4699,6 +4699,25 @@ mod tests {
                 assert_eq!(rows(&sql), "many", "{sql}");
             }
         }
+        // A derived table or a WITH query merged onto an outer join's nullable side has its WHERE
+        // moved into that join's ON, where the server folds nothing; one it computes on its own, or
+        // merges anywhere else, keeps its WHERE where it folds it.
+        for value in ["?", "1e0"] {
+            for sql in [
+                format!("select r.amount from users u left join (select amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from users u left join c on true where u.id = 1"),
+                format!("select r.amount from users u left join (users v join (select amount from money where amount = {value}) r on true) on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+            for sql in [
+                format!("select r.amount from users u left join (select distinct amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from c"),
+                format!("select r.amount from users u join (select amount from money where amount = {value}) r on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
         // A BIT of 64 bits compares the bytes the run time binds as a string, so as a double.
         assert_eq!(rows("select bits from flags where bits = ?"), "many");
         assert_eq!(rows("select bits from flags where bits = 9007199254740993"), "at_most_one");

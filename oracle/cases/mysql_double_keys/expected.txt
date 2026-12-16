@@ -29,6 +29,9 @@ key_cents.sql: many () -> { id: int }
 key_in_one.sql: many () -> { id: int }
 key_tuple.sql: many () -> { id: int }
 left_join_literal.sql: many () -> { id: int? }
+materialized_left_literal.sql: at_most_one () -> { id: int? }
+merged_left_literal.sql: many () -> { id: int? }
+merged_left_param.sql: many (v: bigint) -> { id: int? }
 narrow_bit_double.sql: at_most_one () -> { id: int }
 narrow_decimal_double.sql: at_most_one () -> { id: int }
 nested_join_literal.sql: many () -> { id: int? }
@@ -36,3 +39,4 @@ union_string_sum.sql: many () -> { amount: decimal }
 view_temptable.sql: many () -> { amount: decimal }
 where_literal.sql: at_most_one () -> { id: int }
 with_query_abs.sql: many () -> { amount: decimal(30,20) }
+with_query_param.sql: at_most_one (v: bigint) -> { id: int }

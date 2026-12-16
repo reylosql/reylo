@@ -150,14 +150,19 @@ struct From<'a> {
     /// does and every query inside one: there a qualifier that matches one of its own items only in
     /// another case is, on a server that keeps case, an enclosing item's spelled the same.
     enclosed: bool,
+    /// Whether the server folds the comparisons of the SELECT's WHERE and inner joins
+    /// ([`From::compares`]): it does where the SELECT is a query of its own, or is merged into
+    /// one outside any outer join's nullable side, and not where it is merged onto that side, whose
+    /// ON then holds its WHERE ([`From::child_folds`]).
+    folds: bool,
     keys: &'a Keys,
     /// The WITH queries the SELECT sees, which its subqueries see too.
     ctes: Ctes<'a>,
 }
 
 impl<'a> From<'a> {
-    fn read(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> From<'a> {
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), merged: false, refused: None, enclosed, keys, ctes: ctes.to_vec() };
+    fn read(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, folds: bool, keys: &'a Keys) -> From<'a> {
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), merged: false, refused: None, enclosed, folds, keys, ctes: ctes.to_vec() };
         for twj in &s.from {
             from.flatten(twj, ctes, false);
         }
@@ -433,8 +438,8 @@ impl<'a> From<'a> {
         let eq = |left: &Expr, right: &Expr| Expr::BinaryOp { left: Box::new(left.clone()), op: ast::BinaryOperator::Eq, right: Box::new(right.clone()) };
         match e {
             Expr::InSubquery { expr, subquery, negated: false } => match expr.as_ref() {
-                Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), class, i, done, true)),
-                expr => own(expr) && self.subquery_value(subquery, 0, 1, class, i, done, true),
+                Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), class, i, done, true, folded)),
+                expr => own(expr) && self.subquery_value(subquery, 0, 1, class, i, done, true, folded),
             },
             // `IN (v)` of one value compares as `= v` where the key is an exact number: IN converts
             // its values by a type of its own, which for a temporal key and a number is not the
@@ -443,11 +448,11 @@ impl<'a> From<'a> {
             Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done, folded),
             Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
                 (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done, folded)),
-                (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false)),
+                (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false, folded)),
                 _ => [(left, right), (right, left)].into_iter().any(|(side, value)| {
                     own(side)
                         && match value.as_ref() {
-                            Expr::Subquery(q) => self.subquery_value(q, 0, 1, class, i, done, false),
+                            Expr::Subquery(q) => self.subquery_value(q, 0, 1, class, i, done, false, folded),
                             value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value, folded),
                         }
                 }),
@@ -463,7 +468,7 @@ impl<'a> From<'a> {
     /// as with a column, both sides must be exact numbers ([`From::compares`]). The server refuses a
     /// scalar subquery of more than one row; IN takes any number, so for it (`bounded`) the
     /// subquery must be proved to return one row at most.
-    fn subquery_value(&self, q: &Query, at: usize, count: usize, class: Option<Class>, i: usize, done: &[bool], bounded: bool) -> bool {
+    fn subquery_value(&self, q: &Query, at: usize, count: usize, class: Option<Class>, i: usize, done: &[bool], bounded: bool, folded: bool) -> bool {
         let Some(s) = plain(q) else { return false };
         // The value at place `at` of a row of `count`, where every item is one value: a `*` is as
         // many as it expands to.
@@ -477,7 +482,7 @@ impl<'a> From<'a> {
         if q.with.is_some() || !modifiers.is_empty() || !class.is_some_and(Class::exact) {
             return false;
         }
-        let sub = From::read(s, &self.ctes, true, self.keys);
+        let sub = From::read(s, &self.ctes, true, folded, self.keys);
         if sub.refused.is_some() || sub.merged || !sub.items.iter().all(|it| matches!(it.source, Source::Table(_)) && !it.renamed) {
             return false;
         }
@@ -502,7 +507,7 @@ impl<'a> From<'a> {
         let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
         exprs.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, true)) && on.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, false))
             && sub.output_class(value).is_some_and(Class::exact)
-            && (!bounded || at_most_one_in(q, &self.ctes, true, self.keys).is_ok())
+            && (!bounded || at_most_one_in(q, &self.ctes, true, folded, self.keys).is_ok())
     }
 
     /// Whether `e`, an expression of subquery `sub` of this FROM, reads only `sub`'s own columns,
@@ -613,7 +618,14 @@ impl<'a> From<'a> {
             None => true,
             Some(may) => may.contains(&i) && (!constant || (c.inner && !item.nullable)),
         };
-        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, part.class, done, c.may_pin.is_none() || (c.inner && !item.nullable)))))
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, part.class, done, self.folds && (c.may_pin.is_none() || (c.inner && !item.nullable))))))
+    }
+
+    /// Whether the server folds the comparisons of query `q`, item `i`'s: where it computes `q` on its
+    /// own ([`materialized`]), and where it merges `q` into this SELECT outside any outer join's
+    /// nullable side, in a SELECT that folds its own.
+    fn child_folds(&self, i: usize, q: &Query) -> bool {
+        materialized(q) || (self.folds && !self.items[i].nullable)
     }
 
     /// The unique keys of item `i`'s rows, each column by the name the item gives it.
@@ -629,8 +641,8 @@ impl<'a> From<'a> {
                 .flatten()
                 .map(|key| key.iter().map(|c| Part { name: c.clone(), class: self.keys.class_of(t, c) }).collect())
                 .collect(),
-            Source::Query(q, ctes, enclosed) => renamed_keys(output_keys(q, ctes, *enclosed, self.keys), &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)),
-            Source::Lateral(q, ctes) => output_keys(q, ctes, true, self.keys),
+            Source::Query(q, ctes, enclosed) => renamed_keys(output_keys(q, ctes, *enclosed, self.child_folds(i, q), self.keys), &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)),
+            Source::Lateral(q, ctes) => output_keys(q, ctes, true, self.child_folds(i, q), self.keys),
             Source::Other => Vec::new(),
         }
     }
@@ -655,8 +667,8 @@ impl<'a> From<'a> {
                 let pinned = match &item.source {
                     Source::Table(_) => self.key_pinned(i, &keys[i], &steady, constant),
                     _ if constant && item.nullable => false,
-                    Source::Query(q, ctes, enclosed) => at_most_one_in(q, ctes, *enclosed, self.keys).is_ok() || self.key_pinned(i, &keys[i], &steady, constant),
-                    Source::Lateral(q, ctes) => rest() && (at_most_one_in(q, ctes, true, self.keys).is_ok() || self.key_pinned(i, &keys[i], &steady, constant)),
+                    Source::Query(q, ctes, enclosed) => at_most_one_in(q, ctes, *enclosed, self.child_folds(i, q), self.keys).is_ok() || self.key_pinned(i, &keys[i], &steady, constant),
+                    Source::Lateral(q, ctes) => rest() && (at_most_one_in(q, ctes, true, self.child_folds(i, q), self.keys).is_ok() || self.key_pinned(i, &keys[i], &steady, constant)),
                     Source::Other => false,
                 };
                 if pinned {
@@ -701,7 +713,7 @@ impl<'a> From<'a> {
                 (constant[i] && !varies) || !varies && {
                     let class = self.class(i, &column);
                     let none = vec![false; self.items.len()];
-                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, class, &none, true))
+                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, class, &none, self.folds))
                 }
             }
             Some(_) => false,
@@ -1009,7 +1021,7 @@ fn renamed_keys(keys: Vec<Key>, columns: &[String], names: impl FnOnce() -> Opti
 fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option<Vec<String>> {
     let s = plain(q)?;
     let ctes = ctes_of(q, outer);
-    let from = From::read(s, &ctes, enclosed, keys);
+    let from = From::read(s, &ctes, enclosed, true, keys);
     let mut out = Vec::new();
     for item in &s.projection {
         match item {
@@ -1039,7 +1051,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str
     let Some(s) = plain(q) else {
         return body_columns(&q.body, &ctes, enclosed, keys, Reading::All).and_then(|columns| columns.into_iter().find(|(n, _)| n == name)).map(|(_, held)| held).unwrap_or_default();
     };
-    let from = From::read(s, &ctes, enclosed, keys);
+    let from = From::read(s, &ctes, enclosed, true, keys);
     if from.refused.is_some() {
         return Held::default();
     }
@@ -1091,7 +1103,7 @@ fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
 }
 
 fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str) -> Option<Vec<(String, String)>> {
-    let from = From::read(s, ctes, enclosed, keys);
+    let from = From::read(s, ctes, enclosed, true, keys);
     if from.refused.is_some() {
         return None;
     }
@@ -1138,22 +1150,22 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
 /// - A set operation's ([`set_keys`]).
 ///
 /// None for a VALUES list.
-fn output_keys(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Vec<Key> {
-    found(|found| &mut found.keys, q, outer, enclosed, || {
+fn output_keys(q: &Query, outer: &[Cte], enclosed: bool, folds: bool, keys: &Keys) -> Vec<Key> {
+    found(|found| &mut found.keys, q, outer, enclosed, folds, || {
         let ctes = ctes_of(q, outer);
-        body_keys(&q.body, &ctes, enclosed, keys)
+        body_keys(&q.body, &ctes, enclosed, folds, keys)
     })
 }
 
 /// [`output_keys`] of a query's body, with the WITH queries it sees.
-fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> Vec<Key> {
+fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, folds: bool, keys: &'a Keys) -> Vec<Key> {
     let s = match body {
         SetExpr::Select(s) => s,
-        SetExpr::Query(q) => return output_keys(q, ctes, enclosed, keys),
+        SetExpr::Query(q) => return output_keys(q, ctes, enclosed, folds, keys),
         SetExpr::SetOperation { op, set_quantifier, left, right } => return set_keys(op, set_quantifier, left, right, ctes, enclosed, keys),
         _ => return Vec::new(),
     };
-    let from = From::read(s, ctes, enclosed, keys);
+    let from = From::read(s, ctes, enclosed, folds, keys);
     if from.refused.is_some() {
         return Vec::new();
     }
@@ -1217,7 +1229,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
         }
         // A key column of a table the select list leaves out still counts where the WHERE pins
         // it to one value.
-        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, p.class, &vec![false; n], true));
+        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, p.class, &vec![false; n], from.folds));
         for key in &all[r] {
             out.extend(
                 key.iter()
@@ -1271,7 +1283,7 @@ enum Reading {
 /// view's set operation as often as it names it, at each level of nesting.
 fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     if let (SetExpr::SetOperation { .. }, Reading::All) = (body, reading) {
-        return found_at(|found| &mut found.columns, body as *const SetExpr as usize, ctes, enclosed, || body_columns_anew(body, ctes, enclosed, keys, reading));
+        return found_at(|found| &mut found.columns, body as *const SetExpr as usize, ctes, enclosed, true, || body_columns_anew(body, ctes, enclosed, keys, reading));
     }
     body_columns_anew(body, ctes, enclosed, keys, reading)
 }
@@ -1279,7 +1291,7 @@ fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
 fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     match body {
         SetExpr::Select(s) => {
-            let from = From::read(s, ctes, enclosed, keys);
+            let from = From::read(s, ctes, enclosed, true, keys);
             if from.refused.is_some() {
                 return None;
             }
@@ -1335,7 +1347,7 @@ pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
         }
     }
     let _outer = Outer(FOUND.with(|found| found.borrow_mut().replace(Found::default())));
-    at_most_one_in(q, &[], false, keys)
+    at_most_one_in(q, &[], false, true, keys)
 }
 
 /// What [`at_most_one_in`] and [`output_keys`] found of each query while one [`at_most_one`] runs,
@@ -1351,9 +1363,10 @@ struct Found {
     columns: HashMap<Asked, Option<Vec<(String, Held)>>>,
 }
 
-/// A query, by its place, whether it sees an enclosing query's FROM items, and the WITH queries it
-/// sees, each by its name, its body's place, how many before it its body sees, and its column list.
-type Asked = (usize, bool, Vec<(String, Option<usize>, usize, Vec<String>)>);
+/// A query, by its place, whether it sees an enclosing query's FROM items, whether the server folds
+/// its comparisons ([`From::folds`]), and the WITH queries it sees, each by its name, its body's
+/// place, how many before it its body sees, and its column list.
+type Asked = (usize, bool, bool, Vec<(String, Option<usize>, usize, Vec<String>)>);
 
 thread_local! {
     static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
@@ -1367,17 +1380,17 @@ thread_local! {
 
 /// What `find` answers for `q` under `outer`, found once while an [`at_most_one`] runs, and anew
 /// outside one. `table` is where the answers of `find`'s kind are kept.
-fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, outer: &[Cte], enclosed: bool, find: impl FnOnce() -> T) -> T {
-    found_at(table, q as *const Query as usize, outer, enclosed, find)
+fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
+    found_at(table, q as *const Query as usize, outer, enclosed, folds, find)
 }
 
 /// [`found`], of what lives at `place` in the statement's tree or a view's.
-fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: usize, outer: &[Cte], enclosed: bool, find: impl FnOnce() -> T) -> T {
+fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: usize, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
     let running = FOUND.with(|found| found.borrow().is_some());
     if !running {
         return find();
     }
-    let asked: Asked = (place, enclosed, outer.iter().map(|(name, body, sees, columns)| (name.clone(), body.map(|b| b as *const Query as usize), *sees, columns.clone())).collect());
+    let asked: Asked = (place, enclosed, folds, outer.iter().map(|(name, body, sees, columns)| (name.clone(), body.map(|b| b as *const Query as usize), *sees, columns.clone())).collect());
     if let Some(answer) = FOUND.with(|found| found.borrow_mut().as_mut().and_then(|found| table(found).get(&asked).cloned())) {
         return answer;
     }
@@ -1392,11 +1405,11 @@ fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: us
     answer
 }
 
-fn at_most_one_in(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Result<(), String> {
-    found(|found| &mut found.at_most_one, q, outer, enclosed, || at_most_one_anew(q, outer, enclosed, keys))
+fn at_most_one_in(q: &Query, outer: &[Cte], enclosed: bool, folds: bool, keys: &Keys) -> Result<(), String> {
+    found(|found| &mut found.at_most_one, q, outer, enclosed, folds, || at_most_one_anew(q, outer, enclosed, folds, keys))
 }
 
-fn at_most_one_anew(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Result<(), String> {
+fn at_most_one_anew(q: &Query, outer: &[Cte], enclosed: bool, folds: bool, keys: &Keys) -> Result<(), String> {
     if matches!(const_limit(q), Some(Some(n)) if (0..=1).contains(&n)) {
         return Ok(());
     }
@@ -1412,7 +1425,7 @@ fn at_most_one_anew(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Re
         return Ok(());
     }
     let ctes = ctes_of(q, outer);
-    let from = From::read(s, &ctes, enclosed, keys);
+    let from = From::read(s, &ctes, enclosed, folds, keys);
     if let Some(why) = from.refused {
         return Err(why.into());
     }

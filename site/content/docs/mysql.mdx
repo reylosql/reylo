@@ -432,7 +432,7 @@ Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On My
 - **A key matches exactly or not at all.** It doesn't count where MySQL compares loosely:
   - under a collation it picks, as beside a `cast(… as char)`
   - as doubles, such as a string beside a number, or a `float` or number MySQL computes as a double (`'1' + 0`, `cast(… as double)`) beside a `bigint`, a `decimal` over 15 digits or a `bit` over 53 bits
-  - in an outer join's `on`, for a placeholder or a literal like `1e0` beside a `bigint` or a `decimal` over 15 digits
+  - in an outer join's `on`, or a subquery in `from` on its nullable side, for a placeholder or a literal like `1e0` beside a `bigint` or a `decimal` over 15 digits
   - on a `bit` over 53 bits, or a key a subquery in `from` computes (`coalesce(parent_id, id)`), beside a placeholder
   - on a `datetime(2)` to `datetime(6)` beside a number
   - on a `TIMESTAMP`, which two instants share when clocks go back
