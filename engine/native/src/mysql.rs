@@ -1290,13 +1290,13 @@ mod tests {
             let mut session = Session::open(&url).await.expect("the test server");
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
             let sets = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session")).cloned().collect::<Vec<_>>();
-            let asked = |ran: &[String]| ran.iter().any(|s| s.starts_with("select @@session.lock_wait_timeout, @@session.explain_json_format_version"));
+            let asked = |ran: &[String]| ran.iter().any(|s| s.starts_with("select @@session.lock_wait_timeout, @@session.innodb_lock_wait_timeout, @@session.explain_json_format_version"));
             // The version the host sets, and what each plan after it sets and puts back. Only the
             // first asks the session what its settings are.
-            let second: &[&str] = &["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"];
-            let first: &[&str] = &["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"];
+            let second: &[&str] = &["set session lock_wait_timeout = 1, innodb_lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, innodb_lock_wait_timeout = 8, explain_json_format_version = 2"];
+            let first: &[&str] = &["set session lock_wait_timeout = 1, innodb_lock_wait_timeout = 1", "set session lock_wait_timeout = 8, innodb_lock_wait_timeout = 8"];
             for (version, around) in [(2, second), (1, first), (2, second)] {
-                session.query(&format!("set session explain_json_format_version = {version}, lock_wait_timeout = 8")).await.expect("set");
+                session.query(&format!("set session explain_json_format_version = {version}, lock_wait_timeout = 8, innodb_lock_wait_timeout = 8")).await.expect("set");
                 for (at, sql) in ["select id from t where n = :n", "update t set n = :v where n = :n", "delete from t where n = :n"].into_iter().enumerate() {
                     let analysis = session.analyze(sql).await.expect("analyzed");
                     let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
@@ -1304,8 +1304,8 @@ mod tests {
                     assert_eq!((planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), planned.unchecked), (vec!["MySQL reads every row of t: no index serves its filter on n".to_string()], None), "{version}: {sql}");
                     assert_eq!((asked(&ran), sets(&ran)), (at == 0, around.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{version}: {sql}");
                 }
-                let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout").await.expect("rows");
-                assert_eq!((number(&own[0][0]), number(&own[0][1])), (version, 8));
+                let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout, @@session.innodb_lock_wait_timeout").await.expect("rows");
+                assert_eq!((number(&own[0][0]), number(&own[0][1]), number(&own[0][2])), (version, 8, 8));
             }
             // A session whose settings the plan can't read, which a `sql_select_limit` of 0 hides, isn't
             // explained, and so has no explain prepared under another version: once they can be read,

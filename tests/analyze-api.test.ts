@@ -832,10 +832,15 @@ test("the type check of a MySQL statement leaves no named lock, variable or inse
       assert.deepEqual(analysis.diagnostics, [], sql);
       assert.equal(scanned(analysis.notes), false, sql);
     }
-    for (const lock of ["reylo_plan_lock", "reylo_plan_update", "reylo_plan_subquery", "reylo_plan_view"]) assert.equal(await holder(lock), null, lock);
+    // A statement MySQL refuses may have run some of itself first: it folds a comparison before it
+    // resolves the names after it, as an ORDER BY's being typed.
+    for (const sql of ["select id from jobs where id = get_lock('reylo_plan_refused', 0) order by ow", "select id from jobs where id = (@refused := 9) order by ow"]) {
+      assert.notDeepEqual((await c.analyze(sql)).diagnostics, [], sql);
+    }
+    for (const lock of ["reylo_plan_lock", "reylo_plan_update", "reylo_plan_subquery", "reylo_plan_view", "reylo_plan_refused"]) assert.equal(await holder(lock), null, lock);
     // Nor does a variable a prepare assigned outlast its analysis, which the next statement's plan would read.
-    const [[planned, insertId]] = (await c.query("select @planned, last_insert_id()", [])) as [[unknown, unknown]];
-    assert.deepEqual([planned, Number(insertId)], [null, 0]);
+    const [[planned, refused, insertId]] = (await c.query("select @planned, @refused, last_insert_id()", [])) as [[unknown, unknown, unknown]];
+    assert.deepEqual([planned, refused, Number(insertId)], [null, null, 0]);
     assert.ok(scanned((await c.analyze("select id from jobs where @planned is null and owner = :owner")).notes));
   } finally {
     await c.close();

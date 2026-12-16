@@ -121,18 +121,17 @@ pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, 
 /// a scalar subquery among them, as an optimizer's plan does: a GET_LOCK there is taken by the
 /// describe itself, and waited for where another session holds it, as long as the call says, up to
 /// the prepare's deadline; an assignment sets its variable, which a later statement analyzed on the
-/// session reads, and is planned by. So where the statement, or a view it reads, may do either
-/// ([`reylo_engine_core::api::Analysis::does`]), or the server prepared a statement whose calls the
-/// engine can't read, the session goes. One the server refused ran nothing, and a lent connection
-/// ([`analyze`]) is its lender's.
+/// session reads, and is planned by. It folds before it resolves every name, so a statement it then
+/// refuses may have run some of itself. So the session goes where the statement's own text assigns
+/// a variable or calls such a built-in ([`reylo_engine_mysql::does::sets_session`]), and, where the
+/// server prepared it, where a view it reads calls one, or the engine can't read what the statement
+/// and its views call ([`reylo_engine_core::api::Analysis::does`]); a view can hold no variable. A
+/// lent connection ([`analyze`]) is its lender's.
 pub fn leaves_state(analysis: &Result<Analysis, ReplayError<HostError>>) -> bool {
-    match analysis {
-        Ok(analysis) => match &analysis.does {
-            Some(does) => does.session,
-            None => analysis.diagnostics.is_empty(),
-        },
-        Err(_) => false,
-    }
+    let Ok(analysis) = analysis else { return false };
+    let own = reylo_engine_mysql::does::sets_session(&analysis.rewritten.sql);
+    let through_views = analysis.diagnostics.is_empty() && analysis.does.as_ref().is_none_or(|does| does.session);
+    own || through_views
 }
 
 /// The analysis of `sql` over `conn`, with `results` held ([`Results`]).
