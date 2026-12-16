@@ -2881,8 +2881,8 @@ fn parse(dialect: &SessionDialect, sql: &str) -> Result<Vec<Statement>, syntax::
     syntax::mysql::parse(sql, dialect.options(), BOUNDS)
 }
 
-/// The statements of `sql` as a session with the default `sql_mode` reads them, as every session
-/// reads a view's definition, which the server stores normalized.
+/// The statements of `sql` as a session with the default `sql_mode` reads them.
+#[cfg(test)]
 pub(crate) fn parse_default(sql: &str) -> Result<Vec<Statement>, syntax::mysql::ParseError> {
     parse(&SessionDialect::default(), sql)
 }

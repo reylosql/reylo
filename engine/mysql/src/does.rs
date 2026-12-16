@@ -235,6 +235,22 @@ pub(crate) fn flush_locks(sql: &str, opts: Options) -> bool {
     }
 }
 
+/// How many tables and views a view's definition, as the server stores it, reads: each is written
+/// with its schema there, and a WITH query's name bare, so the names with a schema are those.
+/// `None` where the grammar refuses the definition.
+pub(crate) fn tables_named(definition: &str) -> Option<usize> {
+    let tree = tree(definition, Options::default())?;
+    let mut named = std::collections::BTreeSet::new();
+    let mut stack = vec![tree.root];
+    while let Some(id) = stack.pop() {
+        if kind_name(tree.node(id).kind) == "TableName" && tree.leaves_of(id).any(|l| kind_name(tree.node(l).kind) == "'.'") {
+            named.insert(tree.slice(id));
+        }
+        stack.extend(tree.children(id).iter().copied());
+    }
+    Some(named.len())
+}
+
 /// The one statement of a tree, under its list.
 fn statement(tree: &Tree) -> Option<NodeId> {
     let mut stack = vec![tree.root];
@@ -432,6 +448,15 @@ mod tests {
         for unread in ["SET @a = (select max(id) from t)", "SET @a = app.f()", "SET RESOURCE GROUP rg FOR 1"] {
             assert_eq!(set_of(unread), None, "{unread}");
         }
+    }
+
+    #[test]
+    fn a_views_definition_names_each_table_it_reads_by_its_schema() {
+        assert_eq!(tables_named("select `a`.`t`.`id` AS `id` from (`a`.`t` join `a`.`t` `b` on((`a`.`t`.`id` = `b`.`id`))) where `a`.`t`.`id` in (select `b`.`u`.`t_id` from `b`.`u`)"), Some(2));
+        // A WITH query's name is written bare, a recursive one's in its own body too.
+        assert_eq!(tables_named("with recursive `c` (`n`) as (select 1 AS `1` union all select (`c`.`n` + 1) AS `c.n + 1` from `c` where (`c`.`n` < 3)) select `c`.`n` AS `n` from `c`"), Some(0));
+        assert_eq!(tables_named("select `j`.`n` AS `n` from json_table('[1]', '$[*]' columns (`n` int path '$')) `j`"), Some(0));
+        assert_eq!(tables_named("select json_value(`a`.`t`.`j`, '$.a' returning char(512) default 'x' on empty) AS `v` from `a`.`t`"), Some(1));
     }
 
     #[test]

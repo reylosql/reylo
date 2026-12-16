@@ -163,8 +163,8 @@ pub(crate) const VIEWS_QUERY: &str = "with recursive r(s, t) as ( \
 /// grammar refuses one, or the statement names a table by a name a catalog query can't hold, or a
 /// view reads a table or a view `information_schema` hides from this session (a definer's view of
 /// a schema the session's account holds no privilege on), whose tables and calls the walk can't
-/// follow: the definition names each table and view it reads by its schema, which
-/// `information_schema` lists one row for unless it hides it.
+/// follow: the definition names each table and view it reads ([`crate::does::tables_named`]),
+/// which `information_schema` lists one row for unless it hides it.
 pub(crate) fn views(tables: &Tables, others: &[(String, String)], host: &Host) -> Lazy<Option<Vec<Does>>> {
     let mut named: Vec<&str> = tables.read.iter().chain(&tables.write).map(String::as_str).collect();
     named.sort_unstable();
@@ -184,11 +184,7 @@ pub(crate) fn views(tables: &Tables, others: &[(String, String)], host: &Host) -
     let read = |row: &Vec<Value>| {
         let definition = row.first().and_then(Value::as_str).filter(|d| !d.is_empty())?;
         let shown = row.get(1).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))?;
-        let [statement] = <[_; 1]>::try_from(crate::mysql::parse_default(definition).ok()?).ok()?;
-        let mut named = crate::mysql_params::sources(&statement);
-        named.sort();
-        named.dedup();
-        if named.len() as u64 > shown {
+        if crate::does::tables_named(definition)? as u64 > shown {
             return None;
         }
         Some(crate::does::read(definition, syntax::mysql::Options::default())?.does(Some(StatementKind::Select)))

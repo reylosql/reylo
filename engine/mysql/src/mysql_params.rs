@@ -991,9 +991,16 @@ impl Walk {
 
     fn query(&mut self, q: &Query, env: &Env) {
         let mut env = env.clone();
+        // A WITH query sees those before it, and under RECURSIVE its own name too.
+        let recursive = q.with.as_ref().is_some_and(|w| w.recursive);
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            self.query(&cte.query, &env);
-            env.ctes.push(cte.alias.name.value.clone());
+            if recursive {
+                env.ctes.push(cte.alias.name.value.clone());
+                self.query(&cte.query, &env);
+            } else {
+                self.query(&cte.query, &env);
+                env.ctes.push(cte.alias.name.value.clone());
+            }
         }
         self.body(&q.body, &env);
         for o in q.order_by.iter().flat_map(|o| match &o.kind {
@@ -1254,6 +1261,14 @@ pub(crate) fn arg_expr(a: &FunctionArg) -> Option<&Expr> {
 mod tests {
 
     use crate::api::{Answer, Need};
+
+    #[test]
+    fn a_recursive_with_querys_own_name_is_no_table() {
+        let read = |sql: &str| super::tables(&crate::mysql::parse_default(sql).unwrap().remove(0)).read;
+        assert_eq!(read("with recursive c (n) as (select 1 union all select n + 1 from c where n < 3) select n from c"), Vec::<String>::new());
+        // Without RECURSIVE, a WITH query's own body names the table of its name.
+        assert_eq!(read("with c as (select id from c) select id from c"), ["c"]);
+    }
     use crate::host::Host;
     use serde_json::json;
     use std::collections::HashMap;
