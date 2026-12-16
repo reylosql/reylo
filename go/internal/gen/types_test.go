@@ -108,6 +108,25 @@ func TestInDocument(t *testing.T) {
 	}
 }
 
+// TestRowParameterBitMember types a MySQL row parameter's BIT member as the JSON the program
+// writes, which MySQL reads into the BIT as the integer its bits make; a BIT a document holds is
+// the base64 text MySQL writes there.
+func TestRowParameterBitMember(t *testing.T) {
+	bit := &Type{Kind: "array", Label: "bit", Element: &Slot{Type: &Type{Kind: "boolean"}}}
+	for _, c := range []struct {
+		param bool
+		want  string
+	}{{true, "json.RawMessage"}, {false, "string"}} {
+		p := newPkg("db", sqlLib)
+		p.dialect = "mysql"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.goType(bit, place{name: "flags", where: `key "flags"`, param: c.param, inJSON: true})
+		if err != nil || got != c.want {
+			t.Errorf("param %v: got %q, %v, want %q", c.param, got, err, c.want)
+		}
+	}
+}
+
 // TestSchemaType types each JSON value by the JSON Schema the engine writes for it: a document's
 // values as their database writes them, a text's values as an enum.
 func TestSchemaType(t *testing.T) {

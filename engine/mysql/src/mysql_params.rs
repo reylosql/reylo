@@ -50,13 +50,34 @@ pub(crate) type Names = HashMap<(u64, u64), String>;
 
 pub(crate) fn names(rewritten: &lex::Rewritten) -> Names {
     let mut out = Names::new();
-    for (i, &(_, _, start, _)) in rewritten.spans.iter().enumerate() {
-        let before = &rewritten.sql[..start.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
+    for (i, place) in line_columns(rewritten).into_iter().enumerate() {
         if let Some(name) = rewritten.order.get(i) {
-            out.insert((line, column), name.clone());
+            out.insert(place, name.clone());
         }
+    }
+    out
+}
+
+/// Where each `?` of the rewritten text stands, as the parser counts: lines and characters from 1,
+/// one per span, read in one pass over the text.
+pub(crate) fn line_columns(rewritten: &lex::Rewritten) -> Vec<(u64, u64)> {
+    let sql = &rewritten.sql;
+    let (mut line, mut column, mut at) = (1, 1, 0);
+    let mut out = Vec::with_capacity(rewritten.spans.len());
+    for &(_, _, start, _) in &rewritten.spans {
+        let start = start.min(sql.len());
+        if start < at {
+            (line, column, at) = (1, 1, 0);
+        }
+        for c in sql[at..start].chars() {
+            if c == '\n' {
+                (line, column) = (line + 1, 1);
+            } else {
+                column += 1;
+            }
+        }
+        at = start;
+        out.push((line, column));
     }
     out
 }
@@ -1439,4 +1460,19 @@ mod tests {
         assert_eq!(may_be_null("update users set email = :e::nullable(text), bio = :b::nullable(json('{\"type\": \"object\"}')) where id = :id"), ["e", "b"]);
     }
 
+    #[test]
+    fn each_placeholder_stands_where_the_parser_counts_it() {
+        use crate::dialect::Dialect;
+        use crate::lex::{self, Target};
+        // Lines and characters from 1, a character past ASCII one, as counted from the text's start.
+        let counted = |sql: &str, at: usize| {
+            let before = &sql[..at];
+            (before.matches('\n').count() as u64 + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1)
+        };
+        for sql in ["select :a, :b", "select :a,\n  :b, 'é\n:x' as \"ü\"\r\n, :a\n\n:c", "select 'αβγ', :a -- :z\n, :b /* \n */ :c", "\n\n:a"] {
+            let rewritten = lex::rewrite(sql, &lex::lex(sql, Dialect::Mysql).unwrap(), Target::Question);
+            let expected: Vec<(u64, u64)> = rewritten.spans.iter().map(|&(_, _, start, _)| counted(&rewritten.sql, start)).collect();
+            assert_eq!(super::line_columns(&rewritten), expected, "{sql}");
+        }
+    }
 }

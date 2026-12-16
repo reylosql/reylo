@@ -196,7 +196,7 @@ pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
 fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let read = |text| lex::lex_mysql(sql, lex::Named::Dialect, text);
     let first = read(MysqlText::default());
-    let alike = MysqlText::ALL.iter().all(|&text| read(text) == first);
+    let alike = !MysqlText::may_differ(sql) || MysqlText::ALL.iter().all(|&text| text == MysqlText::default() || read(text) == first);
     let quoted = first.as_ref().is_ok_and(|l| {
         l.opaque.iter().any(|&(start, end)| {
             let span = &sql[start..end];
@@ -210,6 +210,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
         rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(MysqlText::of_mode))
     };
     let lexed = match text {
+        Some(text) if text == MysqlText::default() => first,
         Some(text) => read(text),
         None if alike => first,
         None => {
@@ -281,6 +282,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
+    // Each name's first `?`, which carries the server's type for it. Each placeholder is a `?` of
+    // its own, in text order, so it is also the name's first placeholder.
+    let places = lex::first_places(rewritten.order.iter().map(String::as_str));
+    let first_use = |name: &str| places.get(name).map(|&k| &lexed.placeholders[k]);
     // A parameter alone as a sort key inside an aggregate or a parenthesized query refuses the
     // statement before the prepare, which may send no definition for it ([`unprepared_keys`]). It is
     // the error any parameter as a whole sort key is ([`constant_keys`]), with nothing typed.
@@ -431,7 +436,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             .params
             .iter()
             .map(|name| {
-                let ty = match rewritten.order.iter().position(|n| n == name).and_then(|i| raw.params.get(i)) {
+                let ty = match places.get(name.as_str()).and_then(|&i| raw.params.get(i)) {
                     Some(p) => param_type(p.r#type, p.charset),
                     None => Type::unknown(),
                 };
@@ -486,7 +491,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A parameter cast to `nullable(…)` and written whole to a column that refuses null would be
     // refused at run time for the null its type allows: an error at the parameter.
     for (name, table, column) in &nullable.refused {
-        let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+        let Some(at) = first_use(name) else { continue };
         let written = &sql[at.start..at.end];
         let message = format!("The parameter {written} is cast to nullable(…), but it is written to {table}.{column}, which refuses null: cast it to its type alone.");
         diagnostics.push(Diagnostic { message, start: at.start, length: at.end - at.start, code: crate::structured::CODE, server_code: None });
@@ -507,7 +512,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             if raw.params.get(i).is_none_or(|p| p.r#type != JSON) || whole.contains(name) || cast_to_json(&rewritten.sql, &sent, start, end) {
                 continue;
             }
-            let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+            let Some(at) = first_use(name) else { continue };
             if document_argument(sql, &lexed.opaque, at.start, at.end) {
                 continue;
             }
@@ -673,8 +678,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let written = written_types(&typed, host)?;
     let by_null = by_null?;
     for name in &lexed.params {
-        let Some(i) = rewritten.order.iter().position(|n| n == name) else { continue };
-        let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+        let Some(&i) = places.get(name.as_str()) else { continue };
+        let Some(at) = first_use(name) else { continue };
         if !by_null.contains(&i) {
             continue;
         }
@@ -688,7 +693,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         .params
         .iter()
         .map(|name| {
-            let index = rewritten.order.iter().position(|n| n == name);
+            let index = places.get(name.as_str()).copied();
             let described = index.and_then(|i| raw.params.get(i));
             let ty = described.map_or_else(Type::unknown, |p| param_type(p.r#type, p.charset));
             // Only an integer or a BIT context is narrowed: those are the ones the prepare describes alike for every column. So are
@@ -2486,11 +2491,8 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     // Each `?` of the rewritten text by where the parser finds it (lines and characters from 1),
     // with its place in the author's text.
     let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
-    for &(start, end, rs, _) in &rewritten.spans {
-        let before = &rewritten.sql[..rs.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
-        at.insert((line, column), (start, end));
+    for (&(start, end, _, _), place) in rewritten.spans.iter().zip(crate::mysql_params::line_columns(rewritten)) {
+        at.insert(place, (start, end));
     }
     let mut out: Vec<Diagnostic> = found.into_iter().filter_map(|(p, clause, alone)| at.get(&p).map(|&(start, end)| crate::analysis::constant_key(sql, start, end, clause, alone))).collect();
     out.sort_by_key(|d| d.start);
@@ -2697,11 +2699,8 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
     let all = raw.params.iter().fold(if variables { ANY } else { 0 }, |all, p| all | kind(p.r#type));
     // Where each `?` of the rewritten text stands, as the parser counts: lines and characters from 1.
     let mut kinds: HashMap<(u64, u64), u8> = HashMap::new();
-    for (i, &(_, _, start, _)) in rewritten.spans.iter().enumerate() {
-        let before = &rewritten.sql[..start.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
-        kinds.insert((line, column), raw.params.get(i).map_or(all, |p| kind(p.r#type)));
+    for (i, place) in crate::mysql_params::line_columns(rewritten).into_iter().enumerate() {
+        kinds.insert(place, raw.params.get(i).map_or(all, |p| kind(p.r#type)));
     }
     let flow = Flow { kinds: &kinds, all };
     // What may reach each column, by position: the items before a wildcard count from the

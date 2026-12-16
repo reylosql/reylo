@@ -114,6 +114,47 @@ test("lint prints each error as reylo analyze writes it, the untyped parameters 
   assert.equal(run.out, `${analyzed.stderr}\n✗ Errors in 2 of 2 statements\n`);
 });
 
+test("lint plans each SQLite statement as it would alone, past a PRAGMA before it that would turn its foreign key's action off", () => {
+  const root = project(undefined, "create table workspaces (id integer primary key, name text not null) strict; create table calls (id integer primary key, workspace_id integer not null references workspaces on delete cascade, status text not null) strict;");
+  mkdirSync(join(root, "p"));
+  writeFileSync(join(root, "p/a_off.sql"), "pragma foreign_keys = off\n");
+  writeFileSync(join(root, "p/b_remove.sql"), "delete from workspaces where id = :id\n");
+  const alone = lint(root, ["p/b_remove.sql"]);
+  const scan = alone.out.slice(0, alone.out.indexOf("\n\n"));
+  assert.match(scan, /SQLite reads every row of calls: no index serves its filter on workspace_id/);
+  const run = lint(root, ["p"]);
+  assert.equal(run.status, 1, run.err);
+  assert.equal(run.out, `✓ p/a_off.sql\n${scan}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`);
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "p"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 0, analyzed.stderr);
+  assert.equal(analyzed.stderr, spawnSync(nativeBinary(), ["analyze", "p/b_remove.sql"], { cwd: root, env: inherited(), encoding: "utf8" }).stderr);
+  assert.match(analyzed.stderr, /warning: SQLite reads every row of calls/);
+});
+
+test("lint --watch reads the database afresh on each save", async () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "s"));
+  writeFileSync(join(root, "s/by_status.sql"), "select id from calls where status = :status\n");
+  const child = spawn(nativeBinary(), ["lint", "--watch", "s"], { cwd: root, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  try {
+    await until(/✗ Missing indexes: 1 of 1 statement reads every row of a table\n/);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.exec("create index calls_status on calls (status)");
+    db.close();
+    writeFileSync(join(root, "s/by_status.sql"), "select id from calls where status = :status -- saved\n");
+    await until(/✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    child.kill();
+  }
+});
+
 test("lint --watch checks every statement again on each save, under the time it ran", async () => {
   const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create unique index workspaces_name on workspaces (name); create table calls (id integer primary key, workspace_id integer not null, status text not null, at text not null); create index calls_ws on calls (workspace_id, at); create index calls_status on calls (status);");
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");

@@ -233,6 +233,16 @@ test("a 64-bit integer goes into MySQL's and SQLite's JSON as its digits, past 2
   }
 });
 
+test("a MySQL BIT member goes into the JSON as the integer its bits make, past 2^53 as its digits, a BIT(1) as a truth value, 1 or 0, and bytes past its width are refused", () => {
+  const one = (width: number) => structured(false, [["b", my("bit", width), `bit(${width})`, true, true]]).rows;
+  const wide = [{ b: Uint8Array.of(5) }, { b: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff) }, { b: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1) }, { b: new Uint8Array(0) }, { b: null }];
+  assert.equal(prepareRows("r", one(64), wide, "mysql", true).value, `[{"b":5},{"b":9007199254740991},{"b":18374686479671623681},{"b":0},{"b":null}]`);
+  assert.equal(prepareRows("r", one(1), [{ b: true }, { b: false }, { b: 1 }, { b: 0 }], "mysql", true).value, `[{"b":true},{"b":false},{"b":1},{"b":0}]`);
+  assert.throws(() => prepareRows("r", one(1), [{ b: 2 }], "mysql", true), /"b" is bit\(1\), true or false, or 1 or 0; got 2\./);
+  assert.throws(() => prepareRows("r", one(8), [{ b: Uint8Array.of(1, 0) }], "mysql", true), /"b" is bit\(8\), at most 8 bits; got bytes holding more, which the database would refuse\./);
+  assert.throws(() => prepareRows("r", one(8), [{ b: 5 }], "mysql", true), /"b" is bit\(8\), its bits' bytes, a Uint8Array; got 5\./);
+});
+
 test("a pgvector vector member takes an array of finite numbers, written as the text pgvector reads", () => {
   const itemsOf = structured(false, [
     ["embedding", pg("vector"), "vector(3)", false, false],

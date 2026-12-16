@@ -22,6 +22,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The error a server answers a refused login with.
 const ACCESS_DENIED: u16 = 1045;
 
+/// The error a server answers a setting it doesn't have with.
+const UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
+
+/// Why a statement whose session the plan couldn't set to the first version of explain's JSON, or
+/// couldn't read the settings of, says nothing ([`Connection::scans`]).
+const UNSET: &str = "before explaining it, as its session couldn't be set to the first version of explain's JSON";
+
 /// The connection attribute that carries the token of the host's bridge to a Unix socket.
 const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 
@@ -59,11 +66,36 @@ struct Connection {
     /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
     /// connection first ([`Connection::fresh`]).
     stale: bool,
-    /// The session's `lock_wait_timeout` as the last plan found it and left it ([`Connection::scans`]),
-    /// while nothing else may have set it: nothing the engine runs between plans does, and the
+    /// Whether the server compares table names and aliases without case, `lower_case_table_names` 1
+    /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]), once a plan has read it.
+    fold: Option<bool>,
+    /// Whether the server has `explain_json_format_version` ([`Settings::format`]), until it says it
+    /// hasn't.
+    formats: bool,
+    /// The session's settings as the last plan found them and left them ([`Connection::scans`]),
+    /// while nothing else may have set them: nothing the engine runs between plans does, and the
     /// host's own query, the editor's setup, a connection opened again and a plan that couldn't put
-    /// it back each forget it.
+    /// them back each forget them.
+    kept: Option<Settings>,
+}
+
+/// What a session runs under that a plan sets for itself and puts back ([`Connection::scans`]).
+#[derive(Clone, Copy, Default)]
+struct Settings {
+    /// Its `lock_wait_timeout`.
     lock_wait: Option<u64>,
+    /// The version of the JSON its `explain format=json` answers in, `explain_json_format_version`,
+    /// on a server that has it: MySQL 8.3 and later, which default to 1, and to 2 from 9.5.
+    format: Option<u64>,
+}
+
+impl Settings {
+    /// The plan's own value of each setting this holds: a second's wait on a lock, and the first
+    /// version of explain's JSON, the one version that plans every statement (the second plans no
+    /// update or delete of a single table).
+    fn plan(self) -> Settings {
+        Settings { lock_wait: self.lock_wait.map(|_| 1), format: self.format.map(|_| 1) }
+    }
 }
 
 impl Connection {
@@ -83,26 +115,35 @@ impl Connection {
     /// The plan runs with no `character_set_results`, as the analysis does ([`Results`], which holds
     /// it already after an analysis), so that every name comes back in its own set, the catalog's
     /// UTF-8, whatever set the host gave the session: in another, a name it can't hold reads as `?`
-    /// and finds no index. The session's own `lock_wait_timeout` is put back after, by its number,
-    /// which the next plan then takes as it is ([`Connection::lock_wait`]); a session at a second
-    /// already is planned as it is.
+    /// and finds no index. It runs under the plan's own settings ([`Settings::plan`]), set in one
+    /// statement where the session's differ. The session's own are put back after, by their numbers,
+    /// in another, which the next plan then takes as they are ([`Connection::kept`]); a session
+    /// under the plan's settings already is planned as it is.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         self.results.hold(&mut self.conn).await;
-        let kept: Option<u64> = match self.lock_wait.take() {
-            Some(kept) => Some(kept),
-            None => self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten(),
+        let own = match self.kept.take() {
+            Some(own) => Some(own),
+            None => self.settings().await,
         };
-        let bounded = match kept {
-            Some(1) | None => false,
-            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
+        // Those of the session's own settings the plan sets its own over, where the server took them.
+        let mut over = own.map_or_else(Settings::default, |own| Settings { lock_wait: own.lock_wait.filter(|&n| n != 1), format: own.format.filter(|&v| v != 1) });
+        let took = set(&mut self.conn, over.plan()).await.is_ok();
+        // A statement is explained only where the session answers in the first version of explain's
+        // JSON, as the plan set it or found it, or the server has no other: another's plan wouldn't
+        // be read, and on MySQL 8.3 and 8.4 an explain prepared under another keeps it for as long
+        // as the driver keeps the statement prepared.
+        let first = match own {
+            Some(own) => own.format.is_none_or(|v| v == 1) || took,
+            None => !self.formats,
         };
-        let mut planned = plan(&mut self.conn, analysis).await;
-        self.lock_wait = kept;
-        if let (true, Some(kept)) = (bounded, kept) {
-            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
-                self.lock_wait = None;
-                planned = planned.and(Err(answers::failed(e, |m| m)));
-            }
+        let mut planned = if first { plan(&mut self.conn, analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()) }) };
+        if !took {
+            over = Settings::default();
+        }
+        self.kept = own;
+        if let Err(e) = set(&mut self.conn, over).await {
+            self.kept = None;
+            planned = planned.and(Err(answers::failed(e, |m| m)));
         }
         match planned {
             Ok(planned) => Ok(planned),
@@ -113,10 +154,44 @@ impl Connection {
         }
     }
 
+    /// The session's settings a plan sets for itself ([`Settings`]), in one query, and on the first
+    /// plan the server's `lower_case_table_names` ([`Connection::fold`]) with them; none where the
+    /// server didn't answer. A server without `explain_json_format_version`, one before MySQL 8.3,
+    /// is asked without it from then on.
+    async fn settings(&mut self) -> Option<Settings> {
+        loop {
+            let mut asked = vec!["@@session.lock_wait_timeout"];
+            if self.formats {
+                asked.push("@@session.explain_json_format_version");
+            }
+            if self.fold.is_none() {
+                asked.push("@@lower_case_table_names");
+            }
+            match self.conn.query_first::<mysql_async::Row, _>(format!("select {}", asked.join(", "))).await {
+                Ok(row) => {
+                    let row = row?;
+                    let mut values = (0..asked.len()).map(|i| row.get_opt::<u64, _>(i).and_then(Result::ok));
+                    let lock_wait = values.next().flatten();
+                    let format = if self.formats { values.next().flatten() } else { None };
+                    if self.fold.is_none() {
+                        self.fold = Some(values.next().flatten().is_some_and(|n| n != 0));
+                    }
+                    return lock_wait.map(|n| Settings { lock_wait: Some(n), format });
+                }
+                // A setting the server doesn't have is asked no more: the version first, which a
+                // server before MySQL 8.3 lacks, then the case. Any other failure is asked again
+                // at the next plan.
+                Err(mysql_async::Error::Server(e)) if e.code == UNKNOWN_SYSTEM_VARIABLE && self.formats => self.formats = false,
+                Err(mysql_async::Error::Server(e)) if e.code == UNKNOWN_SYSTEM_VARIABLE && self.fold.is_none() => self.fold = Some(false),
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// The rows of a query the host runs itself, under the session's own `character_set_results`,
     /// which it may read text in or set another of. Where that can't be put back, the query isn't run.
     async fn query(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
-        self.lock_wait = None;
+        self.kept = None;
         self.rows(text, true).await
     }
 
@@ -172,7 +247,7 @@ impl Connection {
         }
         self.conn = conn;
         self.results = Results::default();
-        self.lock_wait = None;
+        self.kept = None;
         Ok(())
     }
 
@@ -204,9 +279,19 @@ impl Connection {
     }
 }
 
+/// `set session` of each setting `to` names, in one statement, where it names any.
+async fn set(conn: &mut Conn, to: Settings) -> mysql_async::Result<()> {
+    let settings: Vec<String> = [("lock_wait_timeout", to.lock_wait), ("explain_json_format_version", to.format)].into_iter().filter_map(|(name, n)| Some(format!("{name} = {}", n?))).collect();
+    if settings.is_empty() {
+        return Ok(());
+    }
+    conn.query_drop(format!("set session {}", settings.join(", "))).await
+}
+
 /// The plan of `analysis`'s statement over `conn` ([`Connection::scans`]); a failure that is not
-/// the plan's own is the host's.
-async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Planned, crate::HostError> {
+/// the plan's own is the host's. Where `fold`, the server compares table names without case
+/// ([`crate::scans::mysql_name`]).
+async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate::scans::Planned, crate::HostError> {
     // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
     // of its own: two bound to one value would make a range empty and end the plan there. A
     // parameter written twice is one value, a `?` at each use.
@@ -227,7 +312,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     let Ok(plan) = serde_json::from_str::<Value>(&text(plan)) else { return Ok(Default::default()) };
     // Only a table the plan reads whole by a condition an index could serve needs the catalog: a
     // plan with none, as a key lookup's, is read without it.
-    let read = crate::scans::mysql(&plan);
+    let read = crate::scans::mysql(&plan, fold);
     if !read.reads_whole() {
         return Ok(read.planned(&HashMap::new(), &HashMap::new()));
     }
@@ -239,8 +324,10 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
     // column of each of its indexes MySQL can read a comparison through (not a FULLTEXT or SPATIAL
     // index, nor an invisible one), [`TABLES_AT_ONCE`] tables to a query. Each name is sent in
     // hexadecimal, which reads the same in whatever character set the session's client is left in
-    // (a server's `init_connect` may set another), and compared as the UTF-8 it is.
-    let aliases = crate::scans::mysql_aliases(&rewritten);
+    // (a server's `init_connect` may set another), and compared as the UTF-8 it is, and as the
+    // server compares it: where it compares table names without case, the catalog keeps a table's
+    // name as it was made, and the plan writes it in lower case.
+    let aliases = crate::scans::mysql_aliases(&rewritten, fold);
     let hex = |name: &str| name.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
     for some in read.tables(&aliases).chunks(TABLES_AT_ONCE) {
@@ -250,7 +337,8 @@ async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Plan
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
-            leading.entry((text(db), text(table))).or_default().insert(text(index), text(column));
+            let name = |bytes| crate::scans::mysql_name(&text(bytes), fold);
+            leading.entry((name(db), name(table))).or_default().insert(text(index), text(column));
         }
     }
     Ok(read.planned(&aliases, &leading))
@@ -274,7 +362,7 @@ impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, lock_wait: None }, version })
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, fold: None, formats: true, kept: None }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -285,7 +373,7 @@ impl Session {
     /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement here runs none of its code.
     pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
         let setup = format!("set session lock_wait_timeout = {seconds}");
-        self.connection.lock_wait = None;
+        self.connection.kept = None;
         mysql_async::prelude::Queryable::query_drop(&mut self.connection.conn, &setup).await.map_err(|e| e.to_string())?;
         self.connection.setup = Some(setup);
         Ok(())
@@ -366,7 +454,7 @@ impl Program for Mysql {
                     Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, lock_wait: None });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, fold: None, formats: true, kept: None });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -961,6 +1049,9 @@ mod tests {
                 admin.query_drop(sql).await.unwrap();
             }
             let (mut plain, _) = open(&url).await.expect("the test server");
+            // In the first version of explain's JSON, as a plan sets it, where the server has the
+            // setting (MySQL 8.3 on).
+            let _ = plain.query_drop("set session explain_json_format_version = 1").await;
             let mut connection = Session::open(&url).await.expect("the test server").connection;
             // In gbk and sjis, the second byte of these is a backslash, a backquote or a letter.
             for (column, literal) in [("prénom", "é"), ("gbk", "誠乗"), ("gbk", "俙"), ("sjis", "ソ表"), ("utf16", "é`'"), ("utf8mb4", "😀"), ("bin", "é")] {
@@ -971,7 +1062,7 @@ mod tests {
                 assert_eq!(results, Some(None), "{sql}");
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
-                assert_eq!(planned, plan(&mut plain, &analysis).await.expect("planned"), "{sql}");
+                assert_eq!(planned, plan(&mut plain, &analysis, connection.fold == Some(true)).await.expect("planned"), "{sql}");
             }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
@@ -995,7 +1086,7 @@ mod tests {
             let url = format!("{}/{name}", base.trim_end_matches('/'));
             let (mut admin, _) = open(&base).await.expect("the test server");
             let mut setup = vec![format!("drop database if exists {name}"), format!("drop database if exists {other}"), format!("create database {name}"), format!("create database {other}")];
-            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&name, "`東京`", "n varchar(20), key by_n (n)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
+            for (db, table, columns) in [(&name, "`café`", "n varchar(20), m varchar(20), key by_n (n)"), (&name, "`we``ird`", "n varchar(20), key by_n (n)"), (&name, "`MixedCase`", "n varchar(20)"), (&name, "`Indexed`", "n varchar(20), key by_n (n)"), (&name, "`東京`", "n varchar(20), key by_n (n)"), (&other, "`café`", "n varchar(20), key by_id_n (id, n)")] {
                 setup.push(format!("create table {db}.{table} (id int primary key, {columns})"));
                 setup.push(format!("insert into {db}.{table} (id, n) values (1, 'a'), (2, 'b')"));
             }
@@ -1008,18 +1099,20 @@ mod tests {
             }
             let mut connection = Session::open(&url).await.expect("the test server").connection;
             let session = connection.conn.id();
-            let folded: Option<u64> = admin.query_first("select @@lower_case_table_names").await.unwrap();
             let wide = (0..70).map(|i| format!("select id from wide_{i}{} where n = :n", if i % 7 == 0 { " ignore index (by_n)" } else { "" })).collect::<Vec<_>>().join(" union all ");
             let unindexed: Vec<String> = (0..70).filter(|i| i % 7 != 0).map(|i| format!("MySQL reads every row of wide_{i}: no index serves its filter on n")).collect();
             let unindexed: Vec<&str> = unindexed.iter().map(String::as_str).collect();
             let crossed = format!("select c.id from `café` c straight_join {other}.`café` o on o.n = c.m");
             // Each statement, the scans its plan reports, how many times it read the rewritten
             // statement and the indexes, and how many index rows those reads sent.
-            let cases: [(&str, &[&str], u64, u64, u64); 8] = [
+            let cases: [(&str, &[&str], u64, u64, u64); 9] = [
                 ("select n from `café` where id = :id", &[], 0, 0, 0),
                 ("select id from `café` ignore index (by_n) where n = :n", &[], 1, 1, 2),
                 ("select id from `we``ird` ignore index (by_n) where n = :n", &[], 1, 1, 2),
                 ("select id from `MixedCase` where n = :n", &["MySQL reads every row of MixedCase: no index serves its filter on n"], 1, 1, 1),
+                // Found by its name in the catalog, which keeps its case, where the plan writes it in
+                // lower case (`lower_case_table_names` 1 or 2).
+                ("select I.id from `Indexed` I ignore index (by_n) where I.n = :n", &[], 1, 1, 2),
                 // The same table's name in the session's database isn't read for the other one's.
                 (&crossed, &["MySQL reads every row of café: no index serves its join on n"], 1, 1, 2),
                 ("update `we``ird` ignore index (by_n) set n = :v where n = :n", &[], 1, 1, 2),
@@ -1028,12 +1121,6 @@ mod tests {
                 (&wide, &unindexed, 1, 2, 80),
             ];
             for (sql, scans, rewritten, reads, rows) in cases {
-                // Where the server compares table names in lower case, its plan names a table the
-                // statement gives no alias as the statement spells it, and its condition by the name
-                // it stores, which the reader takes for another table.
-                if folded != Some(0) && sql.contains("MixedCase") {
-                    continue;
-                }
                 let analysis = connection.analyze(sql).await.expect("analyzed");
                 assert_eq!(analysis.diagnostics.len(), 0, "{sql}");
                 let before = (count(&mut connection, "Com_show_warnings").await, count(&mut connection, "Com_stmt_execute").await, index_rows(&mut admin, session).await);
@@ -1078,8 +1165,12 @@ mod tests {
                 admin.query_drop(sql).await.unwrap();
             }
             let asked = "select @@session.lock_wait_timeout";
+            // Whether a plan asked, beside `explain_json_format_version` where the server has it.
+            let asking = |ran: &[String]| ran.iter().any(|s| s.starts_with(asked));
             let set = |n: u64| format!("set session lock_wait_timeout = {n}");
-            let writes = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session lock_wait_timeout")).cloned().collect::<Vec<_>>();
+            // What each statement that sets `lock_wait_timeout` sets it to, apart from the version of
+            // explain's JSON that a plan sets beside it on a server that answers in another.
+            let writes = |ran: &[String]| ran.iter().filter_map(|s| s.strip_prefix("set session ")?.split(", ").find(|a| a.starts_with("lock_wait_timeout")).map(|a| format!("set session {a}"))).collect::<Vec<_>>();
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
             let sent = Sent::default();
             let url = relay_into(&base, None, None, sent.clone()).await.replacen('?', &format!("/{name}?"), 1);
@@ -1092,7 +1183,7 @@ mod tests {
                 }
                 let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
                 assert_eq!(planned.expect("planned").scans.len(), 1, "{host:?}");
-                assert_eq!(ran.iter().any(|s| s == asked), asks, "{host:?}: {ran:?}");
+                assert_eq!(asking(&ran), asks, "{host:?}: {ran:?}");
                 assert_eq!(writes(&ran), set_around, "{host:?}: {ran:?}");
             }
             assert_eq!(number(&session.query(asked).await.expect("rows")[0][0]), 1);
@@ -1100,7 +1191,7 @@ mod tests {
             session.for_an_editor(5).await.expect("set up");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             planned.expect("planned");
-            assert!(ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(asking(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
             session.query(&set(6)).await.expect("set");
             planned_with(&sent, &mut session.connection, &analysis).await.0.expect("planned");
             admin.query_drop(format!("kill {}", session.connection.conn.id())).await.unwrap();
@@ -1108,7 +1199,7 @@ mod tests {
             let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed on a connection opened again");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
-            assert!(ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(5)], "{ran:?}");
+            assert!(asking(&ran) && writes(&ran) == [set(1), set(5)], "{ran:?}");
             // A setting the server won't put back fails the plan, which leaves it at a second, and
             // the next plan asks again.
             let refusing = Sent::default();
@@ -1118,10 +1209,63 @@ mod tests {
             refused.query("set session lock_wait_timeout=9".to_string()).await.expect("set");
             let analysis = refused.analyze("select id from t where n = :n").await.expect("analyzed");
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
-            assert!(planned.is_err() && ran.iter().any(|s| s == asked) && writes(&ran) == [set(1), set(9)], "{planned:?}: {ran:?}");
+            assert!(planned.is_err() && asking(&ran) && writes(&ran) == [set(1), set(9)], "{planned:?}: {ran:?}");
             let (planned, ran) = planned_with(&refusing, &mut refused, &analysis).await;
             assert_eq!(planned.expect("planned").scans.len(), 1);
-            assert!(ran.iter().any(|s| s == asked) && writes(&ran).is_empty(), "{ran:?}");
+            assert!(asking(&ran) && writes(&ran).is_empty(), "{ran:?}");
+            admin.query_drop(format!("drop database {name}")).await.unwrap();
+        });
+    }
+
+    /// A session that answers `explain format=json` in another version of its JSON than the first, as
+    /// MySQL 9.5 and later do by default, is planned in the first, the one version that plans a single
+    /// table's update and delete, and put back after: the plan asks the session's version with its
+    /// `lock_wait_timeout`, sets both in one statement and puts both back in another, while nothing
+    /// else may have changed them, and leaves a session in the first as it is. A server without the
+    /// setting (before MySQL 8.3) answers in the first alone.
+    #[test]
+    fn a_plan_is_read_in_the_first_version_of_explains_json_whatever_the_session_answers_in() {
+        live(|base| async move {
+            let name = format!("reylo_plan_format_{}", std::process::id());
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            if admin.query_first::<u64, _>("select @@session.explain_json_format_version").await.is_err() {
+                eprintln!("skipped: the server has no explain_json_format_version");
+                return;
+            }
+            for sql in [format!("drop database if exists {name}"), format!("create database {name}"), format!("create table {name}.t (id int primary key, n varchar(20))"), format!("insert into {name}.t values (1, 'a'), (2, 'b')")] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let sent = Sent::default();
+            let url = relay_into(&base, None, None, sent.clone()).await.replacen('?', &format!("/{name}?"), 1);
+            let mut session = Session::open(&url).await.expect("the test server");
+            let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
+            let sets = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session")).cloned().collect::<Vec<_>>();
+            let asked = |ran: &[String]| ran.iter().any(|s| s.starts_with("select @@session.lock_wait_timeout, @@session.explain_json_format_version"));
+            // The version the host sets, and what each plan after it sets and puts back. Only the
+            // first asks the session what its settings are.
+            let second: &[&str] = &["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"];
+            let first: &[&str] = &["set session lock_wait_timeout = 1", "set session lock_wait_timeout = 8"];
+            for (version, around) in [(2, second), (1, first), (2, second)] {
+                session.query(&format!("set session explain_json_format_version = {version}, lock_wait_timeout = 8")).await.expect("set");
+                for (at, sql) in ["select id from t where n = :n", "update t set n = :v where n = :n", "delete from t where n = :n"].into_iter().enumerate() {
+                    let analysis = session.analyze(sql).await.expect("analyzed");
+                    let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
+                    let planned = planned.expect("planned");
+                    assert_eq!((planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), planned.unchecked), (vec!["MySQL reads every row of t: no index serves its filter on n".to_string()], None), "{version}: {sql}");
+                    assert_eq!((asked(&ran), sets(&ran)), (at == 0, around.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{version}: {sql}");
+                }
+                let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout").await.expect("rows");
+                assert_eq!((number(&own[0][0]), number(&own[0][1])), (version, 8));
+            }
+            // A session whose settings the plan can't read, which a `sql_select_limit` of 0 hides, isn't
+            // explained, and so has no explain prepared under another version: once they can be read,
+            // the same statement, explained for the first time, is planned in the first.
+            let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed");
+            session.query("set session sql_select_limit = 0").await.expect("set");
+            let planned = session.connection.scans(&analysis).await.expect("planned");
+            assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some(UNSET)));
+            session.query("set session sql_select_limit = default").await.expect("set");
+            assert_eq!(session.connection.scans(&analysis).await.expect("planned").scans.len(), 1);
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }

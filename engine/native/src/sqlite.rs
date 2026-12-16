@@ -7,7 +7,10 @@
 
 use crate::Program;
 use crate::clients::rusqlite::{self as answers, Answers, Describe};
-use crate::{AnswerCache, Answerer};
+use crate::scans::Planned;
+use crate::{AnswerCache, Answerer, Failure};
+use reylo_engine_core::api::Analysis;
+use reylo_engine_core::types::StatementKind;
 use rusqlite::{Connection as Db, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,8 +21,9 @@ pub struct Sqlite {
     next: u64,
 }
 
-/// A database file, opened afresh for each request, so that each reads the file as it is then: a
-/// connection kept open would keep the schema it read first (see `open`).
+/// A database file, opened afresh for each request, or for each window of requests sent together
+/// ([`Connection::run`]), so that each reads the file as it is then: a connection kept open would
+/// keep the schema it read first (see `open`).
 struct Connection {
     file: File,
     /// The engine's answers, kept between statements as the loader's session keeps them.
@@ -27,6 +31,29 @@ struct Connection {
     /// What the host lists beside the functions of the SQLite here, as rows of `FUNCTIONS_QUERY`:
     /// the app's own engines, by a function each has alone ([`engine_functions`]).
     functions: Vec<Vec<Value>>,
+}
+
+impl Connection {
+    /// The analyses of statements sent together, in their order, each planned where `plans` asks and
+    /// SQLite found nothing wrong with it ([`plan`]), as each would be answered alone. They share a
+    /// connection to the file, which parses its schema once, and which each statement takes through
+    /// the checks of a new one ([`File::reopen`]). A statement whose analysis failed, or whose plan
+    /// prepared a command, leaves the next a new connection: SQLite runs some commands as it prepares
+    /// them, and a PRAGMA's flag (`foreign_keys`, `automatic_index`) would change every later plan.
+    fn run(&mut self, sql: &[&str], plans: bool) -> Vec<Result<(Analysis, Option<Planned>), Failure>> {
+        let mut kept = None;
+        sql.iter()
+            .map(|text| {
+                let db = self.file.reopen(kept.take()).map_err(|e| Failure::Unreachable(e.to_string()))?;
+                let analysis = answers::analyze_with(&db, text, &mut self.answers, &self.functions).map_err(|e| Failure::Error(e.to_string()))?;
+                let planned = (plans && analysis.diagnostics.is_empty()).then(|| plan(&db, &analysis));
+                if planned.is_none() || matches!(analysis.kind, Some(StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete)) {
+                    kept = Some(db);
+                }
+                Ok((analysis, planned))
+            })
+            .collect()
+    }
 }
 
 /// A database file as a connection reads it (`File::open`).
@@ -41,10 +68,13 @@ struct File {
     /// Where the copies of a held file are made, from the first time it is held to the connection's close.
     #[cfg(not(target_family = "wasm"))]
     copies: std::cell::RefCell<Option<Copies>>,
+    /// Where the path led, its links resolved, as the last connection to the file itself opened it.
+    #[cfg(not(target_family = "wasm"))]
+    led: std::cell::RefCell<Option<std::path::PathBuf>>,
 }
 
-/// The statements of one command line's run against a database file, which is opened afresh for
-/// each, as the program's are, and keeps the engine's answers between them.
+/// The statements of one command line's run against a database file, opened as the program's are
+/// ([`Connection::run`]), which keeps the engine's answers between them.
 pub struct Session {
     connection: Connection,
     /// The version of the SQLite that types the statements, as `3.53.4`: the engine's own, not
@@ -66,9 +96,16 @@ impl Session {
         self.connection.answers.clear();
     }
 
-    pub fn analyze(&mut self, sql: &str) -> Result<reylo_engine_core::api::Analysis, crate::Failure> {
-        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        answers::analyze_with(&db, sql, &mut self.connection.answers, &self.connection.functions).map_err(|e| crate::Failure::Error(e.to_string()))
+    pub fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
+        self.connection.run(&[sql], false).pop().expect("an analysis of the statement").map(|(analysis, _)| analysis)
+    }
+
+    /// The analyses of statements read together, each with its plan, through one connection to the
+    /// file where they can ([`Connection::run`]), where each statement alone would open the file for
+    /// its analysis and again for its plan. Internal to the CLI.
+    #[doc(hidden)]
+    pub fn analyze_window(&mut self, sql: &[&str]) -> Vec<Result<(Analysis, Option<Planned>), Failure>> {
+        self.connection.run(sql, true)
     }
 
     /// Runs a catalog query on this database file and returns its rows as JSON values.
@@ -81,24 +118,10 @@ impl Session {
         }
     }
 
-    /// The tables the statement reads every row of where an index could narrow the read
-    /// ([`crate::scans::sqlite`]), from the programs SQLite compiles for its rewritten text (its
-    /// own, and one for each trigger it fires and each foreign key action it takes), which `explain`
-    /// lists without running them. A statement the SQLite here won't compile (one that calls
-    /// a function only the app's driver has) is unchecked, with SQLite's error.
-    pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
-        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        Ok(match sqlite_scans(&db, &analysis.rewritten.sql) {
-            Ok(scans) => crate::scans::Planned { scans, unchecked: None },
-            Err(e) => {
-                // The message alone: an input error's own text repeats the whole statement.
-                let message = match e {
-                    rusqlite::Error::SqlInputError { msg, .. } => msg,
-                    other => other.to_string(),
-                };
-                crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")) }
-            }
-        })
+    /// The tables the statement reads every row of where an index could narrow the read ([`plan`]).
+    pub fn scans(&mut self, analysis: &Analysis) -> Result<Planned, Failure> {
+        let db = self.connection.file.open().map_err(|e| Failure::Unreachable(e.to_string()))?;
+        Ok(plan(&db, analysis))
     }
 
     /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema` does.
@@ -116,7 +139,26 @@ impl Session {
     }
 }
 
-/// [`Session::scans`] over an open database.
+/// The tables the statement analyzed as `analysis` reads every row of where an index could narrow
+/// the read ([`crate::scans::sqlite`]), from the programs SQLite compiles for its rewritten text
+/// (its own, and one for each trigger it fires and each foreign key action it takes), which
+/// `explain` lists without running them. A statement the SQLite here won't compile (one that calls
+/// a function only the app's driver has) is unchecked, with SQLite's error.
+fn plan(db: &Db, analysis: &Analysis) -> Planned {
+    match sqlite_scans(db, &analysis.rewritten.sql) {
+        Ok(scans) => Planned { scans, unchecked: None },
+        Err(e) => {
+            // The message alone: an input error's own text repeats the whole statement.
+            let message = match e {
+                rusqlite::Error::SqlInputError { msg, .. } => msg,
+                other => other.to_string(),
+            };
+            Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {message}")) }
+        }
+    }
+}
+
+/// [`plan`]'s scans, or SQLite's error.
 fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>> {
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
     let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
@@ -126,13 +168,15 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // The plans of the programs its triggers and foreign key actions run follow its own, in
     // `explain`'s order, for the columns of their automatic indexes.
-    db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP, true)?;
-    let mut plan = db.prepare(&format!("explain query plan {sql}"))?;
-    // A row that opens a trigger's plan may have no detail.
-    let details: Vec<Option<String>> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
-    let details: Vec<String> = details.into_iter().flatten().collect();
+    let automatic = || -> rusqlite::Result<Vec<Vec<String>>> {
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP, true)?;
+        let mut plan = db.prepare(&format!("explain query plan {sql}"))?;
+        // A row that opens a trigger's plan may have no detail.
+        let details: Vec<Option<String>> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
+        Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
+    };
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
-    Ok(crate::scans::sqlite(&ops, &crate::scans::sqlite_automatic(&details), &scan_catalog(db, &opened)?))
+    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened))
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
@@ -225,8 +269,13 @@ impl Program for Sqlite {
         cache_fingerprint().to_string()
     }
 
-    async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
-        None
+    /// Runs of one connection, planned alike (`together` in lib.rs), share a connection to the file
+    /// ([`Connection::run`]). Those of a connection that is closed are answered each in turn, as such.
+    async fn serve_runs(&mut self, requests: &[Value]) -> Option<Vec<Value>> {
+        let first = requests.first()?;
+        let c = self.connections.get_mut(&first["conn"].as_u64().unwrap_or(0))?;
+        let sql: Vec<&str> = requests.iter().map(|request| request["sql"].as_str().unwrap_or_default()).collect();
+        Some(c.run(&sql, crate::plans(first)).into_iter().map(answered).collect())
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -251,20 +300,7 @@ impl Program for Sqlite {
             }
             crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
-                Some(c) => match c.file.open() {
-                    Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
-                    Ok(db) => match answers::analyze_with(&db, sql, &mut c.answers, &c.functions) {
-                        Ok(mut analysis) => {
-                            // A table read whole is a note of the analysis, for the type check's hover.
-                            if analysis.diagnostics.is_empty() && crate::plans(request) {
-                                let scans = sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default();
-                                crate::scans::note(&mut analysis, &scans, "SQLite");
-                            }
-                            json!({ "status": "analysis", "analysis": analysis })
-                        }
-                        Err(e) => json!({ "status": "error", "message": e.to_string() }),
-                    },
-                },
+                Some(c) => answered(c.run(&[sql], crate::plans(request)).pop().expect("an analysis of the statement")),
             },
             crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
@@ -311,6 +347,21 @@ impl Program for Sqlite {
     }
 }
 
+/// A `run`'s answer: the analysis, with a note for each table its plan reads whole, for the type
+/// check's hover; or why there is none.
+fn answered(result: Result<(Analysis, Option<Planned>), Failure>) -> Value {
+    match result {
+        Ok((mut analysis, planned)) => {
+            if let Some(planned) = planned {
+                crate::scans::note(&mut analysis, &planned.scans, "SQLite");
+            }
+            json!({ "status": "analysis", "analysis": analysis })
+        }
+        Err(Failure::Unreachable(message)) => json!({ "status": "unreachable", "message": message }),
+        Err(failure) => json!({ "status": "error", "message": failure.to_string() }),
+    }
+}
+
 fn closed(id: u64) -> Value {
     json!({ "status": "unreachable", "message": format!("connection {id} is closed") })
 }
@@ -340,15 +391,44 @@ impl File {
             held: std::cell::Cell::new(false),
             #[cfg(not(target_family = "wasm"))]
             copies: std::cell::RefCell::new(None),
+            #[cfg(not(target_family = "wasm"))]
+            led: std::cell::RefCell::new(None),
         }
     }
 
     /// The database, read-only; `:memory:` is an empty one.
     fn open(&self) -> rusqlite::Result<Db> {
+        self.reopen(None)
+    }
+
+    /// [`File::open`], given `kept`, the connection it gave the statement before, which it gives
+    /// again after the checks it makes of a new one: so the next statement of a window
+    /// ([`Connection::run`]) meets a schema changed, a lock taken or Turso's rows written since as a
+    /// request alone would, and the schema is parsed again only where it changed. A connection to a
+    /// file since renamed, deleted or replaced ([`File::unmoved`]), or to a held file's copy made again
+    /// since, gives way to a new one; and so does any on WebAssembly, where a connection lives for
+    /// one request (below).
+    fn reopen(&self, kept: Option<Db>) -> rusqlite::Result<Db> {
         if self.path == ":memory:" {
             return Db::open_in_memory();
         }
-        let db = Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
+        #[cfg(target_family = "wasm")]
+        let kept: Option<Db> = {
+            drop(kept);
+            None
+        };
+        // A held file's connection reads its copy, which `open_copy` keeps while it stands.
+        #[cfg(not(target_family = "wasm"))]
+        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| self.unmoved(db)), None) };
+        let db = match kept {
+            Some(db) => db,
+            None => {
+                // Read before the open, so that a link pointed elsewhere meanwhile costs an open and no more.
+                #[cfg(not(target_family = "wasm"))]
+                self.led.replace(std::fs::canonicalize(&self.path).ok());
+                Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?
+            }
+        };
         // A database in WAL mode keeps its index in shared memory, the `-shm` file mapped, which
         // WebAssembly cannot map: in exclusive locking mode SQLite keeps the index in its own memory
         // and reads the log whole. WASI's file locks are no-ops, so the mode holds nothing against the
@@ -369,14 +449,20 @@ impl File {
             match db.query_row("select count(*) from sqlite_schema", [], |_| Ok(())) {
                 Err(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
                     self.held.set(true);
-                    return self.open_copy();
+                    return self.open_copy(copy);
                 }
                 Err(e) if turso_schema(&e) => {
                     allow_unreadable_rows(&db)?;
                     self.held.set(false);
                 }
                 Err(e) => return Err(e),
-                Ok(()) => self.held.set(false),
+                Ok(()) => {
+                    // One kept that reads past Turso's rows checks again that it reads past no other.
+                    if db.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA)? {
+                        allow_unreadable_rows(&db)?;
+                    }
+                    self.held.set(false);
+                }
             }
         }
         Ok(db)
@@ -388,9 +474,10 @@ impl File {
     /// restarted between the two copies would pair the file as it was with a log that no longer
     /// holds what the file lacks, while a checkpoint that only writes the file leaves the log
     /// holding every page it wrote. SQLite rolls a hot journal back when it opens the copy, which so
-    /// reads the last commit of a file a writer was changing.
+    /// reads the last commit of a file a writer was changing. `kept`, the copy's connection the
+    /// statement before read, is given again while the copy stands.
     #[cfg(not(target_family = "wasm"))]
-    fn open_copy(&self) -> rusqlite::Result<Db> {
+    fn open_copy(&self, kept: Option<Db>) -> rusqlite::Result<Db> {
         let failed = |e: std::io::Error| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN), Some(format!("cannot copy the database the app holds: {e}")));
         let open = |copy: &std::path::Path| {
             let db = Db::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
@@ -408,8 +495,10 @@ impl File {
         let now = std::time::SystemTime::now();
         let stamp: Stamp = std::iter::once(std::path::Path::new(&self.path)).chain(logs.iter().map(|(from, _)| from.as_path())).map(|path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))).collect();
         if copies.made.as_ref() == Some(&stamp) {
-            return open(&copy);
+            return kept.map_or_else(|| open(&copy), Ok);
         }
+        // The copy is made again over the file it reads.
+        drop(kept);
         for _ in 0..5 {
             for stale in logs.iter().map(|(_, to)| to.clone()).chain([copies.dir.join("db-shm")]) {
                 let _ = std::fs::remove_file(stale);
@@ -436,6 +525,26 @@ impl File {
             }
         }
         Err(failed(std::io::Error::other("its logs were restarted under every copy")))
+    }
+
+    /// Whether the path still leads to the file `db`, its last connection to the file itself, reads,
+    /// as a new connection would read it: where it led as `db` opened it, its links resolved (a link
+    /// pointed at another file since leads elsewhere), and there to the same file, by its inode (one
+    /// renamed or deleted since, or put in its place, is another; Windows refuses to move a file a
+    /// connection holds open).
+    #[cfg(not(target_family = "wasm"))]
+    fn unmoved(&self, db: &Db) -> bool {
+        let led = std::fs::canonicalize(&self.path).is_ok_and(|now| self.led.borrow().as_ref() == Some(&now));
+        #[cfg(unix)]
+        {
+            let mut moved = 0;
+            led && db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved)).is_ok() && moved == 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = db;
+            led
+        }
     }
 }
 
@@ -771,6 +880,195 @@ mod tests {
         drop(db);
         drop(file);
         drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_connection_kept_for_the_next_statement_is_given_again_only_where_it_reads_what_a_new_one_would() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-reopen-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.db");
+        const SCHEMA: &str = "create table users (id integer primary key, email text not null) strict;";
+        Db::open(&path).unwrap().execute_batch(SCHEMA).unwrap();
+        let file = File::new(path.to_str().unwrap());
+        // A connection is told by a setting of its own, which a new one doesn't have.
+        let marked = |db: Db| {
+            db.pragma_update(None, "cache_size", 77).unwrap();
+            db
+        };
+        let kept = |db: &Db| db.query_row("pragma cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 77;
+        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1").unwrap().len();
+        let db = marked(file.open().unwrap());
+        assert_eq!(scans(&db), 1);
+        // The schema changed since is read again on the same connection.
+        Db::open(&path).unwrap().execute_batch("create index users_email on users (email)").unwrap();
+        let db = file.reopen(Some(db)).unwrap();
+        assert!(kept(&db));
+        assert_eq!(scans(&db), 0);
+        // A file put in the path's place is read by a new connection, and so is the file a link
+        // to the database is pointed at since.
+        #[cfg(unix)]
+        let db = {
+            let next = dir.join("next.db");
+            Db::open(&next).unwrap().execute_batch(SCHEMA).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            let db = file.reopen(Some(db)).unwrap();
+            assert!(!kept(&db));
+            assert_eq!(scans(&db), 1);
+            let link = dir.join("current.db");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let linked = File::new(link.to_str().unwrap());
+            let other = marked(linked.open().unwrap());
+            assert_eq!(scans(&other), 1);
+            let indexed = dir.join("indexed.db");
+            Db::open(&indexed).unwrap().execute_batch(&format!("{SCHEMA} create index users_email on users (email);")).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&indexed, &link).unwrap();
+            let other = linked.reopen(Some(other)).unwrap();
+            assert!(!kept(&other));
+            assert_eq!(scans(&other), 0);
+            marked(db)
+        };
+        // A lock another process takes sends the next statement to a copy, whose connection is
+        // given again while the copy stands, once the file has settled.
+        let app = Db::open(&path).unwrap();
+        app.execute_batch("pragma locking_mode = exclusive; begin exclusive;").unwrap();
+        let db = file.reopen(Some(db)).unwrap();
+        assert!(file.held.get() && !kept(&db));
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+        let db = marked(file.reopen(Some(db)).unwrap());
+        assert!(file.copies.borrow().as_ref().unwrap().made.is_some());
+        let db = file.reopen(Some(db)).unwrap();
+        assert!(file.held.get() && kept(&db));
+        // A copy made again, of a file written since, is read by a new connection.
+        app.execute_batch("insert into users (email) values ('a'); commit; begin exclusive;").unwrap();
+        let db = file.reopen(Some(marked(db))).unwrap();
+        assert!(file.held.get() && !kept(&db));
+        assert_eq!(db.query_row("select count(*) from users", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        // And once the lock is gone, the file is read itself again.
+        drop(app);
+        let db = file.reopen(Some(marked(db))).unwrap();
+        assert!(!file.held.get() && !kept(&db));
+        drop(db);
+        drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A connection of the program to a file, as a host opens one.
+    struct Host {
+        runtime: tokio::runtime::Runtime,
+        program: Sqlite,
+        conn: Value,
+    }
+
+    impl Host {
+        fn open(path: &std::path::Path) -> Host {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let mut program = Sqlite::default();
+            let opened = runtime.block_on(program.serve(&json!({ "op": "open", "url": path.to_str().unwrap() }))).unwrap();
+            Host { runtime, program, conn: opened["conn"].clone() }
+        }
+
+        fn runs(&self, sql: &[&str], plans: bool) -> Vec<Value> {
+            sql.iter().map(|sql| json!({ "op": "run", "conn": self.conn, "sql": sql, "scans": plans })).collect()
+        }
+
+        /// The answers to the runs of `sql` sent together, as one window.
+        fn together(&mut self, sql: &[&str], plans: bool) -> Vec<Value> {
+            let runs = self.runs(sql, plans);
+            self.runtime.block_on(self.program.serve_runs(&runs)).unwrap()
+        }
+
+        /// The answers to the runs of `sql`, each sent alone.
+        fn alone(&mut self, sql: &[&str], plans: bool) -> Vec<Value> {
+            self.runs(sql, plans).iter().map(|run| self.runtime.block_on(self.program.serve(run)).unwrap()).collect()
+        }
+
+        /// What a host sends once the schema's fingerprint moved.
+        fn forget(&mut self) {
+            self.runtime.block_on(self.program.serve(&json!({ "op": "forget", "conn": self.conn })));
+        }
+    }
+
+    #[test]
+    fn runs_sent_together_share_one_open_of_the_file_and_are_answered_as_each_alone() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-window-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        const SCHEMA: &str = "create table orgs (id integer primary key, name text not null) strict;
+             create table users (id integer primary key, org_id integer not null references orgs on delete cascade, email text not null) strict;
+             create table audit (id integer primary key, org_name text not null) strict;
+             create trigger orgs_renamed after update of name on orgs begin update audit set org_name = new.name where org_name = old.name; end;
+             create table models (name text, provider text) strict;
+             create table calls (id integer primary key, model text) strict;";
+        // A window: a lookup by key, filters no index serves, a foreign key's action and a trigger,
+        // a join SQLite builds an automatic index for, statements it refuses, and commands, two of
+        // which would turn the action and the automatic index off in every later plan on a
+        // connection that prepared them.
+        let window = [
+            "select id, name from orgs where id = :id",
+            "select id from users where email = :email",
+            "pragma foreign_keys = off",
+            "delete from orgs where id = :id",
+            "pragma automatic_index = off",
+            "select c.id, m.provider from calls c join models m on m.name = c.model",
+            "update orgs set name = :name where id = :id",
+            "select nope from orgs",
+            "begin",
+            "insert into orgs (name) values (:name)",
+            "select id from users where org_id = :org",
+        ];
+        let notes = |answers: &[Value], at: usize| -> Vec<String> { answers[at]["analysis"]["notes"].as_array().map(|notes| notes.iter().filter_map(|n| n.as_str()).filter(|n| crate::scans::is_note(n)).map(String::from).collect()).unwrap_or_default() };
+        for wal in [false, true] {
+            let path = dir.join(format!("app-{wal}.db"));
+            let log = std::path::PathBuf::from(format!("{}-wal", path.display()));
+            let app = Db::open(&path).unwrap();
+            app.execute_batch(&format!("{}{SCHEMA}", if wal { "pragma journal_mode = wal;" } else { "" })).unwrap();
+            // What the window steps around: a PRAGMA's flag, set as SQLite prepares it, holds for
+            // every later plan on the connection that prepared it.
+            let db = File::new(path.to_str().unwrap()).open().unwrap();
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1").unwrap().len(), 1);
+            sqlite_scans(&db, "pragma foreign_keys = off").unwrap();
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1").unwrap().len(), 0);
+            drop(db);
+            let mut host = Host::open(&path);
+            for plans in [true, false] {
+                assert_eq!(host.together(&window, plans), Host::open(&path).alone(&window, plans), "wal: {wal}, plans: {plans}");
+            }
+            let first = host.together(&window, true);
+            // SQLite refuses one statement, which has no plan; the commands have none to refuse, and each is planned.
+            let refused = |at: usize| first[at]["analysis"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
+            assert_eq!([2, 4, 7, 8].map(refused), [false, false, true, false], "{first:?}");
+            for (at, read) in [(1, "users: no index serves its filter"), (3, "users: no index serves its filter"), (5, ": no index serves its join"), (6, "audit: no index serves its filter"), (10, "users: no index serves its filter")] {
+                assert!(notes(&first, at).iter().any(|n| n.contains(read)), "{}: {:?}", window[at], notes(&first, at));
+            }
+            // The next window opens the file afresh: an index made since serves its filter.
+            app.execute_batch("create index users_email on users (email)").unwrap();
+            assert_eq!(notes(&host.together(&window, true), 1), Vec::<String>::new());
+            host.forget();
+            assert_eq!(host.together(&window, true), Host::open(&path).alone(&window, true), "wal: {wal}, an index made");
+            // Nothing holds the file once a window is answered: the app's last connection closes the
+            // log, which a connection still open in WAL mode would keep.
+            drop(app);
+            assert!(!wal || !log.exists());
+            // A file put in the path's place, with an index of other columns, is the one read next.
+            let next = dir.join(format!("next-{wal}.db"));
+            Db::open(&next).unwrap().execute_batch(&format!("{SCHEMA} create index users_org on users (org_id);")).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            let replaced = host.together(&window, true);
+            assert_eq!((notes(&replaced, 1).len(), notes(&replaced, 10).len()), (1, 0), "wal: {wal}");
+            host.forget();
+            assert_eq!(host.together(&window, true), Host::open(&path).alone(&window, true), "wal: {wal}, the file replaced");
+            // A file another process holds is read through a copy, which a window shares as well.
+            let app = Db::open(&path).unwrap();
+            app.execute_batch(&format!("{}pragma locking_mode = exclusive; begin exclusive;", if wal { "pragma journal_mode = wal;" } else { "" })).unwrap();
+            let held = host.together(&window, true);
+            assert!(host.program.connections.values().all(|c| c.file.held.get()));
+            assert_eq!(held, Host::open(&path).alone(&window, true), "wal: {wal}, the file held");
+            drop(host);
+            drop(app);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

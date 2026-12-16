@@ -719,6 +719,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             None => None,
         });
     }
+    // Each name's first placeholder, whose type the parameter is held to.
+    let uses = lex::first_places(lexed.placeholders.iter().map(|p| p.name.as_str()));
     let mut declared: Vec<Named> = Vec::with_capacity(lexed.placeholders.len());
     let mut refused: Vec<Diagnostic> = Vec::new();
     for (k, p) in lexed.placeholders.iter().enumerate() {
@@ -735,7 +737,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         } else if ty.holds("Variant") {
             // A Variant's text does not say which of its types a value is: 7 reads as a number and as a string.
             refused.push(at(p, format!("{text} is a Variant, whose value's text does not say which of its types it is: declare the parameter with the one type it has."), 10));
-        } else if let Some(first) = lexed.placeholders[..k].iter().position(|q| q.name == p.name).filter(|&first| declared[first] != ty) {
+        } else if let Some(&first) = uses.get(p.name.as_str()).filter(|&&first| first < k && declared[first] != ty) {
             refused.push(at(p, format!("The parameter {} is declared {} here and {} at its first use: declare it with one type.", p.name, ty, declared[first]), 3));
         }
         declared.push(ty);
@@ -770,7 +772,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The statement is sent as it is written, but for a type the server named, which is written
     // by that name, so that the run time reads every parameter's type by the name ClickHouse gives it.
     typed.rewritten = lex::rewrite_with(sql, &lexed, Target::Braced, &|name, _| {
-        let k = lexed.placeholders.iter().position(|p| p.name == name).unwrap_or(0);
+        let k = uses.get(name).copied().unwrap_or(0);
         match &resolved[k] {
             Some(_) => format!("{{{name}:{}}}", parameters.types[k]),
             None => format!("{{{name}:{}}}", written_type(sql, &lexed.placeholders[k]).unwrap_or_default()),
@@ -780,7 +782,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         .params
         .iter()
         .map(|name| {
-            let ty = &parameters.types[lexed.placeholders.iter().position(|p| &p.name == name).unwrap_or(0)];
+            let ty = &parameters.types[uses.get(name.as_str()).copied().unwrap_or(0)];
             let slot = types::parameter(ty).expect("a type the parameters were held to");
             Param { nullable: slot.nullable, ..Param::new(name.clone(), slot.ty) }
         })
@@ -1028,13 +1030,8 @@ fn difference(first: (&[Vec<Value>], &str), second: (&[Vec<Value>], &str), typed
 
 /// The parameter at `k` once among those of its name, so that one parameter is asked about once.
 fn once(lexed: &Lexed, indexes: impl Iterator<Item = usize>) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    for k in indexes {
-        if !out.iter().any(|&j| lexed.placeholders[j].name == lexed.placeholders[k].name) {
-            out.push(k);
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    indexes.filter(|&k| seen.insert(lexed.placeholders[k].name.as_str())).collect()
 }
 
 /// The refusal of a parameter the server reads as a constant: `why` says what its value changes,
