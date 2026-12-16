@@ -444,7 +444,7 @@ const TYPED: Record<Dialect, Record<string, unknown>> = {
   mysql: {
     id: 1, big: -9007199254740993n, ubig: 18446744073709551615n, amount: "1.100000000000000001", day: "2026-10-20", at: "2026-10-20T10:00:00.123", doc: { a: [1, 2] },
     bit1: true, raw: Uint8Array.of(1, 2, 255), tags: new Set(["x", "z"]), kind: "b", flag: true, yr: 2026, f8: 2.5, tm: "10:00:00", s: "hi", zero: -0, tm6: "12:00:00.050000",
-    bit8: Uint8Array.of(0xc8), bit64: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1),
+    bit8: Uint8Array.of(0xc8), bit64: Uint8Array.of(0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff),
   },
   sqlite: { id: 1, n: 5, r: 1.5, s: "hi", b: Uint8Array.of(1, 2, 255), doc: { a: [1, 2] }, flag: true, x: 7, inf: Infinity, zx: -0 },
 };
@@ -1245,7 +1245,7 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S11d round trip into a write: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, which store their bits, and find the row they are in",
+    id: "S11d round trip into a write: the BIT(8) and BIT(64) S10 returns go back in through an insert and an update, which store their bits, and find the row they are in; so does a BIT(64) past 2^53, which Reylo refuses on mysql2's execute()",
     on: "client",
     dialects: ["mysql"],
     async run(ctx, client, q) {
@@ -1257,8 +1257,21 @@ export const SCENARIOS: Scenario[] = [
       const zeros = { b8: Uint8Array.of(0), b64: new Uint8Array(8) };
       await call(ctx, q.bitsUpdate, client, { tag, ...zeros });
       typedEq(await call(ctx, q.bitsByTag, client, { tag }), zeros, "the zeros an update stored");
-      await call(ctx, q.bitsUpdate, client, { tag, b8: bit8, b64: bit64 });
-      typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: TYPED.mysql.bit64 }, "the bits an update stored");
+      // Past 2^53, with its top and bottom bits set: mysql2's execute() would bind it as its digits,
+      // which MySQL stores in a BIT as text, so Reylo refuses it there.
+      const wide = { b8: bit8, b64: Uint8Array.of(0xff, 0, 0, 0, 0, 0, 0, 1) };
+      if (/^(mysql2|drizzle-orm \(mysql2\))$/.test(ctx.job.pkg)) {
+        try {
+          await call(ctx, q.bitsUpdate, client, { tag, ...wide });
+        } catch (e) {
+          if (e instanceof TypeError && /Parameter "b64" is a BIT holding 2\^53 or more, which mysql2's execute\(\) binds as its digits/.test(e.message)) return "a BIT(64) past 2^53 refused";
+          throw new Mismatch(`not Reylo's refusal of a BIT past 2^53: ${describe(e)}`);
+        }
+        throw new Mismatch("mysql2's execute() took a BIT past 2^53");
+      }
+      await call(ctx, q.bitsUpdate, client, { tag, ...wide });
+      typedEq(await call(ctx, q.bitsByTag, client, { tag }), { b8: TYPED.mysql.bit8, b64: wide.b64 }, "the bits past 2^53 an update stored");
+      eq(await call(ctx, q.bitsFound, client, { tag, ...wide }), { tag }, "the row the bits past 2^53 are in");
     },
   },
   {

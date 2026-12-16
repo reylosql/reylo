@@ -94,8 +94,6 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
-		// A row parameter's BIT member, which MySQL reads from JSON as the integer its bits make.
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "flags", Type: &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}}}}, false, "column \"c\"'s key \"flags\" is bit, which has no Go type yet"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect
@@ -106,6 +104,25 @@ func TestInDocument(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s %s %+v (in JSON %v): got %q, want %q", c.target, c.dialect, *c.typ, c.inJSON, got, c.want)
+		}
+	}
+}
+
+// TestRowParameterBitMember types a MySQL row parameter's BIT member as the JSON the program
+// writes, which MySQL reads into the BIT as the integer its bits make; a BIT a document holds is
+// the base64 text MySQL writes there.
+func TestRowParameterBitMember(t *testing.T) {
+	bit := &Type{Kind: "array", Label: "bit", Element: &Slot{Type: &Type{Kind: "boolean"}}}
+	for _, c := range []struct {
+		param bool
+		want  string
+	}{{true, "json.RawMessage"}, {false, "string"}} {
+		p := newPkg("db", sqlLib)
+		p.dialect = "mysql"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.goType(bit, place{name: "flags", where: `key "flags"`, param: c.param, inJSON: true})
+		if err != nil || got != c.want {
+			t.Errorf("param %v: got %q, %v, want %q", c.param, got, err, c.want)
 		}
 	}
 }

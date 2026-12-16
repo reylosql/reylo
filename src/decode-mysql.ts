@@ -322,26 +322,21 @@ function modeWords(mode: SqlMode): string {
 /** Field names mysql2's compiled parsers refuse (helpers.js, privateObjectProps), which a string written into the text names an unaliased column, MySQL taking the bytes up to a space off its start. */
 const PRIVATE_NAMES = new Set(["__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]);
 
-/** Why Reylo writes a statement's values into its text for mysql2's query(): its server refuses prepared statements. */
-const REFUSES_PREPARES = "this server, as Cloudflare Hyperdrive does, refuses prepared statements";
-/** Or a BIT parameter holds a value no number holds, which mysql2's execute() binds as text (`mysqlValue`). */
-const WIDE_BITS = "a BIT parameter holds 2^53 or more, which no number holds, and mysql2's execute() binds a BigInt as its digits, which MySQL writes into a BIT as text";
-
 /**
- * The statement through query(), its values written in at its marks, for the reason `why`. Where
- * the module carries the sql_mode it was built under, or a value holds a backslash, the session's
- * sql_mode is read first, on the connection the statement then runs on.
+ * The statement through query(), its values written in at its marks. Where the module carries the
+ * sql_mode it was built under, or a value holds a backslash, the session's sql_mode is read first,
+ * on the connection the statement then runs on.
  */
-async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined, exact: boolean, why: string): Promise<[unknown, unknown]> {
-  if (marks === undefined) throw new TypeError(`reylo cannot run this mysql statement through mysql2 here: ${why}, so Reylo writes the values into the statement, and a query defined by hand needs \`marks\` there, the place of each placeholder in its text, which a build step writes.`);
+async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined, exact: boolean): Promise<[unknown, unknown]> {
+  if (marks === undefined) throw new TypeError("reylo cannot run this mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
   const config = configOf(m);
-  if (typeof config?.queryFormat === "function") throw new Error(`reylo cannot run a mysql statement through mysql2 here: ${why}, so Reylo runs mysql2's query(), which passes every statement through the app's queryFormat. Connect without a queryFormat, or with the mariadb driver.`);
+  if (typeof config?.queryFormat === "function") throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo runs mysql2's query(), which passes every statement through the app's queryFormat. Connect without a queryFormat, or with the mariadb driver.");
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
-  if (config?.charsetNumber !== undefined && !isUtf8(config.charsetNumber) && wide) throw new Error(`reylo cannot run a mysql statement through mysql2 here: ${why}, so Reylo writes the values into the statement, and this connection's charset is not UTF-8, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.`);
+  if (config?.charsetNumber !== undefined && !isUtf8(config.charsetNumber) && wide) throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and this connection's charset is not UTF-8, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.");
   const proto = columns?.some(([name]) => name === "__proto__") || values.some((v) => typeof v === "string" && PRIVATE_NAMES.has(v.replace(/^[\x00-\x20]+/, ""))) ? { disableEval: true } : {};
   const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: exact ? exactTextCast : mysql2TextCast, ...(signal ? { signal } : {}) };
   const pool = typeof m.getConnection === "function" && typeof m.release !== "function";
-  return await inTurn(mysql2Turn(m), false, async (handed) => {
+  return await inTurn(pool ? undefined : (m.connection ?? m), false, async (handed) => {
     // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
     if (built === undefined && !wide && !values.some((v) => textOf(v)?.includes("\\"))) return await handing(m.query({ sql: inlineMysql(text, marks, values, m, true), ...options }), handed);
     // A promise Pool hands out a PoolConnection, so that the probe and the statement share one session.
@@ -352,10 +347,10 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
       const [rows] = await conn.query({ sql: wide ? SESSION_READ : "select @@session.sql_mode", rowsAsArray: true, nestTables: false, namedPlaceholders: false, typeCast: true });
       const mode = readsText(String(rows[0][0]));
       if (built !== undefined && (mode.backslashEscapes !== built.backslashEscapes || mode.ansiQuotes !== built.ansiQuotes)) {
-        throw new Error(`reylo cannot run this mysql statement through mysql2 here: ${why}, so Reylo writes the values into the statement at its placeholders, which the build found as a session reads them whose sql_mode ${modeWords(built)}, and this session's sql_mode ${modeWords(mode)}, so it reads the statement's strings otherwise. Set the session's sql_mode as the build's was, or build against a server whose sql_mode is this one's.`);
+        throw new Error(`reylo cannot run this mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement at its placeholders, which the build found as a session reads them whose sql_mode ${modeWords(built)}, and this session's sql_mode ${modeWords(mode)}, so it reads the statement's strings otherwise. Set the session's sql_mode as the build's was, or build against a server whose sql_mode is this one's.`);
       }
       if (wide && !String(rows[0][1]).startsWith("utf8")) {
-        throw new Error(`reylo cannot run a mysql statement through mysql2 here: ${why}, so Reylo writes the values into the statement, and this session reads it in ${String(rows[0][1])}, not UTF-8, as after SET NAMES, so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
+        throw new Error(`reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and this session reads it in ${String(rows[0][1])}, not UTF-8, as after SET NAMES, so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
       }
       return await handing(conn.query({ sql: inlineMysql(text, marks, values, m, mode.backslashEscapes), ...options }), handed);
     } finally {
@@ -364,29 +359,22 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
   });
 }
 
-/** The connection a mysql2 run takes its turn on (`inTurn`): none for a pool, which runs each statement on whichever connection is free. */
-const mysql2Turn = (m: AnyClient): object | undefined => (typeof m.getConnection === "function" && typeof m.release !== "function" ? undefined : (m.connection ?? m));
-
-/**
- * mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared
- * statements or `wideBits`, the statement binds a BIT no number holds (`bindsWideBits`).
- */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false, wideBits = false): Promise<unknown[]> {
+/** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false, wideBit?: string): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
-  const why = refusesPrepares.has(preparesKey(m)) ? REFUSES_PREPARES : wideBits ? WIDE_BITS : undefined;
-  if (why !== undefined) {
-    answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact, why);
+  if (refusesPrepares.has(preparesKey(m))) {
+    answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
   } else {
+    if (wideBit !== undefined) throw new ParameterError(`Parameter "${wideBit}" is a BIT holding 2^53 or more, which mysql2's execute() binds as its digits: MySQL stores them in a BIT as text, and where the statement ran before with a number there, reads them through a DOUBLE, which rounds them. Pass the bits in a structured parameter (\`:p::rows(b bit(64))\`), whose JSON MySQL reads as an integer, or run the statement on mariadb.`);
     try {
       // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
-      // In its turn, after a run through query() called before it that reads the session first.
-      answer = await inTurn(mysql2Turn(m), false, (handed) => handing(m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values), handed));
+      answer = await m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
-      answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact, REFUSES_PREPARES);
+      answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
     }
   }
   const [result, fields] = answer;
@@ -971,21 +959,17 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite), bindsWideBits(query, bound)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite), wideBit(query, bound)) : undefined;
   },
 };
 
-/**
- * Whether a statement binds a BIT of 2^53 or more, which `mysqlValue` makes a BigInt: mysql2's
- * execute() binds one as its digits, which a comparison reads as the number they spell and an
- * insert or an update writes into the BIT as text, so it goes into the text through query(), where
- * MySQL reads its digits as an integer in both.
- */
-function bindsWideBits(query: QueryModule<"mysql">, { values, names }: Bound): boolean {
-  return values.some((v, i) => {
+/** The first BIT parameter holding 2^53 or more, which `mysqlValue` makes a BigInt, and which mysql2's execute() binds as its digits. */
+function wideBit(query: QueryModule<"mysql">, { values, names }: Bound): string | undefined {
+  const at = values.findIndex((v, i) => {
     const type = query.inputs?.[names[i]!]?.type;
     return typeof v === "bigint" && type !== undefined && membersOf(type).some(isMysqlBits);
   });
+  return at < 0 ? undefined : names[at];
 }
 
 /** PlanetScale's Connection, Client and transaction from 1.x, which have execute() and no query(). */
@@ -1023,9 +1007,17 @@ function mysqlDecoder(name: string, kind: Kind, _delim: string | undefined, _inJ
 // execute() compares as no SET's text and stores as none, and which js.codecs.set's Array has made
 // a Set before it reaches here. A BIT's bytes go as the integer their bits make, which MySQL reads
 // alike in a comparison and a write (src/values.ts, `bitsInteger`): a number below 2^53, which
-// every driver binds as one, mysql2's execute() as a DOUBLE.
+// mysql2's execute() binds as a DOUBLE, exact there, and a BigInt from there, which it would bind
+// as its digits (`wideBit`). Bytes past the BIT's width are refused, which a session outside
+// strict mode would store as every bit set.
 function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): unknown {
-  if (v instanceof Uint8Array && membersOf(type).some(isMysqlBits)) return bitsInteger(v);
+  const bits = v instanceof Uint8Array ? membersOf(type).find(isMysqlBits) : undefined;
+  if (bits !== undefined) {
+    const n = bitsInteger(v as Uint8Array);
+    const width = bits.kind === "array" ? bits.size?.exact : undefined;
+    if (width !== undefined && BigInt(n) >> BigInt(width) !== 0n) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold ${n}, which takes more than ${width} bits.`);
+    return n;
+  }
   if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);
   if (type.kind === "array" && isMysqlSet(type) && v instanceof Set) {
     const labels = type.element.type.kind === "enum" ? type.element.type.values.map((l) => l.value) : undefined;

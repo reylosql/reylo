@@ -9,8 +9,8 @@ create table uniq (k varchar(50) primary key);
 insert into uniq values ('taken');
 -- One value of each type whose JavaScript representation drivers disagree on (S10), a DOUBLE's -0, which
 -- mariadb and PlanetScale write as 0, a TIME with a fraction shorter than its six digits, and a
--- BIT(8) and a BIT(64) with their top bits set, the BIT(64) past 2^53 and odd.
+-- BIT(8) with its top bit set and a BIT(64) of every bit a number holds, 2^53 - 1.
 create table typed (id int primary key, big bigint, ubig bigint unsigned, amount decimal(30,18), day date, at datetime(3), doc json, bit1 bit(1), raw varbinary(4), tags set('x','y','z'), kind enum('a','b'), flag tinyint(1), yr year, f8 double, tm time, s text, zero double, tm6 time(6), bit8 bit(8), bit64 bit(64));
-insert into typed values (1, -9007199254740993, 18446744073709551615, 1.100000000000000001, '2026-10-20', '2026-10-20 10:00:00.123', '{"a": [1, 2]}', b'1', x'0102ff', 'x,z', 'b', 1, 2026, 2.5, '10:00:00', 'hi', -0e0, '12:00:00.05', x'c8', x'ff00000000000001');
+insert into typed values (1, -9007199254740993, 18446744073709551615, 1.100000000000000001, '2026-10-20', '2026-10-20 10:00:00.123', '{"a": [1, 2]}', b'1', x'0102ff', 'x,z', 'b', 1, 2026, 2.5, '10:00:00', 'hi', -0e0, '12:00:00.05', x'c8', x'001fffffffffffff');
 -- The BITs S11d writes, each job's under its own tag.
 create table bits (tag varchar(200) primary key, b8 bit(8), b64 bit(64));
