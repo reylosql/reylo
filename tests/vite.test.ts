@@ -285,9 +285,12 @@ test("reylo/vite takes the migrations of the project its project option names, a
   const rolldown = reylo({ project: "../../packages/db" });
   rolldown.options({ cwd: app });
   assert.match((await load(rolldown))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  // The next build of the same plugin, with no working directory of its own, reads the process's.
+  rolldown.options({});
+  await assert.rejects(load(rolldown), /which is not a directory/);
   const vite = reylo({ project: "../../packages/db" });
   vite.configResolved({ root: app });
-  vite.options({ cwd: db });
+  vite.options({ cwd: join(db, "reylo") });
   assert.match((await load(vite))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
   const none = reylo({ project: "." });
   none.configResolved({ root: app });

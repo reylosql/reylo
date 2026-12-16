@@ -446,8 +446,9 @@ export default function reylo(options?: PluginOptions) {
     options(options: { cwd?: unknown; watch?: false | { include?: unknown; exclude?: unknown; skipWrite?: boolean | undefined } | undefined }) {
       if (build) throw new Error(concurrentBuild);
       // Rolldown's own working directory, which a workspace build (tsdown's) sets to the package it
-      // builds while the process runs from the workspace's root. Vite's root, read before, wins.
-      if (!viteRoot && typeof options.cwd === "string") root = resolve(options.cwd);
+      // builds while the process runs from the workspace's root, read again for each build of a
+      // plugin reused across them. Vite's root, read before, wins.
+      if (!viteRoot) root = typeof options.cwd === "string" ? resolve(options.cwd) : process.cwd();
       const watch = options.watch;
       filtered = !!watch && (watch.include != null || watch.exclude != null);
       skipWrite = !!watch && !!watch.skipWrite;
