@@ -155,13 +155,13 @@ const SCHEMA: usize = 32 << 20;
 /// a second statement asked for them.
 const ANSWER: usize = 1 << 10;
 
-/// What a query's rows hold, as each value's own size and its text, which decides only whether an
-/// answer fits its pool at all ([`AnswerCache::put`]). A describe's payload is the database's own,
-/// which the cache can't weigh.
+/// What a query's rows hold, as each row's and each value's own size and its text, which decides
+/// only whether an answer fits its pool at all ([`AnswerCache::put`]). A describe's payload is the
+/// database's own, which the cache can't weigh.
 fn weight<D>(answer: &Answer<D>) -> usize {
     let Answer::Rows { rows } = answer else { return 0 };
     let mut values: Vec<&Value> = rows.iter().flatten().collect();
-    let mut weight = 0;
+    let mut weight = std::mem::size_of_val(rows.as_slice());
     while let Some(value) = values.pop() {
         weight += std::mem::size_of::<Value>();
         match value {
