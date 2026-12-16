@@ -349,7 +349,6 @@ pub trait Program {
     /// ([`crate::serve`]), one for each, in their order, where the program answers them in fewer
     /// round trips together than in turn, as Postgres's does; `None` where it does not, and each is
     /// served in turn. A program that wraps another passes them on to it.
-    #[doc(hidden)]
     fn serve_runs(&mut self, requests: &[Value]) -> impl Future<Output = Option<Vec<Value>>>;
 }
 
@@ -448,8 +447,8 @@ async fn write(output: &mut (impl AsyncWrite + Unpin), answers: impl IntoIterato
     output.write_all(text.as_bytes()).await.is_ok() && output.flush().await.is_ok()
 }
 
-/// The next line of `input`, waited for: none at the input's end, or at a line that is not UTF-8,
-/// which ends it.
+/// The next line of `input`, waited for: none at the input's end, at an error reading it, or at a
+/// line that is not UTF-8, which ends it.
 async fn next_line<R: AsyncRead + Unpin>(input: &mut BufReader<R>) -> Option<String> {
     let mut bytes = Vec::new();
     if input.read_until(b'\n', &mut bytes).await.ok()? == 0 {

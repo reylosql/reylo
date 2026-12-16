@@ -225,7 +225,6 @@ impl Program for Sqlite {
         cache_fingerprint().to_string()
     }
 
-    /// SQLite prepares each statement inside the program: there is no round trip to save.
     async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
         None
     }

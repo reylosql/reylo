@@ -271,6 +271,9 @@ impl Connection {
     /// the old one. A refusal for too many connections is asked again, as [`open_replacement`] asks it.
     async fn ready(&mut self) -> Result<(), Value> {
         if self.client.retired() {
+            // What the connection learned goes with the session: a lock on a table is often a
+            // change to its schema under way, which the answers kept before it miss.
+            self.answers.clear();
             let mut tries = 0;
             while let Err(failure) = self.reopen().await {
                 if failure["code"] != TOO_MANY_CONNECTIONS || tries == REPLACEMENT_TRIES {
@@ -393,11 +396,6 @@ impl Connection {
                 None => None,
             };
         }
-        // What the connection learned is dropped with a session the window retired: a lock on a
-        // table is often a change to its schema under way, which the answers kept before it miss.
-        if client.retired() {
-            self.answers.clear();
-        }
         window
     }
 
@@ -428,6 +426,11 @@ impl Connection {
         }
         analyses
     }
+}
+
+/// The statement a `run` asks for, and whether it asks for its plan's notes ([`crate::plans`]).
+fn statement(request: &Value) -> (&str, bool) {
+    (request["sql"].as_str().unwrap_or_default(), crate::plans(request))
 }
 
 /// The program's answer to a `run`: its analysis, or why there is none.
@@ -696,7 +699,7 @@ impl Program for Postgres {
     async fn serve_runs(&mut self, requests: &[Value]) -> Option<Vec<Value>> {
         let conn = requests.first()?["conn"].as_u64().unwrap_or(0);
         let Some(c) = self.connections.get_mut(&conn) else { return Some(requests.iter().map(|_| closed(conn)).collect()) };
-        let statements: Vec<(&str, bool)> = requests.iter().map(|request| (request["sql"].as_str().unwrap_or_default(), crate::plans(request))).collect();
+        let statements: Vec<(&str, bool)> = requests.iter().map(statement).collect();
         Some(c.run(&statements).await.into_iter().map(answered).collect())
     }
 
@@ -724,7 +727,7 @@ impl Program for Postgres {
                     Err(failure) => failure,
                 }
             }
-            crate::Op::Run => answered(self.connections.get_mut(&conn).expect("open, checked above").run(&[(sql, crate::plans(request))]).await.pop().expect("an analysis of the statement")),
+            crate::Op::Run => answered(self.connections.get_mut(&conn).expect("open, checked above").run(&[statement(request)]).await.pop().expect("an analysis of the statement")),
             // A statement described on the connection, as the engine's own describe reads it: for a
             // host that runs the engine's analysis over this connection itself (EngineCore's `analyze`).
             crate::Op::Describe => match self.connections.get_mut(&conn).expect("open, checked above").describe(sql).await {
