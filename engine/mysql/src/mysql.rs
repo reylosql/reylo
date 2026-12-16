@@ -940,10 +940,18 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     };
     let count = described.as_ref().map(|d| d.columns.len());
     let q_read = materialized.as_ref().unwrap_or(q);
+    // The views' own queries, which say whether a test of a view's column proves its row
+    // (`mysql_nulls::tracks`): asked where the query reads a view, before anything turns on them.
+    let mut definitions = crate::mysql_nulls::Views { names: views.clone(), ..Default::default() };
+    if crate::mysql_keys::tables_anywhere(q, None).iter().any(|t| views.contains(&t.to_ascii_lowercase())) {
+        let keys = catalog(host, q)?;
+        definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.to_ascii_lowercase(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
+        definitions.definitions = keys.views.into_iter().map(|(name, view)| (name.to_ascii_lowercase(), view)).collect();
+    }
     // What the WHERE proves (`mysql_nulls`): the columns it tests, and the statement with the outer
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
-    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q);
-    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read);
+    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
+    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);
     let q: &Query = reduced.as_ref().unwrap_or(q_read);
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.
     // Whose an aggregate in a scalar subquery is can turn on the columns of the subquery's
@@ -997,12 +1005,12 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
         }
     }
     // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
-    match grouped_flags(q, host) {
+    match grouped_flags(q, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
     // A window aggregate over a frame that holds the current row: the argument's flag there.
-    match window_flags(q, count, host) {
+    match window_flags(q, count, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
@@ -1193,7 +1201,7 @@ fn rowless_tables(q: &Query) -> Vec<String> {
 }
 
 /// A call's arguments that are expressions, and whether every argument is one.
-fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
+pub(crate) fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
     match &f.args {
         ast::FunctionArguments::None => (Vec::new(), true),
         ast::FunctionArguments::List(list) => {
@@ -1825,15 +1833,15 @@ fn branches(sql: &str, lexed: &Lexed) -> bool {
 /// aggregate, and one that follows its argument where the copy of the statement that selects the
 /// argument in its place flags it NOT NULL or the WHERE proves it. The server flags every such
 /// call nullable but the bit functions. `count` is how many columns the query has.
-fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>> {
+fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
     let Some((probe, follows, mut found)) = crate::mysql_nulls::window_probe(q) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
-                let tested = crate::mysql_nulls::tested(&probe);
+                let tested = crate::mysql_nulls::tested(&probe, views);
                 // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
-                let grouped = grouped_flags(&probe, host)?;
+                let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
             }
         }
@@ -1846,12 +1854,12 @@ fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>
 /// follows its argument where the statement that selects the arguments from the same FROM and
 /// WHERE flags that argument NOT NULL or the WHERE proves it. The server flags every such call
 /// nullable but the bit functions and `count`.
-fn grouped_flags(q: &Query, host: &Host) -> Lazy<Vec<usize>> {
+fn grouped_flags(q: &Query, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
     let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if d.columns.len() == follows.len() {
-                let tested = crate::mysql_nulls::tested(&probe);
+                let tested = crate::mysql_nulls::tested(&probe, views);
                 found.extend(follows.into_iter().enumerate().filter(|&(j, _)| d.columns[j].flags & 1 != 0 || tested.contains(&j)).map(|(_, i)| i));
             }
         }

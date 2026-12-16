@@ -14,8 +14,37 @@
 //!   returns, which is the outer-join simplification the server's own optimizer does. The engine
 //!   writes the statement with that join inner ([`reduce`]) and prepares it, and the server's flags
 //!   for it hold for the statement as written.
+//!
+//! Neither holds as written for a column of a derived table, a WITH query or a view that MySQL
+//! merges into the query that reads it. A column it computes may be a constant to MySQL (a
+//! literal, a parameter, a subquery, `1 + 1`, `id IS NULL` over a NOT NULL `id`), which it then
+//! reads as that value on a row an outer join null-extends, in a test too, though the row shows
+//! NULL. Measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `select u.id, p.m from users u left join
+//! (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null` returns
+//! every user, with NULL in `m` for those with no post, and so does `where u.id = p.m` with `2 as
+//! m`. So a test proves the row of the column it tests only where that column [`tracks`] it.
 
-use syntax::mysql::ast::{self, BinaryOperator, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
+use std::collections::{HashMap, HashSet};
+use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
+
+/// The views the statement may read, by name in lower case, and the queries the engine holds of
+/// them: what a column read through a view is.
+#[derive(Default)]
+pub struct Views {
+    pub names: HashSet<String>,
+    pub definitions: HashMap<String, Query>,
+    /// Each view's columns in order, in lower case, which name its query's select list by place:
+    /// the server stores a view's column list apart from its query.
+    pub columns: HashMap<String, Vec<String>>,
+}
+
+/// A WITH query, and whether the WITH that declares it says RECURSIVE.
+type With<'a> = (&'a Cte, bool);
+
+/// The WITH queries a query declares.
+fn declared(q: &Query) -> impl Iterator<Item = With<'_>> {
+    q.with.iter().flat_map(|w| w.cte_tables.iter().map(move |c| (c, w.recursive)))
+}
 
 /// Which arguments of a call to a built-in function make it NULL where they are NULL.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,11 +99,11 @@ fn strict_args(name: &str, count: usize) -> Option<Strict> {
 /// LEFT JOIN whose right side holds a column the test is strict in, and a RIGHT JOIN whose left
 /// side does; and every LEFT JOIN that never null-extends ([`paired`]). The tests are the WHERE's,
 /// and the ON clause of each inner join, which rejects such rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
-/// Only a column qualified with the name of a FROM item counts, and only in a plain SELECT. `None`
-/// when no join changes.
-pub fn reduce(q: &Query) -> Option<Query> {
+/// Only a column qualified with the name of a FROM item counts, and only in a plain SELECT; and
+/// only one that [`tracks`] its row, as `views` says of a view's. `None` when no join changes.
+pub fn reduce(q: &Query, views: &Views) -> Option<Query> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let scope = from_names(&select.from);
+    let scope = Scope::of(q, &select.from, views);
     let quals = select.selection.as_ref().map(|e| qualifiers(e, &scope)).unwrap_or_default();
     let mut from = select.from.clone();
     let mut changed = false;
@@ -92,22 +121,356 @@ pub fn reduce(q: &Query) -> Option<Query> {
 }
 
 /// The FROM items a test is strict in a column of, by the name that qualifies it, where that name
-/// is one item's alone in `scope` ([`names_one`]).
-fn qualifiers(e: &Expr, scope: &[String]) -> Vec<String> {
+/// is one item's alone in `scope` ([`names_one`]) and the column [`tracks`] its row.
+fn qualifiers(e: &Expr, scope: &Scope) -> Vec<String> {
     strict_in(e)
         .into_iter()
         .filter_map(|c| match c.as_slice() {
-            [q, _] if names_one(scope, q) => Some(q.clone()),
+            [q, _] if names_one(&scope.names, q) && scope.tracks(&c) => Some(q.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// The FROM items of a SELECT, their names, and what the engine reads a column of one through:
+/// the WITH queries in scope and the views.
+struct Scope<'a> {
+    from: &'a [TableWithJoins],
+    names: Vec<String>,
+    ctes: Vec<With<'a>>,
+    views: &'a Views,
+}
+
+impl<'a> Scope<'a> {
+    fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views) -> Scope<'a> {
+        Scope { from, names: from_names(from), ctes: declared(q).collect(), views }
+    }
+
+    /// Whether a test of `column`, as this SELECT reads it, proves its row ([`tracks`]).
+    fn tracks(&self, column: &[String]) -> bool {
+        tracks(column, self.from, &self.ctes, self.views, false, 0)
+    }
+}
+
+/// How many derived tables, WITH queries and views deep [`tracks`] follows a column, past which
+/// it proves nothing.
+const DEEPEST: usize = 16;
+
+/// Whether a test of `column`, as a SELECT over `from` reads it, is NULL wherever the column is:
+/// the column of a table, of a table function, or of a derived table, a WITH query or a view
+/// that MySQL materializes ([`materialized`]); or one that such a table MySQL merges passes on
+/// ([`passed_on`]). `extended` says whether an outer join around may null-extend the row the
+/// column is read from, as one here does each item on the side it nulls. A bare name is tested
+/// as each FROM item that may hold it, and a view whose query the engine does not hold proves
+/// nothing.
+fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], views: &Views, extended: bool, depth: usize) -> bool {
+    let (qualifier, name) = match column {
+        [] => return true,
+        [name] => (None, name),
+        [.., qualifier, name] => (Some(qualifier), name),
+    };
+    if depth > DEEPEST {
+        return false;
+    }
+    let nulled = nulled(from);
+    let mut factors = Vec::new();
+    for item in from {
+        flatten(&item.relation, &mut factors);
+        for join in &item.joins {
+            flatten(&join.relation, &mut factors);
+        }
+    }
+    factors.into_iter().filter(|f| qualifier.is_none_or(|q| names(f).contains(q))).all(|f| {
+        let extended = extended || names(f).iter().any(|n| nulled.contains(n));
+        let bare = qualifier.is_none();
+        match f {
+            TableFactor::Derived { subquery, alias, lateral, .. } => passed_on(subquery, &renamed(alias.as_ref()), name, ctes, views, Reading { extended, lateral: *lateral, bare }, depth + 1),
+            TableFactor::Table { name: table, args: None, .. } => {
+                let Some(ast::ObjectNamePart::Identifier(last)) = table.0.last() else { return false };
+                let last = last.value.to_ascii_lowercase();
+                // A WITH query hides a view of its name, and the one declared last one before it;
+                // one that reads itself is materialized.
+                let reading = Reading { extended, lateral: false, bare };
+                match ctes.iter().rev().position(|(c, _)| table.0.len() == 1 && c.alias.name.value.eq_ignore_ascii_case(&last)) {
+                    Some(i) => {
+                        let ((cte, recursive), before) = (ctes[ctes.len() - 1 - i], &ctes[..ctes.len() - 1 - i]);
+                        (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, views, reading, depth + 1)
+                    }
+                    None if views.names.contains(&last) => match (views.definitions.get(&last), views.columns.get(&last)) {
+                        (Some(view), Some(columns)) => passed_on(view, columns, name, &[], views, reading, depth + 1),
+                        _ => false,
+                    },
+                    None => true,
+                }
+            }
+            _ => true,
+        }
+    })
+}
+
+/// How [`passed_on`] reads a column: whether an outer join around may null-extend its row, whether
+/// the table is LATERAL, where a bare name may be a column of the query around it, and whether the
+/// column was named bare, which a table that has no column of the name does not hold.
+#[derive(Clone, Copy)]
+struct Reading {
+    extended: bool,
+    lateral: bool,
+    bare: bool,
+}
+
+/// Whether the query `q` of a FROM item gives its column `name` as a test of it reads it
+/// ([`tracks`]), the column at `name`'s place among `renames` (in lower case) where the item
+/// renames its columns. MySQL materializes a set operation, VALUES and the queries
+/// [`materialized`] names, and their columns are as they are stored. Merged, a column of the
+/// item's own FROM read as it is passes on whether it is NULL. Any other column holds where what it
+/// reads does, and where an outer join around may null-extend its row, only if it is no constant
+/// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
+/// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
+/// that is never NULL (`Item_func_isnull`). `1 + 1`, `2`, a parameter, a subquery and a column of
+/// the query around it read none.
+fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], views: &Views, reading: Reading, depth: usize) -> bool {
+    let mut scope = ctes.to_vec();
+    scope.extend(declared(q));
+    let s = match q.body.as_ref() {
+        SetExpr::Select(s) => s,
+        SetExpr::Query(inner) => return q.limit_clause.is_some() || passed_on(inner, renames, name, &scope, views, reading, depth),
+        _ => return true,
+    };
+    if materialized(q, s) {
+        return true;
+    }
+    let place = match renames.iter().position(|r| r == name) {
+        Some(i) => Some(i),
+        None if renames.is_empty() => None,
+        None => return reading.bare,
+    };
+    // A wildcard holds the column where a FROM item of the query has it.
+    let mut held = false;
+    for (i, item) in s.projection.iter().enumerate() {
+        let e = match item {
+            SelectItem::ExprWithAlias { expr, alias } if place.map_or(alias.value.eq_ignore_ascii_case(name), |p| p == i) => expr,
+            SelectItem::UnnamedExpr(expr) if place.map_or(parts(expr).is_some_and(|c| c.last().is_some_and(|last| last == name)), |p| p == i) => expr,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if place.is_some() => return false,
+            SelectItem::Wildcard(_) => {
+                if !tracks(&[name.to_string()], &s.from, &scope, views, reading.extended, depth) {
+                    return false;
+                }
+                held = true;
+                continue;
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(item), _) => {
+                let Some(ast::ObjectNamePart::Identifier(q)) = item.0.last() else { return false };
+                if !tracks(&[q.value.to_ascii_lowercase(), name.to_string()], &s.from, &scope, views, reading.extended, depth) {
+                    return false;
+                }
+                held = true;
+                continue;
+            }
+            _ => continue,
+        };
+        let own = from_names(&s.from);
+        let mine = |c: &[String]| match c {
+            [_] => !reading.lateral,
+            [.., q, _] => own.contains(q),
+            [] => false,
+        };
+        if let Some(c) = parts(e).filter(|c| mine(c)) {
+            return tracks(&c, &s.from, &scope, views, reading.extended, depth);
+        }
+        let mut read = Read::default();
+        if !walk(e, &mut read) {
+            return false;
+        }
+        let holds = read.columns.iter().all(|c| !mine(c) || tracks(c, &s.from, &scope, views, false, depth));
+        return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, views, true, depth)));
+    }
+    held || reading.bare
+}
+
+/// Whether MySQL materializes a SELECT `s` of the query `q` that a FROM item is, rather than merge
+/// it into the query that reads it: one with an aggregate or a window function, DISTINCT, GROUP
+/// BY, HAVING, LIMIT, or no table (constructs MySQL's manual names, "Optimizing Derived Tables,
+/// View References, and Common Table Expressions with Merging or Materialization", which no MERGE
+/// hint or ALGORITHM overrides). The manual names a subquery in the select list too, which 8.4
+/// merges all the same. A select list item the walk does not read counts as none of these.
+fn materialized(q: &Query, s: &ast::Select) -> bool {
+    let grouped = match &s.group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(exprs, modifiers) => !exprs.is_empty() || !modifiers.is_empty(),
+    };
+    let unmergeable = s.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            let mut read = Read::default();
+            walk(e, &mut read) && read.unmergeable
+        }
+        _ => false,
+    });
+    q.limit_clause.is_some() || s.from.is_empty() || s.distinct.is_some() || grouped || s.having.is_some() || unmergeable
+}
+
+/// Whether a WITH query of a WITH RECURSIVE reads itself, which MySQL materializes.
+fn reads_itself(cte: &Cte) -> bool {
+    crate::mysql_keys::tables_anywhere(&cte.query, None).iter().any(|t| t.eq_ignore_ascii_case(&cte.alias.name.value))
+}
+
+/// The names of the FROM items an outer join of `from` may null-extend: a LEFT JOIN's right side
+/// and a RIGHT JOIN's left side, through nested joins.
+fn nulled(from: &[TableWithJoins]) -> Vec<String> {
+    fn of(item: &TableWithJoins, out: &mut Vec<String>) {
+        for (i, join) in item.joins.iter().enumerate() {
+            match &join.join_operator {
+                JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => out.extend(names(&join.relation)),
+                JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
+                    out.extend(names(&item.relation));
+                    for before in &item.joins[..i] {
+                        out.extend(names(&before.relation));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = |f: &TableFactor, out: &mut Vec<String>| {
+            if let TableFactor::NestedJoin { table_with_joins, .. } = f {
+                of(table_with_joins, out);
+            }
+        };
+        inner(&item.relation, out);
+        for join in &item.joins {
+            inner(&join.relation, out);
+        }
+    }
+    let mut out = Vec::new();
+    for item in from {
+        of(item, &mut out);
+    }
+    out
+}
+
+/// The names a FROM item's alias gives its columns, in lower case.
+fn renamed(alias: Option<&ast::TableAlias>) -> Vec<String> {
+    alias.map(|a| a.columns.iter().map(|c| c.name.value.to_ascii_lowercase()).collect()).unwrap_or_default()
+}
+
+/// The FROM items of a factor, through its nested joins.
+fn flatten<'a>(factor: &'a TableFactor, out: &mut Vec<&'a TableFactor>) {
+    match factor {
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            flatten(&table_with_joins.relation, out);
+            for join in &table_with_joins.joins {
+                flatten(&join.relation, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// A column an expression is as it is, in parentheses too: its parts in lower case, as many as it
+/// is written with (a view's stored query qualifies each with its schema).
+fn parts(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Nested(inner) => parts(inner),
+        _ if crate::mysql::is_variable(e) => None,
+        Expr::Identifier(i) => Some(vec![i.value.to_ascii_lowercase()]),
+        Expr::CompoundIdentifier(names) => Some(names.iter().map(|p| p.value.to_ascii_lowercase()).collect()),
+        _ => None,
+    }
+}
+
+/// What an expression reads outside its subqueries ([`walk`]).
+#[derive(Default)]
+struct Read {
+    /// The columns it names, each as its parts in lower case.
+    columns: Vec<Vec<String>>,
+    /// Those it names outside an IS NULL, IS UNKNOWN or `isnull()`.
+    rows: Vec<Vec<String>>,
+    /// Whether it calls an aggregate or a window function: what keeps MySQL from merging a table
+    /// whose select list has one.
+    unmergeable: bool,
+}
+
+/// Read an expression into `out`; false where it has a part this does not read.
+fn walk(e: &Expr, out: &mut Read) -> bool {
+    fn all(exprs: &[&Expr], out: &mut Read) -> bool {
+        exprs.iter().fold(true, |whole, e| walk(e, out) && whole)
+    }
+    match e {
+        _ if crate::mysql::is_variable(e) => true,
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            out.columns.extend(parts(e));
+            out.rows.extend(parts(e));
+            true
+        }
+        Expr::IsNull(x) | Expr::IsUnknown(x) => {
+            let before = out.rows.len();
+            let whole = walk(x, out);
+            out.rows.truncate(before);
+            whole
+        }
+        Expr::Function(f) if crate::mysql::builtin(f) == "isnull" => {
+            let before = out.rows.len();
+            let (args, whole) = crate::mysql::call_args(f);
+            let whole = all(&args, out) && whole;
+            out.rows.truncate(before);
+            whole
+        }
+        Expr::MatchAgainst { columns, .. } => {
+            for name in columns {
+                let read: Vec<String> = name.0.iter().filter_map(|p| match p {
+                    ast::ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+                    _ => None,
+                }).collect();
+                out.columns.push(read.clone());
+                out.rows.push(read);
+            }
+            true
+        }
+        Expr::Value(_) | Expr::TypedString { .. } | Expr::Subquery(_) | Expr::Exists { .. } => true,
+        Expr::InSubquery { expr, .. } => walk(expr, out),
+        Expr::Prefixed { value, .. } => walk(value, out),
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::Convert { expr: x, .. }
+        | Expr::Extract { expr: x, .. }
+        | Expr::Ceil { expr: x, .. }
+        | Expr::Floor { expr: x, .. }
+        | Expr::IsNotNull(x)
+        | Expr::IsNotUnknown(x)
+        | Expr::IsTrue(x)
+        | Expr::IsFalse(x)
+        | Expr::IsNotTrue(x)
+        | Expr::IsNotFalse(x) => walk(x, out),
+        Expr::Interval(i) => walk(&i.value, out),
+        Expr::BinaryOp { left, right, .. } => all(&[left, right], out),
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => all(&[expr, pattern], out),
+        Expr::InList { expr, list, .. } => all(&std::iter::once(&**expr).chain(list).collect::<Vec<_>>(), out),
+        Expr::Between { expr, low, high, .. } => all(&[expr, low, high], out),
+        Expr::MemberOf(m) => all(&[&m.value, &m.array], out),
+        Expr::Position { expr, r#in } => all(&[expr, r#in], out),
+        Expr::Substring { expr, substring_from, substring_for, .. } => all(&std::iter::once(&**expr).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect::<Vec<_>>(), out),
+        Expr::Trim { expr, trim_what, trim_characters, .. } => all(&std::iter::once(&**expr).chain(trim_what.as_deref()).chain(trim_characters.iter().flatten()).collect::<Vec<_>>(), out),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            let parts: Vec<&Expr> = operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect();
+            all(&parts, out)
+        }
+        Expr::Function(f) if f.over.is_some() || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()) => {
+            out.unmergeable = true;
+            true
+        }
+        Expr::Function(f) => {
+            let (args, whole) = crate::mysql::call_args(f);
+            all(&args, out) && whole
+        }
+        _ => false,
+    }
 }
 
 /// Make inner each outer join of `item` whose null-extended side holds a FROM item named in
 /// `quals` or in the ON clause of an inner join after it, inside a nested join too; whether any
 /// changed. The joins are read from the last, so a join made inner lends its ON clause to the
 /// ones before it.
-fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -> bool {
+fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &Scope) -> bool {
     let mut quals = quals.to_vec();
     let mut changed = false;
     for i in (0..item.joins.len()).rev() {
@@ -160,7 +523,7 @@ fn always_holds(e: &Expr) -> bool {
     }
 }
 
-fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &[String]) -> bool {
+fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &Scope) -> bool {
     match factor {
         TableFactor::NestedJoin { table_with_joins, .. } => reduce_joins(table_with_joins, qualifiers, scope),
         _ => false,
@@ -210,15 +573,21 @@ fn names(factor: &TableFactor) -> Vec<String> {
 /// such a column is not NULL in a row that passed. So is an item the WHERE is strict in as written
 /// that is one value wherever the row computes it ([`one_value`]): `doc->>'$.name'` after `WHERE
 /// doc->>'$.name' IS NOT NULL`. Nothing where a wildcard makes the positions
-/// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns.
-pub fn tested(q: &Query) -> Vec<usize> {
+/// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns. A test proves only
+/// what reads columns that [`tracks`] their rows, as `views` says of a view's.
+pub fn tested(q: &Query, views: &Views) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     let Some(selection) = select.selection.as_ref() else { return Vec::new() };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
     }
-    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none()).collect();
-    let strict = strict_in(selection);
+    let scope = Scope::of(q, &select.from, views);
+    let tracked = |e: &Expr| {
+        let mut read = Read::default();
+        walk(e, &mut read) && read.columns.iter().all(|c| scope.tracks(c))
+    };
+    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && tracked(t)).collect();
+    let strict: Vec<Vec<String>> = strict_in(selection).into_iter().filter(|c| scope.tracks(c)).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }
@@ -758,7 +1127,7 @@ mod tests {
     }
 
     fn reduced(sql: &str) -> Option<String> {
-        reduce(&query(sql)).map(|q| q.to_string())
+        reduce(&query(sql), &Views::default()).map(|q| q.to_string())
     }
 
     fn strict(test: &str) -> Vec<String> {
@@ -774,6 +1143,90 @@ mod tests {
         assert!(reduced(sql).is_some());
         assert_eq!(crate::mysql::with_not_builtin(&["md5"], || reduced(sql)), None);
         assert_eq!(crate::mysql::with_not_builtin(&["md5"], || strict("md5(p.a) = 'x' and lower(p.b) = 'y'")), ["p.b"]);
+    }
+
+    #[test]
+    fn a_test_proves_a_merged_table_s_row_only_through_a_column_that_tracks_it() {
+        // MySQL merges the derived table, and a column it computes may be a constant to MySQL,
+        // which it reads on a null-extended row too: every one of these returns the users with
+        // no post, with NULL in `p.m`.
+        let join = "from users u left join";
+        for sql in [
+            format!("select p.m {join} (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, 2 as m from posts) p on p.user_id = u.id where u.id = p.m"),
+            format!("select p.m {join} (select user_id, cast(? as signed) as m from posts) p on p.user_id = u.id where p.m > 0"),
+            format!("select p.m {join} (select user_id, (select max(id) from posts) as m from posts) p on p.user_id = u.id where u.id = p.m"),
+            format!("select p.m {join} (select user_id, (id is null) as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, isnull(title) as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} lateral (select user_id, u.id as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} lateral (select user_id, email as m from posts) p on p.user_id = u.id where p.m is not null"),
+            // Through a WITH query, a derived table inside one, a wildcard, renamed columns and
+            // parentheses.
+            format!("with c as (select user_id, 1 + 1 as m from posts) select c.m {join} c on c.user_id = u.id where c.m is not null"),
+            format!("select p.m {join} (select user_id, m from (select user_id, 1 + 1 as m from posts) x) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select * from (select user_id, 1 + 1 as m from posts) x) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, 1 + 1 from posts) p (user_id, m) on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} ((select user_id, 1 + 1 as m from posts)) p on p.user_id = u.id where p.m is not null"),
+            // A join inside the merged table null-extends the row the column is read from.
+            format!("select p.m from (select u.id, x.m from users u left join (select user_id, 1 + 1 as m from posts) x on x.user_id = u.id) p where p.m is not null"),
+            // An inner join's ON is a test too.
+            format!("select p.m, w.id {join} (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id join users w on w.id = p.m"),
+            // MySQL merges a table whose select list holds a subquery, and one a WITH of the
+            // name of the table it reads, which no RECURSIVE makes read itself.
+            format!("select p.m {join} (select user_id, (select count(*) from posts) as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("with posts as (select user_id, 2 as m from posts) select p.m {join} posts p on p.user_id = u.id where u.id = p.m"),
+        ] {
+            assert_eq!(reduced(&sql), None, "{sql}");
+            assert_eq!(tested(&query(&sql), &Views::default()), Vec::<usize>::new(), "{sql}");
+        }
+        // A column read as it is tracks its row, and so does one computed from a column of the row
+        // outside an IS NULL, and every column of a table MySQL materializes, which DISTINCT, GROUP
+        // BY, an aggregate or LIMIT makes it.
+        for sql in [
+            format!("select p.m {join} (select user_id, user_id + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, (id is null) + id as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select id, match (title) against ('a') as m from posts) p on p.id = u.id where p.m > 0"),
+            format!("select p.m {join} (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.user_id is not null"),
+            format!("select p.m {join} (select user_id, user_id as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, count(*) as m from posts group by user_id) p on p.user_id = u.id where p.m > 0"),
+            format!("select p.m {join} (select distinct user_id, 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, 1 + 1 as m from posts limit 10) p on p.user_id = u.id where p.m is not null"),
+            format!("with c as (select user_id, title as m from posts) select c.m {join} c on c.user_id = u.id where c.m is not null"),
+            format!("with recursive c (user_id, m) as (select 1, 1 union all select user_id + 1, 1 from c where user_id < 3) select c.m {join} c on c.user_id = u.id where c.m is not null"),
+            format!("with recursive c as (select user_id, 1 + 1 as m from posts) select c.m {join} c on c.user_id = u.id where c.user_id is not null"),
+        ] {
+            assert!(reduced(&sql).is_some(), "{sql}");
+        }
+        // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
+        assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &Views::default()), vec![0]);
+        // A view's own query, as the server stores it, its names qualified with its schema.
+        let view = |columns: [&str; 2], text: &str| Views {
+            names: HashSet::from(["v".to_string()]),
+            definitions: HashMap::from([("v".to_string(), query(text))]),
+            columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
+        };
+        let constant = view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,(1 + 1) AS `m` from `app`.`posts`");
+        let sql = format!("select p.m {join} v p on p.user_id = u.id where p.m is not null");
+        assert_eq!(reduce(&query(&sql), &constant), None);
+        assert_eq!(tested(&query(&sql), &constant), Vec::<usize>::new());
+        assert!(reduce(&query(&format!("select p.m {join} v p on p.user_id = u.id where p.user_id is not null")), &constant).is_some());
+        // The copy that materializes the statement reads the view through a derived table.
+        assert_eq!(reduce(&query(&format!("select p.m {join} (select * from v) p on p.user_id = u.id where p.m is not null")), &constant), None);
+        // A view with a column list stores its query with the query's own names, so its columns
+        // are read by place: `m` is `1 + 1`, named so, and `user_id` is `1 + 1` named `m`.
+        let listed = view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,(1 + 1) AS `1 + 1` from `app`.`posts`");
+        assert_eq!(reduce(&query(&sql), &listed), None);
+        assert_eq!(tested(&query(&format!("select m {join} v on v.user_id = u.id where m is not null")), &listed), Vec::<usize>::new());
+        let swapped = view(["m", "user_id"], "select `app`.`posts`.`user_id` AS `user_id`,(1 + 1) AS `m` from `app`.`posts`");
+        assert_eq!(reduce(&query(&format!("select p.m {join} v p on p.m = u.id where p.user_id is not null")), &swapped), None);
+        assert!(reduce(&query(&format!("select p.m {join} v p on p.m = u.id where p.m is not null")), &swapped).is_some());
+        let passed = view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,`app`.`posts`.`title` AS `m` from `app`.`posts`");
+        assert!(reduce(&query(&sql), &passed).is_some());
+        assert_eq!(tested(&query(&sql), &passed), vec![0]);
+        // A view whose query the engine does not hold proves nothing; a table proves its row.
+        let unread = Views { names: HashSet::from(["v".to_string()]), ..Views::default() };
+        assert_eq!(reduce(&query(&sql), &unread), None);
+        assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
     }
 
     #[test]
@@ -912,10 +1365,10 @@ mod tests {
         ] {
             assert_eq!(reduced(sql), None, "{sql}");
         }
-        assert_eq!(tested(&query("select a.c as ac from t A left join t a on a.id = A.id + 100 where A.c is not null")), Vec::<usize>::new());
+        assert_eq!(tested(&query("select a.c as ac from t A left join t a on a.id = A.id + 100 where A.c is not null"), &Views::default()), Vec::<usize>::new());
         // One item alone in another case is that item, as on a server that folds names.
         assert!(reduced("select p.title from users U left join posts P on P.user_id = U.id where p.title like 'h%'").is_some());
-        assert_eq!(tested(&query("select P.title from users u left join posts p on p.user_id = u.id where p.title is not null")), vec![0]);
+        assert_eq!(tested(&query("select P.title from users u left join posts p on p.user_id = u.id where p.title is not null"), &Views::default()), vec![0]);
     }
 
     #[test]

@@ -1,0 +1,23 @@
+aggregate.sql: many () -> { id: int, user_id: int, n: bigint }
+computed.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+computed_from_rows.sql: many () -> { id: int, user_id: int, m: bigint }
+distinct_found.sql: many () -> { id: int, user_id: int, found: int }
+generated_157.sql: many () -> { c0: boolean(true), c1: varchar?, c2: bigint, c3: bigint }
+inner_join_on.sql: many () -> { id: int, user_id: int?, m: bigint | int?, w: int }
+is_null_folded.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+isnull_call.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+joined_inside.sql: many () -> { id: int, m: bigint | int? }
+lateral_bare.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
+literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
+parameter.sql: many (m: int32) -> { id: int, user_id: int?, m: bigint? }
+parenthesized.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+passed_through.sql: many () -> { id: int, user_id: int, m: text(≤65535) }
+subquery.sql: many () -> { id: int, user_id: int?, m: bigint? }
+view.sql: many () -> { id: int, user_id: int | bigint?, label: varchar? }
+view_column_list.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
+view_column_list_bare.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
+view_reads_rows.sql: many () -> { id: int, user_id: int | bigint, size: bigint }
+with_query.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
+with_shadows_table.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
