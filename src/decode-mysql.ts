@@ -982,13 +982,15 @@ function wideBit(query: QueryModule<"mysql">, { values, names }: Bound): string 
  * its digits: MySQL refuses a DOUBLE for LIMIT, and once a statement has run with one in an
  * integer's place reads later digits through it, rounding a BIGINT past 2^53. It reads digits
  * exactly in every place, and mysql2 from 3.24 binds a BigInt as the integer the server names.
- * A YEAR keeps its number: it reads the text `0` as 2000, where it reads the number 0 as 0000.
+ * A number with a fraction goes as its text, which MySQL compares and stores as it does the
+ * DOUBLE, so that no DOUBLE ever stands in the placeholder. A YEAR keeps its number: it reads the
+ * text `0` as 2000, where it reads the number 0 as 0000.
  */
 function integersAsBigInts(query: QueryModule<"mysql">, { values, names }: Bound): unknown[] {
   return values.map((v, i) => {
     const input = query.inputs?.[names[i]!];
-    const integer = (input?.kind === "int" || input?.kind === "int8") && bareName(input.type) !== "year";
-    return typeof v === "number" && Number.isInteger(v) && integer ? BigInt(v) : v;
+    if (typeof v !== "number" || !Number.isFinite(v) || !(input?.kind === "int" || input?.kind === "int8") || bareName(input.type) === "year") return v;
+    return Number.isInteger(v) ? BigInt(v) : String(v);
   });
 }
 
