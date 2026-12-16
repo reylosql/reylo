@@ -1064,6 +1064,11 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
         if out.iter().any(|m| m.name == name) {
             return error(format!("The column list names `{name}` twice."), name_span.0, name_span.1);
         }
+        // The expansion's own columns and tables are named under `reylo.`, in any case, beside the
+        // members.
+        if name.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("reylo.")) {
+            return error(format!("The column list names `{name}`: a name under `reylo.` is the expansion's own. Name the column another way."), name_span.0, name_span.1);
+        }
         out.push(Member { name, ty, schema, not_null, optional, span, name_span, type_span });
     }
     Ok(out)
@@ -2764,6 +2769,9 @@ mod tests {
         assert!(err("insert into t :p::rows(a int8 primary key)", pg).contains("belongs to the table"));
         assert!(err("insert into t :p::rows(a? text)", pg).contains("may be left out already"));
         assert!(err("insert into t :p::rows(a text, a int8)", pg).contains("twice"));
+        for (name, dialect) in [("`reylo.0`", Dialect::Mysql), ("`REYLO.n`", Dialect::Mysql), ("\"reylo.e\"", pg), ("\"reylo.v\"", Dialect::Sqlite)] {
+            assert!(err(&format!("select * from :p::rows({name} int) as p"), dialect).contains("is the expansion's own"), "{name}");
+        }
         assert!(err("insert into t :p::rows()", pg).contains("empty"));
         assert!(err("insert into t :p::rows(a)", pg).contains("has no type"));
         assert!(err("insert into t :p::rows(a jsonb('{'))", pg).contains("is not JSON"));
