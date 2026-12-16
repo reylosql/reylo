@@ -14,6 +14,7 @@ exists_branch_limited.sql: at_most_one () -> { c0: Float64 }
 failing_branch.sql: many (p1: Float64) -> { c0: String(UTF-8, ill-formed), c1: unknown?, c2: UInt8 }
 int_branch.sql: many (p1: Float64, p2: String(UTF-8, ill-formed)) -> { c0: Int64, c1: UInt8 }
 later_condition.sql: many (p1: String(UTF-8, ill-formed)) -> { c0: Bool? }
+later_value.sql: many (p: String(UTF-8, ill-formed)) -> { a: unknown?, n: Int64 }
 nested_bool_branch.sql: many (p2: String(UTF-8, ill-formed), p3: String(UTF-8, ill-formed), p4: String(UTF-8, ill-formed), p5: DateTime, p6: Int64, p7: String(UTF-8, ill-formed), p8: Date?, p9: Float64, p10: String(UTF-8, ill-formed), p11: String(UTF-8, ill-formed), p12: DateTime?, p13: String(UTF-8, ill-formed), p14: Bool, p1: DateTime?) -> { c0: DateTime?, c1: String(UTF-8, ill-formed), c2: Bool?, c3: Int32? }
 null_branch.sql: many (p1: Float64) -> { c0: UInt8, c1: Float64?, c2: UInt8, c3: UInt8 }
 null_decimal_branch.sql: many (p1: Int64) -> { c0: Decimal(19,2)?, c1: Bool, c2: UInt8[], c3: UInt8 }

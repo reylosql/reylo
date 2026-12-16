@@ -840,11 +840,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
-    // are: with no value known, and where that fails, with each parameter's first value and its
-    // second, as the statement runs with them, since a value lets ClickHouse fold away a branch it
-    // otherwise computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN
-    // no value settles) is then never run; and where every table read as empty fails so, each
-    // table alone read as empty is a state too.
+    // are: with no value known, and where that fails, with each parameter's first value, its
+    // second and the values it describes with, as it runs with them, since a value lets ClickHouse
+    // fold away a branch it otherwise computes, and one that fails as it is computed (`CAST('a' AS
+    // Int64)` after a WHEN no value settles) is then never run; and where every table read as
+    // empty fails so, each table alone read as empty is a state too.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -852,11 +852,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     }
     let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
-    // The texts the statement runs as, each parameter its first value and then its second.
+    // The texts the statement runs as: each parameter its first value, then its second, and the
+    // values the statement describes with, which a later value gives where those two fail.
     let mut valued_texts: Vec<String> = Vec::new();
-    if values.is_some() {
-        for j in 0..2 {
-            let valued = parameters.text(body, &lexed, &parameters.joint(j)).sql;
+    if let Some(base) = &values {
+        for valued in (0..2).map(|j| parameters.text(body, &lexed, &parameters.joint(j)).sql).chain([base.clone()]) {
             if valued != text && !valued_texts.contains(&valued) {
                 valued_texts.push(valued);
             }
@@ -3338,6 +3338,21 @@ mod tests {
         let k = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM u) THEN [1] WHEN EXISTS (SELECT 1 FROM t) THEN NULL WHEN {p:Float64} > 0 THEN [2] WHEN {p:Float64} < 0 THEN [CAST('a' AS Int64)] END AS a", &tables);
         assert!(k.diagnostics.is_empty(), "{:?}", k.diagnostics);
         assert_eq!((k.columns[0].ty.kind.name(), k.columns[0].nullable), ("unknown", true));
+        // Where the first two values fail, the one the statement describes with answers.
+        let later = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                return Ok(parsed(&one));
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("CAST('a',") || text.contains("CAST('b',") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if text.contains("additional_table_filters") && text.contains("materialize(") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if text.contains("additional_table_filters") => server(&[("a", "Nullable(Nothing)")], "QUERY id: 0")(sent),
+                _ => server(&[("a", "Array(UInt8)")], "QUERY id: 0")(sent),
+            }
+        };
+        let l = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:String} = '' THEN [CAST('a' AS Int64)] END AS a FROM t WHERE toInt64({p:String}) > 0", &later);
+        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+        assert_eq!((l.columns[0].ty.kind.name(), l.columns[0].nullable), ("unknown", true));
     }
 
     #[test]
