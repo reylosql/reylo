@@ -901,6 +901,49 @@ test("MySQL: a truth-value member takes a boolean, written as 1 or 0, and an enu
   }
 });
 
+test("MySQL: an insert's ENUM and SET members store the label a bound value does, told apart as the column tells them, whatever the database's and the connection's collation hold equal", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_labels");
+  const name = new URL(my.url).pathname.slice(1);
+  const root = project("mysql2");
+  const types = "e enum('m','M') not null, a enum('resume','résumé') not null, s set('m','M') not null, c enum('new','done') not null";
+  const given = [{ e: "m", a: "resume", s: "m", c: "new" }, { e: "M", a: "résumé", s: "M", c: "done" }, { e: "M", a: "resume", s: "M,m", c: "new" }].map((r, i) => ({ id: i + 1, ...r }));
+  const stored = given.map((r) => (r.s === "M,m" ? { ...r, s: "m,M" } : r));
+  try {
+    await my.db.query(`create table kept (id int primary key, ${types.replace(/(M|é)'\) not null/g, "$1') collate utf8mb4_bin not null")}, at int, done int)`);
+    const all = async (columns = "id, cast(e as char) as e, cast(a as char) as a, cast(s as char) as s, cast(c as char) as c") => plain((await my.db.query(`select ${columns} from kept order by id`))[0]);
+    for (const database of ["utf8mb4_0900_ai_ci", "utf8mb4_bin"]) {
+      await my.db.query(`alter database ${name} character set utf8mb4 collate ${database}`);
+      const row = await built(root, my.url, `row_${database}`, `insert into kept :r::row(id int not null, ${types})`);
+      const rows = await built(root, my.url, `rows_${database}`, `insert into kept :r::rows(id int not null, ${types})`);
+      const upsert = await built(root, my.url, `upsert_${database}`, `insert into kept :r::rows(id int not null, ${types}) as new on duplicate key update e = new.e, a = new.a, s = new.s, c = new.c, at = new.e + 0, done = new.c = 'DONE'`);
+      // A read, stored in no one column, tells its labels apart where its type says so.
+      const typed = types.replace(/(M|é)'\) not null/g, "$1') binary not null");
+      const select = await built(root, my.url, `select_${database}`, `insert into kept (id, e, a, s, c) select r.id, r.e, r.a, r.s, r.c from :r::rows(id int not null, ${typed}) r`);
+      for (const connection of ["utf8mb4_unicode_ci", "utf8mb4_bin"]) {
+        await my.db.query(`set collation_connection = ${connection}`);
+        const where = `in a ${database} database over a ${connection} connection`;
+        await my.db.query("delete from kept");
+        for (const r of given) await row.run(my.db, { r });
+        assert.deepEqual(await all(), stored, `each row ${where}`);
+        for (const [how, write] of Object.entries({ rows, select })) {
+          await my.db.query("delete from kept");
+          await write.run(my.db, { r: given });
+          assert.deepEqual(await all(), stored, `${how} ${where}`);
+        }
+        await my.db.query("delete from kept");
+        await my.db.query("insert into kept (id, e, a, s, c) values (1, 'M', 'résumé', 'M', 'done'), (2, 'm', 'resume', 'm', 'new')");
+        await upsert.run(my.db, { r: given });
+        assert.deepEqual(await all(), stored, `upsert ${where}`);
+        // A label keeps its position, and compares as its column does.
+        assert.deepEqual(await all("at, done"), [{ at: 1, done: 0 }, { at: 2, done: 1 }, { at: null, done: null }], `upsert's own use of a label ${where}`);
+      }
+    }
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("MySQL: an insert's rows take the row alias written after the column list, which ON DUPLICATE KEY UPDATE reads", { skip: mysqlLive }, async () => {
   const my = await mysqlDatabase("reylo_row_alias");
   const root = project("mysql2");
