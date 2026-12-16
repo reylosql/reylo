@@ -569,14 +569,16 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     // Postgres types every use of `$1` as one parameter, which a cast or a column converts.
     let typing = crate::uses::Typing::Shared(&analyze::converted_at);
+    // Every analysis of this round reads the session from the same answers.
+    let session = Session::default();
     crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
-        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
 /// to `nullable(…)`.
-fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -> Lazy<Analysis> {
     let lexed = match lexed(sql, Dialect::Postgres) {
         Ok(l) => l,
         Err(bare) => return Some(bare),
@@ -588,8 +590,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     if is_select {
         crate::bodies::ask(parsed.as_ref().map_or(&[], |p| p.functions.as_slice()), host);
     }
-    let session = Session::default();
-    let engine = Engine::new(host, &session);
+    let engine = Engine::new(host, session);
     let analysis = engine.run(sql, &lexed, marked)?;
     if !is_select {
         return Some(analysis);
@@ -597,13 +598,13 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The statement with each call replaced by the body it runs, analyzed as a statement of its own:
     // what that says narrows what the statement as written says, column for column.
     let nullable: HashSet<String> = analysis.rewritten.order.iter().enumerate().filter(|(_, n)| marked.contains(n)).map(|(k, _)| (k + 1).to_string()).collect();
-    let Some(expanded) = crate::bodies::expand(&analysis.rewritten.sql, &nullable, host, &session)? else { return Some(analysis) };
+    let Some(expanded) = crate::bodies::expand(&analysis.rewritten.sql, &nullable, host, session)? else { return Some(analysis) };
     let Some((text, order)) = crate::bodies::renumbered(&expanded.sql) else { return Some(analysis) };
     // An argument the body reads as a parameter of its own may be null.
     let inner_marked: Vec<String> = order.iter().enumerate().filter(|(_, old)| nullable.contains(*old) || expanded.fresh.contains(*old)).map(|(i, _)| (i + 1).to_string()).collect();
     // An argument a body reads twice is one value, written twice here.
     let Ok(inner_lexed) = lex::lex(&text, Dialect::Postgres) else { return Some(analysis) };
-    let inner = Engine::new(host, &session);
+    let inner = Engine::new(host, session);
     let read = inner.run(&text, &inner_lexed, &inner_marked)?;
     let (declared, found) = (engine.column_oids.borrow(), inner.column_oids.borrow());
     // A function whose body belies its label runs again for each call, where its body in place is a
@@ -879,7 +880,8 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 }
 
 /// What an analysis asks of the session ([`Scope::Session`]), each read once: the host's answers do
-/// not change while it runs, whichever of its engines, catalogs and function bodies reads them. What
+/// not change while it runs, whichever of its statements, engines, catalogs and function bodies
+/// reads them. What
 /// a statement says of itself (`null_equals`, its parameters) goes on a copy of its trust, never on
 /// this one.
 #[derive(Default)]
