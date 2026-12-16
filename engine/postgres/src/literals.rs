@@ -74,6 +74,12 @@ fn targets(list: &[Node]) -> Option<Vec<Option<Vec<Literal>>>> {
     Some(out)
 }
 
+/// A string constant's text where the parser reads it as every server does: one with no backslash
+/// in it, which `standard_conforming_strings = off` reads otherwise (`'a\\b'` as `a\b`).
+pub(crate) fn as_written(s: &syntax::postgres::protobuf::String) -> Option<&str> {
+    (!s.sval.contains('\\')).then_some(s.sval.as_str())
+}
+
 /// The values an expression is one of, where it writes them all; NULL is none.
 fn expr(node: &Node) -> Option<Vec<Literal>> {
     match node.node.as_ref()? {
@@ -82,7 +88,7 @@ fn expr(node: &Node) -> Option<Vec<Literal>> {
             Val::Ival(i) => Literal::Number(i.ival.to_string()),
             Val::Fval(f) => Literal::Number(f.fval.clone()),
             Val::Boolval(b) => Literal::Boolean(b.boolval),
-            Val::Sval(s) if !s.sval.contains('\\') => Literal::Text(s.sval.clone()),
+            Val::Sval(s) => Literal::Text(as_written(s)?.to_string()),
             _ => return None,
         }]),
         N::TypeCast(cast) => {

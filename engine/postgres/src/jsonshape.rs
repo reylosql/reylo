@@ -11,10 +11,11 @@
 //!
 //! Recognised: `json_build_object` / `jsonb_build_object`, `json_agg` / `jsonb_agg`,
 //! `coalesce(json[b]_agg(…), '[]')` — which is what makes a nested array non-null —
-//! `to_json` / `to_jsonb` / `row_to_json` over a whole row, and any nesting of those. SQLite
-//! spells the first two `json_object` and `json_group_array`, which are recognised too; it has
-//! no row constructor. Everything else is JSON the build cannot explain — a stored column, a
-//! `||`, a function's return — and nothing is claimed for it.
+//! `to_json` / `to_jsonb` / `row_to_json` over a whole row, jsonb's `||` of two objects and `-` of
+//! a key, and any nesting of those. SQLite spells the first two `json_object` and
+//! `json_group_array`, which are recognised too; it has no row constructor. Everything else is
+//! JSON the build cannot explain — a stored column, a `||` of anything else, a function's return —
+//! and nothing is claimed for it.
 //!
 //! This module is pure: `plan` reads the parse tree and synthesizes statement text, `resolve`
 //! turns the describes of that text into the column's `Type`. The build owns the round trips.
@@ -24,6 +25,7 @@ use crate::dialect::Dialect;
 use crate::infer::Trust;
 use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::{oid, TypeRegistry};
+use crate::resolution::{self, Operand};
 use crate::returning::Rows;
 use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, Type};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef, Node, ParseResult, RawStmt, ResTarget, SelectStmt};
@@ -45,6 +47,11 @@ const ROW_FNS: &[&str] = &["to_json", "to_jsonb", "row_to_json"];
 const TUPLE_FNS: &[&str] = &["json_build_array", "jsonb_build_array"];
 /// `array_to_json(a)`: the JSON array of a Postgres array's elements, NULL for a NULL array.
 const ARRAY_TO_JSON: &str = "array_to_json";
+/// The calls whose object a jsonb `||` or `-` edits ([`edit`]): what they build is jsonb.
+const JSONB_OBJECT_FNS: &[&str] = &["jsonb_build_object", "to_jsonb"];
+/// Every operator name the shapes read on Postgres, for the trust check, as [`POSTGRES_FUNCTIONS`]
+/// is of the functions: jsonb's `||` and `-`, which edit an object ([`edit`]).
+pub const POSTGRES_OPERATORS: &[&str] = &["||", "-"];
 /// `array_agg(x)`: a Postgres array of `x`, read as a shape only for a whole row of no type the
 /// catalog has ([`Builder::anonymous_row`]).
 const ARRAY_AGG: &str = "array_agg";
@@ -208,10 +215,10 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         if !is_constructor(val) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
             continue;
         }
-        let before = builder.drafts.len();
+        let before = builder.mark();
         let shape = builder.walk(val);
         if builder.overflowed {
-            builder.drafts.truncate(before);
+            builder.rewind(before);
             break;
         }
         if shape != Shape::Unknown {
@@ -347,7 +354,11 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
         Shape::Object { fields, .. } => fields.iter().for_each(|(_, s)| oids(s, probes, param_oids, out)),
         Shape::Array { items, .. } => oids(items, probes, param_oids, out),
         Shape::Tuple { items, .. } => items.iter().for_each(|s| oids(s, probes, param_oids, out)),
-        Shape::Nullable(inner) => oids(inner, probes, param_oids, out),
+        Shape::Nullable(inner) | Shape::Without { object: inner, .. } => oids(inner, probes, param_oids, out),
+        Shape::Merge { left, right } => {
+            oids(left, probes, param_oids, out);
+            oids(right, probes, param_oids, out);
+        }
         Shape::Column { probe, index } => {
             if let Some(col) = probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
                 out.push(col.type_oid);
@@ -396,13 +407,18 @@ fn names_output(item: &Node, targets: &[Node]) -> bool {
 }
 
 /// Whether a JSON constructor aggregates at the top of the statement: `jsonb_agg(…)`, or an
-/// aggregate as one of `jsonb_build_object`'s values.
+/// aggregate as one of `jsonb_build_object`'s values or in an object a jsonb `||` or `-` edits.
 fn constructs_aggregate(expr: &Node) -> bool {
     match expr.node.as_ref() {
         Some(NodeEnum::FuncCall(f)) if f.over.is_none() => {
             let name = func_name(f).unwrap_or_default();
             AGG_FNS.contains(&name.as_str()) || f.agg_star || f.agg_distinct || f.agg_within_group || !f.agg_order.is_empty() || f.agg_filter.is_some() || f.args.iter().any(constructs_aggregate)
         }
+        Some(NodeEnum::AExpr(a)) => match edit(a) {
+            Some(Edit::Merge(left, right)) => constructs_aggregate(left) || constructs_aggregate(right),
+            Some(Edit::Without(object, _)) => constructs_aggregate(object),
+            None => false,
+        },
         Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().any(constructs_aggregate),
         Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().is_some_and(constructs_aggregate),
         _ => false,
@@ -652,7 +668,7 @@ impl Builder<'_> {
             Some(NodeEnum::CoalesceExpr(c)) => {
                 let Some(first) = c.args.first() else { return Shape::Unknown };
                 // What the walk drafts for `x` goes unread where the whole is one value.
-                let drafted = self.drafts.clone();
+                let drafted = self.mark();
                 match (self.walk(first), &c.args[1..]) {
                     (shape, []) => shape,
                     (shape @ (Shape::Object { non_null: true, .. } | Shape::Array { non_null: true, .. } | Shape::Tuple { non_null: true, .. }), _) => shape,
@@ -669,11 +685,11 @@ impl Builder<'_> {
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
                     (Shape::Unknown, _) => {
-                        self.drafts = drafted;
+                        self.rewind(drafted);
                         Shape::Unknown
                     }
                     _ => {
-                        self.drafts = drafted;
+                        self.rewind(drafted);
                         // An aggregate there goes in a probe of its own, under a context id of its
                         // own over the same `FROM`: a probe without the statement's GROUP BY
                         // would fail beside a bare column of the context's own probe. Where the
@@ -719,11 +735,11 @@ impl Builder<'_> {
             Some(NodeEnum::TypeCast(t)) => match (t.arg.as_deref(), casts_to_json(t)) {
                 (Some(arg), true) => {
                     // What the walk drafts for the operand goes unread where the cast is the value.
-                    let drafted = self.drafts.clone();
+                    let drafted = self.mark();
                     match self.walk(arg) {
                         shape if builds(&shape) => shape,
                         _ => {
-                            self.drafts = drafted;
+                            self.rewind(drafted);
                             Shape::Nullable(Box::new(self.leaf(expr)))
                         }
                     }
@@ -786,8 +802,44 @@ impl Builder<'_> {
                     force_nullable(shape)
                 }
             }
+            Some(NodeEnum::AExpr(a)) if self.dialect == Dialect::Postgres => match edit(a) {
+                Some(edit) => self.edited(expr, edit),
+                None => self.leaf(expr),
+            },
             _ => self.leaf(expr),
         }
+    }
+
+    /// The object a jsonb `||` or `-` makes ([`edit`]), where the operator is the built-in for
+    /// jsonb and every operand builds an object. Anything else is one value, read as it is: a
+    /// user's operator, and an operand that builds no object (`to_jsonb(5)`, whose `||` is an
+    /// array).
+    fn edited(&mut self, expr: &Node, edit: Edit) -> Shape {
+        // `jsonb || jsonb`, and `jsonb - text`, which an untyped key resolves to among `-`'s
+        // overloads for jsonb, as a string literal prefers text.
+        let (name, key) = match edit {
+            Edit::Merge(..) => ("||", Operand::Is(oid::JSONB)),
+            Edit::Without(..) => ("-", Operand::Unknown),
+        };
+        if self.trust.resolves(resolution::Kind::Infix, name, &[Operand::Is(oid::JSONB), key]).is_none() {
+            return self.leaf(expr);
+        }
+        // What the walk drafts for the operands goes unread where the whole is one value.
+        let drafted = self.mark();
+        let shape = match edit {
+            Edit::Merge(left, right) => self.object(left).and_then(|left| self.object(right).map(|right| Shape::Merge { left: Box::new(left), right: Box::new(right) })),
+            Edit::Without(object, key) => self.object(object).map(|object| Shape::Without { object: Box::new(object), key }),
+        };
+        shape.unwrap_or_else(|| {
+            self.rewind(drafted);
+            self.leaf(expr)
+        })
+    }
+
+    /// What an operand of an edit builds, where it builds an object ([`builds_object`]).
+    fn object(&mut self, expr: &Node) -> Option<Shape> {
+        let shape = self.walk(expr);
+        builds_object(&shape).then_some(shape)
     }
 
     /// One value of `JSON_OBJECT` or `JSON_ARRAY`: its expression's shape, or nothing for one
@@ -1349,6 +1401,21 @@ impl Builder<'_> {
         self.drafts.push(draft);
         Some(self.drafts.len() - 1)
     }
+
+    /// Where the drafts stand: how many items each holds. A walk only adds drafts and items, so
+    /// this is all [`Builder::rewind`] needs to undo one, at most [`MAX_PROBES`] numbers however
+    /// deep the walk went.
+    fn mark(&self) -> Vec<usize> {
+        self.drafts.iter().map(|d| d.items.len()).collect()
+    }
+
+    /// The drafts as they stood at `mark`: what a walk drafted since goes unread.
+    fn rewind(&mut self, mark: Vec<usize>) {
+        self.drafts.truncate(mark.len());
+        for (draft, items) in self.drafts.iter_mut().zip(mark) {
+            draft.items.truncate(items);
+        }
+    }
 }
 
 /// The target list, `FROM` context, and `WITH` clause the top statement's result columns live in.
@@ -1424,6 +1491,7 @@ fn is_constructor(expr: &Node) -> bool {
             OBJECT_FNS.contains(&name.as_str()) || AGG_FNS.contains(&name.as_str()) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON
         }
         Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_)) => true,
+        Some(NodeEnum::AExpr(a)) => edit(a).is_some(),
         Some(NodeEnum::CoalesceExpr(c)) => c.args.first().is_some_and(is_constructor),
         Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(is_constructor),
         Some(NodeEnum::CaseExpr(c)) => case_branch(c).is_some(),
@@ -1436,6 +1504,46 @@ fn is_constructor(expr: &Node) -> bool {
                     .and_then(|rt| rt.val.clone())
                     .is_some_and(|v| is_constructor(&v))
         }
+        _ => false,
+    }
+}
+
+/// An edit of an object by jsonb's `||` or `-` ([`edit`]).
+enum Edit<'n> {
+    /// `a || b`.
+    Merge(&'n Node, &'n Node),
+    /// `a - 'key'`.
+    Without(&'n Node, String),
+}
+
+/// `a || b` or `a - 'key'` where each operand is a call that builds a jsonb object
+/// ([`JSONB_OBJECT_FNS`]) or another `||` or `-`, and the key is a string literal. Only the
+/// operands' own nodes are read here, so no subtree is read twice: whether each builds an object is
+/// read where it is walked ([`Builder::edited`]).
+fn edit(a: &protobuf::AExpr) -> Option<Edit<'_>> {
+    let jsonb = |node: &Node| match node.node.as_ref() {
+        Some(NodeEnum::FuncCall(f)) => !f.func_variadic && crate::infer::builtin_name(&f.funcname).is_some_and(|n| JSONB_OBJECT_FNS.contains(&n.as_str())),
+        Some(NodeEnum::AExpr(a)) => a.kind == protobuf::AExprKind::AexprOp as i32 && crate::infer::builtin_name(&a.name).is_some_and(|n| n == "||" || n == "-"),
+        _ => false,
+    };
+    if a.kind != protobuf::AExprKind::AexprOp as i32 {
+        return None;
+    }
+    let (left, right) = (a.lexpr.as_deref()?, a.rexpr.as_deref()?);
+    match crate::infer::builtin_name(&a.name)?.as_str() {
+        "||" if jsonb(left) && jsonb(right) => Some(Edit::Merge(left, right)),
+        "-" if jsonb(left) => Some(Edit::Without(left, string_const(right)?)),
+        _ => None,
+    }
+}
+
+/// Whether a shape is an object a jsonb `||` or `-` can edit: one a constructor builds, a whole
+/// row, which may resolve to one value of a function's ([`Shape::RowOrValue`]), and an edit of one.
+/// Whether it resolves to an object of known keys is the resolution's to say.
+fn builds_object(shape: &Shape) -> bool {
+    match shape {
+        Shape::Object { .. } | Shape::Row { .. } | Shape::RowOrValue { .. } | Shape::Merge { .. } | Shape::Without { .. } => true,
+        Shape::Nullable(inner) => builds_object(inner),
         _ => false,
     }
 }
@@ -1958,6 +2066,20 @@ impl ResolveCtx<'_> {
         col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
     }
 
+    /// An object a jsonb `||` or `-` edits, as (type, whether the value can never be null): the
+    /// `fields` it leaves, with the paths its operands could not type, where every operand is an
+    /// object of known keys ([`keys`]). Where one is anything else (a function's one value, a probe
+    /// that failed), the jsonb it is.
+    fn edited(&self, fields: Option<Vec<Field>>, non_null: bool, lost: Vec<String>, unresolved: &mut Vec<String>) -> (Type, bool) {
+        match fields {
+            Some(fields) => {
+                unresolved.extend(lost);
+                (Type::structure(fields), non_null)
+            }
+            None => (self.registry.render(oid::JSONB), non_null),
+        }
+    }
+
     /// One shape as (type, whether the value can never be null).
     fn node(&self, shape: &Shape, path: &str, unresolved: &mut Vec<String>) -> (Type, bool) {
         match shape {
@@ -2099,6 +2221,29 @@ impl ResolveCtx<'_> {
                     (Type::unknown(), false)
                 }
             },
+            // `a || b` and `a - 'key'` are NULL where an operand is, and an object of known keys
+            // where each operand is one: `b`'s keys over `a`'s, or `a`'s but `key`.
+            Shape::Merge { left, right } => {
+                let mut lost = Vec::new();
+                let (left, left_non_null) = self.node(left, path, &mut lost);
+                let (right, right_non_null) = self.node(right, path, &mut lost);
+                let fields = keys(left).zip(keys(right)).map(|(mut fields, over)| {
+                    let replaced: HashSet<&str> = over.iter().map(|f| f.name.as_str()).collect();
+                    fields.retain(|f| !replaced.contains(f.name.as_str()));
+                    fields.extend(over);
+                    fields
+                });
+                self.edited(fields, left_non_null && right_non_null, lost, unresolved)
+            }
+            Shape::Without { object, key } => {
+                let mut lost = Vec::new();
+                let (object, non_null) = self.node(object, path, &mut lost);
+                let fields = keys(object).map(|mut fields| {
+                    fields.retain(|f| f.name != *key);
+                    fields
+                });
+                self.edited(fields, non_null, lost, unresolved)
+            }
             // A placeholder carries the type the statement's own describe gave it; whether it
             // arrived null is the caller's business, so the field stays nullable.
             Shape::Nullable(inner) => (self.node(inner, path, unresolved).0, false),
@@ -2114,6 +2259,15 @@ impl ResolveCtx<'_> {
                 (Type::unknown(), false)
             }
         }
+    }
+}
+
+/// The fields of an object of exactly these keys: a struct with no pattern, no keys beyond them
+/// and none that may be absent.
+fn keys(ty: Type) -> Option<Vec<Field>> {
+    match ty.kind {
+        Kind::Struct(s) if s.patterns.is_empty() && s.extra.is_none() && s.fields.iter().all(|f| !f.optional) => Some(s.fields),
+        _ => None,
     }
 }
 
@@ -2321,11 +2475,12 @@ fn set_field(fields: &mut Vec<(String, Shape)>, key: String, value: Shape) {
     fields.push((key, value));
 }
 
-/// A literal string, which is the only thing a key may be.
+/// A literal string, which is the only thing a key may be, as every server reads it
+/// ([`crate::literals::as_written`]).
 fn string_const(node: &Node) -> Option<String> {
     match node.node.as_ref()? {
         NodeEnum::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            protobuf::a_const::Val::Sval(s) => Some(s.sval.clone()),
+            protobuf::a_const::Val::Sval(s) => crate::literals::as_written(s).map(str::to_string),
             _ => None,
         },
         _ => None,
@@ -2351,6 +2506,7 @@ fn returns_json(output: Option<&protobuf::JsonOutput>) -> bool {
 fn builds(shape: &Shape) -> bool {
     match shape {
         Shape::Object { .. } | Shape::Array { .. } | Shape::Tuple { .. } => true,
+        Shape::Merge { .. } | Shape::Without { .. } => true,
         Shape::Nullable(inner) => builds(inner),
         _ => false,
     }
@@ -3255,5 +3411,90 @@ mod tests {
         let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false)], outer_join: false, present: None, built: vec![Some(built)] };
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert_eq!(r.unresolved, vec!["posts[].tags", "posts[]", "posts"]);
+    }
+
+    #[test]
+    fn jsonbs_operators_edit_the_objects_its_constructors_build() {
+        let without = |object: Shape, key: &str| Shape::Without { object: Box::new(object), key: key.into() };
+        let merge = |left: Shape, right: Shape| Shape::Merge { left: Box::new(left), right: Box::new(right) };
+        // Keys taken off a whole row, and an object laid over that: each operand as it builds,
+        // under the operator.
+        assert_eq!(shapes("SELECT to_jsonb(u) - 'doc' - 'email' AS u FROM users u").columns[0].1, without(without(Shape::Row { probe: 0 }, "doc"), "email"));
+        let p = shapes("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('doc', u.name) AS u FROM users u");
+        assert_eq!(p.columns[0].1, merge(without(Shape::Row { probe: 0 }, "doc"), Shape::Object { fields: vec![("doc".into(), Shape::Column { probe: 1, index: 0 })], non_null: true }));
+        // Inside a constructor, an aggregate, a scalar subquery and a LATERAL subquery's column,
+        // and under a cast to jsonb.
+        let without_doc = || without(Shape::Row { probe: 0 }, "doc");
+        let object = |key: &str, probe: usize, index: usize| Shape::Object { fields: vec![(key.into(), Shape::Column { probe, index })], non_null: true };
+        for (sql, shape) in [
+            ("SELECT jsonb_build_object('u', to_jsonb(u) - 'doc') AS o FROM users u", Shape::Object { fields: vec![("u".into(), without_doc())], non_null: true }),
+            ("SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('n', 1)) AS o FROM users u", Shape::Array { items: Box::new(merge(Shape::Row { probe: 0 }, object("n", 1, 0))), non_null: false, distinct: false }),
+            ("SELECT (SELECT to_jsonb(u) - 'doc' FROM users u WHERE u.id = p.author_id) AS o FROM posts p", Shape::Nullable(Box::new(without_doc()))),
+            ("SELECT l.o FROM posts p, LATERAL (SELECT to_jsonb(u) - 'doc' AS o FROM users u WHERE u.id = p.author_id) l", without_doc()),
+            ("SELECT (jsonb_build_object('a', 1) || jsonb_build_object('b', 2))::jsonb AS o", merge(object("a", 0, 0), object("b", 0, 1))),
+        ] {
+            assert_eq!(shapes(sql).columns, vec![(0, shape)], "{sql}");
+        }
+        // Anything else is no edit: a key that is no literal, an operand that is no call of jsonb's
+        // constructors, another operator, and an operator or a call a schema names.
+        for sql in [
+            "SELECT to_jsonb(u) - u.name AS o FROM users u",
+            "SELECT to_jsonb(u) - 'doc'::text AS o FROM users u",
+            // `standard_conforming_strings = off` reads a backslash in a key otherwise.
+            "SELECT to_jsonb(u) - 'a\\b' AS o FROM users u",
+            "SELECT to_jsonb(u) || u.doc AS o FROM users u",
+            "SELECT json_build_object('a', 1)::jsonb - 'a' AS o",
+            "SELECT jsonb_build_array(1) || jsonb_build_object('a', 1) AS o",
+            "SELECT to_jsonb(u) #- '{doc}' AS o FROM users u",
+            "SELECT app.to_jsonb(u) - 'doc' AS o FROM users u",
+            "SELECT to_jsonb(u) OPERATOR(app.-) 'doc' AS o FROM users u",
+        ] {
+            assert_eq!(shapes(sql).columns, vec![], "{sql}");
+        }
+        // An operand that builds no object leaves the whole one value, read with no probe of the
+        // operands'.
+        for sql in ["SELECT to_jsonb(u.id) || jsonb_build_object('a', u.name) AS o FROM users u", "SELECT jsonb_build_object('a', u.name) - 'a' || to_jsonb(u.name) AS o FROM users u"] {
+            let p = shapes(sql);
+            assert_eq!(p.columns, vec![(0, Shape::Column { probe: 0, index: 0 })], "{sql}");
+            assert_eq!(p.probes.len(), 1, "{sql}");
+        }
+        // A user's operator or constructor of the name may be the one, which builds what it likes.
+        let columns: Columns = [("users", vec!["id", "name", "doc"])].into_iter().collect();
+        for (name, sql) in [
+            ("||", "SELECT to_jsonb(u) || jsonb_build_object('a', 1) AS o FROM users u"),
+            ("-", "SELECT to_jsonb(u) - 'doc' AS o FROM users u"),
+            ("-", "SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('a', 1) AS o FROM users u"),
+            ("to_jsonb", "SELECT to_jsonb(u) - 'doc' AS o FROM users u"),
+        ] {
+            let trust = Trust { shadowed: [name.to_string()].into_iter().collect(), ..Trust::default() };
+            assert!(matches!(plan(sql, Dialect::Postgres, &trust, &columns).columns[..], [(_, Shape::Column { .. })]), "{name}: {sql}");
+        }
+    }
+
+    #[test]
+    fn an_edited_object_holds_the_keys_its_operator_leaves() {
+        use crate::types::StructType;
+        let registry = TypeRegistry::with_builtins();
+        let outcome = |columns: Vec<DescribedColumn>, outer_join: bool| Some(Outcome { columns, outer_join, present: None, built: Vec::new() });
+        let row = |nullable: bool| outcome(vec![column("id", oid::INT8, "int8", nullable), column("name", oid::TEXT, "text", true), column("doc", oid::INT4, "int4", nullable)], nullable);
+        let values = || outcome(vec![column("a0", oid::BOOL, "bool", true), column("a1", oid::INT4, "int4", false)], false);
+        // The right operand's value wins where both have a key, nullable or not, and the key taken
+        // off is gone.
+        let p = shapes("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('name', u.ok, 'n', 1) AS o FROM users u");
+        let r = resolve(&p.columns[0].1, &[row(false), values()], &registry, &[]);
+        assert!(r.non_null && r.unresolved.is_empty());
+        assert_eq!(r.ty.short(), "json { id: int8, name: bool?, n: int4 }");
+        // NULL where an operand is: a row an outer join may leave out.
+        let r = resolve(&p.columns[0].1, &[row(true), values()], &registry, &[]);
+        assert!(!r.non_null);
+        // An operand that resolves to no object of known keys leaves the whole the jsonb it is: a
+        // function's one value, and an object of more keys than its fields or one that may lack one.
+        let jsonb = |r: &Resolved| matches!(r.ty.kind, Kind::Json(JsonType { content: None, .. }));
+        let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
+        let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
+        assert!(jsonb(&r) && !r.non_null && r.unresolved.is_empty(), "{:?}", r.ty);
+        let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
+        let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
+        assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
     }
 }

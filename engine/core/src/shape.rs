@@ -31,6 +31,11 @@ pub enum Shape {
     Param(i32),
     /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
     Nullable(Box<Shape>),
+    /// `a || b` of two objects: the keys of both, each holding `b`'s value where both have it.
+    /// SQL NULL where either is.
+    Merge { left: Box<Shape>, right: Box<Shape> },
+    /// `a - 'key'` of an object: its keys but `key`. SQL NULL where `a` is.
+    Without { object: Box<Shape>, key: String },
     /// Nothing the build derived.
     Unknown,
 }
