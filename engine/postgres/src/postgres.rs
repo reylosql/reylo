@@ -2452,8 +2452,8 @@ impl<'a> Engine<'a> {
 
     /// [`own_columns`] over the relations the parse named.
     fn own_columns(&self, sql: &str, parsed: Option<&Parsed>, raw: &RawDescribe) -> Vec<bool> {
-        let (relations, by_name) = (self.relations.borrow(), self.columns_by_name.borrow());
-        let (width, names) = (|name: &str| table_width(&relations, name), |name: &str| column_names(&by_name, name));
+        let (relations, by_name, oids) = (self.relations.borrow(), self.columns_by_name.borrow(), self.oids_by_name.borrow());
+        let (width, names) = (|key: &str| table_width(&relations, &oids, key), |key: &str| column_names(&by_name, key));
         own_columns(sql, parsed, raw, &relations, &Tables { width: &width, names: &names })
     }
 
@@ -2759,9 +2759,10 @@ impl<'a> Engine<'a> {
         // way to it nulls it. A column whose provenance a set operation leaves unsure is no column
         // `own` vouches for, and is read here for none.
         let by_name = self.columns_by_name.borrow();
-        let (width, names) = (|name: &str| table_width(&known, name), |name: &str| column_names(&by_name, name));
+        let oids = self.oids_by_name.borrow();
+        let (width, names) = (|key: &str| table_width(&known, &oids, key), |key: &str| column_names(&by_name, key));
         let aliased = if repeated && !grouping { aliased_columns(sql, raw.columns.len(), &Tables { width: &width, names: &names }) } else { Vec::new() };
-        drop(by_name);
+        drop((by_name, oids));
         // A column read straight from a WITH query, a derived table or a function in FROM is as
         // nullable as that item's own result says, whatever the catalog says of the table column
         // behind it. Each item answers by its place in the FROM, so a table read twice changes
@@ -3815,13 +3816,9 @@ fn column_names(by_name: &HashMap<String, BTreeMap<i32, (String, bool)>>, name: 
     by_name.get(name).map(|columns| columns.values().map(|(column, _)| column.clone()).collect())
 }
 
-/// A table's width: its columns the catalog read, where one relation goes by the name.
-fn table_width(relations: &HashMap<u32, (String, HashMap<i32, bool>)>, name: &str) -> Option<usize> {
-    let mut tables = relations.values().filter(|(n, _)| n == name);
-    match (tables.next(), tables.next()) {
-        (Some((_, columns)), None) => Some(columns.len()),
-        _ => None,
-    }
+/// A table's width: its columns the catalog read, by the name the statement gives the table.
+fn table_width(relations: &HashMap<u32, (String, HashMap<i32, bool>)>, oids: &HashMap<String, u32>, key: &str) -> Option<usize> {
+    oids.get(key).and_then(|oid| relations.get(oid)).map(|(_, columns)| columns.len())
 }
 
 /// Per result column of `sql`, whether the provenance the describe reports for it is its own. A
@@ -5214,8 +5211,8 @@ enum Reading {
 /// One result column: the name it goes by, where the text says it for certain ([`jsonshape::figured_name`]), and the table reading it is.
 type ColumnReading = (Option<String>, Option<(String, bool)>);
 
-/// What the catalog says of a table by the name a statement gives it: how many columns it has,
-/// and their names in order.
+/// What the catalog says of a table by the name a statement gives it ([`analyze::relation_name`]),
+/// schema and all: how many columns it has, and their names in order.
 struct Tables<'a> {
     width: &'a dyn Fn(&str) -> Option<usize>,
     names: &'a dyn Fn(&str) -> Option<Vec<String>>,
@@ -5248,15 +5245,15 @@ fn aliased_columns(sql: &str, count: usize, tables: &Tables) -> Vec<Option<(Stri
         targets_read.push((val, jsonshape::figured_name(rt), missing));
     }
     let ctes = cte_names(&[], with.as_ref());
-    let (mut readings, mut qualified, mut order) = (HashMap::new(), Vec::new(), Vec::new());
+    let (mut readings, mut order) = (HashMap::new(), Vec::new());
     for item in &from {
-        from_readings(item, false, &ctes, tables, &mut readings, &mut qualified, &mut order);
+        from_readings(item, false, &ctes, tables, &mut readings, &mut order);
     }
     // A MERGE's RETURNING expands its source and its target in an order of its own.
     if matches!(top, NodeEnum::MergeStmt(_)) {
         order.push(None);
     }
-    let Some(out) = target_readings(&targets_read, &from, &readings, &qualified, &order, tables, false) else { return Vec::new() };
+    let Some(out) = target_readings(&targets_read, &from, &readings, &order, tables, false) else { return Vec::new() };
     if out.len() != count {
         return Vec::new();
     }
@@ -5278,17 +5275,14 @@ fn cte_names(around: &[String], with: Option<&syntax::postgres::protobuf::WithCl
 /// bare `*` expands them, `None` for one it does not count: a reading of no table, of a table named
 /// with its schema, a function, a subquery [`query_columns`] does not follow, or a join that merges
 /// its sides' columns or hides them behind an alias.
-fn from_readings(node: &syntax::postgres::protobuf::Node, nulled: bool, ctes: &[String], tables: &Tables, out: &mut HashMap<String, Option<Reading>>, qualified: &mut Vec<String>, order: &mut Vec<Option<Reading>>) {
+fn from_readings(node: &syntax::postgres::protobuf::Node, nulled: bool, ctes: &[String], tables: &Tables, out: &mut HashMap<String, Option<Reading>>, order: &mut Vec<Option<Reading>>) {
     use syntax::postgres::protobuf::JoinType;
     match node.node.as_ref() {
         Some(NodeEnum::RangeVar(rv)) => {
             let alias = rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone());
             let renamed = rv.alias.iter().flat_map(|a| a.colnames.iter()).map(|n| jsonshape::last_string(std::slice::from_ref(n)).unwrap_or_default()).collect();
             let table = (!(rv.schemaname.is_empty() && ctes.contains(&rv.relname))).then(|| Reading::Table { table: rv.relname.clone(), nulled, key: analyze::relation_name(&rv.schemaname, &rv.relname), renamed });
-            order.push(table.clone().filter(|_| rv.schemaname.is_empty()));
-            if !rv.schemaname.is_empty() {
-                qualified.push(alias.clone());
-            }
+            order.push(table.clone());
             out.insert(alias, table);
         }
         Some(NodeEnum::JoinExpr(j)) => {
@@ -5307,7 +5301,7 @@ fn from_readings(node: &syntax::postgres::protobuf::Node, nulled: bool, ctes: &[
             };
             for (side, nulled) in [(j.larg.as_deref(), left), (j.rarg.as_deref(), right)] {
                 if let Some(side) = side {
-                    from_readings(side, nulled, ctes, tables, out, qualified, order);
+                    from_readings(side, nulled, ctes, tables, out, order);
                 }
             }
         }
@@ -5343,9 +5337,9 @@ fn query_columns(select: &syntax::postgres::protobuf::SelectStmt, ctes: &[String
         return None;
     }
     let ctes = cte_names(ctes, select.with_clause.as_ref());
-    let (mut readings, mut qualified, mut order) = (HashMap::new(), Vec::new(), Vec::new());
+    let (mut readings, mut order) = (HashMap::new(), Vec::new());
     for item in &select.from_clause {
-        from_readings(item, false, &ctes, tables, &mut readings, &mut qualified, &mut order);
+        from_readings(item, false, &ctes, tables, &mut readings, &mut order);
     }
     let targets: Vec<(syntax::postgres::protobuf::Node, Option<String>, bool)> = select
         .target_list
@@ -5355,7 +5349,7 @@ fn query_columns(select: &syntax::postgres::protobuf::SelectStmt, ctes: &[String
             _ => None,
         })
         .collect::<Option<_>>()?;
-    target_readings(&targets, &select.from_clause, &readings, &qualified, &order, tables, true)
+    target_readings(&targets, &select.from_clause, &readings, &order, tables, true)
 }
 
 /// Each result column of a select list over a FROM whose names read `readings`: its name, where the
@@ -5363,12 +5357,12 @@ fn query_columns(select: &syntax::postgres::protobuf::SelectStmt, ctes: &[String
 /// `None` where a `*` hides which target is which column. In a `nested` query a bare name is a
 /// column of a query around it where its own FROM has none of the name, so it is followed only to
 /// a table the catalog says has the column, under its own names.
-fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>, bool)], from: &[syntax::postgres::protobuf::Node], readings: &HashMap<String, Option<Reading>>, qualified: &[String], order: &[Option<Reading>], tables: &Tables, nested: bool) -> Option<Vec<ColumnReading>> {
+fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>, bool)], from: &[syntax::postgres::protobuf::Node], readings: &HashMap<String, Option<Reading>>, order: &[Option<Reading>], tables: &Tables, nested: bool) -> Option<Vec<ColumnReading>> {
     use syntax::postgres::protobuf::Node;
     // A table reading's columns' names as the statement sees them: the catalog's, the first ones
     // renamed by the alias's column list. `None` where the catalog's do not answer for the table.
-    let visible = |table: &str, key: &str, renamed: &[String]| -> Option<Vec<String>> {
-        let mut names = (tables.names)(key).filter(|names| Some(names.len()) == (tables.width)(table))?;
+    let visible = |key: &str, renamed: &[String]| -> Option<Vec<String>> {
+        let mut names = (tables.names)(key).filter(|names| Some(names.len()) == (tables.width)(key))?;
         for (name, new) in names.iter_mut().zip(renamed) {
             name.clone_from(new);
         }
@@ -5378,8 +5372,8 @@ fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>,
     let expand = |reading: &Reading, missing: bool| -> Option<Vec<ColumnReading>> {
         Some(match reading {
             Reading::Table { table, nulled, key, renamed } => {
-                let width = (tables.width)(table)?;
-                let names: Vec<Option<String>> = match visible(table, key, renamed) {
+                let width = (tables.width)(key)?;
+                let names: Vec<Option<String>> = match visible(key, renamed) {
                     Some(names) => names.into_iter().map(Some).collect(),
                     None => vec![None; width],
                 };
@@ -5418,11 +5412,10 @@ fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>,
             continue;
         }
         if jsonshape::is_star(val) {
-            // `a.*` is every column of what `a` reads, in order, as `a.column` is one. A table
-            // named with its schema may be another than the one its name finds.
+            // `a.*` is every column of what `a` reads, in order, as `a.column` is one.
             let alias = match val.node.as_ref() {
                 Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 2 => match c.fields[0].node.as_ref() {
-                    Some(NodeEnum::String(alias)) if !qualified.contains(&alias.sval) => Some(alias.sval.as_str()),
+                    Some(NodeEnum::String(alias)) => Some(alias.sval.as_str()),
                     _ => None,
                 },
                 _ => None,
@@ -5441,7 +5434,7 @@ fn target_readings(targets: &[(syntax::postgres::protobuf::Node, Option<String>,
                 ([Node { node: Some(NodeEnum::RangeVar(rv)) }], Some(NodeEnum::String(name))) => {
                     let reading = readings.get(rv.alias.as_ref().map_or(&rv.relname, |a| &a.aliasname)).cloned().flatten();
                     let own = |r: &Reading| match r {
-                        Reading::Table { table, key, renamed, .. } => visible(table, key, renamed).is_some_and(|names| names.contains(&name.sval)),
+                        Reading::Table { key, renamed, .. } => visible(key, renamed).is_some_and(|names| names.contains(&name.sval)),
                         Reading::Query(_) => false,
                     };
                     reading.filter(|r| !nested || own(r)).and_then(|r| column(&r, &name.sval))
@@ -6843,7 +6836,7 @@ mod tests {
     #[test]
     fn a_subquerys_column_is_the_reading_its_own_from_reads() {
         let names = |name: &str| matches!(name, "users" | "public.users").then(|| vec!["id".to_string(), "name".to_string(), "email".to_string()]);
-        let width = Tables { width: &|name: &str| (name == "users").then_some(3), names: &names };
+        let width = Tables { width: &|name: &str| matches!(name, "users" | "public.users").then_some(3), names: &names };
         let users = |nulled: bool| Some(("users".to_string(), nulled));
         // A LATERAL subquery's and a derived table's bare columns, as deep as they nest, renamed
         // by the alias's column list, and nulled by an outer join on the way to them.
@@ -6874,6 +6867,9 @@ mod tests {
         assert_eq!(aliased_columns("select c.a, c.name from (select u.* from users u (a)) c", 2, &width), [users(false), users(false)]);
         assert_eq!(aliased_columns("select c.id from (select u.* from users u (a)) c", 1, &width), [None]);
         assert_eq!(aliased_columns("select c.name from (select * from users u, posts p) c", 1, &width), [None]);
+        // A table named with its schema is the one the catalog answers for by that name.
+        assert_eq!(aliased_columns("select c.name from (select u.* from public.users u) c", 1, &width), [users(false)]);
+        assert_eq!(aliased_columns("select c.name from (select u.* from other.users u) c", 1, &width), [None]);
     }
 
     /// The describe of the statements [`replay_docs`]'s tables answer for whole rows: the probes

@@ -1,0 +1,1 @@
+with me as (select n.id from nodes n where n.id = :id::text), u as (select 1 as k union all select 2) select coalesce((select jsonb_agg(jsonb_build_object('id', c.id, 'name', c.name)) from (select x.* from public.nodes x where x.parent_id = s.id) c), '[]'::jsonb) as children from me s
