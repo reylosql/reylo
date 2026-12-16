@@ -535,7 +535,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
-        format!("Query<{}, {}, {count}, {}, {}> & QueryColumns<{name}.Row> & {{", types.params, types.row, js_string(dialect.name()), types.query_error),
+        // Reference the namespace members declared below rather than repeating parameter, row and
+        // error types inline: structurally identical types with no duplicate definitions.
+        format!("Query<{name}.Params, {name}.Row, {count}, {}, {name}.QueryError> & QueryColumns<{name}.Row> & {{", js_string(dialect.name())),
         "  readonly source: string;".to_string(),
     ];
     if standard.is_some() {
@@ -546,13 +548,24 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 
     let clean_sql = without_mark(&sql);
     let leading = leading_comment(clean_sql, dialect);
-    let notes_joined = analysis.get("notes").and_then(Value::as_array).map(|arr| {
-        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")
-    });
-    let doc = full_doc_comment(&leading.prose, Some(statement_after(clean_sql, &leading)), notes_joined.as_deref(), "");
+    // Leave advisory EXPLAIN scan notes out of generated files: on empty or freshly migrated
+    // databases planner tie-breakers can vary between runs (`reylo lint` reports missing indexes).
+    // Deterministic notes from the analysis itself (such as nesting-depth caveats) stay.
+    let notes_joined: String = items(&analysis["notes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|n| !reylo_engine::scans::is_note(n))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = full_doc_comment(
+        &leading.prose,
+        Some(statement_after(clean_sql, &leading)),
+        (!notes_joined.is_empty()).then_some(notes_joined.as_str()),
+        "",
+    );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),

@@ -208,7 +208,7 @@ impl Program for Sqlserver {
                     Ok((mut client, version)) => {
                         let setup = lock_wait(&mut client).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup });
+                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: crate::lasting(), setup });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,

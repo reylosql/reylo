@@ -454,7 +454,7 @@ To type your build against the schema the deploy leaves, put it after `--`. It r
 reylo migrate deploy --dry-run -- next build
 ```
 
-A failed migration rolls back and records nothing. Fix the file, run `reylo migrate dev`, and deploy again. Where a database already ran the old version, write a new migration instead.
+A failed migration rolls back and records nothing. Fix the file, run `reylo migrate dev`, and deploy again. Where a database already ran the old version, write a new migration instead. If a lock, time limit, or cancel stopped it, resolve what stopped it, including a limit the file sets itself, and deploy again.
 
 A migration can also fail on rows the database already holds. The refusal gives a query that lists them, to fix before you deploy again:
 

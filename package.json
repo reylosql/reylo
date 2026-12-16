@@ -20,6 +20,7 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./clauses": "./src/clauses.ts",
     "./register": "./src/register.ts",
     "./vite": "./src/vite.ts",
     "./rollup": "./src/rollup.ts",

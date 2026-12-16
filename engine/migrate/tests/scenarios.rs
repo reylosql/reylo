@@ -649,6 +649,7 @@ for_each_dialect!(
     a_hotfix_moves_past_no_table_made_from_a_query_and_is_none,
     history_push_follows_a_renamed_migration,
     a_failed_migration_leaves_nothing,
+    a_migration_stopped_at_a_time_limit_runs_again_as_it_is,
     a_check_the_rows_break_stops_its_change_partway,
     a_foreign_key_the_rows_break_stops_its_change_partway,
     a_unique_index_the_rows_break_lists_the_duplicates,
@@ -2224,6 +2225,20 @@ async fn a_failed_migration_leaves_nothing(mut p: P) {
     }
     assert!(p.try_rows("select 1 from b").await.is_err(), "b rolled back with the file");
     assert_eq!(p.history().await, ["20261027100000_a.sql"]);
+}
+
+async fn a_migration_stopped_at_a_time_limit_runs_again_as_it_is(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    p.schema("create table b (id int);");
+    // Stopped by the database at a time limit, as a deploy is under a deadline of the host's, or
+    // cancelled, which Postgres gives the same code: its SQL didn't fail, though here the file sets the limit itself.
+    p.file("20261027110000_b.sql", "create table b (id int); set local statement_timeout = '50ms'; select pg_sleep(5);");
+    assert_eq!(p.migrate().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed and was rolled back\n  canceling statement due to statement timeout\n  Nothing was recorded, so the next deploy runs it again\.\n  The database stopped it at a time limit or on a cancel request, rather than its SQL failing\.\n  Raise the limit or stop the cancel, then deploy again:\n    reylo migrate deploy$");
+    assert!(p.try_rows("select 1 from b").await.is_err(), "b rolled back with the file");
+    assert!(p.history().await.is_empty());
 }
 
 /// The query a failure on rows gives, as the refusal shows it under "List the rows that break it".

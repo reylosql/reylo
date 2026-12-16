@@ -1,6 +1,7 @@
 // What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -480,4 +481,19 @@ export function rpc(
     clearTimeout(kill);
   };
   return { request, notify, end, failed: () => failed };
+}
+
+/** A workspace whose database package, packages/db, owns the migrations, beside an app, apps/migrator, that runs them. */
+export function workspace() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-workspace-migrations-")));
+  const db = join(root, "packages", "db");
+  const app = join(root, "apps", "migrator");
+  mkdirSync(join(db, "reylo", "migrations"), { recursive: true });
+  mkdirSync(app, { recursive: true });
+  writeFileSync(join(root, "package.json"), `{ "private": true }`);
+  writeFileSync(join(db, "package.json"), `{ "name": "@acme/db", "type": "module" }`);
+  writeFileSync(join(db, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
+  writeFileSync(join(db, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
+  writeFileSync(join(app, "package.json"), `{ "name": "@acme/migrator", "type": "module" }`);
+  return { root, db, app };
 }

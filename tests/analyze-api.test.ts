@@ -298,6 +298,85 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
   }
 });
 
+test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
+  const url = `file:${sqliteFile(`
+    create table t (id integer primary key, name text, data text);
+    create index t_name on t (name);
+    create virtual table docs using fts5(body);
+  `)}`;
+  const [optimize, optimized, checked, info, stat, arrow, search, extension] = await same(url, [
+    "select * from pragma_optimize",
+    "select * from pragma_optimize(0x10002)",
+    "select * from pragma_foreign_key_check",
+    "select name from pragma_table_info('t')",
+    "select name, pageno from dbstat",
+    "select data ->> '$.a' as a from t",
+    "select body from docs where docs match :q",
+    "select load_extension('x') as e",
+  ]);
+  // A PRAGMA read as a table runs the PRAGMA: optimize may run ANALYZE, which writes sqlite_stat1, and a check reads every table.
+  assert.deepEqual(optimize!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(optimized!.capabilities, { tables: "unknown", ddl: true });
+  assert.deepEqual(checked!.capabilities, { tables: "unknown" });
+  assert.deepEqual(info!.capabilities, { tables: {} });
+  // dbstat reads every table's pages.
+  assert.deepEqual(stat!.capabilities, { tables: "unknown" });
+  // SQLite's own operators and modules reach no further than the tables the statement names.
+  assert.deepEqual(arrow!.capabilities, { tables: { t: "read" } });
+  assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
+  // A function only the connection's SQLite has runs code the engine does not read.
+  assert.deepEqual(extension!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+});
+
+test("analyze says a SQLite write runs the functions its tables' schemas call, through a foreign key's action too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("slugify", { deterministic: true }, (name) => String(name).toLowerCase());
+  db.exec(`
+    create table parent (id integer primary key);
+    create table child (id integer primary key, name text, parent_id integer references parent on delete cascade);
+    create index child_slug on child (slugify(name));
+    create table ids (id text default (app_id()), n integer);
+  `);
+  db.close();
+  const [cascaded, deleted, read, defaulted] = await same(`file:${file}`, [
+    "delete from parent where id = :id",
+    "delete from child where id = :id",
+    "select name from child where name = :name",
+    "insert into ids (n) values (:n)",
+  ]);
+  const unread = { tables: "unknown", ddl: true, session: true, external: true };
+  // Deleting a row finds its index entry, whose key calls the application's slugify.
+  assert.deepEqual(deleted!.capabilities, unread);
+  assert.deepEqual(cascaded!.capabilities, unread);
+  assert.deepEqual(read!.capabilities, { tables: { child: "read" } });
+  // A DEFAULT that calls a function no SQLite here has still lets the INSERT prepare.
+  assert.deepEqual(defaulted!.diagnostics, []);
+  assert.deepEqual(defaulted!.capabilities, unread);
+});
+
+test("analyze says a SQLite delete runs the defaults and CHECKs of the rows a key's action updates, its own table's too", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-analyze-api-")), "app.db");
+  const db = new DatabaseSync(file);
+  db.function("app_valid", { deterministic: true }, (data) => (data === null ? 0 : 1));
+  db.exec(`
+    create table node (id integer primary key, parent_id integer default (app_root()) references node (id) on delete set default);
+    create table parent (id integer primary key);
+    create table child (id integer primary key, parent_id integer references parent on delete cascade, data text check (app_valid(data)));
+    create table logs (what text);
+    create table audit (what text);
+    create trigger audited after insert on logs begin insert into audit (what) values (new.what); end;
+  `);
+  db.close();
+  const [reset, cascaded, triggered] = await same(`file:${file}`, ["delete from node where id = :id", "delete from parent where id = :id", "insert into logs (what) select name from dbstat"]);
+  // Deleting a node sets its children's parent_id to the default, which calls app_root().
+  assert.deepEqual(reset!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+  // A delete that cascades runs no CHECK of the rows it deletes.
+  assert.deepEqual(cascaded!.capabilities, { tables: { child: "write", parent: "write" } });
+  // A trigger on the table written runs code the engine does not read, though dbstat's read names no table.
+  assert.deepEqual(triggered!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+});
+
 test("analyze says what a Postgres statement may do: the tables it reaches, and what it does beyond their rows", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_capabilities", `
     create table users (id int8 primary key generated always as identity, email text not null);

@@ -1223,7 +1223,7 @@ test("the module a build step emits carries the analysis and reads nothing at ru
       `export const sql = "select id, name from users where id = ?";`,
       `export const raw = ${JSON.stringify(SELECT)};`,
       `export const params = ["id"];`,
-      `export default defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, outer: {}, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
+      `export default /* @__PURE__ */ defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, outer: {}, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
       ``,
     ].join("\n"));
     // Built for an app, as a bundler builds it from its root, the module passes the drivers the
@@ -1891,10 +1891,11 @@ test("a MySQL server is not refused: the type check goes on to read its schema",
     const schema = await session.schema();
     assert.ok(!schema.fatal);
     assert.match(schema.value ?? "", /^[0-9a-f]{16}$/);
-    // The version, the bound on waiting for a table's lock, then the schema's fingerprint.
+    // The version, the results' character set, the bound on waiting for a table's lock, then the schema's fingerprint.
     assert.equal(server.queries[0], "select version()");
-    assert.equal(server.queries[1], "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
-    assert.equal(server.queries.length, 3);
+    assert.equal(server.queries[1], "select @@session.character_set_results");
+    assert.equal(server.queries[2], "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
+    assert.equal(server.queries.length, 4);
   } finally {
     await session.close();
     await server.close();

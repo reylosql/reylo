@@ -81,6 +81,14 @@ pub fn note(analysis: &mut reylo_engine_core::api::Analysis, scans: &[Scan], dat
     }
 }
 
+/// Whether `text` is an advisory sequential-scan note written by [`note`].
+pub fn is_note(text: &str) -> bool {
+    let Some((database, rest)) = text.split_once(" reads every row of ") else {
+        return false;
+    };
+    matches!(database, "Postgres" | "MySQL" | "SQLite") && rest.contains(": no index serves ") && rest.ends_with('.')
+}
+
 /// Keeps one of each scan, in the order the plan gave them: a table the plan reads twice by one
 /// condition (a partition each, or a subquery planned twice) is one finding.
 fn distinct(scans: Vec<Scan>) -> Vec<Scan> {
@@ -1452,5 +1460,19 @@ mod tests {
         let bare = mysql_aliases("/* select#1 */ select `sample`.`calls`.`id` AS `id` from `sample`.`calls` where (`sample`.`calls`.`status` = '0')");
         assert_eq!(bare.len(), 1);
         assert_eq!(bare.get("calls"), Some(&("sample".to_string(), "calls".to_string())));
+    }
+
+    #[test]
+    fn is_note_matches_only_scan_notes() {
+        for dialect in [crate::Dialect::Postgres, crate::Dialect::Mysql, crate::Dialect::Sqlite] {
+            let db = dialect.title();
+            let mut analysis = reylo_engine_core::analysis::bare_of("select 1", dialect, Vec::new());
+            let scan = Scan { table: "calls".into(), alias: None, join: false, condition: Some("status = :status".into()), columns: vec![] };
+            note(&mut analysis, &[scan], db);
+            assert_eq!(analysis.notes.len(), 1);
+            assert!(is_note(&analysis.notes[0]), "{}", analysis.notes[0]);
+        }
+        assert!(!is_note("Statement nests past the depth limit; columns are typed nullable and cardinality as many."));
+        assert!(!is_note("MySQL json_table collation note."));
     }
 }

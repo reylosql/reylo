@@ -174,124 +174,35 @@ pub const UNMERGED: &str = "distributed_group_by_no_merge";
 
 /// What the tree's lines prove.
 pub fn rows(lines: &[&str]) -> Rows {
-    proved(lines, false)
+    Tree::read(lines, &[]).map(|tree| tree.rows()).unwrap_or_default()
 }
 
 /// What the lines prove of a tree with every parameter a value ([`rows`]): a pass may have taken
 /// a parameter's value apart there (a tuple compared with one is compared part by part), so no
 /// constant says whether the statement wrote it, and each fold of a value the run knows may be one.
 pub fn rows_with_values(lines: &[&str]) -> Rows {
-    proved(lines, true)
+    Tree::read(lines, &[]).map(|tree| tree.proved(true)).unwrap_or_default()
 }
 
-fn proved(lines: &[&str], valued: bool) -> Rows {
-    let Some(tree) = Tree::read(lines, &[]).filter(|tree| tree.kind(0) == "QUERY") else { return Rows::default() };
-    let nodes: Vec<usize> = (0..tree.nodes.len()).filter(|&i| !tree.names[i]).collect();
-    // A setting a SETTINGS clause names, the statement's own or a subquery's.
-    let set = |names: &[&str]| nodes.iter().filter_map(|&i| tree.nodes[i].1.strip_prefix("SETTINGS ")).flat_map(pairs).any(|(name, _)| names.contains(&name));
-    if set(&[UNMERGED]) {
-        return Rows::default();
-    }
-    let root = fields(tree.nodes[0].1);
-    let section = |name: &str| tree.section(0, name);
-    let ties = root.contains(&("is_limit_with_ties", "1"));
-    // The LIMIT's first line is its value; under it, the expression it was folded from, where it
-    // was: a value with nothing under it is a number the statement writes.
-    let limit = match section("LIMIT") {
-        None => Some(None),
-        Some(at) => (tree.end(at) == at + 2).then(|| constant(tree.nodes[at + 1].1)).flatten().map(Some),
-    };
-    let settings = set(&DROPS);
-    let grouped = root.iter().any(|(key, _)| key.starts_with("is_group_by") || *key == "group_by_type") || section("GROUP BY").is_some();
-    let dropped = ["HAVING", "QUALIFY", "OFFSET", "LIMIT BY", "LIMIT BY LIMIT"].iter().any(|s| section(s).is_some());
-    let filled = nodes.iter().any(|&i| tree.filled(i));
-    // An aggregate makes the row only where no constant folds it away. In a query that aggregates
-    // with no GROUP BY, what is no aggregate's is a constant, a parameter among them when the
-    // statement runs, whatever stand-in this tree shows for it: so an aggregate is dropped where it
-    // stands in a choice (`if`, `multiIf`, `CASE`) anywhere but its first condition, which every
-    // run reads, and another of its conditions holds no aggregate, since a condition that is a
-    // constant settles the choice before what comes after it, a later condition included; in an
-    // argument of `and`, which the server's passes fold to a constant wherever the constants its
-    // comparisons hold contradict each other, aggregates or not (`count() >= 5 AND count() <= 2`, a
-    // `BETWEEN` whose bounds a parameter crosses); in one of `or` beside one that holds none; in one past an
-    // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
-    // into a constant. Each of those folds only where the call holds a value the server computes,
-    // which it may compute otherwise when the statement runs: a parameter, whose every stand-in and
-    // value the statement's text marks `/*reylo k*/`, a subquery, or any constant the server
-    // computed, with what it was computed from under it (`now()`, which the server computes as it
-    // reads the statement, a subquery's answer). A call of aggregates and of the numbers and
-    // strings the statement writes folds as it is checked as it does when it runs, and the tree
-    // after the passes shows it.
-    let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-    // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
-    // sort's expression stands under the sort's.
-    let under_constant = |k: usize| tree.nodes[k].1 == "EXPRESSION" && parent(k).is_some_and(|c| tree.kind(c) == "CONSTANT");
-    let computed = |j: usize| valued || (j..tree.end(j)).any(|k| under_constant(k) || (!tree.names[k] && (tree.nodes[k].1.contains("/*reylo ") || (k != j && tree.kind(k) == "QUERY"))));
-    // An aggregate of this query's own: one in a subquery is that query's, and one the server
-    // folded into a constant is a constant.
-    let holds_aggregate = |j: usize| {
-        let mut k = j;
-        while k < tree.end(j) {
-            if matches!(tree.kind(k), "QUERY" | "UNION") || under_constant(k) {
-                k = tree.end(k);
-                continue;
-            }
-            if !tree.names[k] && function(tree.nodes[k].1).is_some_and(|(_, kind)| kind == Some("aggregate")) {
-                return true;
-            }
-            k += 1;
-        }
-        false
-    };
-    let unconditional = |i: usize| {
-        let mut child = i;
-        loop {
-            let Some(up) = parent(child) else { return true };
-            if under_constant(up) {
-                return false;
-            }
-            if tree.kind(up) != "LIST" {
-                return true;
-            }
-            let Some(arguments) = parent(up).filter(|&a| tree.nodes[a].1 == "ARGUMENTS") else { return true };
-            let Some(call) = parent(arguments) else { return true };
-            let siblings = tree.children(up);
-            let place = siblings.iter().position(|&a| a == child).unwrap_or(0);
-            let name = function(tree.nodes[call].1).map_or("", |(name, _)| name);
-            let dropped = computed(call) && match tree.results(call) {
-                Some(results) if place > 0 => siblings.iter().filter(|&&a| a != child && !results.contains(&a)).any(|&condition| !holds_aggregate(condition)),
-                _ => match name {
-                    "and" => true,
-                    "or" => siblings.iter().any(|&other| other != child && !holds_aggregate(other)),
-                    "coalesce" | "ifNull" => siblings[..place].iter().any(|&before| !holds_aggregate(before)),
-                    _ => false,
-                },
-            };
-            if dropped {
-                return false;
-            }
-            child = call;
-        }
-    };
-    let aggregated = section("PROJECTION").is_some_and(|at| tree.own(at).into_iter().any(|i| function(tree.nodes[i].1).is_some_and(|(_, kind)| kind == Some("aggregate")) && unconditional(i)));
-    // An arrayJoin in what the statement computes after it aggregates; one in what it reads, its
-    // tables and its WHERE, multiplies the rows the aggregate takes in.
-    let multiplied = tree.children(0).into_iter().filter(|&s| !matches!(tree.nodes[s].1, "JOIN TREE" | "WHERE" | "PREWHERE")).any(|s| tree.own(s).into_iter().any(|i| function(tree.nodes[i].1).is_some_and(|(name, _)| name == "arrayJoin")));
-    let aggregate = aggregated && !multiplied && !grouped && !filled;
-    let at_most_one = aggregate || (!ties && matches!(limit, Some(Some(0 | 1))));
-    let kept = matches!(limit, Some(None)) || matches!(limit, Some(Some(n)) if n >= 1);
-    let one = aggregate && !dropped && !settings && !ties && kept;
-    Rows { at_most_one, one, aggregate }
-}
-
-/// The server's tree of a SELECT, a node a line: how far in it stands, and its text.
-struct Tree<'a> {
+/// The server's tree of a SELECT, a node a line: how far in it stands, and its text, with where
+/// each node's lines end, the node it stands under and the lines a level under it, each found once
+/// as the tree is read ([`Tree::read`]).
+pub(crate) struct Tree<'a> {
     nodes: Vec<(usize, &'a str)>,
     /// Where the node of each id is first written: one that stands in several places is written whole at each.
     ids: HashMap<&'a str, usize>,
     /// The lines that are a query's column names, and no nodes.
     names: Vec<bool>,
-    /// The type of each placeholder the statement's stand-ins number.
+    /// Past the last line under each node.
+    ends: Vec<usize>,
+    /// The node each line stands a level under: none for the root.
+    parents: Vec<Option<usize>>,
+    /// The lines a level under each node, node after node: those of the node at `i` are
+    /// `under[starts[i]..starts[i + 1]]`.
+    under: Vec<usize>,
+    starts: Vec<usize>,
+    /// The type of each placeholder the statement's stand-ins number, read only where a stand-in is
+    /// ([`Tree::marker`]): a tree read with them answers every other question as one read without.
     types: &'a [String],
 }
 
@@ -309,7 +220,7 @@ impl<'a> Tree<'a> {
     /// under nothing, or as a node the query does not have. So every line is a level under one
     /// before it, each list has the nodes it counts, and each query its columns once, as many
     /// as it computes.
-    fn read(lines: &[&'a str], types: &'a [String]) -> Option<Tree<'a>> {
+    pub(crate) fn read(lines: &[&'a str], types: &'a [String]) -> Option<Tree<'a>> {
         let placed = |(i, line): (usize, &&str)| match i {
             0 => indent(line) == 0,
             _ => indent(line) > 0 && indent(line) % 2 == 0 && indent(line) <= indent(lines[i - 1]) + 2,
@@ -323,7 +234,7 @@ impl<'a> Tree<'a> {
             _ => false,
         };
         let once = |i: usize| {
-            let sections = |name: &str| tree.children(i).into_iter().filter(|&child| tree.nodes[child].1 == name).count();
+            let sections = |name: &str| tree.children(i).iter().filter(|&&child| tree.nodes[child].1 == name).count();
             sections("PROJECTION") <= 1 && sections("PROJECTION COLUMNS") <= 1 && tree.columns(i).is_none_or(|columns| tree.listed(i, "PROJECTION").is_some_and(|items| items.len() == columns.len()))
         };
         let sound = (0..tree.nodes.len()).filter(|&i| !tree.names[i]).all(|i| match tree.kind(i) {
@@ -334,12 +245,21 @@ impl<'a> Tree<'a> {
         sound.then_some(tree)
     }
 
+    /// The tree of lines each a level under one before it at most, as [`Tree::read`] holds them.
     fn of(lines: &[&'a str], types: &'a [String]) -> Tree<'a> {
         let nodes: Vec<(usize, &str)> = lines.iter().map(|line| (indent(line), line.trim_start_matches(' '))).collect();
         let mut names = vec![false; nodes.len()];
         let mut ids = HashMap::new();
         let mut columns: Option<usize> = None;
+        // A node's lines end at the first line after it that stands no further in. The nodes whose
+        // lines have not ended yet are open, each further in than the one before it.
+        let mut ends = vec![nodes.len(); nodes.len()];
+        let mut open: Vec<usize> = Vec::new();
         for (i, &(depth, text)) in nodes.iter().enumerate() {
+            while let Some(ended) = open.pop_if(|&mut at| nodes[at].0 >= depth) {
+                ends[ended] = i;
+            }
+            open.push(i);
             if columns.is_some_and(|under| depth > under) {
                 names[i] = true;
                 continue;
@@ -350,7 +270,22 @@ impl<'a> Tree<'a> {
                 ids.entry(id.split(',').next().unwrap_or_default()).or_insert(i);
             }
         }
-        Tree { nodes, ids, names, types }
+        // A line under a node stands a level under it, so the line after a node, where it is under
+        // it, is its first child, and each child's lines end where the next child begins.
+        let mut parents = vec![None; nodes.len()];
+        let mut under = Vec::with_capacity(nodes.len());
+        let mut starts = Vec::with_capacity(nodes.len() + 1);
+        for i in 0..nodes.len() {
+            starts.push(under.len());
+            let mut child = i + 1;
+            while child < ends[i] {
+                under.push(child);
+                parents[child] = Some(i);
+                child = ends[child];
+            }
+        }
+        starts.push(under.len());
+        Tree { nodes, ids, names, ends, parents, under, starts, types }
     }
 
     fn kind(&self, i: usize) -> &'a str {
@@ -359,12 +294,17 @@ impl<'a> Tree<'a> {
 
     /// Past the last line under the node at `i`.
     fn end(&self, i: usize) -> usize {
-        (i + 1..self.nodes.len()).find(|&j| self.nodes[j].0 <= self.nodes[i].0).unwrap_or(self.nodes.len())
+        self.ends[i]
     }
 
     /// The lines a level under the node at `i`.
-    fn children(&self, i: usize) -> Vec<usize> {
-        (i + 1..self.end(i)).filter(|&j| self.nodes[j].0 == self.nodes[i].0 + 2).collect()
+    fn children(&self, i: usize) -> &[usize] {
+        &self.under[self.starts[i]..self.starts[i + 1]]
+    }
+
+    /// The node the node at `i` stands a level under.
+    fn parent(&self, i: usize) -> Option<usize> {
+        self.parents[i]
     }
 
     /// The nodes under the node at `i` that are of its own query: those of a subquery inside it left out.
@@ -385,12 +325,12 @@ impl<'a> Tree<'a> {
     }
 
     fn section(&self, i: usize, name: &str) -> Option<usize> {
-        self.children(i).into_iter().find(|&child| self.nodes[child].1 == name)
+        self.children(i).iter().copied().find(|&child| self.nodes[child].1 == name)
     }
 
     /// The nodes of the list that a section of the node at `i` holds.
-    fn listed(&self, i: usize, name: &str) -> Option<Vec<usize>> {
-        let list = self.children(self.section(i, name)?).into_iter().find(|&child| self.kind(child) == "LIST")?;
+    fn listed(&self, i: usize, name: &str) -> Option<&[usize]> {
+        let list = self.children(self.section(i, name)?).iter().copied().find(|&child| self.kind(child) == "LIST")?;
         Some(self.children(list))
     }
 
@@ -434,7 +374,7 @@ impl<'a> Tree<'a> {
     /// What the node at `i` is computed from, added to `operands`, where it is an operand or an
     /// arithmetic operator's result: a parameter's stand-in, a column or a constant, each by its
     /// type, and the operands of each of an operator's arguments.
-    fn operands(&self, i: usize, operands: &mut Operands) -> Option<()> {
+    fn operands_of(&self, i: usize, operands: &mut Operands) -> Option<()> {
         let text = self.nodes[i].1;
         if let Some(k) = self.stand_in(i) {
             operands.parameters.push(self.types[k].clone());
@@ -450,7 +390,7 @@ impl<'a> Tree<'a> {
             // otherwise.
             let folded = Some(self.unfolded(i)).filter(|&computed| computed != i).and_then(|computed| {
                 let mut inner = Operands::default();
-                self.operands(computed, &mut inner).map(|_| inner)
+                self.operands_of(computed, &mut inner).map(|_| inner)
             });
             match folded {
                 Some(inner) => {
@@ -465,7 +405,7 @@ impl<'a> Tree<'a> {
         if !matches!(name, "plus" | "minus" | "multiply" | "divide" | "modulo" | "negate" | "intDiv" | "abs") {
             return None;
         }
-        self.listed(i, "ARGUMENTS")?.into_iter().try_for_each(|argument| self.operands(argument, operands))
+        self.listed(i, "ARGUMENTS")?.iter().try_for_each(|&argument| self.operands_of(argument, operands))
     }
 
     /// The results of the choice between values the node at `i` is, where it is one: an `if`'s
@@ -546,7 +486,7 @@ impl<'a> Tree<'a> {
             }
             // The expression the ARRAY JOIN unfolds into the column.
             "ARRAY_JOIN" => {
-                let named: Vec<usize> = self.listed(at, "JOIN EXPRESSIONS").unwrap_or_default().into_iter().filter(|&c| column(self.nodes[c].1).is_some_and(|(joined, ..)| joined == name)).collect();
+                let named: Vec<usize> = self.listed(at, "JOIN EXPRESSIONS").unwrap_or_default().iter().copied().filter(|&c| column(self.nodes[c].1).is_some_and(|(joined, ..)| joined == name)).collect();
                 flow.unknown |= named.is_empty();
                 for c in named {
                     if seen.insert((at, c)) {
@@ -556,11 +496,12 @@ impl<'a> Tree<'a> {
             }
             "QUERY" | "UNION" => {
                 let columns = self.columns(at).unwrap_or_default();
+                let line = |c: usize| self.nodes[columns[c]].1;
                 // The column by its name and its type, or by its name where a union's type is another.
                 let own = format!("{name} {ty}");
-                let mut places: Vec<usize> = (0..columns.len()).filter(|&c| columns[c] == own).collect();
+                let mut places: Vec<usize> = (0..columns.len()).filter(|&c| line(c) == own).collect();
                 if places.is_empty() {
-                    places = (0..columns.len()).filter(|&c| columns[c].strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).collect();
+                    places = (0..columns.len()).filter(|&c| line(c).strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).collect();
                 }
                 flow.unknown |= places.is_empty();
                 for c in places {
@@ -571,10 +512,11 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// The columns of the query at `i`, each a name and a type, or of a set operation's first query.
-    fn columns(&self, i: usize) -> Option<Vec<&'a str>> {
+    /// The lines of the columns of the query at `i`, each a name and a type, or of a set
+    /// operation's first query.
+    fn columns(&self, i: usize) -> Option<&[usize]> {
         match self.kind(i) {
-            "QUERY" => Some(self.children(self.section(i, "PROJECTION COLUMNS")?).into_iter().map(|c| self.nodes[c].1).collect()),
+            "QUERY" => Some(self.children(self.section(i, "PROJECTION COLUMNS")?)),
             "UNION" => self.columns(*self.listed(i, "QUERIES")?.first()?),
             _ => None,
         }
@@ -601,10 +543,10 @@ impl<'a> Tree<'a> {
                 let Some(&at) = self.ids.get(source) else { return false };
                 let Some(columns) = self.columns(at) else { return false };
                 let own = format!("{name} {ty}");
-                let places: Vec<usize> = (0..columns.len()).filter(|&place| columns[place] == own).collect();
+                let places: Vec<usize> = (0..columns.len()).filter(|&place| self.nodes[columns[place]].1 == own).collect();
                 seen.insert((i, c)) && !places.is_empty() && places.into_iter().all(|place| self.converted(at, place, seen))
             }
-            "UNION" => self.listed(i, "QUERIES").is_some_and(|queries| !queries.is_empty() && queries.into_iter().all(|query| self.converted(query, c, seen))),
+            "UNION" => self.listed(i, "QUERIES").is_some_and(|queries| !queries.is_empty() && queries.iter().all(|&query| self.converted(query, c, seen))),
             _ => false,
         }
     }
@@ -620,11 +562,239 @@ impl<'a> Tree<'a> {
                 None => flow.unknown = true,
             },
             "UNION" => match self.listed(i, "QUERIES") {
-                Some(queries) => queries.into_iter().for_each(|query| self.produced(query, c, seen, flow)),
+                Some(queries) => queries.iter().for_each(|&query| self.produced(query, c, seen, flow)),
                 None => flow.unknown = true,
             },
             _ => flow.unknown = true,
         }
+    }
+
+    /// What the tree proves ([`rows`]).
+    pub(crate) fn rows(&self) -> Rows {
+        self.proved(false)
+    }
+
+    /// What the tree proves, with every parameter a value where `valued` ([`rows_with_values`]).
+    fn proved(&self, valued: bool) -> Rows {
+        if self.kind(0) != "QUERY" {
+            return Rows::default();
+        }
+        let nodes: Vec<usize> = (0..self.nodes.len()).filter(|&i| !self.names[i]).collect();
+        // A setting a SETTINGS clause names, the statement's own or a subquery's.
+        let set = |names: &[&str]| nodes.iter().filter_map(|&i| self.nodes[i].1.strip_prefix("SETTINGS ")).flat_map(pairs).any(|(name, _)| names.contains(&name));
+        if set(&[UNMERGED]) {
+            return Rows::default();
+        }
+        let root = fields(self.nodes[0].1);
+        let section = |name: &str| self.section(0, name);
+        let ties = root.contains(&("is_limit_with_ties", "1"));
+        // The LIMIT's first line is its value; under it, the expression it was folded from, where it
+        // was: a value with nothing under it is a number the statement writes.
+        let limit = match section("LIMIT") {
+            None => Some(None),
+            Some(at) => (self.end(at) == at + 2).then(|| constant(self.nodes[at + 1].1)).flatten().map(Some),
+        };
+        let settings = set(&DROPS);
+        let grouped = root.iter().any(|(key, _)| key.starts_with("is_group_by") || *key == "group_by_type") || section("GROUP BY").is_some();
+        let dropped = ["HAVING", "QUALIFY", "OFFSET", "LIMIT BY", "LIMIT BY LIMIT"].iter().any(|s| section(s).is_some());
+        let filled = nodes.iter().any(|&i| self.filled(i));
+        // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
+        // sort's expression stands under the sort's.
+        let under_constant = |k: usize| self.nodes[k].1 == "EXPRESSION" && self.parent(k).is_some_and(|c| self.kind(c) == "CONSTANT");
+        // An aggregate makes the row only where no constant folds it away. In a query that aggregates
+        // with no GROUP BY, what is no aggregate's is a constant, a parameter among them when the
+        // statement runs, whatever stand-in this tree shows for it: so an aggregate is dropped where it
+        // stands in a choice (`if`, `multiIf`, `CASE`) anywhere but its first condition, which every
+        // run reads, and another of its conditions holds no aggregate, since a condition that is a
+        // constant settles the choice before what comes after it, a later condition included; in an
+        // argument of `and`, which the server's passes fold to a constant wherever the constants its
+        // comparisons hold contradict each other, aggregates or not (`count() >= 5 AND count() <= 2`, a
+        // `BETWEEN` whose bounds a parameter crosses); in one of `or` beside one that holds none; in one past an
+        // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
+        // into a constant. Each of those folds only where the call holds a value the server computes,
+        // which it may compute otherwise when the statement runs: a parameter, whose every stand-in and
+        // value the statement's text marks `/*reylo k*/`, a subquery, or any constant the server
+        // computed, with what it was computed from under it (`now()`, which the server computes as it
+        // reads the statement, a subquery's answer). A call of aggregates and of the numbers and
+        // strings the statement writes folds as it is checked as it does when it runs, and the tree
+        // after the passes shows it.
+        let computed = |j: usize| valued || (j..self.end(j)).any(|k| under_constant(k) || (!self.names[k] && (self.nodes[k].1.contains("/*reylo ") || (k != j && self.kind(k) == "QUERY"))));
+        // An aggregate of this query's own: one in a subquery is that query's, and one the server
+        // folded into a constant is a constant.
+        let holds_aggregate = |j: usize| {
+            let mut k = j;
+            while k < self.end(j) {
+                if matches!(self.kind(k), "QUERY" | "UNION") || under_constant(k) {
+                    k = self.end(k);
+                    continue;
+                }
+                if !self.names[k] && function(self.nodes[k].1).is_some_and(|(_, kind)| kind == Some("aggregate")) {
+                    return true;
+                }
+                k += 1;
+            }
+            false
+        };
+        let unconditional = |i: usize| {
+            let mut child = i;
+            loop {
+                let Some(up) = self.parent(child) else { return true };
+                if under_constant(up) {
+                    return false;
+                }
+                if self.kind(up) != "LIST" {
+                    return true;
+                }
+                let Some(arguments) = self.parent(up).filter(|&a| self.nodes[a].1 == "ARGUMENTS") else { return true };
+                let Some(call) = self.parent(arguments) else { return true };
+                let siblings = self.children(up);
+                let place = siblings.iter().position(|&a| a == child).unwrap_or(0);
+                let name = function(self.nodes[call].1).map_or("", |(name, _)| name);
+                let dropped = computed(call) && match self.results(call) {
+                    Some(results) if place > 0 => siblings.iter().filter(|&&a| a != child && !results.contains(&a)).any(|&condition| !holds_aggregate(condition)),
+                    _ => match name {
+                        "and" => true,
+                        "or" => siblings.iter().any(|&other| other != child && !holds_aggregate(other)),
+                        "coalesce" | "ifNull" => siblings[..place].iter().any(|&before| !holds_aggregate(before)),
+                        _ => false,
+                    },
+                };
+                if dropped {
+                    return false;
+                }
+                child = call;
+            }
+        };
+        let aggregated = section("PROJECTION").is_some_and(|at| self.own(at).into_iter().any(|i| function(self.nodes[i].1).is_some_and(|(_, kind)| kind == Some("aggregate")) && unconditional(i)));
+        // An arrayJoin in what the statement computes after it aggregates; one in what it reads, its
+        // tables and its WHERE, multiplies the rows the aggregate takes in.
+        let multiplied = self.children(0).iter().filter(|&&s| !matches!(self.nodes[s].1, "JOIN TREE" | "WHERE" | "PREWHERE")).any(|&s| self.own(s).into_iter().any(|i| function(self.nodes[i].1).is_some_and(|(name, _)| name == "arrayJoin")));
+        let aggregate = aggregated && !multiplied && !grouped && !filled;
+        let at_most_one = aggregate || (!ties && matches!(limit, Some(Some(0 | 1))));
+        let kept = matches!(limit, Some(None)) || matches!(limit, Some(Some(n)) if n >= 1);
+        let one = aggregate && !dropped && !settings && !ties && kept;
+        Rows { at_most_one, one, aggregate }
+    }
+
+    /// Which of the SELECT's columns depend on a parameter ([`flows`]).
+    pub(crate) fn flows(&self, written: &[usize]) -> Option<Vec<Flow>> {
+        let count = self.columns(0)?.len();
+        let within = |from: usize, to: usize| {
+            let mut flow = Flow::default();
+            self.collect(from, to, &mut HashSet::new(), &mut flow);
+            flow
+        };
+        let nodes: Vec<usize> = (0..self.nodes.len()).filter(|&i| !self.names[i]).collect();
+        if nodes.iter().any(|&i| self.nodes[i].1 == "INTERPOLATE" && within(i + 1, self.end(i)).depends()) {
+            return None;
+        }
+        let mut flows: Vec<Flow> = (0..count)
+            .map(|c| {
+                let mut flow = Flow::default();
+                self.produced(0, c, &mut HashSet::new(), &mut flow);
+                flow
+            })
+            .collect();
+        let shown: HashSet<usize> = nodes.iter().filter_map(|&i| self.marker(i)).collect();
+        // A row a WITH FILL adds is of the parameters that bound it, whatever its columns compute.
+        let filled = nodes.iter().any(|&i| self.filled(i)) && !shown.is_empty();
+        if filled || written.iter().any(|k| !shown.contains(k)) {
+            flows.iter_mut().for_each(|flow| flow.unknown = true);
+        }
+        Some(flows)
+    }
+
+    /// What each of the SELECT's columns is computed from ([`operands`]).
+    pub(crate) fn operands(&self) -> Vec<Option<Operands>> {
+        if self.kind(0) != "QUERY" {
+            return Vec::new();
+        }
+        let computed = |item: usize| {
+            let mut operands = Operands::default();
+            self.operands_of(item, &mut operands).map(|_| operands)
+        };
+        self.listed(0, "PROJECTION").unwrap_or_default().iter().map(|&item| computed(item)).collect()
+    }
+
+    /// The values each of the SELECT's columns is one of ([`choices`]).
+    pub(crate) fn choices(&self) -> Vec<Option<Vec<Pick>>> {
+        if self.kind(0) != "QUERY" {
+            return Vec::new();
+        }
+        let root = fields(self.nodes[0].1);
+        let adds_rows = root.iter().any(|&(key, value)| (key, value) == ("is_group_by_with_totals", "1") || key == "group_by_type") || self.listed(0, "ORDER BY").unwrap_or_default().iter().any(|&sort| self.filled(sort));
+        if adds_rows {
+            return vec![None; self.columns(0).map_or(0, |columns| columns.len())];
+        }
+        let chosen = |item: usize| {
+            self.results(item)?;
+            let mut picks = Vec::new();
+            self.picks(item, &mut picks).map(|_| picks)
+        };
+        self.listed(0, "PROJECTION").unwrap_or_default().iter().map(|&item| chosen(item)).collect()
+    }
+
+    /// The names of what the statement reads rows from ([`tables`]).
+    pub(crate) fn tables(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for j in 0..self.nodes.len() {
+            let read = matches!(self.kind(j), "IDENTIFIER" | "TABLE_FUNCTION") && self.parent(j).is_some_and(|p| matches!(self.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION"));
+            // The name is the line's last field, and may hold a comma of its own: `` `sales, archive` ``.
+            let name = [", identifier: ", ", table_function_name: "].into_iter().find_map(|key| self.nodes[j].1.split_once(key)).map(|(_, name)| name);
+            if let Some(name) = name.filter(|&name| read && name != "system.one" && !out.iter().any(|seen| seen == name)) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    /// Which of the SELECT's columns are each a conversion to a type the statement names ([`conversions`]).
+    pub(crate) fn conversions(&self) -> Option<Vec<bool>> {
+        let count = self.columns(0)?.len();
+        Some((0..count).map(|c| self.converted(0, c, &mut HashSet::new())).collect())
+    }
+
+    /// Whether a `SETTINGS` clause of the statement turns the setting `name` on ([`setting`]).
+    pub(crate) fn setting(&self, name: &str) -> bool {
+        let set = |i: usize| self.nodes[i].1.strip_prefix("SETTINGS ").into_iter().flat_map(pairs).any(|(key, value)| key == name && value != "0");
+        (0..self.nodes.len()).any(|i| !self.names[i] && set(i))
+    }
+
+    /// How many `SETTINGS` clauses the tree shows of the statement's own query ([`clauses`]).
+    pub(crate) fn clauses(&self) -> usize {
+        let top = |i: usize| {
+            let mut at = self.parent(i);
+            while let Some(j) = at {
+                if !matches!(self.kind(j), "QUERY" | "UNION" | "QUERIES" | "LIST") {
+                    return false;
+                }
+                at = self.parent(j);
+            }
+            true
+        };
+        (0..self.nodes.len()).filter(|&i| !self.names[i] && self.kind(i) == "SETTINGS" && top(i)).count()
+    }
+
+    /// What each item of the SELECT's list is, of the tree the server builds as it parses it ([`items`]).
+    pub(crate) fn items(&self) -> Option<Vec<Item>> {
+        let mut query = 0;
+        while self.kind(query) == "UNION" {
+            query = *self.listed(query, "QUERIES")?.first()?;
+        }
+        if self.kind(query) != "QUERY" {
+            return None;
+        }
+        let item = |i: usize| {
+            let text = self.nodes[i].1;
+            match self.kind(i) {
+                "MATCHER" => Item::Star,
+                _ if function(text).is_some_and(|(name, _)| name == "untuple") => Item::Star,
+                "IDENTIFIER" => Item::Named,
+                _ if text.split_once(", ").is_some_and(|(_, rest)| rest.starts_with("alias: ")) => Item::Named,
+                _ => Item::Unnamed,
+            }
+        };
+        Some(self.listed(query, "PROJECTION")?.iter().map(|&i| item(i)).collect())
     }
 }
 
@@ -640,31 +810,7 @@ impl<'a> Tree<'a> {
 /// what it computed. `None` where the lines are no query's tree, and where an `INTERPOLATE`
 /// computes with a parameter: it converts what it computes to its column's type, inside the SELECT.
 pub fn flows(lines: &[&str], types: &[String], written: &[usize]) -> Option<Vec<Flow>> {
-    let tree = Tree::read(lines, types)?;
-    let count = tree.columns(0)?.len();
-    let within = |from: usize, to: usize| {
-        let mut flow = Flow::default();
-        tree.collect(from, to, &mut HashSet::new(), &mut flow);
-        flow
-    };
-    let nodes: Vec<usize> = (0..tree.nodes.len()).filter(|&i| !tree.names[i]).collect();
-    if nodes.iter().any(|&i| tree.nodes[i].1 == "INTERPOLATE" && within(i + 1, tree.end(i)).depends()) {
-        return None;
-    }
-    let mut flows: Vec<Flow> = (0..count)
-        .map(|c| {
-            let mut flow = Flow::default();
-            tree.produced(0, c, &mut HashSet::new(), &mut flow);
-            flow
-        })
-        .collect();
-    let shown: HashSet<usize> = nodes.iter().filter_map(|&i| tree.marker(i)).collect();
-    // A row a WITH FILL adds is of the parameters that bound it, whatever its columns compute.
-    let filled = nodes.iter().any(|&i| tree.filled(i)) && !shown.is_empty();
-    if filled || written.iter().any(|k| !shown.contains(k)) {
-        flows.iter_mut().for_each(|flow| flow.unknown = true);
-    }
-    Some(flows)
+    Tree::read(lines, types)?.flows(written)
 }
 
 /// What each of a SELECT's columns is computed from, where it is one operand or is computed from
@@ -672,12 +818,7 @@ pub fn flows(lines: &[&str], types: &[String], written: &[usize]) -> Option<Vec<
 /// remainder, a negation, an absolute value. `None` of a column anything else computes, and of
 /// every column where the lines are no one query's tree.
 pub fn operands(lines: &[&str], types: &[String]) -> Vec<Option<Operands>> {
-    let Some(tree) = Tree::read(lines, types).filter(|tree| tree.kind(0) == "QUERY") else { return Vec::new() };
-    let computed = |item: usize| {
-        let mut operands = Operands::default();
-        tree.operands(item, &mut operands).map(|_| operands)
-    };
-    tree.listed(0, "PROJECTION").unwrap_or_default().into_iter().map(computed).collect()
+    Tree::read(lines, types).map(|tree| tree.operands()).unwrap_or_default()
 }
 
 /// The values each of a SELECT's columns is one of, where the column is a choice between values:
@@ -687,18 +828,7 @@ pub fn operands(lines: &[&str], types: &[String]) -> Vec<Option<Operands>> {
 /// the choice: the rows its own WITH FILL adds, and those of its totals, rollup, cube or grouping
 /// sets. A query it reads from may add rows, each of which the choice is computed for.
 pub fn choices(lines: &[&str]) -> Vec<Option<Vec<Pick>>> {
-    let Some(tree) = Tree::read(lines, &[]).filter(|tree| tree.kind(0) == "QUERY") else { return Vec::new() };
-    let root = fields(tree.nodes[0].1);
-    let adds_rows = root.iter().any(|&(key, value)| (key, value) == ("is_group_by_with_totals", "1") || key == "group_by_type") || tree.listed(0, "ORDER BY").unwrap_or_default().into_iter().any(|sort| tree.filled(sort));
-    if adds_rows {
-        return vec![None; tree.columns(0).map_or(0, |columns| columns.len())];
-    }
-    let chosen = |item: usize| {
-        tree.results(item)?;
-        let mut picks = Vec::new();
-        tree.picks(item, &mut picks).map(|_| picks)
-    };
-    tree.listed(0, "PROJECTION").unwrap_or_default().into_iter().map(chosen).collect()
+    Tree::read(lines, &[]).map(|tree| tree.choices()).unwrap_or_default()
 }
 
 /// The names of what a statement reads rows from, as it writes them, from the tree the server
@@ -708,18 +838,7 @@ pub fn choices(lines: &[&str]) -> Vec<Option<Vec<Pick>>> {
 /// function's name name no table. `system.one`, the table of one row a query with no FROM reads,
 /// is left out: every query reads its row.
 pub fn tables(lines: &[&str]) -> Vec<String> {
-    let Some(tree) = Tree::read(lines, &[]) else { return Vec::new() };
-    let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-    let mut out: Vec<String> = Vec::new();
-    for j in 0..tree.nodes.len() {
-        let read = matches!(tree.kind(j), "IDENTIFIER" | "TABLE_FUNCTION") && parent(j).is_some_and(|p| matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION"));
-        // The name is the line's last field, and may hold a comma of its own: `` `sales, archive` ``.
-        let name = [", identifier: ", ", table_function_name: "].into_iter().find_map(|key| tree.nodes[j].1.split_once(key)).map(|(_, name)| name);
-        if let Some(name) = name.filter(|&name| read && name != "system.one" && !out.iter().any(|seen| seen == name)) {
-            out.push(name.to_string());
-        }
-    }
-    out
+    Tree::read(lines, &[]).map(|tree| tree.tables()).unwrap_or_default()
 }
 
 /// Which of a SELECT's columns are each a conversion to a type the statement names, a `CAST` at
@@ -727,9 +846,7 @@ pub fn tables(lines: &[&str]) -> Vec<String> {
 /// whatever value a parameter the server read as a constant has. `None` where the lines are no
 /// query's tree.
 pub fn conversions(lines: &[&str]) -> Option<Vec<bool>> {
-    let tree = Tree::read(lines, &[])?;
-    let count = tree.columns(0)?.len();
-    Some((0..count).map(|c| tree.converted(0, c, &mut HashSet::new())).collect())
+    Tree::read(lines, &[])?.conversions()
 }
 
 /// Whether a `SETTINGS` clause of the statement turns the setting `name` on, to any value but 0, as
@@ -738,9 +855,7 @@ pub fn conversions(lines: &[&str]) -> Option<Vec<bool>> {
 /// refusal, and none is read as turning it off. `None` where the lines are no query's tree, which
 /// may set it either way.
 pub fn setting(lines: &[&str], name: &str) -> Option<bool> {
-    let tree = Tree::read(lines, &[])?;
-    let set = |i: usize| tree.nodes[i].1.strip_prefix("SETTINGS ").into_iter().flat_map(pairs).any(|(key, value)| key == name && value != "0");
-    Some((0..tree.nodes.len()).any(|i| !tree.names[i] && set(i)))
+    Some(Tree::read(lines, &[])?.setting(name))
 }
 
 /// How many `SETTINGS` clauses the tree shows of the statement's own query, or of the queries of
@@ -749,19 +864,7 @@ pub fn setting(lines: &[&str], name: &str) -> Option<bool> {
 /// how many its parse has; a subquery's clause it keeps, and writes again at each place the
 /// subquery is read. `None` where the lines are no query's tree.
 pub fn clauses(lines: &[&str]) -> Option<usize> {
-    let tree = Tree::read(lines, &[])?;
-    let parent = |i: usize| (0..i).rev().find(|&j| tree.nodes[j].0 + 2 == tree.nodes[i].0);
-    let top = |i: usize| {
-        let mut at = parent(i);
-        while let Some(j) = at {
-            if !matches!(tree.kind(j), "QUERY" | "UNION" | "QUERIES" | "LIST") {
-                return false;
-            }
-            at = parent(j);
-        }
-        true
-    };
-    Some((0..tree.nodes.len()).filter(|&i| !tree.names[i] && tree.kind(i) == "SETTINGS" && top(i)).count())
+    Some(Tree::read(lines, &[])?.clauses())
 }
 
 /// What each item of a SELECT's list is, from the server's tree of the statement as it parses it,
@@ -770,25 +873,7 @@ pub fn clauses(lines: &[&str]) -> Option<usize> {
 /// the name it is written as. Of a set operation, its first query's: its columns are named by
 /// that query. `None` where the lines are no such tree.
 pub fn items(lines: &[&str]) -> Option<Vec<Item>> {
-    let tree = Tree::read(lines, &[])?;
-    let mut query = 0;
-    while tree.kind(query) == "UNION" {
-        query = *tree.listed(query, "QUERIES")?.first()?;
-    }
-    if tree.kind(query) != "QUERY" {
-        return None;
-    }
-    let item = |i: usize| {
-        let text = tree.nodes[i].1;
-        match tree.kind(i) {
-            "MATCHER" => Item::Star,
-            _ if function(text).is_some_and(|(name, _)| name == "untuple") => Item::Star,
-            "IDENTIFIER" => Item::Named,
-            _ if text.split_once(", ").is_some_and(|(_, rest)| rest.starts_with("alias: ")) => Item::Named,
-            _ => Item::Unnamed,
-        }
-    };
-    Some(tree.listed(query, "PROJECTION")?.into_iter().map(item).collect())
+    Tree::read(lines, &[])?.items()
 }
 
 /// The lines of one of the engine's stand-ins of a column as the server's tree writes them,
@@ -1362,6 +1447,48 @@ mod tests {
         assert_eq!(depends(&other.lines().collect::<Vec<_>>(), &[]), Some(vec![true, true]));
     }
 
+    #[test]
+    fn a_node_s_lines_parent_and_children_are_those_its_indentation_says() {
+        // Shapes drawn from a fixed seed, each line at most a level under the one before it, as
+        // `Tree::read` holds them.
+        let mut seed: u64 = 7;
+        let mut draw = |bound: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % bound
+        };
+        for _ in 0..1000 {
+            let mut depths = vec![0];
+            for _ in 0..draw(60) {
+                let last = depths[depths.len() - 1];
+                depths.push(2 + 2 * draw(last / 2 + 1));
+            }
+            let lines: Vec<String> = depths.iter().enumerate().map(|(i, &depth)| format!("{:depth$}LIST id: {i}", "")).collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let tree = Tree::of(&lines, &[]);
+            let count = depths.len();
+            for i in 0..count {
+                let end = (i + 1..count).find(|&j| depths[j] <= depths[i]).unwrap_or(count);
+                assert_eq!(tree.end(i), end);
+                assert_eq!(tree.children(i), (i + 1..end).filter(|&j| depths[j] == depths[i] + 2).collect::<Vec<_>>());
+                assert_eq!(tree.parent(i), (0..i).rev().find(|&k| depths[k] + 2 == depths[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tree_read_with_its_placeholders_types_answers_the_rest_as_one_read_without() {
+        // A write's SELECT is read once, with the types, for every question of it: those no
+        // placeholder's type decides, a choice of texts, a conversion and a SETTINGS clause.
+        let chosen = format!("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 String\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: String\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n{}\n            CONSTANT id: 20, constant_value: 'paid', constant_value_type: String\n            CONSTANT id: 21, constant_value: 'new', constant_value_type: String\n  JOIN TREE\n    TABLE id: 30, table_name: app.t\n  SETTINGS max_threads=1 cast_keep_nullable=1", stand_in(12, 10, "UInt8", 0));
+        let (_, converted, ..) = FLOWS[7];
+        for (tree, types) in [(chosen.as_str(), &["UInt8"][..]), (converted, &["UInt64", "String", "UInt64"][..])] {
+            let lines: Vec<&str> = tree.lines().collect();
+            let types = typed(types);
+            let (with, without) = (Tree::read(&lines, &types).unwrap(), Tree::read(&lines, &[]).unwrap());
+            let answers = |tree: &Tree| (tree.conversions(), tree.choices(), tree.clauses(), tree.setting("cast_keep_nullable"));
+            assert_eq!(answers(&with), answers(&without), "{tree}");
+        }
+    }
 
     #[test]
     fn a_result_that_is_more_than_rows_or_written_otherwise_is_refused() {

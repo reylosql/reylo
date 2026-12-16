@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import reylo from "../src/vite.ts";
 import { tooling } from "../src/tooling-loader.ts";
 import { DatabaseSync } from "node:sqlite";
-import { closeSessions } from "./helpers.ts";
+import { closeSessions, workspace } from "./helpers.ts";
 
 test("a plugin instance refuses concurrent bounded builds", async () => {
   const plugin = reylo();
@@ -265,6 +265,48 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   // A project's own file by that name is the project's.
   writeFileSync(join(root, "embedded-migrations.ts"), "export const mine = 1;\n");
   assert.equal(await load(join(root, "embedded-migrations.ts")), null);
+});
+
+// An app or test package of a workspace runs the migrations another package owns, which the
+// plugin's `project` option names, relative to Vite's root; a project there with no migrations
+// fails the build.
+test("reylo/vite takes the migrations of the project its project option names, and fails the build where it names none", async (t) => {
+  const { db, app } = workspace();
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const load = (plugin: ReturnType<typeof reylo>) => plugin.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder) as Promise<{ code: string } | null>;
+  const named = reylo({ project: "../../packages/db" });
+  named.configResolved({ root: app });
+  assert.match((await load(named))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  const own = reylo();
+  own.configResolved({ root: app });
+  assert.equal((await load(own))?.code, "export const embedded = undefined;\nexport const files = undefined;\n");
+  // Rolldown run outside Vite reads the path from its own working directory, which a workspace
+  // build sets to the package it builds; Vite's root, where there is one, wins over it.
+  const rolldown = reylo({ project: "../../packages/db" });
+  rolldown.options({ cwd: app });
+  assert.match((await load(rolldown))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  // The next build of the same plugin, with no working directory of its own, reads the process's,
+  // here a directory of the fixture's from which the relative path names none.
+  t.mock.method(process, "cwd", () => join(db, "reylo"), { times: 1 });
+  rolldown.options({});
+  await assert.rejects(load(rolldown), /which is not a directory/);
+  const vite = reylo({ project: "../../packages/db" });
+  vite.configResolved({ root: app });
+  vite.options({ cwd: join(db, "reylo") });
+  assert.match((await load(vite))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
+  const none = reylo({ project: "." });
+  none.configResolved({ root: app });
+  await assert.rejects(load(none), /^Error: reylo: The project option names .*migrator, and its project has no migrations directory/);
+  // A key it doesn't take, or a value that isn't a path, is refused where the plugin is made.
+  assert.throws(() => reylo({ migrations: db } as never), /takes no "migrations" option/);
+  assert.throws(() => reylo({ project: 1 } as never), /the project option is a directory/);
+});
+
+// Vitest loads a package from node_modules with Node's own loader, which no plugin sees: the
+// plugin has it run reylo through the plugins, so tests fill the placeholder as a build does.
+test("reylo/vite has Vitest run reylo through the plugins, unless the config already inlines every dependency", () => {
+  assert.deepEqual(reylo().config().test, { server: { deps: { inline: ["reylo"] } } });
+  assert.equal(reylo().config({ test: { server: { deps: { inline: true } } } }).test, undefined);
 });
 
 // Rollup and Rolldown run Vite's plugin as it is: their entry points name the same function.
