@@ -444,6 +444,68 @@ test("reylo generate:typescript and the type check keep one entry for a SQLite s
   }
 });
 
+const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
+
+test("the type check and the generators open the SQLite file the app opens, where a `..` climbs out of a linked directory", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "reylo-climb-")));
+  const real = join(base, "b", "proj");
+  const link = join(base, "a", "link");
+  for (const dir of ["a", "b/proj/src", "elsewhere/v1"]) mkdirSync(join(base, dir), { recursive: true });
+  symlinkSync(real, link, "dir");
+  symlinkSync(join(base, "elsewhere", "v1"), join(real, "current"), "dir");
+  // Each database's one column says where it is.
+  for (const [dir, column] of [["a", "beside_link"], ["b", "beside_project"], ["elsewhere", "beside_target"], ["b/proj", "in_project"]] as const) {
+    const db = new DatabaseSync(join(base, dir, "shared.db"));
+    db.exec(`create table places (${column} integer not null)`);
+    db.close();
+  }
+  writeFileSync(join(real, "package.json"), "{}");
+  writeFileSync(join(real, "src", "q.sql"), "select * from places\n");
+  // POSIX follows a link before the `..` after it, and Windows takes the `..` from the path as text.
+  const [climbed, after] = process.platform === "win32" ? ["beside_link", "in_project"] : ["beside_project", "beside_target"];
+  for (const [root, path, column] of [
+    [link, "../shared.db", climbed],
+    [real, "../shared.db", "beside_project"],
+    [real, "current/../shared.db", after],
+    [link, "./shared.db", "in_project"],
+    [real, `${base}/a/shared.db`, "beside_link"],
+    [real, `${base}/a/link/../shared.db`, climbed],
+  ] as const) {
+    const app = spawnSync(process.execPath, ["--no-warnings", "-e", `const { DatabaseSync } = require("node:sqlite"); process.stdout.write(new DatabaseSync(${JSON.stringify(path)}).prepare("select name from pragma_table_info('places')").get().name)`], { cwd: root, encoding: "utf8" });
+    assert.equal(app.stdout, column, `the app on ${path} from ${root}: ${app.stderr}`);
+    for (const url of [`file:${path}`, `sqlite:${path}`, `sqlite:${path}?mode=ro`]) {
+      // A cache of its own, so that each opens the database itself.
+      rmSync(join(real, "reylo"), { recursive: true, force: true });
+      writeFileSync(join(real, ".env"), `DATABASE_URL=${url}\n`);
+      const session = await Session.open(root, {});
+      const checked = await session.analyze("select * from places\n");
+      await session.close();
+      assert.ok(checked.ok, checked.ok ? "" : checked.message);
+      assert.deepEqual([checked.source, checked.analysis.columns.map((c) => c.name)], ["database", [column]], `the type check on ${url} from ${root}`);
+      for (const [command, out] of GENERATORS) {
+        rmSync(join(real, "reylo"), { recursive: true, force: true });
+        const run = reylo(root, [command, "src", "--out", out]);
+        assert.equal(run.status, 0, run.err);
+        assert.match(readFileSync(join(real, out), "utf8"), new RegExp(`\\b${column}\\b`), `${command} on ${url} from ${root}`);
+      }
+    }
+  }
+  // Two absolute URLs that can open two databases keep an entry each, whoever writes it.
+  rmSync(join(real, "reylo"), { recursive: true, force: true });
+  const entries = new Set<string>();
+  for (const path of [`${base}/a/shared.db`, `${base}/a/link/../shared.db`]) {
+    writeFileSync(join(real, ".env"), `DATABASE_URL=file:${path}\n`);
+    const session = await Session.open(real, {});
+    const checked = await session.analyze("select * from places\n");
+    await session.close();
+    assert.ok(checked.ok);
+    entries.add(basename(checked.entry));
+    for (const [command, out] of GENERATORS) assert.equal(reylo(real, [command, "src", "--out", out]).status, 0);
+  }
+  assert.equal(entries.size, 2);
+  assert.deepEqual(new Set(readdirSync(join(real, "reylo", ".cache", "queries"))), entries);
+});
+
 test("the help reylo generate:typescript and reylo play print fits 80 columns, as the native commands' does", () => {
   const tsHelp = reylo(ROOT, ["generate:typescript", "--help"]);
   assert.equal(tsHelp.status, 0, tsHelp.err);

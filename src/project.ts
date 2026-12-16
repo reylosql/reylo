@@ -805,6 +805,8 @@ export function sqliteUrlProblem(url: string): string | undefined {
  * in-memory database (`sqlite_path` in engine/core/src/url.rs; both are held to
  * sqlite-url-cases.json): the query and the fragment are no part of the path, which is
  * percent-decoded, and `:memory:` under any scheme, or a `mode=memory` option, is the in-memory database.
+ * A `..` stays as written, for the system to resolve: it follows a link before the `..` after it, so
+ * that the file is the one the app's own driver, the binary and the migrations open.
  */
 export function sqlitePath(url: string, baseDir: string): string {
   const [written, query] = queryOf(url);
@@ -812,8 +814,9 @@ export function sqlitePath(url: string, baseDir: string): string {
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
   const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
-  if (raw === ":memory:") return raw;
-  return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  const parts = raw.split(sep === "\\" ? /[\\/]/ : "/").filter((part) => part !== "" && part !== ".");
+  return parts.reduce((path, part) => `${path.endsWith(sep) ? path : path + sep}${part}`, resolve(baseDir));
 }
 
 /**
