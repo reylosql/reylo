@@ -11,6 +11,7 @@ import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.
 import { ParameterError, readNumber, type Kind, type Readers } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
+import type { Plan } from "./codecs.ts";
 
 // What marks a column, a fragment and a clause: registered symbols, which no JSON a request carries
 // can hold, so a value the app binds is never read as SQL, and a query another copy of reylo built
@@ -256,13 +257,16 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // names: the SQL it writes is a stand-in, which the placeholder replaces once the text is whole, so
   // that each placeholder's mark is its own and never a `?` or a `$1` inside a column's name.
   const taken = new Set(base.order);
-  const bind = (v: unknown, kind: Kind, name: string): string => {
+  // The cast written around each bound value's placeholder, in the order they stand in the text.
+  const casts: (readonly [string, string] | undefined)[] = [];
+  const bind = (v: unknown, kind: Kind, name: string, type?: EngineType, codec?: Plan, cast?: readonly [string, string]): string => {
+    casts.push(cast);
     let bound = `with.${name}`;
     for (let n = 2; taken.has(bound); n++) bound = `with.${name}.${n}`;
     taken.add(bound);
     order.push(bound);
     fixed[bound] = v;
-    inputs[bound] = { type: { kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType, kind, nullable: true };
+    inputs[bound] = { type: type ?? ({ kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType), kind, nullable: true, ...(codec === undefined ? {} : { codec }) };
     return STAND_IN;
   };
   // A fragment's text read as its database reads it: a value written inside a string, a quoted name
@@ -293,11 +297,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       else if (v !== null && typeof v === "object" && Symbol.for("reylo.module") in v) reject(`A ${stage} holds a query at its value ${i + 1}: a clause binds values, so write a subquery as SQL in the fragment.`);
       // A fragment's value has no SQL type of its own, so it goes to the driver as it is: a Date,
       // a decimal or an object reaches each driver as one of its own choosing (node:sqlite reads an
-      // object as its named parameters), so the app writes the text it means.
+      // object as its named parameters), so the app writes the text it means. A value whose class
+      // is a codec's type (a Temporal value, a decimal library's) names its type, and binds as a
+      // parameter of that type takes it, through the codecs' run time its module passes.
       else {
-        const what = unbindable(v, dialect);
-        if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
-        out += bind(v, "unknown", `${stage}.${i + 1}`);
+        const binding = query.codecRuntime?.bindingOf?.(v, dialect);
+        if (typeof binding === "object") out += bind(v, binding.kind, `${stage}.${i + 1}`, binding.type, binding.plan, binding.cast);
+        else {
+          const what = binding ?? unbindable(v, dialect);
+          if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value, and a value of a type js.codecs gives (a Temporal value, a decimal library's) where the query returns or takes one and its database has a column of that type. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
+          out += bind(v, "unknown", `${stage}.${i + 1}`);
+        }
       }
       out += strings[i + 1] ?? "";
     });
@@ -329,15 +339,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   if (limited) text += ` limit ${bind(rows(limited[CLAUSE].n, "limit()"), "int", "limit")}`;
   else if (offsetted && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
   if (offsetted) text += ` offset ${bind(rows(offsetted[CLAUSE].n, "offset()"), "int", "offset")}`;
-  // Each stand-in as the dialect's placeholder, its mark at its place in the text, which a driver
-  // that takes the statement in pieces or writes values into it reads.
+  // Each stand-in as the dialect's placeholder, inside the cast its value takes, its mark at its
+  // place in the text, which a driver that takes the statement in pieces or writes values into it reads.
   const head = opening.length + inner.length;
   let written = text.slice(0, head);
   for (const [i, piece] of text.slice(head).split(STAND_IN).entries()) {
     if (i > 0) {
       const placeholder = dialect === "postgres" ? `$${++next}` : "?";
+      const [before, after] = casts[i - 1] ?? ["", ""];
+      written += before;
       marks.push([written.length, written.length + placeholder.length]);
-      written += placeholder;
+      written += placeholder + after;
     }
     written += piece;
   }
@@ -378,7 +390,9 @@ function unbindable(v: unknown, dialect: "postgres" | "mysql" | "sqlite"): strin
   if (Object.prototype.toString.call(v) === "[object Uint8Array]") return undefined;
   // A Postgres array may nest, for a column of more than one dimension.
   if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
-  return v instanceof Date ? "a Date" : "an object";
+  if (v instanceof Date) return "a Date";
+  const temporal = /^\[object (Temporal\.\w+)\]$/.exec(Object.prototype.toString.call(v));
+  return temporal ? `a ${temporal[1]}` : "an object";
 }
 
 /** What a reading of SQL text found: which characters are code, the comments, and whether it ends in code, in a line comment, or inside a string, a quoted name or a block comment. */

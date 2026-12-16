@@ -298,10 +298,11 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
         return Err("no database: set direct_url in .reylo.yaml, or DATABASE_URL".into());
     }
     let dialect = reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
-    reylo_migrate::exclude::check(&project.config.migrate.exclude, dialect)?;
-    let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
+    let exclude = project.exclude()?;
+    reylo_migrate::exclude::check(exclude, dialect)?;
+    let shadow_url = project.shadow_url()?.map(str::to_string);
     // The project's own files, in the directory `dir` names (`reylo`).
-    let home = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
+    let home = project.home()?;
     let schema_sql = home.join("schema.sql");
     Ok(Options {
         url,
@@ -313,7 +314,7 @@ fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
         cache: home.join(".cache"),
         root: project.root.clone(),
         embedded: None,
-        exclude: project.config.migrate.exclude.clone(),
+        exclude: exclude.clone(),
         strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
         drift_check: true,
     })

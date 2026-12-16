@@ -23,7 +23,10 @@ pub struct Found {
 /// one, so a folder named `reylo` in a tree with neither is read. Each project is resolved once.
 struct Homes {
     env: std::collections::HashMap<String, String>,
-    of: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
+    /// Each project's Reylo directory, by its key ([`Homes::project`]), None where its file names
+    /// none, or why it can't be told: a variable nothing sets in its `dir`, or one its file can't be
+    /// read without. A search that read its files would read its migrations as queries.
+    of: std::cell::RefCell<std::collections::HashMap<PathBuf, Result<Option<PathBuf>, String>>>,
 }
 
 impl Default for Homes {
@@ -38,14 +41,38 @@ impl Default for Homes {
 }
 
 impl Homes {
-    fn is_home(&self, dir: &Path) -> bool {
-        use reylo_engine::project::{find, project_package, Project};
-        let Some(parent) = dir.parent() else { return false };
+    /// The project the directory `dir` belongs to, by its project file, else its package's directory,
+    /// as the engine finds it.
+    fn project(&self, dir: &Path) -> Option<PathBuf> {
+        use reylo_engine::project::{find, project_package};
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
-        let Some(key) = find(parent, parent, &self.env).or_else(|| project_package(parent, &self.env)) else { return false };
+        find(dir, dir, &self.env).or_else(|| project_package(dir, &self.env))
+    }
+
+    /// The Reylo directory of the project the directory `from` belongs to ([`Homes::of`]).
+    fn home(&self, from: &Path) -> Result<Option<PathBuf>, String> {
+        use reylo_engine::project::Project;
+        let Some(key) = self.project(from) else { return Ok(None) };
         let mut of = self.of.borrow_mut();
-        let home = of.entry(key).or_insert_with(|| Project::resolve(parent, self.env.clone()).ok().map(|project| normal(&crate::analysis::home_of(&project))));
-        home.as_deref() == Some(dir)
+        of.entry(key)
+            .or_insert_with(|| match Project::read_from(from, from, self.env.clone()) {
+                Ok(project) => project.home().map(|home| Some(normal(&home))),
+                Err(unread) if unread.unset => Err(unread.message),
+                // A project file that can't be read for anything else names no directory, as its project has no files of its own to leave out.
+                Err(_) => Ok(None),
+            })
+            .clone()
+    }
+
+    /// Why a search that read `files` can't go on: one of them is a project's whose Reylo directory
+    /// can't be told.
+    fn untold(&self, files: &[PathBuf]) -> Option<String> {
+        let dirs: std::collections::BTreeSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
+        dirs.into_iter().find_map(|dir| self.home(dir).err())
+    }
+
+    fn is_home(&self, dir: &Path) -> bool {
+        dir.parent().and_then(|parent| self.home(parent).ok().flatten()).as_deref() == Some(dir)
     }
 }
 
@@ -61,7 +88,9 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
     if full.is_dir() {
         search(&full, &mut found, &homes);
     } else if full.exists() {
+        // A file named outright is read as named.
         found.files.push(full);
+        return Ok(found);
     } else if is_glob(path) {
         let root = normal(&cwd.join(glob_root(path)));
         let rest = path[glob_root(path).len()..].trim_start_matches(std::path::is_separator);
@@ -95,6 +124,10 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
         }
     } else {
         return Err(format!("{path} does not exist"));
+    }
+    // Only where a file the search read is that project's: a project git ignores whole reads none.
+    if let Some(why) = homes.untold(&found.files) {
+        return Err(why);
     }
     sorted(&mut found.files);
     sorted(&mut found.ignored);
@@ -325,6 +358,49 @@ mod tests {
         let dir = tree();
         assert_eq!(names(&dir, sql_files("src/**/*.sql", &dir).unwrap().files), ["src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
         assert_eq!(names(&dir, sql_files("src/u*", &dir).unwrap().files), ["src/users/get.sql"]);
+    }
+
+    #[test]
+    fn a_search_whose_reylo_directory_names_a_variable_nothing_sets_is_refused() {
+        let dir = std::env::temp_dir().join(format!("reylo-files-untold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [("package.json", "{}"), (".reylo.yaml", "dir: ${REYLO_FILES_TEST_NO_DIR}\n"), ("db/migrations/1_init.sql", "create table t (id int);"), ("q/get.sql", "select 1")] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        // Its migrations would otherwise be read as queries; a path named outright is read as before.
+        assert!(sql_files(".", &dir).unwrap_err().contains("\"dir\" names ${REYLO_FILES_TEST_NO_DIR}"));
+        // A statement at the search's own root is the project's too, with no directory below it.
+        let root = dir.join("root-only");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
+        std::fs::write(root.join("q.sql"), "select 1").unwrap();
+        assert!(sql_files(".", &root).unwrap_err().contains("\"dir\" names ${REYLO_FILES_TEST_NO_DIR}"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(names(&dir, sql_files("q/get.sql", &dir).unwrap().files), ["q/get.sql"]);
+        // So is a file the project can't be read without, for its env files or a key that isn't text.
+        for yaml in ["env: [.env.${REYLO_FILES_TEST_NO_STAGE}]\n", "migrate:\n  strict_checks: ${REYLO_FILES_TEST_NO_STRICT}\n"] {
+            std::fs::write(dir.join(".reylo.yaml"), yaml).unwrap();
+            assert!(sql_files(".", &dir).unwrap_err().contains("names ${REYLO_FILES_TEST_NO_"), "{yaml}");
+        }
+        // A project the search reads no file of is no reason to refuse it.
+        std::fs::remove_dir_all(dir.join("q")).unwrap();
+        std::fs::remove_dir_all(dir.join("db")).unwrap();
+        std::fs::write(dir.join("other.sql"), "select 1").unwrap();
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(nested.join("reylo/migrations")).unwrap();
+        std::fs::write(nested.join("package.json"), "{}").unwrap();
+        std::fs::write(nested.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "dir: db\n").unwrap();
+        assert_eq!(names(&dir, sql_files(".", &dir).unwrap().files), ["other.sql"]);
+        // Nor is a project whose files the search reads none of, though they lie below it: those of a package of its own are that package's.
+        std::fs::write(dir.join(".reylo.yaml"), "dir: ${REYLO_FILES_TEST_NO_DIR}\n").unwrap();
+        std::fs::remove_file(dir.join("other.sql")).unwrap();
+        std::fs::write(nested.join(".reylo.yaml"), "dir: db\n").unwrap();
+        std::fs::write(nested.join("q.sql"), "select 1").unwrap();
+        assert_eq!(names(&dir, sql_files(".", &dir).unwrap().files), ["nested/q.sql"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

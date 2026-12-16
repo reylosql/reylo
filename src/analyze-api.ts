@@ -64,7 +64,8 @@ async function analyzeOn(dialect: Database, target: string, sql: string, strict:
     }
     try {
       await current(entry, c);
-      const analysis = await c.analyze(sql);
+      // A descriptor holds no notes, so the plan that gives the hover its notes is left out.
+      const analysis = await c.analyze(sql, { scans: false });
       return descriptor(sql, dialect, c.version, analysis, await untyped(await engine(dialect), sql, dialect, analysis, strict));
     } catch (e) {
       if (e instanceof Unreachable || e instanceof NotMysql) {

@@ -9,7 +9,9 @@ import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
 import { CLAUSE, countClause, readMode, type Clause } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
-import { ParameterError } from "../src/values.ts";
+import { definePostgresQuery } from "../src/module.ts";
+import { ParameterError, readNumber } from "../src/values.ts";
+import { Decimal } from "decimal.js";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
 /** A query with its `$` columns, as an import or `defineQuery` gives one. */
@@ -396,7 +398,7 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     assert.deepEqual((await q.extend(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
     assert.deepEqual((await q.extend(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
     // A Date's SQL type is the app's to write, so a fragment takes its text.
-    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes as one value\. Bind its text, as JSON\.stringify\(value\), date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
+    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes as one value, and a value of a type js\.codecs gives \(a Temporal value, a decimal library's\) where the query returns or takes one and its database has a column of that type\. Bind its text, as JSON\.stringify\(value\), date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();
     await closeSessions();
@@ -506,3 +508,111 @@ async function types(q: Queried<{ team_id: number }, Post, "many", "sqlite">, on
   void [same, total, counted, rows];
 }
 void types;
+
+// js.codecs' types (src/codecs.ts): a value whose class is one names its type, and a clause binds it as a parameter of that type takes it.
+const Temporal: any = (globalThis as any).Temporal;
+
+type Event = { id: number; starts_at: unknown; day: unknown; local: unknown; span: unknown; price: unknown };
+
+/** The query a build step writes for `select id, starts_at, day, local, span, price from events` in a project whose js.codecs give each date and time its Temporal class and a decimal decimal.js's. */
+function events<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Queried<{}, Event, "many", D> {
+  const statement = "select id, starts_at, day, local, span, price from events";
+  const instant = dialect === "postgres";
+  return defineQuery<{}, Event, "many", D>({
+    dialect,
+    sql: statement,
+    params: [],
+    text: statement,
+    order: [],
+    columns: [["id", "int"], ["starts_at", instant ? "timestamptz" : "timestamp"], ["day", "date"], ["local", "timestamp"], ["span", instant ? "interval" : "text"], ["price", "decimal"]],
+    ...(dialect === "sqlite" ? {} : { codecs: { starts_at: instant ? "instant" : "datetime", day: "date", local: "datetime", span: "duration", price: "decimal:decimal.js" } }),
+    libraries: { decimal: Decimal },
+    cardinality: "many",
+    readOnly: true,
+    outer: {},
+    source: "events.sql",
+  });
+}
+
+test("a clause refuses a value of a codec's type where its database has no column of that type, or an array mixes it with others", () => {
+  const day = Temporal.PlainDate.from("2026-06-01");
+  const rule = /a clause binds a string, a number, a bigint, a boolean, null or bytes(, or an array of them,)? as one value, and a value of a type js\.codecs gives \(a Temporal value, a decimal library's\) where the query returns or takes one and its database has a column of that type\./;
+  const lite = events("sqlite");
+  assert.throws(() => lite.extend(where`${lite.$day} = ${day}`), (e: Error) => e.message.startsWith("events.sql: A filter binds a Temporal.PlainDate at its value 2: ") && rule.test(e.message));
+  const my = events("mysql");
+  // MySQL keeps no instant: its TIMESTAMP is the session's wall-clock time, a Temporal.PlainDateTime.
+  assert.throws(() => my.extend(where`${my.$starts_at} >= ${Temporal.Instant.from("2026-01-01T00:00:00Z")}`), /A filter binds a Temporal\.Instant at its value 2: /);
+  my.extend(where`${my.$starts_at} >= ${Temporal.PlainDateTime.from("2026-01-01T00:00")}`);
+  const pg = events("postgres");
+  assert.throws(() => pg.extend(where`${pg.$day} = any(${[day, "2026-06-01"]}::date[])`), /A filter binds an array holding values of more than one type at its value 2: /);
+  // A module whose statement holds no value of a codec's type passes no codecs' run time, so its clauses bind none.
+  const bare = definePostgresQuery<{}, { n: number }, "many">({ sql: "select 1 as n", params: [], columns: [["n", "int"]], readers: { int: readNumber }, cardinality: "many", outer: {} }) as unknown as Queried<{}, { n: number }, "many", "postgres">;
+  assert.throws(() => bare.extend(where`${bare.$n} > ${day}`), (e: Error) => e.message.startsWith("A filter binds a Temporal.PlainDate at its value 2: ") && rule.test(e.message));
+});
+
+test("Postgres: a clause binds a value of a codec's type as a parameter of that type takes it", { skip: pgLive }, async () => {
+  const { sql: db, drop } = await postgresDatabase(
+    "clause_codecs",
+    `create table events (id int primary key, starts_at timestamptz not null, day date not null, local timestamp not null, span interval not null, price numeric not null);
+    insert into events values (1, '2026-01-01 00:00:00Z', '2026-01-01', '2026-01-01 09:00', '1 hour', 1.50), (2, '2026-06-01 12:00:00.5Z', '2026-06-01', '2026-06-01 18:00', '2 days', 20), (3, '10000-01-01 00:00:00Z', '10000-01-01', '10000-01-01 00:00', '3 years', 1e30);`,
+  );
+  try {
+    const q = events("postgres");
+    const ids = async (...clauses: Clause[]) => ((await [...clauses, orderBy`${q.$id}`].reduce((v: any, c) => v.extend(c), q).run(db)) as Event[]).map((r) => r.id);
+    const rows = await q.extend(orderBy`${q.$id}`).run(db);
+    assert.ok(rows.every((r) => Temporal.Instant.prototype.isPrototypeOf(r.starts_at) && Temporal.PlainDate.prototype.isPrototypeOf(r.day) && r.price instanceof Decimal));
+    // What .run() returns filters as it is.
+    assert.deepEqual(await ids(where`${q.$starts_at} = ${rows[1]!.starts_at}`, where`${q.$day} = ${rows[1]!.day}`, where`${q.$local} = ${rows[1]!.local}`, where`${q.$span} = ${rows[1]!.span}`, where`${q.$price} = ${rows[1]!.price}`), [2]);
+    assert.deepEqual(await ids(where`${q.$starts_at} >= ${Temporal.Instant.from("2026-03-01T00:00:00Z")}`), [2, 3]);
+    // The value is read as the type its class is: an instant beside a date compares as an instant, never cut to its day.
+    const noon = Temporal.Instant.from("2026-06-01T12:00:00Z");
+    assert.match(q.extend(where`${q.$day} < ${noon}`).sql, /reylo_query\."day" < \$1::timestamptz\)$/);
+    assert.deepEqual(await ids(where`${q.$day} < ${noon}`), [1, 2]);
+    // A type Postgres doesn't compare with a date is the database's to refuse, as with a statement's own parameter.
+    await assert.rejects(q.extend(where`${q.$day} = ${Temporal.Duration.from("PT1H")}`).run(db), /operator does not exist: date = interval/);
+    // An array takes no null element, as a statement's own array parameter of its type.
+    await assert.rejects(q.extend(where`${q.$day} = any(${[Temporal.PlainDate.from("2026-01-01"), null]})`).run(db), /is an array whose elements may not be null/);
+    // A year past 9999 is written as Postgres reads it, which the value's own text is not.
+    assert.deepEqual(await ids(where`${q.$starts_at} = ${Temporal.Instant.from("+010000-01-01T00:00:00Z")}`), [3]);
+    assert.deepEqual(await ids(where`${q.$day} = any(${[Temporal.PlainDate.from("2026-01-01"), Temporal.PlainDate.from("+010000-01-01")]}::date[])`), [1, 3]);
+    assert.deepEqual(await ids(where`${q.$local} < ${Temporal.PlainDateTime.from("2026-06-01T12:00")}`), [1]);
+    assert.deepEqual(await ids(where`${q.$span} > ${Temporal.Duration.from("PT2H")}`), [2, 3]);
+    // Every digit of a decimal, where its own toString() writes an exponent.
+    assert.deepEqual(await ids(where`${q.$price} = ${new Decimal("1e30")}`), [3]);
+    assert.deepEqual(await ids(where`${q.$price} < ${new Decimal("10")}`), [1]);
+    // A value inside a sort binds the same way.
+    assert.deepEqual((await q.extend(orderBy`abs(extract(epoch from ${q.$starts_at} - ${Temporal.Instant.from("2026-06-01T00:00:00Z")}))`, limit(1)).run(db)).map((r) => r.id), [2]);
+    // A value Postgres would round is refused, as a statement's parameter of its type is.
+    await assert.rejects(q.extend(where`${q.$starts_at} > ${Temporal.Instant.from("2026-01-01T00:00:00.000000001Z")}`).run(db), /a Temporal\.Instant past the microsecond, which Postgres would round/);
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
+
+test("MySQL: a clause binds a value of a codec's type as a parameter of that type takes it", { skip: mysqlLive }, async () => {
+  const { db, drop } = await mysqlDatabase(
+    "clause_codecs",
+    `create table events (id int primary key, starts_at timestamp(6) not null, day date not null, local datetime(6) not null, span time(6) not null, price decimal(40, 2) not null);
+    insert into events values (1, '2026-01-01 00:00:00', '2026-01-01', '2026-01-01 09:00', '01:00:00', 1.50), (2, '2026-06-01 12:00:00.5', '2026-06-01', '2026-06-01 18:00', '48:00:00', 20), (3, '2030-01-01 00:00:00', '9999-12-31', '9999-12-31 00:00', '-01:30:00', 1e30);`,
+  );
+  try {
+    const q = events("mysql");
+    const ids = async (...clauses: Clause[]) => (plain(await [...clauses, orderBy`${q.$id}`].reduce((v: any, c) => v.extend(c), q).run(db)) as Event[]).map((r) => r.id);
+    const rows = (await q.extend(orderBy`${q.$id}`).run(db)) as Event[];
+    assert.ok(rows.every((r) => Temporal.PlainDateTime.prototype.isPrototypeOf(r.local) && Temporal.Duration.prototype.isPrototypeOf(r.span) && r.price instanceof Decimal));
+    assert.deepEqual(await ids(where`${q.$starts_at} = ${rows[1]!.starts_at}`, where`${q.$day} = ${rows[1]!.day}`, where`${q.$local} = ${rows[1]!.local}`, where`${q.$span} = ${rows[1]!.span}`, where`${q.$price} = ${rows[1]!.price}`), [2]);
+    assert.deepEqual(await ids(where`${q.$day} >= ${Temporal.PlainDate.from("2026-03-01")}`), [2, 3]);
+    assert.deepEqual(await ids(where`${q.$local} < ${Temporal.PlainDateTime.from("2026-06-01T12:00")}`), [1]);
+    // A date and time beside a DATE compares as a DATETIME, never cut to its day.
+    const noon = Temporal.PlainDateTime.from("2026-06-01T12:00");
+    assert.match(q.extend(where`${q.$day} < ${noon}`).sql, /reylo_query\.`day` < cast\(\? as datetime\(6\)\)\)$/);
+    assert.deepEqual(await ids(where`${q.$day} < ${noon}`), [1, 2]);
+    // MySQL's TIME holds a duration, written in hours.
+    assert.deepEqual(await ids(where`${q.$span} > ${Temporal.Duration.from("P1DT1H")}`), [2]);
+    assert.deepEqual(await ids(where`${q.$span} < ${Temporal.Duration.from({ minutes: -60 })}`), [3]);
+    assert.deepEqual(await ids(where`${q.$price} = ${new Decimal("1e30")}`), [3]);
+  } finally {
+    await drop();
+  }
+});
