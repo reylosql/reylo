@@ -110,14 +110,26 @@ impl Connection {
             let hashed: Vec<Vec<Value>> = rows.into_iter().map(|row| row.into_iter().take(2).collect()).collect();
             (crate::Schema::of(&hashed, None), uuid)
         };
+        // The question is written for the version the connection opened on; a replica of another
+        // version may answer it, during an upgrade, and where that one names a materialized view's
+        // target and the question does not, or the other way about, it is asked again as written
+        // for the version that answered.
+        let ask = |signatures: bool| -> Result<Vec<Vec<Value>>, Value> {
+            let first = rows(&fingerprint::query(signatures, &self.version))?;
+            let answered = first.first().and_then(|row| row.first()).and_then(Value::as_str).and_then(|text| text.split(' ').next()).unwrap_or_default().to_string();
+            if fingerprint::names_targets(&answered) == fingerprint::names_targets(&self.version) {
+                return Ok(first);
+            }
+            rows(&fingerprint::query(signatures, &answered))
+        };
         // Where the signatures were read before and can't be now, the base query says whether any is left to read.
         if self.executables.get() {
-            match rows(&fingerprint::query(true, &self.version)) {
+            match ask(true) {
                 Ok(signed) => return Ok(of(signed)),
                 Err(_) => self.executables.set(false),
             }
         }
-        let base = rows(&fingerprint::query(false, &self.version))?;
+        let base = ask(false)?;
         let executable = base.first().and_then(|row| row.get(1)).and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok())).unwrap_or(0) > 0;
         if !executable {
             return Ok(of(base));
@@ -125,7 +137,7 @@ impl Connection {
         if !fingerprint::lists_signatures(&self.version) {
             return Err(json!({ "status": "error", "message": format!("ClickHouse {} lists no executable function's arguments and result, which 26.2 and later do", self.version) }));
         }
-        let signed = rows(&fingerprint::query(true, &self.version))?;
+        let signed = ask(true)?;
         self.executables.set(true);
         Ok(of(signed))
     }
