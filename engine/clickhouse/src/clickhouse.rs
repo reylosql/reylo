@@ -869,7 +869,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             Err(e) if lexed.placeholders.is_empty() => Some((Vec::new(), Some(e))),
             answer => {
                 let known: Vec<_> = worked.iter().map(|text| describe(text)).collect();
-                let (mut found, failed) = match answer {
+                let (mut found, mut failed) = match answer {
                     Ok(rows) => (vec![rows], None),
                     Err(e) => {
                         let valued = |choice: &Choice| describe(&parameters.text(body, &lexed, choice).sql);
@@ -878,8 +878,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
                         (tried.into_iter().filter_map(|(_, answer)| answer.ok()).collect(), Some(e))
                     }
                 };
+                // A value set that works with the rows and fails here is a state that fails too.
                 for answer in known {
-                    found.extend(answer?.ok());
+                    match answer? {
+                        Ok(rows) => found.push(rows),
+                        Err(e) => failed = failed.or(Some(e)),
+                    }
                 }
                 Some((found, failed))
             }
