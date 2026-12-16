@@ -157,10 +157,13 @@ fn global(variable: &str) -> bool {
 
 /// A call as the engine takes it: its name in lower case where [`listed`] vouches for it, or else
 /// the call as written up to its parenthesis. A call by name (`FunctionCallGeneric`) is a stored
-/// function's where a schema stands before its name or the name is quoted, whatever built-in
-/// shares it; and so is a call of a name MySQL reads as a built-in only with its parenthesis right
-/// after it ([`crate::mysql::SPACE_SENSITIVE`]), where a blank or a comment stands between and the
-/// session has no IGNORE_SPACE.
+/// function's where a schema stands before its name, whatever built-in shares it; and so is a call
+/// of a name MySQL reads as a built-in only with its parenthesis right after it
+/// ([`crate::mysql::SPACE_SENSITIVE`]), where a blank or a comment stands between and the session
+/// has no IGNORE_SPACE. A quoted name is none of those the grammar reads, as `count` is, but the
+/// server still finds its native functions by it, ahead of a stored one: those that leave state on
+/// the session ([`SESSION`]), which a prepare may run, are read as themselves, and any other counts
+/// as a stored function's.
 fn call(tree: &Tree, call: NodeId, ignore_space: bool) -> Result<String, String> {
     let kind = |id: NodeId| kind_name(tree.node(id).kind);
     let written = || tree.leaves_of(call).take_while(|&l| kind(l) != "'('").map(|l| tree.slice(l)).collect::<String>();
@@ -168,10 +171,13 @@ fn call(tree: &Tree, call: NodeId, ignore_space: bool) -> Result<String, String>
     let (Some(first), second) = (leaves.next(), leaves.next()) else { return Err(written()) };
     let text = tree.slice(first);
     let by_name = kind(call) == "FunctionCallGeneric";
-    if by_name && (kind(first) != "\"identifier\"" || text.starts_with(['`', '"']) || second.is_some_and(|s| kind(s) == "'.'")) {
+    if by_name && (kind(first) != "\"identifier\"" || second.is_some_and(|s| kind(s) == "'.'")) {
         return Err(written());
     }
-    let name = text.to_ascii_lowercase();
+    let name = text.trim_matches(['`', '"']).to_ascii_lowercase();
+    if name.len() < text.len() && !SESSION.contains(&name.as_str()) {
+        return Err(written());
+    }
     let spaced = second.is_some_and(|s| kind(s) == "'('" && tree.node(s).lead < tree.node(s).start);
     let vouched = listed(&name) && !(spaced && !ignore_space && crate::mysql::SPACE_SENSITIVE.contains(&name.as_str()));
     if vouched { Ok(name) } else { Err(written()) }
@@ -373,10 +379,14 @@ mod tests {
     fn a_call_is_the_servers_own_only_where_the_engine_lists_the_built_in() {
         // A name that starts with a digit is one name, a stored function's.
         assert_eq!(of("select 2fa_verify(?) as ok").unlisted, ["2fa_verify"]);
-        // A loadable function is in no catalog the engine reads, and a name with a schema or in
-        // backticks is a stored function's whatever built-in shares it.
+        // A loadable function is in no catalog the engine reads, a name with a schema is a stored
+        // function's whatever built-in shares it, and one in backticks counts as such.
         assert_eq!(of("select service_get_write_locks('ns', 'k', 0)").unlisted, ["service_get_write_locks"]);
         assert_eq!(of("select app.tax(price), `count`(x), `abs`(1) from t").unlisted, ["`abs`", "`count`", "app.tax"]);
+        // But for the server's own that leave state on the session, which it finds by a quoted name too.
+        assert_eq!(of("select id from t where id = `GET_LOCK`('x', 0)"), Read { session: true, from: true, ..Read::default() });
+        assert_eq!(of("select app.get_lock('x', 0), app.`get_lock`('x', 0)"), Read { unlisted: vec!["app.`get_lock`".into(), "app.get_lock".into()], ..Read::default() });
+        assert!(read("select \"last_insert_id\"(1)", Options { ansi_quotes: true, ..Options::default() }).unwrap().session);
         // Without IGNORE_SPACE a blank before the parenthesis makes `count` a stored function's.
         assert_eq!(of("select count (x) from t").unlisted, ["count"]);
         assert_eq!(read("select count (x) from t", Options { ignore_space: true, ..Options::default() }).unwrap().unlisted, Vec::<String>::new());

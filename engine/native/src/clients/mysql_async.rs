@@ -118,13 +118,13 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// for the next. MySQL's prepare evaluates what it folds of a statement's constant expressions, a
 /// call compared with an integer column or written in an IN or a scalar subquery among them, as its
 /// plan does: a GET_LOCK there is taken by the describe itself, and waited for where another session
-/// holds it, as long as the call says, up to the prepare's deadline; an assignment sets its variable,
-/// which a later statement on the session reads, and is planned by. So a session is spent where a
-/// prepare on it ran and the statement, itself or through a view it reads, may leave state there, or
-/// the engine can't say ([`reylo_engine_core::api::Analysis::does`]), whether or not the statement
-/// was then refused; and where a prepare went unanswered, whose reply may yet come. One that answers
-/// lets go of its named locks here, before the analysis is given: a server is told of a session's end
-/// without a reply, and ends it, locks and all, in its own time.
+/// holds it, for as long as the call says, which the server does past the prepare's deadline too; an
+/// assignment sets its variable, which a later statement on the session reads, and is planned by. So
+/// a session is spent where a prepare on it ran and the statement, itself or through a view it reads,
+/// may leave state there, or the engine can't say ([`reylo_engine_core::api::Analysis::does`]),
+/// whether or not the statement was then refused; and where a prepare went unanswered, whose reply
+/// may yet come. One that answers lets go of its named locks here, before the analysis is given: a
+/// server is told of a session's end without a reply, and ends it, locks and all, in its own time.
 pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
     let (analysis, ran) = replay(conn, results, sql, cache).await;
     if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {

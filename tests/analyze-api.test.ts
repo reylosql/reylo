@@ -831,6 +831,7 @@ test("the type check of a MySQL statement leaves no named lock, variable or inse
     for (const sql of [
       "select id from jobs where owner = :owner and get_lock('reylo_plan', 0) = 1",
       "update jobs set done = true where id = get_lock('reylo_plan', 0)",
+      "update jobs set done = true where id = `get_lock`('reylo_plan', 0)",
       "select id from jobs where id in (select get_lock('reylo_plan', 0))",
       "select id from jobs where owner = :owner and id = (@planned := 9)",
       "select id from jobs where owner = :owner and id = last_insert_id(41)",
