@@ -1706,6 +1706,7 @@ fn renamed_item(node: &Node, alias: &str) -> Option<bool> {
     let renames = |a: Option<&protobuf::Alias>| a.is_some_and(|a| !a.colnames.is_empty());
     match node.node.as_ref()? {
         NodeEnum::RangeVar(rv) => (item_alias(node).as_deref() == Some(alias)).then(|| renames(rv.alias.as_ref())),
+        NodeEnum::RangeTableSample(t) => renamed_item(t.relation.as_deref()?, alias),
         NodeEnum::RangeFunction(f) => match &f.alias {
             Some(a) => (a.aliasname == alias).then(|| renames(Some(a))),
             None => (crate::infer::function_item_name(f).as_deref() == Some(alias)).then_some(false),
@@ -1716,10 +1717,11 @@ fn renamed_item(node: &Node, alias: &str) -> Option<bool> {
     }
 }
 
-/// The name a FROM item goes by: its alias, or a table's own name.
+/// The name a FROM item goes by: its alias, or a table's own name, sampled or not.
 fn item_alias(node: &Node) -> Option<String> {
     match node.node.as_ref()? {
         NodeEnum::RangeVar(rv) => Some(rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone())),
+        NodeEnum::RangeTableSample(t) => item_alias(t.relation.as_deref()?),
         NodeEnum::RangeSubselect(r) => r.alias.as_ref().map(|a| a.aliasname.clone()),
         NodeEnum::RangeFunction(f) => f.alias.as_ref().map(|a| a.aliasname.clone()),
         _ => None,
@@ -2067,9 +2069,9 @@ impl ResolveCtx<'_> {
     }
 
     /// An object a jsonb `||` or `-` edits, as (type, whether the value can never be null): the
-    /// `fields` it leaves, with the paths its operands could not type, where every operand is an
-    /// object of known keys ([`keys`]). Where one is anything else (a function's one value, a probe
-    /// that failed), the jsonb it is.
+    /// `fields` it leaves, with the paths under them its operands could not type, where every
+    /// operand is an object of known keys ([`keys`]). Where one is anything else (a function's one
+    /// value, a probe that failed), the jsonb it is.
     fn edited(&self, fields: Option<Vec<Field>>, non_null: bool, lost: Vec<String>, unresolved: &mut Vec<String>) -> (Type, bool) {
         match fields {
             Some(fields) => {
@@ -2224,12 +2226,14 @@ impl ResolveCtx<'_> {
             // `a || b` and `a - 'key'` are NULL where an operand is, and an object of known keys
             // where each operand is one: `b`'s keys over `a`'s, or `a`'s but `key`.
             Shape::Merge { left, right } => {
-                let mut lost = Vec::new();
+                let (mut lost, mut over_lost) = (Vec::new(), Vec::new());
                 let (left, left_non_null) = self.node(left, path, &mut lost);
-                let (right, right_non_null) = self.node(right, path, &mut lost);
+                let (right, right_non_null) = self.node(right, path, &mut over_lost);
                 let fields = keys(left).zip(keys(right)).map(|(mut fields, over)| {
                     let replaced: HashSet<&str> = over.iter().map(|f| f.name.as_str()).collect();
                     fields.retain(|f| !replaced.contains(f.name.as_str()));
+                    lost.retain(|p| under(p, path, &fields));
+                    lost.append(&mut over_lost);
                     fields.extend(over);
                     fields
                 });
@@ -2240,6 +2244,7 @@ impl ResolveCtx<'_> {
                 let (object, non_null) = self.node(object, path, &mut lost);
                 let fields = keys(object).map(|mut fields| {
                     fields.retain(|f| f.name != *key);
+                    lost.retain(|p| under(p, path, &fields));
                     fields
                 });
                 self.edited(fields, non_null, lost, unresolved)
@@ -2269,6 +2274,12 @@ fn keys(ty: Type) -> Option<Vec<Field>> {
         Kind::Struct(s) if s.patterns.is_empty() && s.extra.is_none() && s.fields.iter().all(|f| !f.optional) => Some(s.fields),
         _ => None,
     }
+}
+
+/// Whether `lost`, a path an operand of an edit could not type, lies under one of the `fields` of
+/// the object at `path`: a key the edit took off or replaced holds none of what is lost.
+fn under(lost: &str, path: &str, fields: &[Field]) -> bool {
+    fields.iter().any(|f| lost.strip_prefix(display_path(&join(path, &f.name)).as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("[]")))
 }
 
 fn join(path: &str, key: &str) -> String {
@@ -2326,6 +2337,7 @@ pub(crate) fn row_present(from: &[Node], alias: &str) -> Option<Vec<Node>> {
         let named = |a: Option<&protobuf::Alias>| a.is_some_and(|a| a.aliasname == alias);
         match node.node.as_mut() {
             Some(NodeEnum::RangeVar(rv)) => rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str()) == alias,
+            Some(NodeEnum::RangeTableSample(t)) => t.relation.as_deref_mut().is_some_and(|r| keep(r, alias, changed)),
             Some(NodeEnum::RangeSubselect(r)) => named(r.alias.as_ref()),
             Some(NodeEnum::RangeFunction(r)) => named(r.alias.as_ref()),
             Some(NodeEnum::RangeTableFunc(r)) => named(r.alias.as_ref()),
@@ -3397,6 +3409,8 @@ mod tests {
         assert_eq!(present("SELECT to_jsonb(u) AS j FROM users u LEFT JOIN posts p ON p.user_id = u.id"), [None]);
         assert_eq!(present("SELECT to_jsonb(j) AS j FROM users u LEFT JOIN (posts p JOIN comments c ON c.post_id = p.id) AS j ON true"), [Some("SELECT j.* FROM users u JOIN (posts p JOIN comments c ON c.post_id = p.id ) j ON true".to_string())]);
         assert_eq!(present("SELECT to_jsonb(u) AS j FROM users u"), [None]);
+        // A sampled table by its alias.
+        assert!(present("SELECT to_jsonb(p) AS j FROM users u LEFT JOIN posts p TABLESAMPLE SYSTEM (50) ON p.user_id = u.id")[0].as_deref().is_some_and(|sql| sql.contains("JOIN posts p TABLESAMPLE") && !sql.contains("LEFT")));
         assert_eq!(present("SELECT jsonb_build_object('id', p.id) AS j FROM users u LEFT JOIN posts p ON p.user_id = u.id"), [None]);
         // A derived table by its alias.
         assert_eq!(present("SELECT to_jsonb(d) AS j FROM users u LEFT JOIN (SELECT 1 AS n) d ON true"), [Some("SELECT d.* FROM users u JOIN (SELECT 1 AS n) d ON true".to_string())]);
@@ -3420,6 +3434,10 @@ mod tests {
         // Keys taken off a whole row, and an object laid over that: each operand as it builds,
         // under the operator.
         assert_eq!(shapes("SELECT to_jsonb(u) - 'doc' - 'email' AS u FROM users u").columns[0].1, without(without(Shape::Row { probe: 0 }, "doc"), "email"));
+        // A sampled table is the table it samples: an alias that renames its columns leaves its
+        // whole row the names of the table's type.
+        let sampled = shapes("SELECT to_jsonb(c) - 'id' AS o FROM users c (a) TABLESAMPLE SYSTEM (100)");
+        assert!(matches!(&sampled.columns[..], [(_, Shape::Without { object, .. })] if matches!(**object, Shape::RowOrValue { .. })), "{:?}", sampled.columns);
         let p = shapes("SELECT (to_jsonb(u) - 'doc') || jsonb_build_object('doc', u.name) AS u FROM users u");
         assert_eq!(p.columns[0].1, merge(without(Shape::Row { probe: 0 }, "doc"), Shape::Object { fields: vec![("doc".into(), Shape::Column { probe: 1, index: 0 })], non_null: true }));
         // Inside a constructor, an aggregate, a scalar subquery and a LATERAL subquery's column,
@@ -3493,6 +3511,11 @@ mod tests {
         let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
         let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
         assert!(jsonb(&r) && !r.non_null && r.unresolved.is_empty(), "{:?}", r.ty);
+        // What an operand could not type is lost only where the edit keeps its key.
+        let lost = |sql: &str| resolve(&shapes(sql).columns[0].1, &[outcome(vec![column("a0", oid::INT4, "int4", false)], false)], &registry, &[]).unresolved;
+        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'n' AS doc"), vec!["k"]);
+        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1), 'n', 1) - 'k' AS doc"), Vec::<String>::new());
+        assert_eq!(lost("SELECT jsonb_build_object('k', to_jsonb(1)) || jsonb_build_object('k', 2) AS doc"), Vec::<String>::new());
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
         let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
         assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());

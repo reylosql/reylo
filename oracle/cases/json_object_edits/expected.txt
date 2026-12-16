@@ -44,6 +44,9 @@ scalar_subquery.sql: many () -> { id: int4, doc: jsonb { next: ({ id: int32, buc
 set_operation.sql: many () -> { doc: jsonb }
 set_returning_value.sql: many () -> { doc: jsonb { n: int32, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
 subquery_operand.sql: many () -> { doc: jsonb? }
+tablesample_absent.sql: many () -> { doc: jsonb { id: int32, amount_id: int32, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
+tablesample_renamed.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
+tablesample_whole_row.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any } }
 text_key.sql: many () -> { doc: jsonb }
 unusual_keys.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, note: string?, ok: boolean?, doc: any, __proto__: number(decimal) | 'NaN', constructor: int32, a/b: boolean?, a~b: string, : int32, 32: boolean } }
 unusual_keys_removed.sql: many () -> { doc: jsonb { constructor: string, k: string? } }
