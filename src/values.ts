@@ -1779,9 +1779,9 @@ export function bigInteger(v: number | bigint | string, column: string): unknown
  * a comparison reads the number its text spells, so the bytes bound as a string match no row.
  */
 export function bitsInteger(bytes: Uint8Array): number | bigint {
-  let n = 0n;
-  for (const byte of bytes) n = (n << 8n) | BigInt(byte);
-  return n < 2n ** 53n ? Number(n) : n;
+  let n = BigInt(0);
+  for (const byte of bytes) n = (n << BigInt(8)) | BigInt(byte);
+  return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
 }
 
 /**

@@ -1015,7 +1015,7 @@ function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): un
   if (bits !== undefined) {
     const n = bitsInteger(v as Uint8Array);
     const width = bits.kind === "array" ? bits.size?.exact : undefined;
-    if (width !== undefined && BigInt(n) >> BigInt(width) !== 0n) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold ${n}, which takes more than ${width} bits.`);
+    if (width !== undefined && BigInt(n) >> BigInt(width) !== BigInt(0)) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold ${n}, which takes more than ${width} bits.`);
     return n;
   }
   if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);

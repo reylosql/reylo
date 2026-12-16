@@ -1343,16 +1343,12 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
     }
 }
 
-/// A MySQL `BIT` member's width: `bit` is one bit, `bit(n)` is `n`.
+/// A MySQL `BIT` member's width: `bit` is one bit, `bit(n)` is `n` (`mysql_type`).
 fn bit_width(m: &Member, dialect: Dialect) -> Option<u64> {
     if dialect != Dialect::Mysql || m.schema.is_some() {
         return None;
     }
-    let t: String = m.ty.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
-    if t == "bit" {
-        return Some(1);
-    }
-    t.strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
+    mysql_type(&m.ty).strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
 }
 
 /// MySQL's `BIT(n)`, typed as the MySQL engine types a table's: `n` bits, each a truth value.
@@ -2541,6 +2537,9 @@ fn mysql_type(written: &str) -> String {
     if t == "char" {
         t = "char(1)".into();
     }
+    if t == "bit" {
+        t = "bit(1)".into();
+    }
     if t == "real" {
         t = "double".into();
     }
@@ -2991,6 +2990,8 @@ mod tests {
         assert_eq!(mysql_type("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(mysql_type("boolean"), "tinyint(1)");
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
+        assert_eq!(mysql_type("bit"), "bit(1)");
+        assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("numeric"), "decimal(10,0)");
         assert_eq!(mysql_type("DECIMAL( 12 , 2 )"), "decimal(12,2)");
         assert_eq!(mysql_type("dec(5)"), "decimal(5,0)");
