@@ -381,7 +381,7 @@ fn aggregating(targets: &[Node], dialect: Dialect, trust: &Trust, fields: &HashS
 /// name Postgres derives for one that is no bare column (`lower(p.title) AS t … GROUP BY t`).
 /// Postgres takes a bare name for a column of the FROM first, which the planning cannot see, so
 /// a name that is both counts too: it only leaves the probe without the GROUP BY.
-fn names_output(item: &Node, targets: &[Node]) -> bool {
+pub(crate) fn names_output(item: &Node, targets: &[Node]) -> bool {
     match item.node.as_ref() {
         Some(NodeEnum::AConst(_)) => true,
         Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => {

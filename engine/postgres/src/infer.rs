@@ -1382,10 +1382,19 @@ impl<'a> RowProof<'a> {
     /// Whether a SELECT's FROM holds a row and nothing drops it before the grouping: no WHERE, and
     /// no set-returning call in its GROUP BY or in an entry of its select list the GROUP BY may name
     /// by position or by name, which runs before the rows are grouped and may give none
-    /// (`GROUP BY ROLLUP (generate_series(1, 0))`). No FROM is one row, and its items are crossed.
-    /// `around` holds the WITH queries of the SELECTs around it, the innermost last.
+    /// (`GROUP BY ROLLUP (generate_series(1, 0))`); every other entry runs after. No FROM is one
+    /// row, and its items are crossed. `around` holds the WITH queries of the SELECTs around it, the
+    /// innermost last.
     fn keeps_a_row(&self, s: &'a SelectStmt, around: &[Cte<'a>]) -> bool {
-        if s.where_clause.is_some() || (!s.group_clause.is_empty() && !(self.one_value(&s.group_clause) && self.one_value(&s.target_list))) {
+        fn names_output(item: &Node, targets: &[Node]) -> bool {
+            match item.node.as_ref() {
+                Some(NodeEnum::GroupingSet(set)) => set.content.iter().any(|i| names_output(i, targets)),
+                Some(NodeEnum::RowExpr(row)) => row.args.iter().any(|i| names_output(i, targets)),
+                _ => crate::jsonshape::names_output(item, targets),
+            }
+        }
+        let named = || s.group_clause.iter().any(|g| names_output(g, &s.target_list));
+        if s.where_clause.is_some() || !self.one_value(&s.group_clause) || (named() && !self.one_value(&s.target_list)) {
             return false;
         }
         let mut scope = around.to_vec();
@@ -6395,6 +6404,8 @@ mod tests {
             // outer join's preserved side.
             "SELECT json_agg(1)",
             "SELECT sum(1) GROUP BY ()",
+            // A set-returning call the GROUP BY does not name runs after the grouping.
+            "SELECT json_agg(x), generate_series(1, 2) FROM (VALUES (1)) v (x) GROUP BY ()",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x) GROUP BY ROLLUP (x)",
             "SELECT json_agg(x) FROM (SELECT count(*) AS x FROM todos) c",
@@ -6436,6 +6447,7 @@ mod tests {
             "SELECT json_agg(x) FROM (VALUES (1)) v (x) GROUP BY ROLLUP (generate_series(1, 0))",
             "SELECT json_agg(x), generate_series(1, 0) AS g FROM (VALUES (1)) v (x) GROUP BY GROUPING SETS ((), (2))",
             "SELECT json_agg(y) FROM (SELECT 1 AS y FROM (VALUES (1)) v (x) GROUP BY generate_series(1, 0)) s",
+            "SELECT json_agg(x), generate_series(1, 0) AS g FROM (VALUES (1)) v (x) GROUP BY ROLLUP (g)",
             "WITH todos (n) AS (VALUES (1)) SELECT json_agg(n) FROM public.todos",
             "WITH RECURSIVE v (x) AS (VALUES (1)) SELECT json_agg(x) FROM v",
             "SELECT json_agg(n) FROM todos HAVING count(*) >= 0",
