@@ -1000,11 +1000,14 @@ impl MysqlWhole {
     /// The table and its database, where `aliases` names it and it is not the server's own: one the
     /// rewritten statement doesn't name (a derived table) has no indexes to read. A name the
     /// statement gives one table is that table; a name it gives several, as a UNION's blocks may,
-    /// is the one its own query block gives it, and an error where that block gives it several.
+    /// is the one its own query block gives it, or where that block gives it none the statement's
+    /// own (block 0, which an update's or a delete's text has for its first), and an error where
+    /// that gives it several.
     fn table(&self, aliases: &MysqlAliases) -> Result<Option<(String, String)>, ()> {
         let mut named = aliases.values().filter_map(|names| names.get(&self.name)).flatten();
         let Some(first) = named.next() else { return Ok(None) };
-        let table = match (named.all(|other| other == first), aliases.get(&self.block).and_then(|names| names.get(&self.name)).map(Vec::as_slice)) {
+        let own = |block: u64| aliases.get(&block).and_then(|names| names.get(&self.name)).map(Vec::as_slice);
+        let table = match (named.all(|other| other == first), own(self.block).or_else(|| own(0))) {
             (true, _) => first,
             (false, Some([table])) => table,
             (false, Some(_)) => return Err(()),
@@ -1223,9 +1226,10 @@ pub fn mysql_aliases(rewritten: &str, fold: bool) -> MysqlAliases {
     // The text as names between backquotes and what comes between them, each name with the query
     // block it is in: a block opens at `/* select#N */`, where a UNION's next block takes the place
     // of the one before at the same depth of parentheses, and closes with the parenthesis it opened
-    // in. A string's text is none of these.
+    // in. A string's text is none of these. What comes before the first is the statement's own,
+    // block 0: an update's or a delete's table, and the table an insert writes.
     let mut pieces: Vec<(bool, String, u64)> = Vec::new();
-    let (mut blocks, mut depth): (Vec<(u64, usize)>, usize) = (vec![(1, 0)], 0);
+    let (mut blocks, mut depth): (Vec<(u64, usize)>, usize) = (vec![(0, 0)], 0);
     let mut chars = rewritten.char_indices().peekable();
     let mut text = String::new();
     while let Some((at, c)) = chars.next() {
@@ -1244,7 +1248,7 @@ pub fn mysql_aliases(rewritten: &str, fold: bool) -> MysqlAliases {
                     }
                     name.push(c);
                 }
-                pieces.push((true, name, blocks.last().map_or(1, |&(block, _)| block)));
+                pieces.push((true, name, blocks.last().map_or(0, |&(block, _)| block)));
                 continue;
             }
             // A quote written twice, or after a backslash, is the quote itself.
@@ -1775,6 +1779,16 @@ mod tests {
         let planned = mysql(&plan, true).planned(&mysql_aliases(rewritten, true), &leading);
         assert_eq!(planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of other: no index serves its filter on k"]);
         assert_eq!(planned.unchecked.as_deref(), Some("at a name two of its tables share in one query block, so that table wasn't checked"));
+        // The table an insert writes, written before its select's block, shares no block with the
+        // table it reads; and an update's own table, with no block of its own in the text, is
+        // found by the plan's.
+        for (rewritten, plan) in [
+            ("insert into `history`.`foo` /* select#1 */ select `sample`.`foo`.`id` AS `id`,`sample`.`foo`.`n` AS `n` from `sample`.`foo` where (`sample`.`foo`.`n` = 1)", json!({"query_block": {"select_id": 1, "nested_loop": [{"table": {"insert": true, "table_name": "foo", "access_type": "ALL"}}, {"table": {"table_name": "foo", "access_type": "ALL", "attached_condition": "(`sample`.`foo`.`n` = 1)"}}]}})),
+            ("update `sample`.`foo` set `sample`.`foo`.`n` = 2 where ((`sample`.`foo`.`n` = 1) and exists(/* select#2 */ select 1 from `history`.`foo` where (`history`.`foo`.`id` = `sample`.`foo`.`id`)))", json!({"query_block": {"select_id": 1, "table": {"update": true, "table_name": "foo", "access_type": "ALL", "attached_condition": "((`sample`.`foo`.`n` = 1) and exists(/* select#2 */ select 1 from `history`.`foo` where (`history`.`foo`.`id` = `sample`.`foo`.`id`)))", "attached_subqueries": [{"query_block": {"select_id": 2, "table": {"table_name": "foo", "access_type": "eq_ref"}}}]}}})),
+        ] {
+            let planned = mysql(&plan, false).planned(&mysql_aliases(rewritten, false), &HashMap::new());
+            assert_eq!((planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), planned.unchecked), (vec!["MySQL reads every row of foo: no index serves its filter on n".to_string()], None), "{rewritten}");
+        }
     }
 
     #[test]

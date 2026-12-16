@@ -1259,8 +1259,8 @@ mod tests {
             }
             // A session whose settings the plan can't read, which a `sql_select_limit` of 0 hides, isn't
             // explained, and so has no explain prepared under another version: once they can be read,
-            // the same statement is planned in the first.
-            let analysis = session.analyze("select id from t where n = :n").await.expect("analyzed");
+            // the same statement, explained for the first time, is planned in the first.
+            let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed");
             session.query("set session sql_select_limit = 0").await.expect("set");
             let planned = session.connection.scans(&analysis).await.expect("planned");
             assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some(UNSET)));
