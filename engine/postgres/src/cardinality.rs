@@ -637,7 +637,8 @@ pub const ATTRIBUTE_FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, 
       pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
     FROM pg_catalog.pg_proc p \
     WHERE p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2 \
-      AND NOT 'pg_catalog.internal'::pg_catalog.regtype::pg_catalog.oid OPERATOR(pg_catalog.=) ANY (p.proargtypes::pg_catalog.oid[]) \
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
+        WHERE p.proargtypes[i] OPERATOR(pg_catalog.=) 'pg_catalog.internal'::pg_catalog.regtype::pg_catalog.oid) \
       AND (p.proretset OR p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
     GROUP BY p.proname";
 

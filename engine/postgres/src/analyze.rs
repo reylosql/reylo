@@ -777,7 +777,7 @@ struct Relations {
     written: Vec<String>,
     named: Vec<String>,
     /// What each `RangeVar` and write target goes by, its alias or its name, and the relation it is,
-    /// or `None` for a WITH query's.
+    /// or `None` for a WITH query's and one whose alias renames its columns.
     bound: Vec<(String, Option<String>)>,
 }
 
@@ -832,7 +832,9 @@ fn relations(tree: &Value) -> Relations {
                 "with_clause" | "locked_rels" => continue,
                 "RangeVar" => {
                     let (schema, relname) = (part(val, "schemaname"), part(val, "relname"));
-                    let relation = (!(schema.is_empty() && found.all_ctes.iter().any(|cte| cte == relname))).then(|| relation_name(schema, relname));
+                    // A WITH query's rows are no relation's, and an alias that names columns renames them.
+                    let renamed = val.pointer("/alias/colnames").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
+                    let relation = (!renamed && !(schema.is_empty() && found.all_ctes.iter().any(|cte| cte == relname))).then(|| relation_name(schema, relname));
                     found.all.bound.push((val.pointer("/alias/aliasname").and_then(Value::as_str).unwrap_or(relname).to_string(), relation));
                     found.read.push((schema.to_string(), relname.to_string()));
                     if !(schema.is_empty() && scope.iter().any(|cte| cte == relname)) {
@@ -1191,6 +1193,7 @@ mod tests {
             "SELECT x.f FROM unnest(ARRAY[1]) x",
             "SELECT unnest.f FROM unnest(ARRAY[1])",
             "SELECT j.f FROM (t JOIN u USING (id)) j",
+            "SELECT x.f FROM t AS x (a, b)",
             "SELECT x.f FROM t x WHERE EXISTS (SELECT 1 FROM u x)",
             "SELECT t.f FROM t, (SELECT 1 AS f) t2 WHERE t2.f = 1 UNION SELECT t.f FROM (SELECT 1 AS f) t",
         ] {
