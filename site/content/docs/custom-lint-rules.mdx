@@ -45,6 +45,7 @@ queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
 queries/jobs/claim_job.sql: leaves state on its connection, which a pooler hands to other queries
 queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hands to other queries
 queries/orgs/delete_org.sql: touches public.invoices, which belongs to queries/billing/
+queries/orgs/delete_org.sql: touches public.invoices with no read to check
 queries/reports/archive_invoices.sql: touches public.invoices, which belongs to queries/billing/
 queries/reports/archive_invoices.sql: does more than read, but reports run on a replica
 queries/reports/revenue.sql: touches public.invoices, which belongs to queries/billing/
@@ -169,18 +170,20 @@ const required: Record<string, { column: string; op: string; param?: string }[]>
   ],
 };
 
-export function requiredConditions({ file, capabilities }: Statement): string[] {
+export function requiredConditions({ file, kind, capabilities }: Statement): string[] {
   if (file.startsWith("queries/reports/")) return [];
-  const tables = capabilities?.tables ?? {};
+  const { tables = {}, reads } = capabilities ?? {};
   if (tables === "unknown") return ["may touch tables Reylo can't name"];
-  if (!capabilities?.reads) {
-    return Object.keys(tables).filter((t) => required[t]).map((t) => `touches ${t}, whose conditions Reylo can't read here`);
-  }
-  return capabilities.reads.flatMap(({ table, conditions }) =>
-    (required[table] ?? [])
-      .filter((want) => !conditions.some((c) => c.column === want.column && c.op === want.op && c.param === want.param))
-      .map((want) => `reads ${table} without ${want.column} ${want.op}${want.param ? ` :${want.param}` : ""}`),
-  );
+  return Object.keys(required).filter((table) => table in tables).flatMap((table) => {
+    const found = reads?.filter((read) => read.table === table) ?? [];
+    // An insert adds rows and reads none. Anything else with no read to check fails.
+    if (!reads || (!found.length && kind !== "insert")) return [`touches ${table} with no read to check`];
+    return found.flatMap(({ conditions }) =>
+      required[table]!
+        .filter((want) => !conditions.some((c) => c.column === want.column && c.op === want.op && c.param === want.param))
+        .map((want) => `reads ${table} without ${want.column} ${want.op}${want.param ? ` :${want.param}` : ""}`),
+    );
+  });
 }
 ```
 
@@ -189,7 +192,10 @@ An `OR` keeps both branches in one condition, `(org_id = :org_id) OR (cents = 0)
 ```terminal
 queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
 queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
+queries/orgs/delete_org.sql: touches public.invoices with no read to check
 ```
+
+The last one deletes invoices through `on delete cascade`, which no read of `invoices` covers.
 
 Each condition holds its `sql`, and where it compares one of the table's columns, the `column`, the `op` and the `param` or `value` it's compared with:
 
@@ -286,7 +292,7 @@ Each JSON descriptor conforms to [Reylo Type Defs](/docs/typedefs) and exposes t
 - **Parameters and columns:** Both `params` and `result.columns` list the name, type, and nullability of every parameter and column.
 - **Cardinality, keys, and order:** The `result.cardinality` field distinguishes `one` and `at_most_one` from `many` and `none`. Unique column sets live in `result.unique`, and sorted columns live in `result.order`.
 - **Table access:** Each touched table in `capabilities.tables` maps to `read`, `readlock` for locks, or `write`. Analysis follows views, foreign-key actions, and sequence defaults. A function or trigger whose body Reylo doesn't read makes it `"unknown"`.
-- **Read conditions:** On Postgres, `capabilities.reads` lists each planned table read as `{ table, conditions }`. Each condition applies to every row read there, including join equalities and partial-index predicates, and gives its `sql` with its `column`, `op` and `param` or `value`. The field is absent on other databases and when no plan is made.
+- **Read conditions:** On Postgres, `capabilities.reads` lists each planned table read as `{ table, conditions }`. Each condition applies to every row read there, including join equalities and partial-index predicates, and gives its `sql` with its `column`, `op` and `param` or `value`. Only `reylo analyze` fills the field in. It is absent on other databases, when no plan is made, and beside `"unknown"` tables.
 - **Side effects:** Flags on `capabilities` mark what else a statement may do:
   - `ddl` changes the schema.
   - `transaction` begins or ends a transaction.

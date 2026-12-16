@@ -25,11 +25,11 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, bitsInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
 import { driversOf, knexDriver, takeSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
-import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
+import { bareName, isMysqlBits, isMysqlSet, membersOf, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
 type AnyClient = Record<string, any>;
@@ -360,13 +360,14 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 }
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false, wideBit?: string): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
   if (refusesPrepares.has(preparesKey(m))) {
     answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
   } else {
+    if (wideBit !== undefined) throw new ParameterError(`Parameter "${wideBit}" is a BIT holding 2^53 or more, which mysql2's execute() binds as its digits: MySQL stores them in a BIT as text, and where the statement ran before with a number there, reads them through a DOUBLE, which rounds them. Pass the bits in a structured parameter (\`:p::rows(b bit(64))\`), whose JSON MySQL reads as an integer, or run the statement on mariadb.`);
     try {
       // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
       answer = await m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values);
@@ -380,7 +381,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
   if (!Array.isArray(result)) return [];
   if (!result.length) return result;
   const described = (fields ?? []) as Mysql2Column[];
-  const cols = resultColumns(columns, described.map((f) => f.name), result[0]);
+  const cols = resultColumns(columns, described.map((f) => f.name), result[0], row);
   const rows = asObjects(result, cols);
   // A row keeps the last value of each name, so that column's fixes alone apply to it.
   const kept = new Set(lastOfEach(cols.map(([name], i) => [name, i] as const)).map(([, i]) => i));
@@ -631,7 +632,7 @@ const geometryColumns = new WeakMap<Columns, boolean>();
  * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
  * (asWritten).
  */
-export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
+export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
   // A statement whose documents hold a decimal reads every JSON value from its text, with its numbers' texts, where mariadb's own JSON.parse would round them.
   const geometry = columns !== undefined && holdsGeometry(columns);
@@ -703,7 +704,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
     }
   }
   // The module's columns as the result holds them, the last of each name: a row keeps that one's value.
-  const cols = columns && Array.isArray(result[0]) ? resultColumns(columns, meta().map((m) => (typeof m.name === "function" ? m.name() : m.name) as string), result[0]) : (columns ?? []).map(([name, kind]) => [name, kind] as const);
+  const cols = columns && Array.isArray(result[0]) ? resultColumns(columns, meta().map((m) => (typeof m.name === "function" ? m.name() : m.name) as string), result[0], row) : (columns ?? []).map(([name, kind]) => [name, kind] as const);
   const rows = asObjects(result, cols);
   const own = lastOfEach(cols);
   // A DATETIME and a TIMESTAMP with `T`, and a SET's members joined as MySQL writes them: by the
@@ -737,8 +738,10 @@ type Declared = readonly [name: string, kind: Kind | undefined];
  * name, with the kind of the module's last column of that name, which is the one a row keeps.
  * `first` is the result's first row: where it is an array the result's names do not account for
  * (mariadb's callback API hands some rows over with no metadata), the module's stand by position.
+ * Where the result has a name for each value and its columns are still the module's by them, the
+ * module's own builder (`row`) makes its rows (`asObjects`); a result without, in a loop.
  */
-function resultColumns(columns: Columns | undefined, result: string[], first: unknown): readonly Declared[] {
+function resultColumns(columns: Columns | undefined, result: string[], first: unknown, row: RowBuilder | undefined): readonly Declared[] {
   if (!columns) return result.map((name) => [name, undefined] as const);
   const width = Array.isArray(first) ? first.length : result.length;
   // The module's last result's, where this one has the same names and width, as every run of a
@@ -748,8 +751,10 @@ function resultColumns(columns: Columns | undefined, result: string[], first: un
   if (last !== undefined && last.width === width && sameNames(last.result, result)) return last.cols;
   const declared = columns.map(([name]) => name);
   let cols: Declared[];
-  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) cols = columns.map(([name, kind]) => [name, kind] as const);
-  else {
+  if (columns.length === width && (result.length !== width || namesInResult(declared, result) === declared)) {
+    cols = columns.map(([name, kind]) => [name, kind] as const);
+    if (row !== undefined && result.length === width) builders.set(cols, row);
+  } else {
     const kinds = new Map(columns.map(([name, kind]) => [name, kind] as const));
     cols = result.map((name) => [name, kinds.get(name)] as const);
   }
@@ -764,7 +769,7 @@ const sameNames = (a: readonly string[], b: readonly string[]): boolean => {
   return true;
 };
 
-/** Rows a driver gave as arrays, as objects under the columns' names; a client that took no such option gives objects already, kept as they are. */
+/** Rows a driver gave as arrays, as objects under the columns' names, by the module's builder where `resultColumns` gave it these columns; a client that took no such option gives objects already, kept as they are. */
 function asObjects(rows: unknown[], cols: readonly Declared[]): Record<string, unknown>[] {
   if (!Array.isArray(rows[0])) return rows as Record<string, unknown>[];
   let build = builders.get(cols);
@@ -840,7 +845,7 @@ function planetscaleCast(field: PlanetscaleField, value: string | null, exact = 
 }
 
 /** PlanetScale's execute(): 1.x binds parameters; 2.0 takes none, and its options come second. */
-export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, exact = false): Promise<unknown[]> {
+export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, built?: SqlMode, exact = false): Promise<unknown[]> {
   if (values.length) scansAsBuilt("@planetscale/database", built);
   // By position where the module declares the columns: the driver writes each value into the statement's text, so MySQL names a column with no alias after it, as on mariadb, and Vitess in front of a PlanetScale database writes such a name its own way.
   const options = { as: columns?.length ? "array" : "object", cast: exact ? exactPlanetscaleCast : planetscaleCast };
@@ -857,7 +862,7 @@ export async function planetscale(m: AnyClient, text: string, values: unknown[],
   // as no rows at all.
   if (!Array.isArray(result?.rows)) throw new TypeError(`reylo ran this statement through execute(), as on PlanetScale's @planetscale/database, and the client answered with ${Array.isArray(result) ? "an array" : result === null || typeof result !== "object" ? String(result) : "an object"} rather than a result with rows. It takes execute(text, values) as on mysql2 and PlanetScale, or a Drizzle database over one of them.`);
   if (!columns?.length || !result.rows.length) return result.rows;
-  const cols = Array.isArray(result.rows[0]) ? resultColumns(columns, ((result.fields ?? []) as { name: string }[]).map((f) => f.name), result.rows[0]) : columns.map(([name, kind]) => [name, kind] as const);
+  const cols = Array.isArray(result.rows[0]) ? resultColumns(columns, ((result.fields ?? []) as { name: string }[]).map((f) => f.name), result.rows[0], row) : columns.map(([name, kind]) => [name, kind] as const);
   const rows = asObjects(result.rows, cols);
   fixRows(rows, keptFixes(cols));
   return rows;
@@ -945,7 +950,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.row, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
   },
 };
 
@@ -958,9 +963,35 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, integersAsBigInts(query, bound), query.columns, query.row, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite), wideBit(query, bound)) : undefined;
   },
 };
+
+/** The first BIT parameter holding 2^53 or more, which `mysqlValue` makes a BigInt, and which mysql2's execute() binds as its digits. */
+function wideBit(query: QueryModule<"mysql">, { values, names }: Bound): string | undefined {
+  const at = values.findIndex((v, i) => {
+    const type = query.inputs?.[names[i]!]?.type;
+    return typeof v === "bigint" && type !== undefined && membersOf(type).some(isMysqlBits);
+  });
+  return at < 0 ? undefined : names[at];
+}
+
+/**
+ * The values, an integer parameter's number as a BigInt. mysql2 binds a number as a DOUBLE and,
+ * before 3.24, where it adopts no integer type the server names for a placeholder, a BigInt as
+ * its digits: MySQL refuses a DOUBLE for LIMIT, and once a statement has run with one in an
+ * integer's place reads later digits through it, rounding a BIGINT past 2^53. It reads digits
+ * exactly in every place, and mysql2 from 3.24 binds a BigInt as the integer the server names.
+ * A number with a fraction stays the DOUBLE it is, whose rounding MySQL applies as it always has.
+ * A YEAR keeps its number: it reads the text `0` as 2000, where it reads the number 0 as 0000.
+ */
+function integersAsBigInts(query: QueryModule<"mysql">, { values, names }: Bound): unknown[] {
+  return values.map((v, i) => {
+    const input = query.inputs?.[names[i]!];
+    const integer = (input?.kind === "int" || input?.kind === "int8") && bareName(input.type) !== "year";
+    return typeof v === "number" && Number.isInteger(v) && integer ? BigInt(v) : v;
+  });
+}
 
 /** PlanetScale's Connection, Client and transaction from 1.x, which have execute() and no query(). */
 export const planetscaleDriver: MysqlDriver = {
@@ -970,7 +1001,7 @@ export const planetscaleDriver: MysqlDriver = {
     const m = promised(c);
     if (typeof m.execute !== "function" || typeof m.query === "function") return undefined;
     noLists("@planetscale/database", bound);
-    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode, readsExactJson(query.nonFinite));
+    return planetscale(m, bound.text, bound.values, query.columns, query.row, query.sqlMode, readsExactJson(query.nonFinite));
   },
 };
 
@@ -995,8 +1026,19 @@ function mysqlDecoder(name: string, kind: Kind, _delim: string | undefined, _inJ
 // left to themselves sent an array as the text "1,2,3" (mysql2's execute() before 3.24) or expanded
 // it into a list of values (mysql2's query(), mariadb). So did a SET given an array, which an
 // execute() compares as no SET's text and stores as none, and which js.codecs.set's Array has made
-// a Set before it reaches here.
+// a Set before it reaches here. A BIT's bytes go as the integer their bits make, which MySQL reads
+// alike in a comparison and a write (src/values.ts, `bitsInteger`): a number below 2^53, which
+// mysql2's execute() binds as a DOUBLE, exact there, and a BigInt from there, which it would bind
+// as its digits (`wideBit`). Bytes past the BIT's width are refused, which a session outside
+// strict mode would store as every bit set.
 function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): unknown {
+  const bits = v instanceof Uint8Array ? membersOf(type).find(isMysqlBits) : undefined;
+  if (bits !== undefined) {
+    const width = (bits.kind === "array" ? bits.size?.exact : undefined) ?? 64;
+    const n = bitsInteger(v as Uint8Array, width);
+    if (n === undefined) throw new ParameterError(`Parameter "${name}" is a BIT(${width}), and its bytes hold more than ${width} bits.`);
+    return n;
+  }
   if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);
   if (type.kind === "array" && isMysqlSet(type) && v instanceof Set) {
     const labels = type.element.type.kind === "enum" ? type.element.type.values.map((l) => l.value) : undefined;

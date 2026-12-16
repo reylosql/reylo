@@ -732,6 +732,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
+- **Aggregates over non-empty groups.** Aggregates such as `sum`, `avg`, `min`, `max`, `array_agg` and `json_agg` stay non-null when their argument is non-null (with no `filter (where …)`) and every group holds a row. That holds under a plain `group by` (not `rollup`, `cube`, or `()`), a `having` such as `having count(*) > 0`, or no `where` over no `from`, `values`, or a non-empty subquery or `with` query. For example, `select max(id) as top from users having count(*) > 0` infers a non-null `top` (returning a row or `null`), and `select sum(1), json_agg(1)` is non-null in both columns.
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
@@ -893,15 +894,17 @@ With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }
 Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
-- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, run the statement in a savepoint and roll back to it:
+- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, pass `{ savepoint: true }`. The query then runs in a savepoint, which is rolled back when it fails:
 
-  ```sql
-  savepoint s;
-  -- the statement
-  rollback to savepoint s; -- when it fails
+  ```ts
+  await sql.begin(async (tx) => {
+    const added = await addMember.try(tx, { teamId, userId }, { savepoint: true });
+    await recordActivity.run(tx, { teamId, userId });
+    return added.error?.constraint === "team_members_pkey";
+  });
   ```
 
-  With postgres.js, run it inside `tx.savepoint()` and catch the rejection.
+  It works with `.run()` too, on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, which postgres.js keeps until the transaction ends.
 
 ## Drivers
 
@@ -1259,6 +1262,7 @@ What Reylo can't type on Postgres, and what to do instead:
 | Limit | Instead |
 | --- | --- |
 | A `rows(…)` or `row(…)` member whose name is longer than 63 bytes, which Postgres cuts and then reads from another key: it's an error | Rename the member, and for an insert its column |
+| A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
 | A function whose body Reylo can't read, such as PL/pgSQL, a body of several statements or a name with several overloads: it's typed from its declared `returns`, every column nullable, and returns `Row[]` | Write it as one statement in `language sql` |
 | An array's dimensions, which Postgres doesn't track: Reylo types one, and `.run()` throws on a value of more, in a column, a row value's field or JSON your query builds | Select `to_jsonb(column)`, or `to_jsonb((column).field)` for a field, to read it as JSON, or set [`allow_nested_arrays: true`](/docs/configuration#allow_nested_arrays) |
 | Whether an array's elements are `null` | Give an array column `check (array_position(tags, null) is null)`, and remove `null` elements from any other array before passing it back in |

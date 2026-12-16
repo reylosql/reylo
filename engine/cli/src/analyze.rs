@@ -4,6 +4,7 @@
 //! types, or its Rust module for sqlx.
 
 use reylo_engine::project::{self, Project};
+use reylo_engine::scans::Planned;
 use reylo_engine_core::api::{utf16_offset, Analysis};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Cardinality, DialectVersion, Diagnostic, Kind, ResultRows, StatementDescriptor};
@@ -34,7 +35,7 @@ Formats:
   yaml                      The type descriptor, a YAML document per statement
   typescript                Its parameters and what .run() resolves to, as
                             TypeScript types
-  rust                      Its module for sqlx, as reylo generate -g rust-sqlx
+  rust                      Its module for sqlx, as reylo generate:rust-sqlx
                             writes it
 
 The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
@@ -56,7 +57,7 @@ enum Format {
     Yaml,
     /// Its parameters and what `.run()` resolves to ([`crate::typescript`]).
     TypeScript,
-    /// Its module for sqlx, as `reylo generate -g rust-sqlx` writes it.
+    /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
 }
 
@@ -228,7 +229,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// What a command that reads statements reads: each statement, and the project it is read with and
 /// the database that project names, as `reylo analyze` and `reylo lint` find them. A file's project
-/// is its own directory's, as the type check, a build and `reylo generate typescript` find it, so a
+/// is its own directory's, as the type check, a build and `reylo generate:typescript` find it, so a
 /// workspace's package is read with its own from the workspace's root too; a statement of no file
 /// takes the working directory's.
 pub(crate) struct Target {
@@ -433,15 +434,16 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         };
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
-        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads,
-        // with their conditions, go into the capabilities, where the plan says them.
+        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads go
+        // into the capabilities, but not beside tables the analysis can't name: code it doesn't read
+        // may read a table the plan reads too, so there they would not be every read.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
-            if let Ok(planned) = session.scans(&input.sql, analysis).await {
+            if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
                     eprintln!("{line}");
                 }
-                if let (Some(capabilities), Some(reads)) = (descriptor.capabilities.as_mut(), planned.reads) {
-                    capabilities.reads = Some(reads);
+                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown()) {
+                    capabilities.reads = planned.reads;
                 }
             }
         }
@@ -525,27 +527,47 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
 }
 
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
-/// a watch never carries pending output across a save. Plans still run one at a time, in file order.
+/// a watch never carries pending output across a save. Postgres's plans still run one at a time,
+/// in file order; SQLite's come with the window, whose statements share a connection to the file
+/// where they can (`reylo_engine::sqlite::Session::analyze_window`).
 #[derive(Default)]
-pub(crate) struct Window(std::vec::IntoIter<Option<Result<Analysis, Failure>>>);
+pub(crate) struct Window {
+    slots: std::vec::IntoIter<Option<Result<(Analysis, Option<Planned>), Failure>>>,
+    /// The plan the window made of the statement checked last, which [`Window::scans`] answers with.
+    planned: Option<Planned>,
+}
 
 impl Window {
     pub(crate) async fn check(&mut self, session: &mut Session, target: &Target, at: usize, version: &DialectVersion) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
         let input = &target.inputs[at];
         let database = target.database(input);
-        if self.0.len() == 0 {
-            if let Session::Postgres(pg) = session {
-                let sql: Vec<_> = target.inputs[at..].iter().take(8).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
-                if sql.len() > 1 {
-                    self.0 = pg.analyze_window(&sql).await.into_iter();
-                }
-            }
+        self.planned = None;
+        if self.slots.len() == 0 {
+            let sql: Vec<_> = target.inputs[at..].iter().take(reylo_engine::WINDOW).take_while(|i| i.database == input.database).map(|i| i.sql.as_str()).collect();
+            let slots: Vec<_> = match session {
+                Session::Postgres(pg) if sql.len() > 1 => pg.analyze_window(&sql).await.into_iter().map(|slot| slot.map(|result| result.map(|analysis| (analysis, None)))).collect(),
+                Session::Sqlite(sqlite) => sqlite.analyze_window(&sql).into_iter().map(Some).collect(),
+                _ => Vec::new(),
+            };
+            self.slots = slots.into_iter();
         }
-        let result = match self.0.next().flatten() {
-            Some(result) => result,
+        let result = match self.slots.next().flatten() {
+            Some(result) => result.map(|(analysis, planned)| {
+                self.planned = planned;
+                analysis
+            }),
             None => session.analyze(&input.sql).await,
         };
         checked(result, &input.sql, version, database.dialect, &database.project)
+    }
+
+    /// The plan of the statement checked last: the window's, where it made one, else the session's
+    /// of `sql` ([`Session::scans`]).
+    pub(crate) async fn scans(&mut self, session: &mut Session, sql: &str, analysis: &Analysis) -> Result<Planned, Failure> {
+        match self.planned.take() {
+            Some(planned) => Ok(planned),
+            None => session.scans(sql, analysis).await,
+        }
     }
 }
 

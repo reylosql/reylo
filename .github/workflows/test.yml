@@ -107,7 +107,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -530,7 +530,7 @@ jobs:
       # the runner's pg_dump wrapper picks the version of the runner's own Postgres cluster.
       - name: Install pg_dump 18
         run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends postgresql-client-18
           /usr/lib/postgresql/18/bin/pg_dump --version
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
@@ -751,7 +751,7 @@ jobs:
       - name: Download Postgres ${{ env.PG_MAJOR }}, pgvector and PostGIS
         if: startsWith(matrix.shard, 'postgres') && steps.debs-cache.outputs.cache-hit != 'true'
         run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           mkdir -p ~/postgres-debs/partial
           sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/postgres-debs" "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" "postgresql-$PG_MAJOR-postgis-3"
           sudo rm -rf ~/postgres-debs/partial ~/postgres-debs/lock
@@ -782,7 +782,7 @@ jobs:
       - name: Build the JSON Schema validators
         if: startsWith(matrix.shard, 'postgres') && steps.validators.outputs.cache-hit != 'true'
         run: |
-          [ -f /etc/apt/sources.list.d/pgdg.sources ] || [ -f /etc/apt/sources.list.d/pgdg.list ] || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          .github/scripts/pgdg.sh
           sudo apt-get install -y --no-install-recommends "postgresql-server-dev-$PG_MAJOR"
           sh .github/scripts/json-schema-validators.sh ~/json-schema-validators "$RUNNER_TEMP/validators" "$PG_BIN/pg_config"
       - if: startsWith(matrix.shard, 'postgres') && steps.validators.outputs.cache-hit != 'true'

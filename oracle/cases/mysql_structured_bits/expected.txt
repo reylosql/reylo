@@ -1,0 +1,3 @@
+insert_rows.sql: none (rows: ({ id: int, b1?: bit(boolean[1])?, b8?: bit(boolean[8])?, b64?: bit(boolean[64])? })[]) -> {  }
+join_keys.sql: many (keys: ({ b8: bit(boolean[8]), b64: bit(boolean[64]) })[]) -> { id: int }
+one_row.sql: many (key: { b1: bit(boolean[1]) }) -> { id: int }

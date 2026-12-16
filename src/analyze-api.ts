@@ -1,7 +1,8 @@
 // `analyze`, which the root module exports through src/build-time.ts: one statement's descriptor in
 // Reylo Type Defs, in preview (spec/index.ts, `StatementDescriptor`), read from a live
 // database by the engine, as plain data that serializes to JSON. `reylo analyze` prints the same
-// descriptors on the command line (engine/cli/src/analyze.rs), and both read the project as the type
+// descriptors on the command line (engine/cli/src/analyze.rs), with each read of a Postgres statement's
+// plan besides (`capabilities.reads`), since it makes the plan for its warnings; and both read the project as the type
 // check does: the database it names, unless the caller names another, and its `allow_untyped_params`. It
 // reads no `reylo/.cache/` cache, and every call reads the database afresh.
 import { basename } from "node:path";
@@ -64,7 +65,8 @@ async function analyzeOn(dialect: Database, target: string, sql: string, strict:
     }
     try {
       await current(entry, c);
-      const analysis = await c.analyze(sql);
+      // A descriptor holds no notes, so the plan that gives the hover its notes is left out.
+      const analysis = await c.analyze(sql, { scans: false });
       return descriptor(sql, dialect, c.version, analysis, await untyped(await engine(dialect), sql, dialect, analysis, strict));
     } catch (e) {
       if (e instanceof Unreachable || e instanceof NotMysql) {

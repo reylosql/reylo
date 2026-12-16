@@ -1694,7 +1694,7 @@
           "const": true
         },
         "reads": {
-          "description": "Each read of a table in the database's own plan of the statement, with the conditions every row it reads meets: a read of `public.invoices` whose conditions hold `org_id = :org_id` reads only that org's rows. Absent where no plan was read, so a table in `tables` that no read names may be read under any condition. Postgres only, from the generic plan `reylo lint` reads.",
+          "description": "Each read of a table in the database's own plan of the statement, with conditions every row it reads meets. Where present, every row the statement reads or changes in a table of `tables` comes through one of these reads, but for a row it inserts, one a foreign key checks, and one a foreign key's action changes (`ON DELETE CASCADE`): a table no read names is touched only so, or not at all. Empty where the plan reads no table. Absent where no plan was read, and where `tables` is `unknown`, so nothing is known of the reads. Postgres only, in what `reylo analyze` prints.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/TableRead"
@@ -1724,7 +1724,7 @@
           "minLength": 1
         },
         "conditions": {
-          "description": "Each condition the database applies to every row read here, one conjunct each. A partial index's predicate the read relies on is one too.",
+          "description": "Conditions every row read here meets, one conjunct each. Not every one the statement applies: one the plan states in no single table's terms, or in doubt, is left out. A partial index's predicate the read relies on is one too, and so is a row-level security policy's where the role that analyzes is held to it.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Condition"

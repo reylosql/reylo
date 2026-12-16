@@ -8,11 +8,9 @@ use syntax::postgres::protobuf::{self, node::Node as NodeEnum};
 /// One side of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Side {
-    /// A column, with the name it is qualified by (`i` of `i.org_id`), if any. A cast of the
-    /// column, as a plan writes around a `varchar` compared with text (`(status)::text`), is read
-    /// as the column.
+    /// A column, with the name it is qualified by (`i` of `i.org_id`), if any.
     Column { qualifier: Option<String>, name: String },
-    /// A parameter, by its number: `$1`, with or without a cast.
+    /// A parameter, by its number: `$1`.
     Param(i32),
     /// Anything else, as the condition writes it: `now()`, `'paid'::text`, `ANY ('{1,2}'::integer[])`.
     Sql(String),
@@ -29,7 +27,10 @@ pub struct Comparison {
 }
 
 /// The comparison `condition` is, or none where it is anything else: an `OR`, a function call, a
-/// `BETWEEN`, an expression of several columns.
+/// `BETWEEN`, an expression of several columns. A side cast to another type is its own expression,
+/// since a cast can lose some of the value (`created_at::date = $1` fixes no `created_at`), but for
+/// a cast to text under an equality, which two values share only where they are written alike: a
+/// plan writes one around every `varchar` (`(status)::text = 'paid'::text`).
 pub fn comparison(condition: &str) -> Option<Comparison> {
     const SELECT: &str = "SELECT ";
     // Parentheses around the whole condition are read past, so that each side's text is its own.
@@ -46,7 +47,7 @@ pub fn comparison(condition: &str) -> Option<Comparison> {
     let expr = target.val.as_deref()?.node.as_ref()?;
     match expr {
         NodeEnum::NullTest(t) => {
-            let left = side(t.arg.as_deref()?, "")?;
+            let left = side(t.arg.as_deref()?, "", false)?;
             matches!(left, Side::Column { .. }).then_some(())?;
             let op = if t.nulltesttype == protobuf::NullTestType::IsNull as i32 { "IS NULL" } else { "IS NOT NULL" };
             Some(Comparison { left, op: op.into(), right: None })
@@ -71,8 +72,8 @@ pub fn comparison(condition: &str) -> Option<Comparison> {
                 Some(word) => unwrap(after.strip_prefix(word)?.trim()),
                 None => after,
             };
-            let left = side(e.lexpr.as_deref()?, before)?;
-            let right = side(e.rexpr.as_deref()?, after)?;
+            let left = side(e.lexpr.as_deref()?, before, op == "=")?;
+            let right = side(e.rexpr.as_deref()?, after, op == "=")?;
             let op = quantified.map_or_else(|| op.to_string(), |word| format!("{op} {word}"));
             Some(Comparison { left, op, right: Some(right) })
         }
@@ -80,10 +81,10 @@ pub fn comparison(condition: &str) -> Option<Comparison> {
     }
 }
 
-/// What `node`, written as `text` in the condition, is.
-fn side(node: &protobuf::Node, text: &str) -> Option<Side> {
+/// What `node`, written as `text` in the condition, is; where `equal`, a cast to text is read past.
+fn side(node: &protobuf::Node, text: &str, equal: bool) -> Option<Side> {
     let node = match node.node.as_ref()? {
-        NodeEnum::TypeCast(cast) if matches!(cast.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::ColumnRef(_) | NodeEnum::ParamRef(_))) => cast.arg.as_deref()?.node.as_ref()?,
+        NodeEnum::TypeCast(cast) if equal && to_text(cast) && matches!(cast.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::ColumnRef(_) | NodeEnum::ParamRef(_))) => cast.arg.as_deref()?.node.as_ref()?,
         other => other,
     };
     Some(match node {
@@ -101,6 +102,11 @@ fn side(node: &protobuf::Node, text: &str) -> Option<Side> {
         }
         _ => Side::Sql(unwrap(text).to_string()),
     })
+}
+
+/// Whether a cast is to `text` itself, not to an array of it.
+fn to_text(cast: &protobuf::TypeCast) -> bool {
+    cast.type_name.as_ref().is_some_and(|t| t.array_bounds.is_empty() && matches!(t.names.last().and_then(|n| n.node.as_ref()), Some(NodeEnum::String(s)) if s.sval == "text"))
 }
 
 /// `text` without one pair of parentheses around the whole of it.
@@ -144,6 +150,12 @@ mod tests {
         assert_eq!(read("(id = ANY ('{1,2}'::integer[]))").unwrap().2, Some(Side::Sql("'{1,2}'::integer[]".into())));
         assert_eq!(read("(\"Weird Col\" ~~ 'a%'::text)").unwrap().0, column(None, "Weird Col"));
         assert_eq!(read("(i.org_id = o.id)").unwrap().2, Some(column(Some("o"), "id")));
+        // A cast that can lose some of the value leaves the column unsaid, and the parameter.
+        assert_eq!(read("((created_at)::date = $1)").unwrap().0, Side::Sql("(created_at)::date".into()));
+        assert_eq!(read("((price)::integer = $1)").unwrap().0, Side::Sql("(price)::integer".into()));
+        assert_eq!(read("((n)::text > '10'::text)").unwrap().0, Side::Sql("(n)::text".into()));
+        assert_eq!(read("(org_id = ($1)::integer)").unwrap().2, Some(Side::Sql("($1)::integer".into())));
+        assert_eq!(read("((status)::text = ANY ($1))").unwrap().0, column(None, "status"));
         // Anything but one comparison is none.
         for other in ["((org_id = $1) OR (cents = 0))", "(cents BETWEEN 1 AND 2)", "lower(email) IS NULL", "(NOT done)", "done"] {
             assert_eq!(comparison(other), None, "{other}");

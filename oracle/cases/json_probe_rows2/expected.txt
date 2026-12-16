@@ -1,4 +1,4 @@
-both_levels.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }?, f: { id: int32?, a: string?, b: string? }? }? }
+both_levels.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }?, f: { id: int32, a: string?, b: string }? }? }
 cte_left_inner.sql: many () -> { j: jsonb { c: { id: int32?, a: string?, b: string? }? }? }
 derived_left_row.sql: many () -> { j: jsonb { s: { id: int32?, a: string?, b: string? }? }? }
 filter_outer_row.sql: many () -> { j: jsonb { qs: ({ id: int32, a: string, b: string }?)[]? }? }

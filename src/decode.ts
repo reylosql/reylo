@@ -33,6 +33,7 @@ import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Batcher, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
+import { inSavepoint } from "./savepoint.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
 type AnyClient = Record<string, any>;
@@ -1701,6 +1702,7 @@ export const postgres: Runtime<"postgres"> = {
   before: beforePostgres,
   after: postgresRows,
   readError: readPostgresError,
+  savepoint: inSavepoint,
   decoder: postgresDecoder,
   encode: postgresValue,
   rawValue: postgresText,

@@ -38,6 +38,18 @@ if [[ "${REYLO_DOWNLOAD_URL:-}" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]]; then
   [ -n "$up" ] || { cat "$work/server.log"; echo "::error::the assets' server did not start"; exit 1; }
 fi
 
+# A step that fetches from the network, tried again after a pause when it fails: a runner's name
+# lookup can fail for a minute, longer than the tries a tool makes of its own.
+retry() {
+  local try
+  for try in 1 2 3 4; do
+    "$@" && return 0
+    [ "$try" = 4 ] && return 1
+    echo "::warning::$1 failed (try $try of 4); trying again in $((try * 20))s"
+    sleep $((try * 20))
+  done
+}
+
 step() { echo "::group::$*"; }
 done_() { echo "::endgroup::"; }
 
@@ -54,13 +66,19 @@ homebrew() {
     if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
       eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
     else
-      NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+      retry curl -fsSL -o "$work/brew-install.sh" https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
+      NONINTERACTIVE=1 bash "$work/brew-install.sh"
       eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
     fi
   fi
   export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_ANALYTICS=1
   brew tap-new --no-git reylocheck/test > /dev/null
   cp "$assets/Formula/reylo.rb" "$(brew --repository)/Library/Taps/reylocheck/homebrew-test/Formula/reylo.rb"
+  # brew test and audit fetch Homebrew's gems for them from rubygems.org first; fetched here, with
+  # tries of their own, they find them there.
+  local gems=formula_test
+  [ -n "${REYLO_DOWNLOAD_URL:-}" ] || gems="$gems,audit,ast,style"
+  retry brew install-bundler-gems --add-groups="$gems" || true
   brew install reylocheck/test/reylo
   brew test reylocheck/test/reylo
   # The audit reads the formula's URLs, so it runs on a release's own.
@@ -81,7 +99,10 @@ mise_check() {
   if ! command -v mise > /dev/null; then
     case "$platform" in
       win32-*) "$HOME/scoop/shims/scoop.cmd" install mise ;;
-      *) curl -fsSL https://mise.run | MISE_INSTALL_PATH="$work/bin/mise" sh ;;
+      *)
+        retry curl -fsSL -o "$work/mise-install.sh" https://mise.run
+        MISE_INSTALL_PATH="$work/bin/mise" sh "$work/mise-install.sh"
+        ;;
     esac
   fi
   local mise

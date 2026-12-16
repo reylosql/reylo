@@ -1,19 +1,24 @@
 //! How a SELECT groups its rows, which both how many rows it returns ([`crate::cardinality`]) and
 //! which of its columns may be NULL ([`crate::nulls`]) turn on.
 //!
-//! A plain `GROUP BY` makes one row of each group, and every group holds a row it read, so it
-//! returns no more rows than it reads. `ROLLUP`, `CUBE` and `GROUPING SETS` make a row of each
-//! group of each grouping set: a row it reads counts in its own group and again in each total over
-//! it, the empty set `()` makes a row over no rows at all, and in a total's row the columns it
-//! sums over are NULL. `GROUP BY ALL` makes a group of every value the table holds, the WHERE's
-//! rows or not.
+//! With no `GROUP BY`, a SELECT that lists an aggregate of its own makes one row of all the rows it
+//! reads, however many, and one that lists none a row of each: whose an aggregate in a subquery is,
+//! the subquery's or a query's around it, is [`crate::levels`]'s to say. A plain `GROUP BY` makes
+//! one row of each group, and every group holds a row it read, so it returns no more rows than it
+//! reads. `ROLLUP`, `CUBE` and `GROUPING SETS` make a row of each group of each grouping set: a
+//! row it reads counts in its own group and again in each total over it, the empty set `()` makes
+//! a row over no rows at all, and in a total's row the columns it sums over are NULL. `GROUP BY
+//! ALL` makes a group of every value the table holds, the WHERE's rows or not.
 
-use sqlparser::ast::{Expr, GroupByExpr, Select};
+use crate::levels::Level;
+use sqlparser::ast::{Expr, Function, GroupByExpr, Select, SelectItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grouping {
-    /// No `GROUP BY`.
+    /// No `GROUP BY` and no aggregate of its own: a row of each row it reads.
     None,
+    /// No `GROUP BY`, and an aggregate of its own in its list: one row of all the rows it reads.
+    Whole,
     /// A `GROUP BY` of expressions: a row of each group, and every group holds a row.
     Plain,
     /// `ROLLUP`, `CUBE`, `GROUPING SETS` or `ALL`: more rows than it reads, a group may hold none,
@@ -21,10 +26,17 @@ pub enum Grouping {
     Sets,
 }
 
-pub fn of(s: &Select) -> Grouping {
+/// How a SELECT that stands at `level` groups its rows.
+pub fn of(s: &Select, level: Level) -> Grouping {
     match &s.group_by {
         GroupByExpr::All(_) => Grouping::Sets,
-        GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => Grouping::None,
+        GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => {
+            if level.owns(s, &aggregates(s)) {
+                Grouping::Whole
+            } else {
+                Grouping::None
+            }
+        }
         GroupByExpr::Expressions(exprs, modifiers) => {
             // SQL Server's dialect reads `ROLLUP(…)` and `CUBE(…)` as calls.
             let sets = |e: &Expr| match strip(e) {
@@ -39,6 +51,40 @@ pub fn of(s: &Select) -> Grouping {
             }
         }
     }
+}
+
+/// The aggregates the select list calls outside a window, by their built-in names
+/// ([`crate::nulls::name_of`]). An item that holds a subquery is left out: the visit reaches into
+/// it, and an aggregate there may be the subquery's.
+fn aggregates(s: &Select) -> Vec<Function> {
+    const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct"];
+    let mut found = Vec::new();
+    for item in &s.projection {
+        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
+        if has_subquery(e) {
+            continue;
+        }
+        let _ = sqlparser::ast::visit_expressions(e, |e| {
+            if let Expr::Function(f) = e {
+                if f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str()) {
+                    found.push(f.clone());
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    found
+}
+
+fn has_subquery(e: &Expr) -> bool {
+    let mut found = false;
+    let _ = sqlparser::ast::visit_expressions(e, |e| {
+        if let Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } = e {
+            found = true;
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    found
 }
 
 fn strip(e: &Expr) -> &Expr {
@@ -56,13 +102,19 @@ mod tests {
     fn grouping(statement: Statement) -> Grouping {
         let Statement::Query(q) = statement else { panic!("{statement}") };
         let SetExpr::Select(s) = q.body.as_ref() else { panic!("{q}") };
-        of(s)
+        of(s, Level::Statement)
     }
 
     #[test]
     fn reads_rollup_and_cube_wherever_the_group_by_holds_them() {
         let tsql = |sql: &str| grouping(crate::batch::parse(sql).unwrap().pop().unwrap());
         assert_eq!(tsql("select n from t"), Grouping::None);
+        assert_eq!(tsql("select count(*) as c from t"), Grouping::Whole);
+        // A windowed aggregate, a function of the user's own and an aggregate inside a subquery
+        // group nothing.
+        for sql in ["select count(*) over () as c from t", "select dbo.max(n) as m from t", "select (select max(n) from u) as m from t"] {
+            assert_eq!(tsql(sql), Grouping::None, "{sql}");
+        }
         assert_eq!(tsql("select n, v from t group by n, v"), Grouping::Plain);
         // A function with a schema is the user's own.
         assert_eq!(tsql("select dbo.rollup(n) as r from t group by dbo.rollup(n)"), Grouping::Plain);

@@ -907,8 +907,9 @@ pub struct Capabilities {
     /// the network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
-    /// Each read of a table in the database's own plan of the statement, with the conditions every
-    /// row it reads meets; absent where no plan was read.
+    /// Each read of a table in the database's own plan of the statement, with conditions every row
+    /// it reads meets: every read of the tables named, so absent where no plan was read and where
+    /// `tables` is unknown, and empty where the plan reads no table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<TableRead>>,
 }
@@ -987,6 +988,16 @@ impl Capabilities {
     /// Whether it may touch tables the analysis cannot name.
     pub fn tables_unknown(&self) -> bool {
         matches!(self.tables, CapabilityTables::Unknown(_))
+    }
+
+    /// Whether it does nothing but read: each table it touches named and only read, with no DDL,
+    /// no transaction, nothing left on the session and nothing reached past it.
+    pub fn only_reads(&self) -> bool {
+        let tables = match &self.tables {
+            CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
+            CapabilityTables::Unknown(_) => false,
+        };
+        tables && !self.ddl && !self.transaction && !self.session && !self.external
     }
 
     /// Rule 7: a table is named.
@@ -2875,6 +2886,24 @@ mod tests {
             }
         }
         assert!(types > 0);
+    }
+
+    #[test]
+    fn only_reads_is_reads_of_named_tables_and_nothing_else() {
+        let caps = |value: Value| serde_json::from_value::<Capabilities>(value).unwrap();
+        assert!(caps(json!({"tables": {}})).only_reads());
+        assert!(caps(json!({"tables": {"public.users": "read", "public.posts": "read"}})).only_reads());
+        for not in [
+            json!({"tables": {"public.users": "read", "public.jobs": "readlock"}}),
+            json!({"tables": {"public.users": "write"}}),
+            json!({"tables": "unknown"}),
+            json!({"tables": {}, "ddl": true}),
+            json!({"tables": {}, "transaction": true}),
+            json!({"tables": {}, "session": true}),
+            json!({"tables": {}, "external": true}),
+        ] {
+            assert!(!caps(not.clone()).only_reads(), "{not}");
+        }
     }
 
     #[test]

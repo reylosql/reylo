@@ -42,10 +42,11 @@ export function withDefaults(schema: Schema, value: unknown): unknown {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const o: Record<string, unknown> = { ...(value as Object_) };
     const properties = (s.properties ?? {}) as Record<string, Schema>;
-    for (const [key, sub] of Object.entries(properties)) {
+    for (const key of Object.keys(properties)) {
+      const sub = properties[key]!;
       if (!holds(o, key) && sub !== null && typeof sub === "object" && "default" in sub) put(o, key, cloneJson((sub as Object_).default));
     }
-    const patterns = Object.entries((s.patternProperties ?? {}) as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const);
+    const patterns = patternsOf(s);
     for (const key of Object.keys(o)) {
       if (!written(o[key])) continue;
       let named = false;
@@ -90,20 +91,25 @@ export function validate(schema: Schema, value: unknown): Failure | undefined {
   return failures[0];
 }
 
-/** What a passing check evaluated of an object's keys, for `unevaluatedProperties`. */
-type Evaluated = Set<string>;
+/** What a passing check evaluated of an object's keys, for `unevaluatedProperties: false`. */
+type Evaluated = ReadonlySet<string>;
+/** What a pass that gathered no keys returns: the value is no object, or nothing reads its keys. Never written. */
+const none: Evaluated = new Set();
 
 /** Checks `value`; on failure pushes why and returns `undefined`, on success the keys it evaluated. */
 /**
  * `asserted`: whether the schema asserts the value, as everywhere but inside `not` and an `if`,
  * where a whole number past 2^53 - 1 is an integer as JSON Schema says, so that neither turns on
  * Reylo's refusal of one.
+ *
+ * `gather`: whether an enclosing `unevaluatedProperties: false` at the value's place reads the keys
+ * this check evaluates. Nothing else reads them, so an object's keys are gathered only for that
+ * one or for the schema's own.
  */
-function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true): Evaluated | undefined {
-  const evaluated: Evaluated = new Set();
-  if (schema === true) return evaluated;
+function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true, gather = false): Evaluated | undefined {
+  if (schema === true) return none;
   if (schema === false) return fail(out, path, "no value is allowed here");
-  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return evaluated;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return none;
   const s = schema as Object_;
 
   if (s.type !== undefined) {
@@ -138,6 +144,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     if (typeof s.pattern === "string" && !regex(s.pattern).test(value)) return fail(out, path, `must match the pattern ${s.pattern}`);
     if (typeof s.format === "string" && !format(s.format, value)) return fail(out, path, `must be a ${s.format}`);
   }
+  const evaluated = (gather || s.unevaluatedProperties === false) && value !== null && typeof value === "object" && !Array.isArray(value) ? new Set<string>() : undefined;
   if (Array.isArray(value)) {
     if (typeof s.maxItems === "number" && value.length > s.maxItems) return fail(out, path, `must have at most ${s.maxItems} items`);
     if (typeof s.minItems === "number" && value.length < s.minItems) return fail(out, path, `must have at least ${s.minItems} items`);
@@ -175,7 +182,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
       }
     }
     const properties = (s.properties ?? {}) as Record<string, Schema>;
-    const patterns = Object.entries((s.patternProperties ?? {}) as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const);
+    const patterns = patternsOf(s);
     for (const key of keys) {
       const at = `${path}/${pointer(key)}`;
       let named = false;
@@ -189,19 +196,19 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
           if (!check(sub, o[key], at, out, asserted)) return undefined;
         }
       }
-      if (named) evaluated.add(key);
+      if (named) evaluated?.add(key);
       else if (s.additionalProperties !== undefined) {
         if (!check(s.additionalProperties as Schema, o[key], at, out, asserted)) return s.additionalProperties === false ? fail(out, at, `is a key the schema does not allow`, true) : undefined;
-        evaluated.add(key);
+        evaluated?.add(key);
       }
       if (s.propertyNames !== undefined && !check(s.propertyNames as Schema, key, at, [], asserted)) return fail(out, at, `is a key whose name the schema does not allow`);
     }
     if (s.dependentSchemas && typeof s.dependentSchemas === "object") {
       for (const [key, sub] of Object.entries(s.dependentSchemas as Record<string, Schema>)) {
         if (!has(key)) continue;
-        const e = check(sub, value, path, out, asserted);
+        const e = check(sub, value, path, out, asserted, !!evaluated);
         if (!e) return undefined;
-        e.forEach((k) => evaluated.add(k));
+        if (evaluated) e.forEach((k) => evaluated.add(k));
       }
     }
   }
@@ -209,18 +216,18 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
   // The applicators: a subschema's evaluated keys count only where it passed.
   if (Array.isArray(s.allOf)) {
     for (const sub of s.allOf as Schema[]) {
-      const e = check(sub, value, path, out, asserted);
+      const e = check(sub, value, path, out, asserted, !!evaluated);
       if (!e) return undefined;
-      e.forEach((k) => evaluated.add(k));
+      if (evaluated) e.forEach((k) => evaluated.add(k));
     }
   }
   if (Array.isArray(s.anyOf)) {
     let any = false;
     for (const sub of s.anyOf as Schema[]) {
-      const e = check(sub, value, path, [], asserted);
+      const e = check(sub, value, path, [], asserted, !!evaluated);
       if (e) {
         any = true;
-        e.forEach((k) => evaluated.add(k));
+        if (evaluated) e.forEach((k) => evaluated.add(k));
       }
     }
     if (!any) return fail(out, path, "must match one of its `anyOf` schemas");
@@ -230,22 +237,23 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     // matches is then checked as it asserts the value.
     const matches = (s.oneOf as Schema[]).filter((sub) => check(sub, value, path, [], false));
     if (matches.length !== 1) return fail(out, path, matches.length === 0 ? "must match one of its `oneOf` schemas" : "must match only one of its `oneOf` schemas, and matches more");
-    const e = check(matches[0]!, value, path, out, asserted);
+    const e = check(matches[0]!, value, path, out, asserted, !!evaluated);
     if (!e) return undefined;
-    e.forEach((k) => evaluated.add(k));
+    if (evaluated) e.forEach((k) => evaluated.add(k));
   }
   if (s.not !== undefined && check(s.not as Schema, value, path, [], false)) return fail(out, path, "must not match its `not` schema");
   if (s.if !== undefined) {
-    const e = check(s.if as Schema, value, path, [], false);
+    const e = check(s.if as Schema, value, path, [], false, !!evaluated);
     const branch = e ? s.then : s.else;
-    if (e) e.forEach((k) => evaluated.add(k));
+    if (e && evaluated) e.forEach((k) => evaluated.add(k));
     if (branch !== undefined) {
-      const b = check(branch as Schema, value, path, out, asserted);
+      const b = check(branch as Schema, value, path, out, asserted, !!evaluated);
       if (!b) return undefined;
-      b.forEach((k) => evaluated.add(k));
+      if (evaluated) b.forEach((k) => evaluated.add(k));
     }
   }
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+  // An object's keys are gathered wherever this schema's `unevaluatedProperties: false` reads them.
+  if (evaluated) {
     const o = value as Object_;
     if (s.unevaluatedProperties === false) {
       for (const key of Object.keys(o)) if (written(o[key]) && !evaluated.has(key)) return fail(out, `${path}/${pointer(key)}`, "is a key the schema does not allow");
@@ -253,7 +261,7 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
     // `true` evaluates every key left, for an enclosing `unevaluatedProperties: false`.
     if (s.unevaluatedProperties === true) for (const key of Object.keys(o)) if (written(o[key])) evaluated.add(key);
   }
-  return evaluated;
+  return evaluated ?? none;
 }
 
 /** A bound as its digits: a whole number past 2^53 prints as 4611686018427388000 otherwise. */
@@ -489,9 +497,14 @@ function regex(pattern: string): RegExp {
   return re;
 }
 
-/** A key as one JSON Pointer segment. */
+/** `patternProperties` as each pattern's regular expression beside its schema. */
+function patternsOf(s: Object_): (readonly [RegExp, Schema])[] {
+  return s.patternProperties ? Object.entries(s.patternProperties as Record<string, Schema>).map(([p, sub]) => [regex(p), sub] as const) : [];
+}
+
+/** A key as one JSON Pointer segment: a key with neither `~` nor `/` is one as it is. */
 function pointer(key: string): string {
-  return key.replace(/~/g, "~0").replace(/\//g, "~1");
+  return key.includes("~") || key.includes("/") ? key.replace(/~/g, "~0").replace(/\//g, "~1") : key;
 }
 
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;

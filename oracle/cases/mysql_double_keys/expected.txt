@@ -1,0 +1,43 @@
+bigint_in_range.sql: at_most_one () -> { id: int }
+bigint_param_inner.sql: at_most_one (v: bigint) -> { id: int }
+bigint_param_left.sql: many (v: bigint) -> { id: int? }
+bigint_past_range.sql: many () -> { id: int }
+bigint_past_range_left.sql: many () -> { id: int? }
+bit_literal.sql: many () -> { id: int }
+bit_param.sql: many (bits: bit(boolean[64])) -> { id: int }
+computed_bigint_param.sql: many (root: int32) -> { root_id: bigint, n: bigint }
+computed_bit_param.sql: many (x: boolean | bit(boolean[])) -> { x: unknown, n: bigint }
+datetime_double.sql: many () -> { id: int }
+datetime_second_sixty.sql: many () -> { id: int }
+datetime_string.sql: at_most_one () -> { id: int }
+distinct_cast.sql: many () -> { amount: decimal(30,20) }
+distinct_where.sql: many () -> { amount: decimal(30,20) }
+double_string_sum.sql: at_most_one () -> { id: int }
+exact_arithmetic.sql: at_most_one () -> { id: int }
+exact_cast.sql: at_most_one () -> { amount: decimal(30,20) }
+exact_left_join.sql: at_most_one () -> { id: int? }
+exact_literal.sql: at_most_one () -> { amount: decimal(30,20) }
+exact_param.sql: at_most_one (amount: decimal) -> { id: int }
+except_round.sql: many () -> { amount: decimal }
+group_by_abs.sql: many () -> { amount: decimal(30,20) }
+grouped_where.sql: many () -> { amount: decimal(30,20), n: bigint }
+int_double.sql: at_most_one () -> { id: int }
+intersect_exponent_sum.sql: many () -> { amount: decimal }
+join_on_computed.sql: many () -> { id: int }
+key_cast.sql: many () -> { id: int }
+key_cents.sql: many () -> { id: int }
+key_in_one.sql: many () -> { id: int }
+key_tuple.sql: many () -> { id: int }
+left_join_literal.sql: many () -> { id: int? }
+materialized_left_literal.sql: at_most_one () -> { id: int? }
+merged_left_all.sql: many () -> { id: int? }
+merged_left_literal.sql: many () -> { id: int? }
+merged_left_param.sql: many (v: bigint) -> { id: int? }
+narrow_bit_double.sql: at_most_one () -> { id: int }
+narrow_decimal_double.sql: at_most_one () -> { id: int }
+nested_join_literal.sql: many () -> { id: int? }
+union_string_sum.sql: many () -> { amount: decimal }
+view_temptable.sql: many () -> { amount: decimal }
+where_literal.sql: at_most_one () -> { id: int }
+with_query_abs.sql: many () -> { amount: decimal(30,20) }
+with_query_param.sql: at_most_one (v: bigint) -> { id: int }
