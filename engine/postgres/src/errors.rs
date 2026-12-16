@@ -300,6 +300,15 @@ pub(crate) struct Request {
 /// is a column of the relation `t` ([`analyze::Analysis::columns`]), as Postgres reads it first, from
 /// the columns the inference asks of each relation. A field is a call where the server will not say.
 pub(crate) fn calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>> {
+    let mut calls = parsed.functions.clone();
+    calls.extend(field_calls(parsed, host)?);
+    calls.sort_unstable();
+    calls.dedup();
+    Some(calls)
+}
+
+/// The names of [`calls`] a field selection calls.
+pub(crate) fn field_calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>> {
     let callable = callable_fields(parsed, host)?;
     let asked: Vec<&(String, String)> = parsed.columns.iter().filter(|(_, f)| callable.contains(f)).collect();
     let mut relations: Vec<&str> = asked.iter().map(|(t, _)| t.as_str()).collect();
@@ -307,8 +316,7 @@ pub(crate) fn calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>
     let columns = if relations.is_empty() { Ok(Vec::new()) } else { host.query_each(COLUMNS_QUERY, relations.iter().map(|t| vec![json!([t]), json!(1)]), Scope::Statement)? };
     let rows = columns.unwrap_or_default();
     let has = |t: &str, f: &str| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(t) && row.get(1).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(f))));
-    let mut calls = parsed.functions.clone();
-    calls.extend(callable.iter().filter(|f| parsed.fields.contains(f)).cloned());
+    let mut calls: Vec<String> = callable.iter().filter(|f| parsed.fields.contains(f)).cloned().collect();
     calls.extend(asked.iter().filter(|(t, f)| !has(t, f)).map(|(_, f)| f.clone()));
     calls.sort_unstable();
     calls.dedup();

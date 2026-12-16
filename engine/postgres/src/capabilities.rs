@@ -442,8 +442,7 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
     }
     // A sequence's function a field selection calls (`('s'::regclass).nextval`) names its sequence
     // by a value, never a constant.
-    let by_field = |f: &str| parsed.fields.iter().chain(parsed.columns.iter().map(|(_, c)| c)).any(|c| c == f);
-    let named_sequences = named_sequences && !calls.iter().any(|f| (SEQUENCE_WRITES.contains(&f.as_str()) || SEQUENCE_READS.contains(&f.as_str())) && by_field(f));
+    let named_sequences = named_sequences && !errors::field_calls(&parsed, host)?.iter().any(|f| SEQUENCE_WRITES.contains(&f.as_str()) || SEQUENCE_READS.contains(&f.as_str()));
     let mut called: HashSet<&str> = calls.iter().map(String::as_str).collect();
     // A function a view, a policy or an argument's default calls, read from its stored expression:
     // a user's volatile one is code the engine does not read.

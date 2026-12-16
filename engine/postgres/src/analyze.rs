@@ -288,6 +288,12 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
+                // The rows before and after the write, which RETURNING reads as `old` and `new`.
+                bound.extend(["old", "new"].map(|name| (name.to_string(), None)));
+            }
+            // The row an INSERT proposes, which ON CONFLICT reads as `excluded`.
+            if node.get("on_conflict_clause").is_some_and(|c| !c.is_null()) {
+                bound.push(("excluded".to_string(), None));
             }
             let Some(relname) = node.get("relation").and_then(|r| r.get("relname")).and_then(|r| r.as_str()) else { return };
             // The relation as the statement writes it, schema and all, as `read_set` and
@@ -535,9 +541,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 
     let Relations { read: read_set, written: write_set, named, bound: relations_bound } = relations(&tree);
     bound.extend(relations_bound);
-    // A name a function in FROM goes by where it has no alias is the function's, and an ON CONFLICT's
-    // `excluded` and RETURNING's `old` and `new` are rows a write makes: never a relation.
-    bound.extend(functions.iter().cloned().chain(["excluded", "old", "new"].map(String::from)).map(|name| (name, None)));
+    // A name a function in FROM goes by where it has no alias is the function's: never a relation.
+    bound.extend(functions.iter().map(|f| (f.clone(), None)));
     let mut columns: Vec<(String, String)> = Vec::new();
     for (t, f) in qualified {
         let mut by = bound.iter().filter(|(name, _)| *name == t).map(|(_, relation)| relation.as_ref());
@@ -1208,6 +1213,8 @@ mod tests {
         ] {
             assert!(columns(sql).iter().all(|(_, f)| f != "f"), "{sql}: {:?}", columns(sql));
         }
+        // Where no write makes them, `old`, `new` and `excluded` are aliases like any other.
+        assert_eq!(columns("SELECT new.f - old.f FROM v old JOIN v new ON true, v excluded WHERE excluded.f = 1"), [pair("v", "f")]);
     }
 
     #[test]

@@ -213,7 +213,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       "select d from document",
       "select x.pg_terminate_backend from unnest(array[1]) x",
       "insert into legacy (note) values (:note)",
-      "select c.nextval from counters c",
+      "select c.nextval, nextval('tickets') as n from counters c",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -268,7 +268,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     // A default that names its sequence in text writes one the catalog cannot say ahead of the run.
     assert.deepEqual(legacy!.capabilities, { tables: "unknown" });
     // A column of the name is no call of the sequence function.
-    assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read" } });
+    assert.deepEqual(counter!.capabilities, { tables: { "public.counters": "read", "public.tickets": "write" } });
   } finally {
     await db.drop();
   }
