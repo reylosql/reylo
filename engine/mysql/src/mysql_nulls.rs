@@ -178,6 +178,12 @@ impl<'a> Scope<'a> {
     fn tracks(&self, column: &[String]) -> bool {
         tracks(column, self.from, &self.ctes, &self.cx, false, false, 0)
     }
+
+    /// Whether an expression reads only columns that [`Scope::tracks`] says prove their row.
+    fn reads_tracked(&self, e: &Expr) -> bool {
+        let mut read = Read::default();
+        walk(e, &mut read) && read.columns.iter().all(|c| self.tracks(c))
+    }
 }
 
 /// What [`tracks`] reads columns through: the views, and how many more columns it may follow for
@@ -668,11 +674,7 @@ pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
         return Vec::new();
     }
     let scope = Scope::of(q, &select.from, views);
-    let tracked = |e: &Expr| {
-        let mut read = Read::default();
-        walk(e, &mut read) && read.columns.iter().all(|c| scope.tracks(c))
-    };
-    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && tracked(t)).collect();
+    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
     let strict: Vec<Vec<String>> = strict_in(selection).into_iter().filter(|c| scope.tracks(c)).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
@@ -815,9 +817,7 @@ fn strict_all(e: &Expr) -> Vec<&Expr> {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             let mut out = strict_all(left);
             for c in strict_all(right) {
-                if !out.iter().any(|o| same(o, c)) {
-                    out.push(c);
-                }
+                add(&mut out, c);
             }
             out
         }
@@ -844,6 +844,13 @@ fn columns(exprs: Vec<&Expr>) -> Vec<Vec<String>> {
         }
     }
     out
+}
+
+/// Add an expression to a list where no other is the same ([`same`]).
+fn add<'e>(list: &mut Vec<&'e Expr>, e: &'e Expr) {
+    if !list.iter().any(|o| same(o, e)) {
+        list.push(e);
+    }
 }
 
 /// Whether two expressions are one column, or one expression as written.
@@ -979,8 +986,10 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
 /// time where it reads a time from one that is NULL: measured on 8.4.11, `second(cast(NULL as
 /// double))` is 0, `extract(second from …)` too, and `cast(… as time)` of one is `00:00:00`, in 18
 /// of the date and time functions of [`STRICT_FUNCTIONS`] (and with no NO_ZERO_DATE in the mode,
-/// those that give a date). So does a CASE that may give one. Read through anything else it is
-/// NULL (`second(-cast(NULL as double))`). So [`answering`] follows no call or cast into one.
+/// those that give a date). So does a CASE that may give one. Read through an operator it is NULL
+/// (`second(-cast(NULL as double))`). Rather than keep a list of the functions that read a time,
+/// which a release may lengthen, [`answering`] follows no call or cast into one, an operator's
+/// operand still.
 fn floating_cast(e: &Expr) -> bool {
     use ast::DataType as T;
     let floating = |t: &T| matches!(t, T::Float(_) | T::FloatUnsigned(_) | T::Float4 | T::Float8 | T::Float32 | T::Float64 | T::Real | T::RealUnsigned | T::Double(_) | T::DoubleUnsigned(_) | T::DoublePrecision | T::DoublePrecisionUnsigned);
@@ -1139,10 +1148,10 @@ pub(crate) fn window_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)>
     Some((probe, follows, always))
 }
 
-/// What a select-list item of a SELECT with a plain GROUP BY says of its column when it is an
-/// aggregate of its own, not a window call: every group holds a row, so `sum`, `avg`, `min` and
-/// `max` (DISTINCT or not) follow their argument over the group's rows, and `json_arrayagg` and
-/// `json_objectagg` are never NULL. `None` for anything else.
+/// What an aggregate call, not a window call, says of its value over a group that holds a row
+/// ([`input`]): `sum`, `avg`, `min` and `max` (DISTINCT or not) follow their argument over the
+/// group's rows, and `json_arrayagg` and `json_objectagg` are never NULL. Over no rows each is
+/// NULL. `None` for anything else.
 pub(crate) fn grouped_aggregate(e: &Expr) -> Option<Windowed<'_>> {
     let Expr::Function(f) = strip(e) else { return None };
     if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() || f.null_treatment.is_some() {
@@ -1168,15 +1177,14 @@ pub(crate) fn grouped_aggregate(e: &Expr) -> Option<Windowed<'_>> {
     }
 }
 
-/// What every group a SELECT's own aggregates read holds, in each row the SELECT returns
-/// ([`input`]).
+/// What every group a SELECT's aggregates read holds, in each row the SELECT returns ([`input`]).
 #[derive(Default)]
 pub(crate) struct Input<'a> {
     /// Whether the group holds a row: over none, `sum`, `avg`, `min`, `max`, `json_arrayagg` and
     /// `json_objectagg` are NULL and `count` is 0.
     pub(crate) rows: bool,
-    /// Arguments of the SELECT's aggregates that the group holds a row where they are not NULL,
-    /// as its HAVING writes them: a `sum`, `avg`, `min` or `max` of one is not NULL.
+    /// Arguments the HAVING's aggregates read, as it writes them, that the group holds a row where
+    /// they are not NULL: a `sum`, `avg`, `min` or `max` of one is not NULL.
     values: Vec<&'a Expr>,
 }
 
@@ -1188,7 +1196,10 @@ pub(crate) struct Input<'a> {
 /// leaves out 0 keeps only groups with a row where its arguments are not NULL; either term of an
 /// AND keeps what it keeps, and an OR what both its terms keep. A ROLLUP's summary rows are left
 /// to the server's flags, as [`grouped_probe`] leaves them. It says nothing of the rows the SELECT
-/// returns, which a HAVING may leave none of.
+/// returns, which a HAVING may leave none of. The aggregates the HAVING calls are taken for the
+/// SELECT's own, as they are in a statement's SELECT and in the query of a derived table analyzed
+/// alone, where a column of a query around it does not prepare; in a scalar subquery one that
+/// reads only the outer query's columns is the outer query's.
 pub(crate) fn input(s: &ast::Select) -> Input<'_> {
     if !matches!(s.group_by, GroupByExpr::Expressions(..)) || rolls_up(&s.group_by) {
         return Input::default();
@@ -1198,15 +1209,13 @@ pub(crate) fn input(s: &ast::Select) -> Input<'_> {
     Input { rows: kept.rows || grouped(&s.group_by) || alone, values: kept.values }
 }
 
-/// What a HAVING keeps of the groups ([`input`]), read in one walk of it.
+/// What a HAVING keeps of the groups ([`input`]).
 fn kept(having: &Expr) -> Input<'_> {
     match strip(having) {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             let (mut left, right) = (kept(left), kept(right));
             for value in right.values {
-                if !left.values.iter().any(|v| same(v, value)) {
-                    left.values.push(value);
-                }
+                add(&mut left.values, value);
             }
             Input { rows: left.rows || right.rows, values: left.values }
         }
@@ -1224,9 +1233,7 @@ fn kept(having: &Expr) -> Input<'_> {
                 match grouped_aggregate(e) {
                     Some(Windowed::Follows(arg)) => {
                         out.rows = true;
-                        if !out.values.iter().any(|v| same(v, arg)) {
-                            out.values.push(arg);
-                        }
+                        add(&mut out.values, arg);
                     }
                     Some(Windowed::Always) => out.rows = true,
                     None => {}
@@ -1237,9 +1244,9 @@ fn kept(having: &Expr) -> Input<'_> {
     }
 }
 
-/// The arguments of a built-in `count` a test compares with a number, never true of 0 (`count(*)
-/// > 0`, `1 <= count(x)`, `count(x) <> 0`, `count(x) between 1 and 5`): none for `count(*)`, whose
-/// rows are any. `None` for any other test.
+/// The arguments of a built-in `count` a test compares with a number, where the test is false of
+/// the 0 it counts over no rows (`count(*) > 0`, `1 <= count(x)`, `count(x) <> 0`, `count(x)
+/// between 1 and 5`): none for `count(*)`, whose rows are any. `None` for any other test.
 fn counted(test: &Expr) -> Option<Vec<&Expr>> {
     let number = |e: &Expr| match strip(e) {
         Expr::Value(v) => match &v.value {
@@ -1248,36 +1255,32 @@ fn counted(test: &Expr) -> Option<Vec<&Expr>> {
         },
         _ => None,
     };
-    let (count, kept) = match test {
+    let (args, true_of_none) = match test {
         Expr::BinaryOp { left, op, right } => {
-            let (count, n, op) = match (count_args(left), count_args(right)) {
-                (Some(args), _) => (args, number(right)?, op.clone()),
-                // A number on the left mirrors the comparison.
-                (_, Some(args)) => (
-                    args,
-                    number(left)?,
-                    match op {
-                        BinaryOperator::Lt => BinaryOperator::Gt,
-                        BinaryOperator::Gt => BinaryOperator::Lt,
-                        BinaryOperator::LtEq => BinaryOperator::GtEq,
-                        BinaryOperator::GtEq => BinaryOperator::LtEq,
-                        other => other.clone(),
-                    },
-                ),
+            let (args, left, right) = match (count_args(left), count_args(right)) {
+                (Some(args), None) => (args, 0, number(right)?),
+                (None, Some(args)) => (args, number(left)?, 0),
                 _ => return None,
             };
-            let kept = match op {
-                BinaryOperator::Gt => true,
-                BinaryOperator::GtEq | BinaryOperator::Eq => n > 0,
-                BinaryOperator::NotEq => n == 0,
-                _ => false,
+            let holds = match op {
+                BinaryOperator::Gt => left > right,
+                BinaryOperator::GtEq => left >= right,
+                BinaryOperator::Lt => left < right,
+                BinaryOperator::LtEq => left <= right,
+                BinaryOperator::Eq | BinaryOperator::Spaceship => left == right,
+                BinaryOperator::NotEq => left != right,
+                _ => return None,
             };
-            (count, kept)
+            (args, holds)
         }
-        Expr::Between { expr, negated: false, low, .. } => (count_args(expr)?, number(low)? > 0),
+        Expr::Between { expr, negated, low, high } => {
+            let args = count_args(expr)?;
+            let within = number(low)? == 0 && number(high).is_some();
+            (args, within != *negated)
+        }
         _ => return None,
     };
-    kept.then_some(count)
+    (!true_of_none).then_some(args)
 }
 
 /// The arguments of a call of the built-in aggregate `count`, none for `count(*)`; `None` for
@@ -1311,12 +1314,7 @@ impl Input<'_> {
     /// one has it, as one of the select list does, and a column of the select list only where
     /// none has (measured on 8.0.46, 8.4.11 and 26.7.0), so an alias of the name hides nothing.
     fn holds(&self, arg: &Expr, scope: &Scope) -> bool {
-        self.values.iter().any(|v| strip(v) == strip(arg))
-            && one_value(arg)
-            && {
-                let mut read = Read::default();
-                walk(arg, &mut read) && read.columns.iter().all(|c| scope.tracks(c))
-            }
+        self.values.iter().any(|v| same(v, arg)) && one_value(arg) && scope.reads_tracked(arg)
     }
 }
 
@@ -1743,8 +1741,8 @@ mod tests {
         // A value the HAVING keeps of an argument makes its aggregates never NULL, with no column
         // to prepare, under a GROUP BY and without one.
         let four = "sum(amt), min(amt), max(amt), avg(amt)";
-        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
-            let positions = |sql: &str| probe(sql).map(|(_, follows, always)| (follows, always));
+        let positions = |sql: &str| probe(sql).map(|(_, follows, always)| (follows, always));
+        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(amt) not between 0 and 2", "count(amt) <=> 3", "count(AMT) > 0", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
             assert_eq!(positions(&format!("select store, {four} from sales group by store having {having}")), Some((vec![], vec![1, 2, 3, 4])), "{having}");
             assert_eq!(positions(&format!("select {four} from sales having {having}")), Some((vec![], vec![0, 1, 2, 3])), "{having}");
         }
@@ -1770,6 +1768,9 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having count(amt) < 1",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) between 0 and 1",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) not between 1 and 2",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <= 3",
+            "select sum(amt), json_arrayagg(id) from sales having 2 > count(amt)",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <=> 0",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) > 1e-4",
             "select sum(amt), json_arrayagg(id) from sales having count(amt) > ?",
             "select sum(amt), json_arrayagg(id) from sales having count(*) > 0 or true",
@@ -1782,7 +1783,7 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having sum(amt) <=> 0",
             "select sum(amt), json_arrayagg(id) from sales having count(*) over () > 0",
             "select sum(amt), json_arrayagg(id) from sales having `count`(*) > 0",
-            "select sum(amt), json_arrayagg(id) from sales having app.count(*) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having app.count(amt) > 0",
             "select sum(amt), json_arrayagg(id) from sales having group_concat(amt) is not null",
             "select sum(amt), json_arrayagg(id) from sales having (select count(*) from pending) > 0",
             "select sum(amt), json_arrayagg(id) from sales having not is_ipv4(max(amt))",

@@ -1091,7 +1091,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             None => pending = true,
         }
     }
-    // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
+    // An aggregate whose every group holds a row: the argument's flag over the rows it aggregates.
     match grouped_flags(q, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
@@ -1986,7 +1986,7 @@ fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Vie
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
                 let tested = crate::mysql_nulls::tested(&probe, views);
-                // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
+                // An argument that is an aggregate whose every group holds a row (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
                 let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
