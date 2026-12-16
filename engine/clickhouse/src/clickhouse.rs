@@ -840,9 +840,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused. Each state is described as the statement's own types
-    // are: with no value known, and where that fails, with the values it describes with, since a
-    // value lets ClickHouse fold away a branch it otherwise computes, and one that fails as it is
-    // computed (`CAST('a' AS Int64)` after a WHEN no value settles) is then never run.
+    // are: with no value known, and where that fails, with each parameter's first value and its
+    // second, as the statement runs with them, since a value lets ClickHouse fold away a branch it
+    // otherwise computes, and one that fails as it is computed (`CAST('a' AS Int64)` after a WHEN
+    // no value settles) is then never run; and where every table read as empty fails so, each
+    // table alone read as empty is a state too.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -850,15 +852,32 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     }
     let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
-    let emptied = |names: &[&String]| -> Lazy<Described> {
+    // The texts the statement runs as, each parameter its first value and then its second.
+    let mut valued_texts: Vec<String> = Vec::new();
+    if values.is_some() {
+        for j in 0..2 {
+            let valued = parameters.text(body, &lexed, &parameters.joint(j)).sql;
+            if valued != text && !valued_texts.contains(&valued) {
+                valued_texts.push(valued);
+            }
+        }
+    }
+    // A state's types, each a describe's that answers, and the error of its describe with no
+    // value known where that failed.
+    let emptied = |names: &[&String]| -> Lazy<(Vec<Rows>, Option<DbError>)> {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
         let describe = |text: &str| own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement));
         match describe(&text)? {
-            Err(e) if !matches!(e.code.as_deref(), Some("164" | "452")) => match &values {
-                Some(valued) if *valued != text => describe(valued),
-                _ => Some(Err(e)),
-            },
-            answer => Some(answer),
+            Ok(rows) => Some((vec![rows], None)),
+            Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => Some((Vec::new(), Some(e))),
+            Err(e) => {
+                let asked: Vec<_> = valued_texts.iter().map(|valued| describe(valued)).collect();
+                let mut found = Vec::new();
+                for answer in asked {
+                    found.extend(answer?.ok());
+                }
+                Some((found, Some(e)))
+            }
         }
     };
     // ClickHouse's passes put the branch an `if` takes in its place where they know its condition,
@@ -877,17 +896,18 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let capabilities = crate::does::of_select(&tree_text, filtered, host);
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
-        match emptied(&tables.iter().collect::<Vec<_>>())? {
-            Ok(empty) => states.push(empty),
+        let (empty, failed) = emptied(&tables.iter().collect::<Vec<_>>())?;
+        match failed {
             // A read-only session takes no setting, and one a profile's constraint fixes no other.
-            Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
-            Err(_) if tables.len() > 1 => {
+            Some(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
+            Some(_) if tables.len() > 1 => {
+                states.extend(empty);
                 let alone: Vec<_> = tables.iter().map(|table| emptied(&[table])).collect();
                 for state in alone {
-                    states.extend(state?.ok());
+                    states.extend(state?.0);
                 }
             }
-            Err(_) => {}
+            _ => states.extend(empty),
         }
     }
     let mut unknown = vec![false; rows.len()];
@@ -3287,6 +3307,37 @@ mod tests {
         let g = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:Float64} / NULL > 0 THEN [CAST('a' AS Int64)] END AS a FROM t", &folding);
         assert!(g.diagnostics.is_empty(), "{:?}", g.diagnostics);
         assert_eq!((g.columns[0].ty.kind.name(), g.columns[0].nullable, g.columns[0].described.as_deref()), ("unknown", true, None));
+        // Each of the parameter's first two values, which may settle the CASE apart.
+        let apart = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                return Ok(parsed(&one));
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters") && text.contains("materialize(") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if text.contains("additional_table_filters") && text.contains("CAST(0.25,") => server(&[("a", "Nullable(Nothing)")], "QUERY id: 0")(sent),
+                _ => server(&[("a", "Array(UInt8)")], "QUERY id: 0")(sent),
+            }
+        };
+        let h = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:Float64} < 0 THEN [CAST('a' AS Int64)] WHEN {p:Float64} > 0.4 THEN [1] END AS a", &apart);
+        assert!(h.diagnostics.is_empty(), "{:?}", h.diagnostics);
+        assert_eq!((h.columns[0].ty.kind.name(), h.columns[0].nullable), ("unknown", true));
+        // Every table read as empty failing so, each table alone read as empty is a state too,
+        // where its values answer for all of them.
+        let tables = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                let mut tree = parsed(&one);
+                tree.push(vec![json!("    IDENTIFIER id: 98, identifier: u")]);
+                return Ok(tree);
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters") && text.contains("materialize(") && text.contains("'t': '0'") && text.contains("'u': '0'") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if text.contains("additional_table_filters = {'u': '0'}") => server(&[("a", "Nullable(Nothing)")], "QUERY id: 0")(sent),
+                _ => server(&[("a", "Array(UInt8)")], "QUERY id: 0")(sent),
+            }
+        };
+        let k = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM u) THEN [1] WHEN EXISTS (SELECT 1 FROM t) THEN NULL WHEN {p:Float64} > 0 THEN [2] WHEN {p:Float64} < 0 THEN [CAST('a' AS Int64)] END AS a", &tables);
+        assert!(k.diagnostics.is_empty(), "{:?}", k.diagnostics);
+        assert_eq!((k.columns[0].ty.kind.name(), k.columns[0].nullable), ("unknown", true));
     }
 
     #[test]

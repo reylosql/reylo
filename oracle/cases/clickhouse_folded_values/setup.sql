@@ -64,3 +64,9 @@ CREATE TABLE t2_tuple (c0 UInt8) ENGINE = Memory;
 -- failing_branch.sql (--generate clickhouse --seed 49683598565 --case 2358): with every table read as empty and the parameter a value, a branch that fails as it is computed folds away, and the CASE, with no branch left, comes back as a Nullable(Nothing), which no array holds.
 CREATE TABLE t0_2358 (c0 Nullable(Enum8('a' = 1, 'b' = 2, 'c' = 3))) ENGINE = MergeTree ORDER BY tuple();
 INSERT INTO t0_2358 (c0) VALUES ('a'), ('a'), (NULL);
+
+-- values_apart.sql and table_alone.sql (review of reylosql/reylo#996): every table read as empty fails with the parameter a column, and its first two values settle the CASE apart, one to an array and one to no branch; with two tables, one alone read as empty settles it to NULL where both read so give an array.
+CREATE TABLE t0_996 (id UInt8) ENGINE = Memory;
+CREATE TABLE t1_996 (id UInt8) ENGINE = Memory;
+INSERT INTO t0_996 VALUES (1);
+INSERT INTO t1_996 VALUES (1);
