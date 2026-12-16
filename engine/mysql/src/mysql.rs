@@ -1020,8 +1020,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     let mut definitions = crate::mysql_nulls::Views::over(views);
     if crate::mysql_keys::tables_anywhere(q, None).into_iter().any(|t| views.names(&ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new(t))]))) {
         let keys = catalog(host, q)?;
-        definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.to_ascii_lowercase(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
-        definitions.definitions = keys.views.into_iter().map(|(name, view)| (name.to_ascii_lowercase(), view)).collect();
+        definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.clone(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
+        definitions.schema = keys.schema.clone();
+        definitions.definitions = keys.views;
     }
     // What the WHERE proves (`mysql_nulls`): the columns it tests, and the statement with the outer
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.

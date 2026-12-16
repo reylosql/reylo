@@ -28,9 +28,11 @@ use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
 
 /// Which names are views' ([`crate::mysql::Views`]), and the queries the engine holds of those of
-/// the session's database, by name in lower case: what a column read through a view is.
+/// one schema, the session's, each by its name as the catalog writes it: what a column read
+/// through a view is.
 pub(crate) struct Views<'a> {
     pub(crate) viewed: &'a crate::mysql::Views,
+    pub(crate) schema: Option<String>,
     pub(crate) definitions: HashMap<String, Query>,
     /// Each view's columns in order, in lower case, which name its query's select list by place:
     /// the server stores a view's column list apart from its query.
@@ -40,7 +42,30 @@ pub(crate) struct Views<'a> {
 impl<'a> Views<'a> {
     /// The views `viewed` names, with no query of any held.
     pub(crate) fn over(viewed: &'a crate::mysql::Views) -> Views<'a> {
-        Views { viewed, definitions: HashMap::new(), columns: HashMap::new() }
+        Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new() }
+    }
+
+    /// The query and columns held of the view a name reads: one of [`Views::schema`] by its name,
+    /// or the one name of it in any case where no name is the same. A name of another schema, and
+    /// one two views' names may be, have none.
+    fn held(&self, name: &ast::ObjectName) -> Option<(&Query, &Vec<String>)> {
+        let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
+        let view = match parts.as_deref()? {
+            [view] => *view,
+            [.., schema, view] if self.schema.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(schema)) => *view,
+            _ => return None,
+        };
+        let key = match self.definitions.get_key_value(view) {
+            Some((key, _)) => key,
+            None => {
+                let mut alike = self.definitions.keys().filter(|key| key.eq_ignore_ascii_case(view));
+                match (alike.next(), alike.next()) {
+                    (Some(key), None) => key,
+                    _ => return None,
+                }
+            }
+        };
+        Some((self.definitions.get(key)?, self.columns.get(key)?))
     }
 }
 
@@ -220,14 +245,11 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
                         (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1)
                     }
                     crate::mysql_names::Reads::Unknown => false,
-                    crate::mysql_names::Reads::Table => {
-                        let last = last.value.to_ascii_lowercase();
-                        match (cx.views.viewed.names(table), cx.views.definitions.get(&last), cx.views.columns.get(&last)) {
-                            (false, ..) => true,
-                            (true, Some(view), Some(columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
-                            _ => false,
-                        }
-                    }
+                    crate::mysql_names::Reads::Table if !cx.views.viewed.names(table) => true,
+                    crate::mysql_names::Reads::Table => match cx.views.held(table) {
+                        Some((view, columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
+                        None => false,
+                    },
                 }
             }
             _ => true,
@@ -1275,6 +1297,7 @@ mod tests {
         let v = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(2)]], Vec::new());
         let view = |columns: [&str; 2], text: &str| Views {
             viewed: &v,
+            schema: Some("app".to_string()),
             definitions: HashMap::from([("v".to_string(), query(text))]),
             columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
         };
@@ -1297,6 +1320,11 @@ mod tests {
         assert!(reduce(&query(&sql), &passed).is_some());
         assert_eq!(tested(&query(&sql), &passed), vec![0]);
         // A view whose query the engine does not hold proves nothing; a table proves its row.
+        // A view of another schema of the name has none of this one's query.
+        let both = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(0)], vec![serde_json::json!("other"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(0)]], Vec::new());
+        let elsewhere = Views { viewed: &both, ..view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,`app`.`posts`.`title` AS `m` from `app`.`posts`") };
+        assert!(reduce(&query(&sql), &elsewhere).is_some());
+        assert_eq!(reduce(&query(&format!("select p.m {join} other.v p on p.user_id = u.id where p.m is not null")), &elsewhere), None);
         let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
