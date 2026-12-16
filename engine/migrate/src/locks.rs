@@ -749,13 +749,6 @@ fn unique_made(tree: Option<&N>) -> Option<String> {
     }
 }
 
-/// Whether a statement attaches a partition's index to one of `indexes` (`alter index … attach
-/// partition`).
-fn attaches_to(tree: Option<&N>, indexes: &BTreeSet<String>) -> bool {
-    let Some(N::AlterTableStmt(a)) = tree else { return false };
-    a.relation.as_ref().is_some_and(|r| indexes.contains(&r.relname)) && a.cmds.iter().any(|c| matches!(&c.node, Some(N::AlterTableCmd(c)) if is(c.subtype, At::AtAttachPartition)))
-}
-
 /// The index a statement drops on a table in `tables`: `drop index`, or a constraint dropped whose
 /// index is named for it (a unique constraint, a primary key or an exclusion constraint).
 fn dropped_index(tree: Option<&N>, existing: &Existing, tables: &BTreeMap<String, String>) -> Option<Index> {
@@ -1294,14 +1287,16 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         }
         let mut more = BTreeSet::new();
         for (k, index) in unique_drops.iter().filter(|(k, _)| !deferred.contains(k)) {
-            // Up to where every unique index or key the plan makes on its table is in place, under
+            // Up to the last statement that makes a unique index or key on its table again, under
             // whatever name (a key renamed with its column) and in whatever shape (a deferrable key
-            // the plan keeps as written), a parent's made `on only` once its last partition is
-            // attached: a build between would end the file before it.
+            // the plan keeps as written): a build between would end the file before it. A parent's
+            // index made `on only` holds nothing until its partitions' are attached, at any depth,
+            // so after one nothing is built concurrently at all.
             let again = |m: usize| unique_made(trees[m].as_ref()).and_then(|t| relations.get(&t)) == Some(&index.table);
-            let made: BTreeSet<String> = (k + 1..shapes.len()).filter(|&m| again(m)).flat_map(|m| names_made(trees[m].as_ref())).collect();
-            let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m) || attaches_to(trees[m].as_ref(), &made)) else { continue };
-            more.extend((k + 1..=j).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
+            let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m)) else { continue };
+            let only = (k + 1..=j).any(|m| again(m) && matches!(&trees[m], Some(N::IndexStmt(i)) if i.relation.as_ref().is_some_and(|r| !r.inh)));
+            let end = if only { shapes.len() - 1 } else { j };
+            more.extend((k + 1..=end).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
         if more.is_empty() {
             break;
@@ -4431,29 +4426,19 @@ mod tests {
         // A build between would end the file before the unique index comes back: it is built in the
         // same transaction too, and what comes after is still built concurrently.
         let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
-        let files = lock_safe(
-            &plan(&["drop index t_a", "drop index t_b", "alter table t alter column n type text", "create index t_b on t (m) where (n = 'x')", "create unique index t_a on t (m) where (n = 'y')", "create index u_x on u (x)"]),
-            &at,
-        )
-        .unwrap();
-        assert_eq!(
-            files,
-            vec![
-                strings(&["drop index t_a", "drop index t_b", "alter table t alter column n type text", "create index t_b on t (m) where (n = 'x')", "create unique index t_a on t (m) where (n = 'y')"]),
-                strings(&["create index concurrently u_x on u (x)"]),
-            ]
-        );
+        let statements = ["drop index t_a", "drop index t_b", "alter table t alter column n type text", "create index t_b on t (m) where (n = 'x')", "create unique index t_a on t (m) where (n = 'y')", "create index u_x on u (x)"];
+        assert_eq!(lock_safe(&plan(&statements), &at).unwrap(), vec![strings(&statements[..5]), strings(&["create index concurrently u_x on u (x)"])]);
         // A key the plan keeps as it writes it, built after another table's index, the same way.
         let at = existing(&["t", "u"]).with_index("t_k", "t", 'u');
         let statements = ["alter table t drop constraint t_k", "alter table t alter column code type bigint", "create index u_x on u (x)", "alter table t add constraint t_k unique (code) deferrable"];
         assert_eq!(lock_safe(&plan(&statements), &at), None);
         assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
-        // A key renamed with its column, as Postgres names an unnamed one; another table's unique
-        // index after it is still built concurrently.
+        // A key renamed with its column, as Postgres names an unnamed one; a comment on it after is
+        // no rebuild.
         let at = existing(&["t", "u"]).with_index("t_a_key", "t", 'u');
-        let statements = ["alter table t drop constraint t_a_key", "alter table t rename column a to x", "alter table t alter column x type bigint", "create index u_x on u (x)", "alter table t add constraint t_x_key unique (x)", "create unique index u_y on u (y)"];
+        let statements = ["alter table t drop constraint t_a_key", "alter table t rename column a to x", "alter table t alter column x type bigint", "create index u_x on u (x)", "alter table t add constraint t_x_key unique (x)", "comment on index t_x_key is 'x'", "create index u_y on u (y)"];
         for files in [lock_safe(&plan(&statements), &at), lock_safe_dropping_first(&plan(&statements), &at)] {
-            assert_eq!(files.unwrap(), vec![strings(&statements[..5]), strings(&["create unique index concurrently u_y on u (y)"])]);
+            assert_eq!(files.unwrap(), vec![strings(&statements[..6]), strings(&["create index concurrently u_y on u (y)"])]);
         }
         // An index of one name in two schemas, each matched on its own table.
         let at = existing(&["a.jobs", "b.jobs"]).with_unique_index("a.jobs_q", "a.jobs").with_unique_index("b.jobs_q", "b.jobs");
@@ -4465,13 +4450,9 @@ mod tests {
         let at = at.with_unique_index("p_k", "p");
         let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_1_k on p_1 (u, s)", "create unique index p_k on p (u, s)"];
         assert_eq!(lock_safe(&plan(&statements), &at), None);
-        // Made `on only`, through its partitions' attaches, past another unique index on it; a
-        // comment on it is no attach.
+        // Made `on only`: nothing after it is built concurrently, through every partition's attach.
         let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_k on only p (u, s)", "create unique index q_k on p (u, w)", "create unique index p_1_k on p_1 (u, s)", "alter index p_k attach partition p_1_k"];
         assert_eq!(lock_safe(&plan(&statements), &at), None);
-        let at = existing(&["jobs", "logs"]).with_unique_index("jobs_one", "jobs");
-        let statements = ["drop index jobs_one", "alter table jobs alter column s type text", "create unique index jobs_one on jobs (u) where (s = 'q')", "create index logs_ts on logs (ts)", "comment on index jobs_one is 'one'"];
-        assert_eq!(lock_safe(&plan(&statements), &at).unwrap(), vec![strings(&statements[..3]), strings(&["create index concurrently logs_ts on logs (ts)"]), strings(&statements[4..])]);
         let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
         // A unique index replacing one that refused nothing is built concurrently, as a new one is.
         let files = lock_safe(&plan(&["drop index t_b", "alter table t alter column n type text", "create unique index t_b on t (m)"]), &at).unwrap();
