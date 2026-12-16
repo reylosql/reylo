@@ -99,6 +99,8 @@ test("MySQL: the module's builder makes every row where the result's names say i
       ["columns in another order", { names: ["label", "id", "CAST(? AS SIGNED) + 1"], rows: [["a", 1, "6"]] }, 0],
       ["a column added", { names: ["id", "label", "CAST(? AS SIGNED) + 1", "added"], rows: [[1, "a", "6", "x"]] }, 0],
       ["the module's layout again", { names: ["id", "label", "CAST(? AS SIGNED) + 1"], rows: [[3, "c", "8"]] }, 1],
+      // A result of the module's width with no name for its values, as mariadb's callback API hands some over: the loop.
+      ["no names", { rows: [[4, "d", "9"]] }, 0],
     ];
     for (const [what, result, calls] of runs) {
       const before = row.calls;

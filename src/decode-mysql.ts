@@ -737,8 +737,8 @@ type Declared = readonly [name: string, kind: Kind | undefined];
  * name, with the kind of the module's last column of that name, which is the one a row keeps.
  * `first` is the result's first row: where it is an array the result's names do not account for
  * (mariadb's callback API hands some rows over with no metadata), the module's stand by position.
- * Where the result's names say its columns are the module's, the module's own builder (`row`) makes
- * its rows (`asObjects`); a result whose names cannot say has them built in a loop.
+ * Where the result has a name for each value and its columns are still the module's by them, the
+ * module's own builder (`row`) makes its rows (`asObjects`); a result without, in a loop.
  */
 function resultColumns(columns: Columns | undefined, result: string[], first: unknown, row: RowBuilder | undefined): readonly Declared[] {
   if (!columns) return result.map((name) => [name, undefined] as const);
