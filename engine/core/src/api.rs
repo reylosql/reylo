@@ -401,9 +401,10 @@ impl Analysis {
 /// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
 /// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
-/// none, before the database's own round. A replay hands over what its cache holds as `held`, and
-/// gets back with the response how many lookups took a held answer first ([`Host::taken`]).
-pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<Holding<'_, D::Describe>>) -> (Response, usize) {
+/// none, before the database's own round. A replay hands over what its cache holds as `held`, with
+/// how many lookups may take from it, and gets back with the response how many took a held answer
+/// first ([`Host::taken`]).
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>) -> (Response, usize) {
     crate::stack::run(|| {
         let sql = unmarked(sql);
         let sql = sql.as_ref();

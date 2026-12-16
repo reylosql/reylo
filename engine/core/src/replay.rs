@@ -26,6 +26,11 @@ use std::time::{Duration, Instant};
 /// host never settles a statement the loader gives up on, whatever its cache holds ([`Replay`]).
 pub const ROUNDS: usize = 32;
 
+/// How far the bound on a statement's rounds may grow with what its rounds take from the cache
+/// ([`Replay`]): three quarters of [`ROUNDS`], which a statement of a few joins or subqueries stays
+/// within, the rest left for the rounds after the last that took anything.
+const TAKES: usize = ROUNDS * 3 / 4;
+
 /// What answers the engine's needs as it is called: a database client that blocks.
 pub trait Answerer<D> {
     /// Why the host could not answer at all, such as a lost connection; it ends the replay. A
@@ -377,6 +382,9 @@ enum Round {
 /// be replayed with it, and a statement whose answers are all kept settles in one round. What a
 /// round takes from the cache joins the statement's answers, so the cache is read once for each
 /// need, and a later round reads the same answer whatever the cache has dropped or kept since.
+/// Once a round meets a need the cache doesn't hold, it will end to ask the database whatever else
+/// it takes, and all it reads past that point it reads again in the next round: it takes nothing
+/// more, and the caller reads the cache for the rest of its needs at its end, as for any round's.
 ///
 /// A statement settles here only where it would within [`ROUNDS`] with nothing taken inside a
 /// round, as the loader replays it. That replay takes at most one round for each round here and each
@@ -387,6 +395,11 @@ enum Round {
 /// round at a time with nothing taken inside a round, and counts its rounds against ROUNDS, reading
 /// what it was given before ahead of the cache. Where no round took anything from the cache, its
 /// rounds were already those, and it goes on from them.
+///
+/// A round's lookups mostly don't wait on one another, so the bound runs well past the rounds it
+/// stands for. A round so takes from the cache only while the bound stays within [`TAKES`], which
+/// leaves room for the rounds after it, and a lookup past that waits for its round's end, when the
+/// caller reads the cache as it does for every need a round returns.
 struct Replay<'s, D> {
     sql: &'s str,
     /// The statement ([`statement`]) that asks the cache.
@@ -413,7 +426,8 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
             Db::unbundle(&mut self.answers);
             if self.given.is_none() {
                 self.rounds += 1;
-                let (response, taken) = held::<Db>(self.sql, &mut self.answers, cache, self.asker);
+                let room = TAKES.saturating_sub(self.bound + 1);
+                let (response, taken) = held::<Db>(self.sql, &mut self.answers, cache, self.asker, room);
                 self.bound += 1 + taken;
                 match settled(response)? {
                     Round::Done(analysis) if self.bound <= ROUNDS => return Ok(Round::Done(analysis)),
@@ -461,28 +475,46 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
 }
 
 /// One round over `answers`, where a lookup they miss takes what `cache` holds for it, as
-/// `asker` asks it ([`AnswerCache::get`]), and takes it once: what the round took joins `answers`,
-/// and the cache then drops what it keeps past its bounds ([`AnswerCache::trim`]). With how many
-/// lookups took a cached answer first ([`crate::host::Host::taken`]).
-fn held<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64) -> (Response, usize) {
+/// `asker` asks it ([`AnswerCache::get`]), and takes it once, in `room` lookups at most and none
+/// after the first need the cache doesn't hold ([`Replay`]): what the round took joins `answers`.
+/// With how many lookups took a cached answer first ([`crate::host::Host::taken`]). The cache is
+/// left past its bounds where what the round took moved answers there, for the caller to trim once
+/// every statement asking with this one has taken its answers, as it trims after a round's needs.
+fn held<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
     let mut found = Answers::new();
     let round = {
-        let state = Mutex::new((&mut *cache, &mut found));
-        let held = |need: &Need| {
+        let state = Mutex::new((&mut *cache, &mut found, false));
+        let held = |need: &Need, more: bool| {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (cache, found) = &mut *state;
+            let (cache, found, missed) = &mut *state;
             if let Some(answer) = found.get(id(need)) {
                 return Some((answer.clone(), false));
             }
-            let answer = cache.get(need, asker)?.clone();
+            if *missed || !more {
+                return None;
+            }
+            let Some(answer) = cache.get(need, asker).cloned() else {
+                *missed = true;
+                return None;
+            };
             found.insert(id(need).to_string(), answer.clone());
             Some((answer, true))
         };
-        crate::api::round::<Db>(sql, answers, Some(&held))
+        crate::api::round::<Db>(sql, answers, Some((&held, room)))
     };
-    cache.trim();
     answers.extend(found);
     round
+}
+
+/// The end of a statement's replay alone, the cache trimmed of what the last round moved past its
+/// bounds ([`held`]).
+fn finished<D, E>(round: Round, cache: &mut AnswerCache<D>) -> Result<Analysis, ReplayError<E>> {
+    cache.trim();
+    match round {
+        Round::Done(analysis) => Ok(*analysis),
+        Round::Unsettled => Err(ReplayError::Unsettled),
+        Round::Needs(_) => unreachable!("a round that needs more has not finished"),
+    }
 }
 
 fn settled(response: Response) -> Result<Round, String> {
@@ -513,9 +545,8 @@ pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A,
     let mut replay = Replay::new(sql);
     loop {
         let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
             Round::Needs(needs) => needs,
-            Round::Unsettled => return Err(ReplayError::Unsettled),
+            settled => return finished(settled, cache),
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
@@ -543,9 +574,8 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
     let mut replay = Replay::new(sql);
     loop {
         let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
             Round::Needs(needs) => needs,
-            Round::Unsettled => return Err(ReplayError::Unsettled),
+            settled => return finished(settled, cache),
         };
         // Every answer the cache has for the round is taken before any it asks for is kept, as the
         // replays that ask a round's needs together take them, so none pushes out another it needs.
@@ -574,9 +604,8 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
     let mut replay = Replay::new(sql);
     loop {
         let needs = match replay.round::<Db>(cache).map_err(ReplayError::Engine)? {
-            Round::Done(analysis) => return Ok(*analysis),
             Round::Needs(needs) => needs,
-            Round::Unsettled => return Err(ReplayError::Unsettled),
+            settled => return finished(settled, cache),
         };
         let mut asked: Vec<Need> = Vec::new();
         for need in needs {
@@ -1444,6 +1473,24 @@ mod tests {
         consistent(&cache);
     }
 
+    #[test]
+    fn statements_in_a_window_take_what_the_cache_holds_before_it_is_trimmed() {
+        // Room for one answer two statements asked for: the second table's columns hold it, and
+        // the first table's are one statement's own.
+        let (mut host, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::new(Duration::MAX, Duration::MAX));
+        cache.schema.bound = ANSWER + 32;
+        for sql in ["t1 #0", "t1 #1", "t0 #0"] {
+            run::<Columns, _>(sql, &mut host, &mut cache).unwrap();
+        }
+        assert_eq!((cache.schema.order.len(), cache.own.order.len()), (1, 1));
+        // The first statement's columns join the schema's past its bound: the second statement
+        // still finds its own before the oldest are dropped.
+        let results = settled(run_window::<Columns, _>(&["t0 #1", "t1 #2"], &pipelined, &mut cache));
+        assert!(results.iter().all(|slot| matches!(slot, Some(Ok(_)))));
+        assert_eq!(pipelined.0.lock().unwrap().queries, 0);
+        consistent(&cache);
+    }
+
     /// How many rounds [`Chain`] has run.
     static CHAINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1490,12 +1537,16 @@ mod tests {
     #[test]
     fn a_statement_settles_from_the_cache_only_where_it_would_settle_without_it() {
         for replay in ["run", "async", "concurrent", "window"] {
-            // Thirty-one steps settle in the thirty-second round, the last there is; cached, in one.
-            assert_eq!(chained::<31>(replay), [(true, 31, ROUNDS), (true, 0, 1)], "{replay}");
+            // Thirty-one steps settle in the thirty-second round, the last there is. Cached, the
+            // first round takes steps until the bound reaches TAKES, and each round after one more.
+            assert_eq!(chained::<31>(replay), [(true, 31, ROUNDS), (true, 0, 31 + 2 - TAKES)], "{replay}");
             // Thirty-two would take a thirty-third, so the statement is unsettled however much of it
-            // is cached. Cached, its rounds are taken again one at a time, with no answer asked for.
-            assert_eq!(chained::<32>(replay), [(false, 32, ROUNDS), (false, 0, 1 + ROUNDS)], "{replay}");
+            // is cached. Cached, once the bound reaches ROUNDS its rounds are taken again one at a
+            // time, with no answer asked for.
+            assert_eq!(chained::<32>(replay), [(false, 32, ROUNDS), (false, 0, ROUNDS + 1 - TAKES + ROUNDS)], "{replay}");
         }
+        // Within TAKES, a statement whose answers are all cached settles in one round.
+        assert_eq!(chained::<{ TAKES - 1 }>("run"), [(true, TAKES - 1, TAKES), (true, 0, 1)]);
     }
 
     /// A database that asks for the server's version twice and the statement's describe in one round,

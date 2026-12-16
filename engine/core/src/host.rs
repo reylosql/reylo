@@ -23,11 +23,14 @@ pub struct Host<'a, D> {
     /// once, since it asks all of its parameters before any is read: what bounds the rounds the
     /// same answers would take with nothing held ([`crate::replay`]).
     taken: Cell<usize>,
+    /// How many may: a lookup past them takes only what the round took already.
+    room: usize,
 }
 
-/// What a host holds beyond the answers it gave, read where a lookup would record its need: the
-/// answer, and whether this round takes it for the first time.
-pub(crate) type Holding<'a, D> = &'a (dyn Fn(&Need) -> Option<(Answer<D>, bool)> + Sync + 'a);
+/// What a host holds beyond the answers it gave, read where a lookup would record its need, with
+/// whether the round may take one more: the answer, and whether this round takes it for the first
+/// time. One the round took already it gives again, room or not.
+pub(crate) type Holding<'a, D> = &'a (dyn Fn(&Need, bool) -> Option<(Answer<D>, bool)> + Sync + 'a);
 
 /// `None` is "not answered yet"; the need is recorded.
 pub type Lazy<T> = Option<T>;
@@ -37,8 +40,9 @@ impl<'a, D: Describe> Host<'a, D> {
         Host::holding(answers, None)
     }
 
-    pub(crate) fn holding(answers: &'a Answers<D>, held: Option<Holding<'a, D>>) -> Host<'a, D> {
-        Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(0) }
+    /// A host that also reads what `held` holds, for as many lookups as its room.
+    pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>) -> Host<'a, D> {
+        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: held.map_or(0, |(_, room)| room) }
     }
 
     /// The answers the host gave.
@@ -49,16 +53,16 @@ impl<'a, D: Describe> Host<'a, D> {
     /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with the needs it
     /// records recorded here.
     pub fn on_engine_stack<T: Send>(&self, f: impl FnOnce(&Host<'_, D>) -> T + Send) -> T {
-        let (answers, held) = (self.answers, self.held);
+        let (answers, held, taken, room) = (self.answers, self.held, self.taken.get(), self.room);
         let (value, needs, taken) = crate::stack::run(move || {
-            let host = Host::holding(answers, held);
+            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room };
             let value = f(&host);
             (value, host.needs.into_inner(), host.taken.get())
         });
         for need in needs {
             self.record(need);
         }
-        self.taken.set(self.taken.get() + taken);
+        self.taken.set(taken);
         value
     }
 
@@ -89,7 +93,8 @@ impl<'a, D: Describe> Host<'a, D> {
             return (Some(answer.clone()), false);
         }
         let need = need(id);
-        if let Some((answer, first)) = self.held.and_then(|held| held(&need)) {
+        let more = self.taken.get() < self.room;
+        if let Some((answer, first)) = self.held.and_then(|held| held(&need, more)) {
             return (Some(answer), first);
         }
         self.record(need);
