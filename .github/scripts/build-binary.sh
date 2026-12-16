@@ -58,7 +58,15 @@ if ! command -v rustup > /dev/null; then
       curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
       "$RUNNER_TEMP/rustup-init.exe" -y --profile minimal --default-toolchain none
       ;;
-    *) curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none ;;
+    *)
+      # Tried again after any failure, as engine/build.sh's downloads are: a runner's name lookup can fail for a moment.
+      for try in 1 2 3 4 5; do
+        curl -fsSL -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs && break
+        [ "$try" = 5 ] && { echo "sh.rustup.rs: the download failed 5 times" >&2; exit 1; }
+        sleep $((try * 5))
+      done
+      sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain none
+      ;;
   esac
   export PATH="$HOME/.cargo/bin:$PATH"
 fi

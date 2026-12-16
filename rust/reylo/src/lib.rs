@@ -200,7 +200,7 @@ pub mod __private {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
     }
 
-    /// Whether two texts are the same, in a constant: a module `reylo generate -g rust-sqlx` wrote
+    /// Whether two texts are the same, in a constant: a module `reylo generate:rust-sqlx` wrote
     /// holds this check of its `.sql` file against the text it was written from. A carriage return
     /// before a line feed is passed over, so a checkout that writes lines as CRLF, as git does on
     /// Windows, reads as the text the module was written from.

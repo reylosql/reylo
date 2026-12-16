@@ -31,12 +31,12 @@ export type {
   QueryDefinition,
   ReyloTypes,
   RunArgs,
-  SyncArgs,
   TryResult,
   WatchArgs,
 } from "./query.ts";
 
-export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor, SyncOptions } from "./execute.ts";
+export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
+export { SavepointError } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export type { StandardWatchV1 } from "./standard-watch.ts";

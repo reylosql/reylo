@@ -225,6 +225,10 @@ impl Program for Sqlite {
         cache_fingerprint().to_string()
     }
 
+    async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {
+        None
+    }
+
     async fn serve(&mut self, request: &Value) -> Option<Value> {
         let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);

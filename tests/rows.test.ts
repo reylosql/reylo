@@ -165,6 +165,74 @@ test("the rows an insert writes carry the same keys, and its lists name only tho
   assert.throws(() => prepareRows("p", { one: true, fields: [{ ...events.fields[2]! }] }, {}, "postgres", true), /every key is left out/);
 });
 
+test("a row's keys are its own, whatever names every object inherits: a setter or a read-only property on Object.prototype writes no member", () => {
+  const named = structured(false, [
+    ["id", pg("int4"), "int4", false, false],
+    ["label", pg("text"), "text", true, true],
+    ["zone", pg("text"), "text", true, true],
+    ["meta", pg("jsonb"), "jsonb", true, true],
+  ]).rows;
+  const proto = Object.prototype as Record<string, unknown>;
+  Object.defineProperty(proto, "label", { configurable: true, set: () => assert.fail("the setter ran") });
+  Object.defineProperty(proto, "zone", { configurable: true, writable: false, value: undefined });
+  try {
+    const rows = [{ id: 1, label: "a", zone: "z", meta: { k: [1] } }, { id: 2, zone: null, label: "b", meta: null }];
+    const json = `[{"id":1,"label":"a","zone":"z","meta":{"k":[1]}},{"id":2,"label":"b","zone":null,"meta":null}]`;
+    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+      const out = prepareRows("items", named, rows, dialect, true);
+      assert.deepEqual([...out.present], ["id", "label", "zone", "meta"], dialect);
+      if (dialect !== "postgres") assert.equal(out.value, json, dialect);
+      else for (const row of out.value as object[]) assert.ok(Object.getPrototypeOf(row) === Object.prototype && ["id", "label", "zone", "meta"].every((k) => Object.hasOwn(row, k)));
+    }
+    assert.equal(JSON.stringify(prepareRows("items", named, rows, "postgres", true).value), json);
+    // The rows an insert writes are compared by the members each writes, in the column list's order.
+    assert.throws(() => prepareRows("items", named, [{ id: 1, zone: "z" }, { id: 2 }], "mysql", true), /^TypeError: Parameter "items": row 2 leaves out "zone", which row 1 gives\./);
+    assert.throws(() => prepareRows("items", named, [{ id: 1 }, { id: 2, meta: null, label: "b" }], "mysql", true), /^TypeError: Parameter "items": row 2 gives "label", which row 1 leaves out\./);
+    assert.deepEqual([...prepareRows("items", named, [{ meta: 1, zone: undefined, id: 1, label: "a" }], "mysql", true).present], ["id", "label", "meta"]);
+  } finally {
+    delete proto.label;
+    delete proto.zone;
+  }
+});
+
+test("a 64-bit integer goes into MySQL's and SQLite's JSON as its digits, past 2^53 too, whatever toJSON an app gives BigInt", () => {
+  const one = (type: EngineType, written: string) => structured(false, [["n", type, written, true, true]]).rows;
+  const big = one(my("bigint"), "bigint");
+  const unsigned = one({ kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" }, "bigint unsigned");
+  const integer = one(lite("integer"), "integer");
+  const check = () => {
+    assert.equal(prepareRows("r", big, [{ n: 1 }, { n: -0 }, { n: 9007199254740991n }, { n: 9007199254740993n }, { n: "-9223372036854775808" }, { n: 2n ** 63n - 1n }], "mysql", true).value, `[{"n":1},{"n":0},{"n":9007199254740991},{"n":9007199254740993},{"n":-9223372036854775808},{"n":9223372036854775807}]`);
+    assert.equal(prepareRows("r", unsigned, [{ n: 2n ** 64n - 1n }, { n: "18446744073709551615" }], "mysql", true).value, `[{"n":18446744073709551615},{"n":18446744073709551615}]`);
+    assert.throws(() => prepareRows("r", unsigned, [{ n: 2n ** 64n }], "mysql", true), /"n" is bigint unsigned, from 0 to 18446744073709551615; got 18446744073709551616\./);
+    assert.equal(prepareRows("r", integer, [{ n: 2n ** 62n }, { n: -0 }, { n: -(2n ** 63n) }, { n: 9007199254740993n }], "sqlite", false).value, `[{"n":4611686018427387904},{"n":0},{"n":-9223372036854775808},{"n":9007199254740993}]`);
+  };
+  check();
+  const proto = BigInt.prototype as unknown as { toJSON?: () => unknown };
+  proto.toJSON = function (this: bigint) {
+    return Number(this);
+  };
+  try {
+    check();
+  } finally {
+    delete proto.toJSON;
+  }
+  // Even one an app gives BigInt while the rows are written, from a value's own toJSON().
+  const late = structured(false, [["v", { kind: "unknown" }, "blob", true, true], ["n", lite("integer"), "integer", true, true]]).rows;
+  const installs = {
+    toJSON: () => {
+      proto.toJSON = function (this: bigint) {
+        return Number(this);
+      };
+      return "x";
+    },
+  };
+  try {
+    assert.equal(prepareRows("r", late, [{ v: installs }, { n: 2n ** 60n + 1n }], "sqlite", false).value, `[{"v":"x"},{"n":1152921504606846977}]`);
+  } finally {
+    delete proto.toJSON;
+  }
+});
+
 test("a pgvector vector member takes an array of finite numbers, written as the text pgvector reads", () => {
   const itemsOf = structured(false, [
     ["embedding", pg("vector"), "vector(3)", false, false],

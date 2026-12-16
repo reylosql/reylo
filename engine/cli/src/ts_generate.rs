@@ -1,4 +1,4 @@
-//! `reylo generate -g typescript`: every `.sql` file the paths name, written into one TypeScript
+//! `reylo generate:typescript`: every `.sql` file the paths name, written into one TypeScript
 //! module of an export each, using the same module emitter (`crate::ts_module`) as every JS
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime};
 const ANALYSES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
-pub(crate) const USAGE: &str = "Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
+pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
                       --out <file.ts> [--url <url>]
 
 Writes every .sql file's query into one TypeScript module, typed by the
@@ -48,11 +48,11 @@ workspace, declares, or those js.drivers names in the project file. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
-const MARK: &str = "// Written by `reylo generate -g typescript`";
-/// The header written before `reylo generate` took `-g`, still accepted when overwriting an existing file.
-const OLD_MARK: &str = "// Written by `reylo generate typescript`";
+const MARK: &str = "// Written by `reylo generate:typescript`";
+/// The headers earlier versions wrote, still accepted when overwriting an existing file.
+const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g typescript`", "// Written by `reylo generate typescript`"];
 
-/// `reylo generate -g typescript` entrypoint from `engine/cli/src/lib.rs`.
+/// `reylo generate:typescript`, from `engine/cli/src/lib.rs`.
 pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
     if paths.is_empty() {
         return usage("name the .sql files, the directories or a glob to read, as 'src/**/*.sql'");
@@ -94,7 +94,7 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32
 }
 
 fn usage(message: &str) -> i32 {
-    eprintln!("reylo generate: {message} (reylo generate -g typescript --help)");
+    eprintln!("reylo generate:typescript: {message} (reylo generate:typescript --help)");
     2
 }
 
@@ -121,7 +121,7 @@ struct GeneratedQuery {
     geojson: bool,
 }
 
-/// Pooled database sessions + project cache for one `reylo generate -g typescript` run.
+/// Pooled database sessions + project cache for one `reylo generate:typescript` run.
 struct Runner {
     cwd: PathBuf,
     env: HashMap<String, String>,
@@ -601,7 +601,7 @@ fn write_output(path: &Path, text: &str, name: &str) -> Result<bool, Vec<String>
             if old == text.as_bytes() {
                 return Ok(false);
             }
-            if !old.starts_with(MARK.as_bytes()) && !old.starts_with(OLD_MARK.as_bytes()) {
+            if !old.starts_with(MARK.as_bytes()) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark.as_bytes())) {
                 return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
             }
         }
@@ -873,9 +873,11 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe, b'e', 0, b'x', 0, b'p', 0]).unwrap();
         let err = write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap_err();
         assert!(err[0].contains("exists and reylo generate did not write it"), "{err:?}");
-        // A file written before `-g` was added is still overwritten cleanly.
-        std::fs::write(&path, format!("{OLD_MARK} from a.sql\n")).unwrap();
-        assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
+        // A file an earlier version wrote, under either of its headers, is still overwritten cleanly.
+        for old in OLD_MARKS {
+            std::fs::write(&path, format!("{old} from a.sql\n")).unwrap();
+            assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 }

@@ -279,25 +279,47 @@ export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) 
   const special = (n: unknown): n is number => typeof n === "number" && (!Number.isFinite(n) || Object.is(n, -0));
   // One pass of JSON.stringify, each such number written as its own text with JSON.rawJSON, so that
   // each value's `toJSON()` and getters are read once. The replacer sees a value after its
-  // `toJSON()` and before a boxed number is unboxed, and each object's place is kept for a refusal.
+  // `toJSON()` and before a boxed number is unboxed, and each object's holder and key are kept, from
+  // which a refusal names its place.
   // An app's `BigInt.prototype.toJSON` runs before any replacer sees the BigInt it turns into text
   // or a rounded number, so then the value is written by the algorithm below, which reads each
   // property once and a BigInt before its toJSON().
   // Found by its property, its own or one it inherits, whose getter runs only when JSON.stringify reads it.
   const bigintHook = "toJSON" in BigInt.prototype;
   if (rawJson !== undefined && !bigintHook) {
-    const places = new WeakMap<object, string>();
+    const holders = new WeakMap<object, readonly [holder: object, key: string]>();
+    // The JSON Pointer of `holder[key]`, after `at`: each key up to the outermost holder, JSON.stringify's own wrapper, which none keeps.
+    const place = (holder: object, key: string): string => {
+      const keys: string[] = [];
+      for (let up = holders.get(holder); up !== undefined; up = holders.get(up[0])) {
+        keys.push(key);
+        key = up[1];
+      }
+      return at + keys.reverse().map((k) => `/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`).join("");
+    };
+    // A refusal of `holder[key]`, whose message names its place: built only for a value refused.
+    const refuse = (holder: object, key: string) => (message: string): never => {
+      const where = place(holder, key);
+      return fail(where ? `at ${where} ${message}` : message);
+    };
     return JSON.stringify(v, function (this: object, key: string, x: unknown) {
-      const parent = places.get(this);
-      const place = parent === undefined ? at : `${parent}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+      // A primitive JSON.stringify writes as it is, most of a document's values, needs nothing more.
+      if (x === null || (typeof x !== "object" && typeof x !== "function" && typeof x !== "bigint" && !special(x))) return x;
       // A BigInt as its digits, as it stands or as a value's own toJSON() returns it.
-      if (typeof x === "bigint") return rawJson(bigintText(x, place, dialect, fail));
-      if (x !== null && typeof x === "object") places.set(x, place);
-      // JSON.rawJSON takes a primitive's text alone, so a document's is read back, each number and
-      // string as its own text.
-      if (x instanceof RawJson) return JSON.parse(x.text, (_k, y: unknown, context?: { source?: string }) => ((typeof y === "number" || typeof y === "string") && context?.source !== undefined ? rawJson(context.source) : typeof y === "number" ? rawJson(String(y)) : y));
+      if (typeof x === "bigint") return rawJson(bigintText(x, "", dialect, refuse(this, key)));
+      if (typeof x === "object") holders.set(x, [this, key]);
+      // JSON.rawJSON takes a primitive's text alone, so a document's is read back: as JSON.parse
+      // reads it where JSON.stringify writes that back as the same text, with no toJSON() of an
+      // app's on the objects and arrays it makes, and else each number and string as its own text.
+      if (x instanceof RawJson) {
+        if (!("toJSON" in Object.prototype) && !("toJSON" in Array.prototype)) {
+          const read: unknown = JSON.parse(x.text);
+          if (JSON.stringify(read) === x.text) return read;
+        }
+        return JSON.parse(x.text, (_k, y: unknown, context?: { source?: string }) => ((typeof y === "number" || typeof y === "string") && context?.source !== undefined ? rawJson(context.source) : typeof y === "number" ? rawJson(String(y)) : y));
+      }
       const n = x instanceof Number ? Number(x) : x;
-      return special(n) ? rawJson(jsonNumber(n, place, dialect, fail)) : x;
+      return special(n) ? rawJson(jsonNumber(n, "", dialect, refuse(this, key))) : x;
     });
   }
   // Without JSON.rawJSON, JSON.stringify's own text where no such number is in the value; else the
@@ -1688,7 +1710,7 @@ export class DecodeError extends TypeError {}
  * a dialect's own define function rather than `defineQuery`, which passes every piece.
  */
 export function stale(source: string | undefined, needs: string): TypeError {
-  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.`);
+  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate:typescript writes the files it wrote), or define it by hand with defineQuery.`);
 }
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */

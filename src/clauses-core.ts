@@ -224,7 +224,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // The engine says what about a query a query around it would undo, for a statement it read as a
   // query; a module without it holds another statement, or was built before reylo said.
   const outer = query.outer;
-  if (outer === undefined) refuse(`${subject} where Reylo read its statement as a query, and this one is not, or its module was built by an earlier reylo: build it again with this version of reylo (reylo generate typescript writes the files it wrote). A query defined by hand passes outer: {} with defineQuery to say it is a query that ends with no order by or limit.`);
+  if (outer === undefined) refuse(`${subject} where Reylo read its statement as a query, and this one is not, or its module was built by an earlier reylo: build it again with this version of reylo (reylo generate:typescript writes the files it wrote). A query defined by hand passes outer: {} with defineQuery to say it is a query that ends with no order by or limit.`);
   if (outer!.limit) refuse(`${counts ? subject : "A query takes limit() and offset()"} where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.`);
   if (outer!.order) refuse(`${subject} where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: leave the order by out of the file.`);
   if (outer!.lock) refuse(`${subject} where its statement locks no rows, and this one locks the rows it reads, every one before ${counts ? "the count counts" : "the clauses filter"} them.`);

@@ -71,13 +71,14 @@ macro_rules! harmless_function {
 /// column to its default; `$7` a `text[]` of the sequences its calls to `nextval` and `setval` name
 /// in constants, read as `regclass` reads them, and `$8` how many. One row `(name, access,
 /// foreign)` for each relation the statement reaches, qualified by its schema, with the most it may
-/// do to its rows (2 writes, 1 locks, 0 reads, and 3 where a function of a user's that is not
-/// [`harmless_function`] takes one of its rows, which a statement may call as `t.f`, written as a
-/// column) and whether it is a foreign table.
+/// do to its rows (2 writes, 1 locks, 0 reads) and whether it is a foreign table; and a row with no
+/// name where a default the statement may run calls `nextval` or `setval` and records no sequence,
+/// since it names one only as it runs (`nextval(('s'::text)::regclass)`, as old dumps write it).
 ///
 /// A write reaches the written relations, their partitions and inheritance children, a view's base
 /// relations, the tables a foreign key's action writes in turn where `$3`, and the sequences the
-/// defaults the statement may run call or their identity columns own: where `$6`, a written
+/// defaults the statement may run call or their identity columns own, a column's own default or
+/// its domain's, which a column with none of its own takes: where `$6`, a written
 /// relation's or one of its ancestors', and where `$3`, those of a table whose foreign key's action
 /// sets its columns to their defaults (`ON DELETE SET DEFAULT`, `ON UPDATE SET DEFAULT`);
 /// it locks the rows a foreign key checks, in the table the key refers to and, where `$3`, in the
@@ -113,10 +114,15 @@ pub const TABLES_QUERY: &str = concat!(
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
       UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
         AND (k.confdeltype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")), \
+    defaults(classid, objid) AS ( \
+      SELECT ", catalog!("pg_attrdef"), ", ad.oid FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
+      UNION SELECT ", catalog!("pg_type"), ", t.oid FROM pg_catalog.pg_attribute a JOIN defaulted x ON a.attrelid OPERATOR(pg_catalog.=) x.oid \
+        JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
+        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT a.atthasdef AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefaultbin IS NOT NULL), \
     reached(oid, access) AS ( \
       SELECT w.oid, 2 FROM w \
-      UNION ALL SELECT d.refobjid, 2 FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
-        JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND d.objid OPERATOR(pg_catalog.=) ad.oid \
+      UNION ALL SELECT d.refobjid, 2 FROM defaults x \
+        JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid \
           AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
       UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
@@ -129,14 +135,20 @@ pub const TABLES_QUERY: &str = concat!(
       UNION ALL SELECT k.confrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
       UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT r.oid, 0 FROM r \
-      UNION ALL SELECT c.oid, 3 FROM pg_catalog.pg_class c JOIN (SELECT w.oid FROM w UNION SELECT r.oid FROM r) x ON c.oid OPERATOR(pg_catalog.=) x.oid \
-        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.pronargs OPERATOR(pg_catalog.>=) 1 \
-          AND p.proargtypes[0] OPERATOR(pg_catalog.=) c.reltype AND NOT ", harmless_function!("p"), ")) \
+      UNION ALL SELECT r.oid, 0 FROM r) \
     SELECT ", qualified!(), ", \
       pg_catalog.max(a.access), c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
     FROM reached a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.oid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
-    GROUP BY 1, 3"
+    GROUP BY 1, 3 \
+    UNION ALL SELECT NULL::pg_catalog.text, 2, false WHERE EXISTS (SELECT 1 FROM defaults x \
+      CROSS JOIN LATERAL (SELECT ad.adbin::pg_catalog.text FROM pg_catalog.pg_attrdef ad WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND ad.oid OPERATOR(pg_catalog.=) x.objid \
+        UNION ALL SELECT t.typdefaultbin::pg_catalog.text FROM pg_catalog.pg_type t WHERE x.classid OPERATOR(pg_catalog.=) ", catalog!("pg_type"), " AND t.oid OPERATOR(pg_catalog.=) x.objid) AS e(tree) \
+      CROSS JOIN LATERAL pg_catalog.regexp_matches(e.tree, ':funcid ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found) \
+      JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid \
+      WHERE p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND p.proname OPERATOR(pg_catalog.=) ANY ('{nextval,setval}'::pg_catalog.name[]) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class s ON s.oid OPERATOR(pg_catalog.=) d.refobjid \
+          WHERE d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
+            AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\"))"
 );
 
 /// `$1` to `$4` are `text[]` of what [`crate::errors::ERRORS_QUERY`] found the statement sets off
@@ -237,6 +249,7 @@ const SESSION: &[&str] = &[
 const EXTERNAL: &[&str] = &[
     "pg_notify",
     "pg_logical_emit_message",
+    "pg_export_snapshot",
     "pg_cancel_backend",
     "pg_terminate_backend",
     "pg_reload_conf",
@@ -267,6 +280,8 @@ const EXTERNAL: &[&str] = &[
     "pg_sync_replication_slots",
     "pg_logical_slot_get_changes",
     "pg_logical_slot_get_binary_changes",
+    "pg_logical_slot_peek_changes",
+    "pg_logical_slot_peek_binary_changes",
     "pg_replication_origin_create",
     "pg_replication_origin_drop",
     "pg_replication_origin_advance",
@@ -328,12 +343,10 @@ pub fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilitie
     let Some(node) = stmt.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return Some(None) };
     let mut capabilities = Capabilities::default();
     match node {
-        // `SELECT … INTO` creates the table it fills, which sets off any event trigger.
-        NodeEnum::SelectStmt(s) if s.into_clause.is_some() => unread(&mut capabilities),
-        NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_) => {
-            reached(sql, node, host, &mut capabilities)?;
-        }
         NodeEnum::LockStmt(l) => locked(l, host, &mut capabilities)?,
+        // A statement the analysis reads as one that reads or writes rows; any other is a command,
+        // `SELECT … INTO` among them, which creates the table it fills.
+        _ if !matches!(analyze::analyze(sql), Err(analyze::AnalyzeError::UnsupportedStatement)) => reached(sql, node, host, &mut capabilities)?,
         other => utility(other, &mut capabilities),
     }
     Some(Some(capabilities))
@@ -342,17 +355,13 @@ pub fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilitie
 /// [`TABLES_QUERY`]'s parameters for a statement that reads or writes rows, and whether each call
 /// to `nextval` or `setval` names its sequence in a constant.
 fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec<Value>, bool) {
-    // Each sequence a call to `nextval` or `setval` names as a constant is written: one named any other way is unknown.
+    // Each sequence a call to `nextval` or `setval` names as a constant is written: one named any
+    // other way is unknown.
     let (sequences, named_sequences) = sequences_named(node);
     let written: Vec<&str> = parsed.write_set.iter().map(String::as_str).collect();
     // Every relation the statement names, wherever it stands, is read as far as the catalog finds
-    // it: the parse's tables leave out one of a WITH query's name, even read inside that query
-    // (`with users as (select * from users) …`), and one in a subquery of `RETURNING WITH (OLD …)`.
-    let named = range_vars(node);
-    let mut read: Vec<&str> = parsed.read_set.iter().map(String::as_str).collect();
-    read.extend(named.iter().map(String::as_str));
-    read.sort_unstable();
-    read.dedup();
+    // it, one a WITH query's name shares included (`with users as (select * from users) …`).
+    let read: Vec<&str> = parsed.named.iter().map(String::as_str).collect();
     let keys = !parsed.write_set.is_empty() && parsed.changes_keys;
     let inserts = !parsed.write_set.is_empty() && runs_defaults(sql);
     (vec![json!(written), json!(read), json!(keys), json!(written.len()), json!(read.len()), json!(inserts), json!(sequences), json!(sequences.len())], named_sequences)
@@ -396,7 +405,8 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         return Some(());
     };
     // A function that runs SQL it is given as text, which may do anything.
-    let Some(request) = errors::request(sql) else {
+    let calls = errors::calls(&parsed, host)?;
+    let Some(request) = errors::request(&parsed, &calls) else {
         unread(capabilities);
         return Some(());
     };
@@ -408,18 +418,20 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         unread(capabilities);
         return Some(());
     };
+    // A locking clause locks the rows it reads, until the transaction ends, the statement's own or
+    // one of a view or a policy it reaches.
+    let locks = parsed.has_locking || opened.iter().any(|row| row.first().and_then(Value::as_str) == Some("locks"));
     for row in &tables {
+        // A default a write runs that writes a sequence it names other than as a constant.
+        if row.first().is_some_and(Value::is_null) {
+            capabilities.unknown_tables();
+            continue;
+        }
         let (Some(name), Some(access)) = (row.first().and_then(Value::as_str), row.get(1).and_then(Value::as_i64)) else { continue };
         let access = match access {
-            // A function of a user's that takes a row of this relation, which `t.f` calls unseen.
-            3 => {
-                unread(capabilities);
-                continue;
-            }
             2 => Access::Write,
             1 => Access::Readlock,
-            // A locking clause locks the rows it reads, until the transaction ends.
-            _ if parsed.has_locking => Access::Readlock,
+            _ if locks => Access::Readlock,
             _ => Access::Read,
         };
         capabilities.touch(name, access);
@@ -428,14 +440,17 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
             capabilities.external = true;
         }
     }
-    let mut called: HashSet<&str> = parsed.functions.iter().map(String::as_str).collect();
-    // A volatile function a view or a policy calls, read from its stored expression: a user's is
-    // code the engine does not read.
+    // A sequence's function a field selection calls (`('s'::regclass).nextval`) names its sequence
+    // by a value, never a constant.
+    let named_sequences = named_sequences && !errors::field_calls(&parsed, host)?.iter().any(|f| SEQUENCE_WRITES.contains(&f.as_str()) || SEQUENCE_READS.contains(&f.as_str()));
+    let mut called: HashSet<&str> = calls.iter().map(String::as_str).collect();
+    // A function a view, a policy or an argument's default calls, read from its stored expression:
+    // a user's volatile one is code the engine does not read.
     for row in opened.iter().filter(|row| row.first().and_then(Value::as_str) == Some("runs")) {
         match (row.get(1).and_then(Value::as_str), row.get(2).and_then(Value::as_str)) {
             (Some(name), Some(_)) => {
-                // Inside a view, a sequence's name is not the statement's to read.
-                if SEQUENCE_WRITES.contains(&name) || SEQUENCE_READS.contains(&name) {
+                // Inside a view, a sequence's name, or the SQL it gives, is not the statement's to read.
+                if SEQUENCE_WRITES.contains(&name) || SEQUENCE_READS.contains(&name) || errors::runs_sql(name) {
                     unread(capabilities);
                 }
                 called.insert(name);
@@ -489,32 +504,6 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         unread(capabilities);
     }
     Some(())
-}
-
-/// Every relation the statement names, wherever it stands, as it names it: `schema.name` or `name`,
-/// as [`analyze::relation_name`] writes it.
-fn range_vars(node: &NodeEnum) -> Vec<String> {
-    let Ok(tree) = serde_json::to_value(node) else { return Vec::new() };
-    let mut found = Vec::new();
-    fn walk(v: &Value, found: &mut Vec<String>) {
-        match v {
-            Value::Object(map) => {
-                if let Some(rv) = map.get("RangeVar") {
-                    let part = |key: &str| rv.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
-                    if let Some(name) = part("relname") {
-                        found.push(analyze::relation_name(part("schemaname").unwrap_or(""), name));
-                    }
-                }
-                map.values().for_each(|child| walk(child, found));
-            }
-            Value::Array(items) => items.iter().for_each(|i| walk(i, found)),
-            _ => {}
-        }
-    }
-    walk(&tree, &mut found);
-    found.sort_unstable();
-    found.dedup();
-    found
 }
 
 /// The sequences calls to `nextval` and `setval` (or the read of one by name) name as a constant,
