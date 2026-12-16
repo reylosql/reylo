@@ -216,6 +216,127 @@ fn readable(text: &str) -> bool {
     lex::lex(text, Dialect::Clickhouse).is_ok_and(|lexed| unreadable_name(text, &lexed).is_none())
 }
 
+/// What the catalog says of what the type check may set running as it describes a statement
+/// ([`runs_while_checked`]): the functions that run code of a user's or call a model's provider,
+/// with `generateSerialID`, and the names that stand for them; each SQL function, with its
+/// definition; each table that runs a command, and each view, with its query; and the current
+/// database.
+const RUNS: &str = "SELECT 'function', name, toString(case_insensitive), toString(origin), categories FROM system.functions WHERE origin NOT IN ('System', 'SQLUserDefined') OR categories = 'AI' OR name = 'generateSerialID' OR alias_to IN (SELECT name FROM system.functions WHERE categories = 'AI')
+UNION ALL SELECT 'sql', name, '', '', create_query FROM system.functions WHERE origin = 'SQLUserDefined'
+UNION ALL SELECT 'table', database, name, engine, as_select FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')
+UNION ALL SELECT 'database', currentDatabase(), '', '', ''";
+
+/// Whether the type check would set code running past the server as it describes the statements
+/// `texts` (a SELECT, or what a write is checked as), and if so why. ClickHouse computes a call
+/// whose arguments hold no column as it reads a statement, and runs a subquery it reads as a value
+/// then too, and the type check describes a statement several times, so a call in either place
+/// would run each time: one to an executable or a WebAssembly function, a command of the server's,
+/// or to an AI function, a call to a model's provider, and `generateSerialID` in such a subquery,
+/// which advances its counter. ClickHouse runs an `Executable` table's command, and the
+/// `executable()` function's, as it describes a statement that reads one. A view is read for the
+/// same by its query, and a SQL function by its definition. The question is asked of the parse
+/// (`EXPLAIN QUERY TREE run_passes = 0`), which the server builds and runs nothing for, before
+/// anything is described.
+pub fn runs_while_checked(texts: &[String], host: &Host) -> Lazy<Option<String>> {
+    let catalog = host.query(RUNS, Vec::new(), Scope::Statement);
+    let parsed = |text: &String| host.query(&format!("{}{text}", crate::clickhouse::PARSED), Vec::new(), Scope::Statement);
+    let first: Vec<_> = texts.iter().map(parsed).collect();
+    let Ok(rows) = catalog? else { return Some(None) };
+    let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).collect();
+    let current = rows.iter().find(|row| row.first() == Some(&"database")).and_then(|row| row.get(1).copied()).unwrap_or_default();
+    let lower = |name: &str| name.to_lowercase();
+    // The functions whose calls run past the server, by kind, each also by its names in any case
+    // where the server reads it so.
+    let mut commands: Vec<(String, bool, &str)> = Vec::new();
+    for row in rows.iter().filter(|row| row.first() == Some(&"function") && row.len() == 5) {
+        let what = if row[1] == "generateSerialID" {
+            "serial"
+        } else if row[3] == "System" {
+            "provider"
+        } else {
+            "command"
+        };
+        commands.push((row[1].to_string(), row[2] == "1", what));
+    }
+    // A SQL function whose definition names one of them, or another such SQL function, is read as it.
+    let sql: Vec<(&str, String)> = rows.iter().filter(|row| row.first() == Some(&"sql") && row.len() == 5).map(|row| (row[1], lower(row[4]))).collect();
+    loop {
+        let known: Vec<(String, &str)> = commands.iter().map(|(name, _, what)| (lower(name), *what)).collect();
+        let more: Vec<(String, bool, &str)> = sql
+            .iter()
+            .filter(|(name, _)| !commands.iter().any(|(known, ..)| known == name))
+            .filter_map(|(name, definition)| {
+                let named: Vec<&str> = known.iter().filter(|(known, _)| definition.contains(known.as_str())).map(|(_, what)| *what).collect();
+                let what = ["command", "provider", "serial"].into_iter().find(|what| named.contains(what))?;
+                Some((name.to_string(), false, what))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        commands.extend(more);
+    }
+    let kind_of = |name: &str| commands.iter().find(|(known, insensitive, _)| known == name || (*insensitive && lower(known) == lower(name))).map(|(_, _, what)| *what);
+    let tables: Vec<(&str, &str, &str, &str)> = rows.iter().filter(|row| row.first() == Some(&"table") && row.len() == 5).map(|row| (row[1], row[2], row[3], row[4])).collect();
+    let run = |name: &str, what: &str| match what {
+        "command" => format!("the command the server runs for {name}"),
+        "provider" => format!("a call of {name} to the model's provider"),
+        _ => format!("{name}, which advances its counter"),
+    };
+    let mut views: BTreeSet<String> = BTreeSet::new();
+    let mut answers = first;
+    for depth in 0..DEPTH {
+        let mut next: Vec<String> = Vec::new();
+        for answer in std::mem::take(&mut answers) {
+            // A statement the server cannot parse is described by nothing, and a view's query
+            // that does not parse alone, as a parameterized view's, is left to the run.
+            let Ok(found) = answer? else { continue };
+            let lines = crate::clickhouse::node_lines(&found);
+            let (calls, named) = tree::written_calls(&lines);
+            // A name that writes a call's name where no call stands may part a call's line from
+            // what tells where it stands.
+            let placed: Vec<&str> = calls.iter().flatten().map(|call| call.name.as_str()).collect();
+            if let Some(name) = named.iter().find(|name| kind_of(name).is_some() && !placed.contains(&name.as_str())) {
+                return Some(Some(format!("The type check cannot tell where this statement calls {name}, since a name in it holds a line break, and checking a call of {name} may run it: write the name without the line break.")));
+            }
+            for call in calls.iter().flatten() {
+                let Some(what) = kind_of(&call.name) else { continue };
+                if call.in_subquery {
+                    return Some(Some(format!("ClickHouse runs a subquery that gives a value as it reads the statement, and the type check reads the statement several times, so checking it would run {} each time. Call {} outside the subquery, in the statement's own SELECT.", run(&call.name, what), call.name)));
+                }
+                if call.constant && what != "serial" {
+                    return Some(Some(format!("ClickHouse computes {name}(…) as it reads the statement, since no column is among its arguments, and the type check reads the statement several times, so checking it would run {} each time. Wrap an argument in materialize(…), ClickHouse's own function that turns a constant into a full column, so that the server leaves the call to the run: {name}(materialize(…)).", run(&call.name, what), name = call.name)));
+                }
+            }
+            for name in tree::tables(&lines) {
+                let matched: Vec<&(&str, &str, &str, &str)> = tables.iter().filter(|(database, table, ..)| name == format!("{database}.{table}") || (*database == current && name == *table)).collect();
+                if matched.is_empty() && name == "executable" {
+                    return Some(Some("ClickHouse runs the command of executable(…) as it describes a statement that reads it, and the type check describes the statement several times, so checking it would run the command each time. Reylo types no statement that reads executable(…).".to_string()));
+                }
+                for (database, table, engine, query) in matched {
+                    match *engine {
+                        "View" => {
+                            if views.insert(format!("{database}.{table}")) && !query.is_empty() {
+                                next.push(query.to_string());
+                            }
+                        }
+                        _ => return Some(Some(format!("ClickHouse runs the command of the {engine} table {name} as it describes a statement that reads it, and the type check describes the statement several times, so checking it would run the command each time. Reylo types no statement that reads an {engine} table."))),
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            return Some(None);
+        }
+        // Views nested deeper than the engine reads are left to the run, as the verdict leaves them unread.
+        if depth + 1 == DEPTH {
+            return Some(None);
+        }
+        answers = next.iter().map(parsed).collect();
+    }
+    Some(None)
+}
+
 /// A text in quotes, as a literal of a query of the engine's own.
 fn literal(text: &str) -> String {
     crate::types::quoted(text)
@@ -469,6 +590,9 @@ mod tests {
         defaults: Vec<(&'static str, &'static str, &'static str)>,
         table_functions: Vec<(&'static str, &'static str)>,
         dictionaries: Vec<(&'static str, &'static str)>,
+        /// The parse of each text, and what the catalog says of what may run as one is described.
+        parsed: Vec<(String, String)>,
+        runs: Vec<[&'static str; 5]>,
     }
 
     impl Server {
@@ -493,6 +617,13 @@ mod tests {
 
         fn answer(&self, sql: &str) -> Result<Vec<Vec<Value>>, DbError> {
             let missing = || DbError { message: format!("Code: 62. DB::Exception: no answer for {sql}"), code: Some("62".into()), position: None };
+            if sql == RUNS {
+                return Ok(self.runs.iter().map(|row| row.iter().map(|value| json!(value)).collect()).collect());
+            }
+            if let Some(text) = sql.strip_prefix(crate::clickhouse::PARSED) {
+                let (_, tree) = self.parsed.iter().find(|(asked, _)| asked == text).ok_or_else(missing)?;
+                return Ok(tree.lines().map(|line| vec![json!(line)]).collect());
+            }
             // The tree of a text, or of the text asked with SETTINGS where the server gives no other for that.
             if let Some(text) = sql.strip_prefix(crate::clickhouse::TREE) {
                 let found = |text: &str| self.trees.iter().find(|(asked, _)| asked == text).map(|(_, tree)| tree);
@@ -531,13 +662,13 @@ mod tests {
     }
 
     /// What `of` says, each question it asks answered by `server`, with every question asked.
-    fn run(server: &Server, of: impl Fn(&Host) -> Lazy<Capabilities>) -> (Capabilities, Vec<String>) {
+    fn run<T>(server: &Server, of: impl Fn(&Host) -> Lazy<T>) -> (T, Vec<String>) {
         let mut answers = Answers::new();
         let mut asked = Vec::new();
         loop {
             let host = Host::new(&answers);
-            if let Some(capabilities) = of(&host) {
-                return (capabilities, asked);
+            if let Some(answer) = of(&host) {
+                return (answer, asked);
             }
             for need in host.needs() {
                 let Need::Query { id, sql, .. } = need else { panic!("ClickHouse asks no describe") };
@@ -882,6 +1013,76 @@ mod tests {
         assert_eq!(run(&server, |host| of_write(None, Some(Target::Table(Written { database: None, table: "t".into(), defaults: true, feeds: true })), host)).0, unread_capabilities());
         assert_eq!(run(&server, |host| of_write(Some(Vec::new()), Some(Target::Unnamed), host)).0, unread_capabilities());
         assert_eq!(run(&server, write("missing", true, true)).0, unread_capabilities());
+    }
+
+    /// A server whose catalog has an executable function, `side_effect`, an AI function, a SQL
+    /// function over the first, `generateSerialID`, an Executable table `ex`, and a view `v` whose
+    /// query calls `side_effect` on a constant, each statement parsed as ClickHouse 26.9 parses it.
+    fn checking() -> Server {
+        let mut server = Server::new();
+        server.runs = vec![
+            ["function", "side_effect", "0", "ExecutableUserDefined", ""],
+            ["function", "aiGenerate", "0", "System", "AI"],
+            ["function", "AIGenerate", "1", "System", ""],
+            ["function", "generateSerialID", "0", "System", "Other"],
+            ["sql", "wrapped", "", "", "CREATE FUNCTION wrapped AS x -> side_effect(x)"],
+            ["table", "app", "ex", "Executable", ""],
+            ["table", "app", "v", "View", "SELECT side_effect('in_view') AS r"],
+            ["database", "app", "", "", ""],
+        ];
+        let call = |name: &str, argument: &str| format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: r, function_name: {name}, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            {argument}\n  JOIN TREE\n    IDENTIFIER id: 5, identifier: t");
+        let constant = "CONSTANT id: 4, constant_value: 'x', constant_value_type: String";
+        let column = "IDENTIFIER id: 4, identifier: name";
+        let reading = |name: &str| format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, identifier: x\n  JOIN TREE\n    {name}");
+        server.parsed = vec![
+            ("constant".into(), call("side_effect", constant)),
+            ("column".into(), call("side_effect", column)),
+            ("ai".into(), call("AIGenerate", constant)),
+            ("serial".into(), call("generateSerialID", constant)),
+            ("wrapped".into(), call("wrapped", constant)),
+            ("wrapped column".into(), call("wrapped", column)),
+            ("parameter".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: r, function_name: side_effect, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 1\n            FUNCTION id: 4, function_name: materialize, function_type: ordinary\n              ARGUMENTS\n                LIST id: 5, nodes: 1\n                  FUNCTION id: 6, function_name: defaultValueOfTypeName, function_type: ordinary\n                    ARGUMENTS\n                      LIST id: 7, nodes: 1\n                        CONSTANT id: 8, constant_value: 'String /*reylo 0*/', constant_value_type: String\n  JOIN TREE\n    IDENTIFIER id: 9, identifier: system.one".into()),
+            ("materialized".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: b, function_name: arrayMap, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            LAMBDA id: 4\n              ARGUMENTS id: 5\n                ARGUMENT id: 0, name: y\n              EXPRESSION \n                FUNCTION id: 6, function_name: side_effect, function_type: ordinary\n                  ARGUMENTS\n                    LIST id: 7, nodes: 1\n                      FUNCTION id: 8, function_name: materialize, function_type: ordinary\n                        ARGUMENTS\n                          LIST id: 9, nodes: 1\n                            IDENTIFIER id: 10, identifier: y\n            CONSTANT id: 11, constant_value: Array_['a'], constant_value_type: Array(String)\n  JOIN TREE\n    IDENTIFIER id: 12, identifier: system.one".into()),
+            ("lambda".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, alias: b, function_name: arrayMap, function_type: ordinary\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            LAMBDA id: 4\n              ARGUMENTS id: 5\n                ARGUMENT id: 0, name: y\n              EXPRESSION \n                FUNCTION id: 6, function_name: side_effect, function_type: ordinary\n                  ARGUMENTS\n                    LIST id: 7, nodes: 1\n                      IDENTIFIER id: 10, identifier: y\n            IDENTIFIER id: 11, identifier: tags\n  JOIN TREE\n    IDENTIFIER id: 12, identifier: t".into()),
+            ("with".into(), "QUERY id: 0\n  WITH\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, alias: k, constant_value: 'x', constant_value_type: String\n  PROJECTION\n    LIST id: 3, nodes: 1\n      FUNCTION id: 4, alias: a, function_name: side_effect, function_type: ordinary\n        ARGUMENTS\n          LIST id: 5, nodes: 1\n            IDENTIFIER id: 6, identifier: k\n  JOIN TREE\n    IDENTIFIER id: 7, identifier: system.one".into()),
+            ("scalar".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      QUERY id: 2, alias: c, is_subquery: 1\n        PROJECTION\n          LIST id: 3, nodes: 1\n            FUNCTION id: 4, function_name: generateSerialID, function_type: ordinary\n              ARGUMENTS\n                LIST id: 5, nodes: 1\n                  IDENTIFIER id: 6, identifier: name\n        JOIN TREE\n          IDENTIFIER id: 7, identifier: t\n  JOIN TREE\n    IDENTIFIER id: 9, identifier: system.one".into()),
+            ("from".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, identifier: r\n  JOIN TREE\n    QUERY id: 3, is_subquery: 1\n      PROJECTION\n        LIST id: 4, nodes: 1\n          FUNCTION id: 5, alias: r, function_name: side_effect, function_type: ordinary\n            ARGUMENTS\n              LIST id: 6, nodes: 1\n                IDENTIFIER id: 7, identifier: name\n      JOIN TREE\n        IDENTIFIER id: 8, identifier: t".into()),
+            ("table".into(), reading("IDENTIFIER id: 3, identifier: ex")),
+            ("qualified".into(), reading("IDENTIFIER id: 3, identifier: app.ex")),
+            ("function".into(), reading("TABLE_FUNCTION id: 3, table_function_name: executable")),
+            ("view".into(), reading("IDENTIFIER id: 3, identifier: v")),
+            ("SELECT side_effect('in_view') AS r".into(), call("side_effect", constant)),
+            ("parted".into(), "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, alias: a\n      b, function_name: side_effect, function_type: ordinary\n  JOIN TREE\n    IDENTIFIER id: 3, identifier: t".into()),
+        ];
+        server
+    }
+
+    #[test]
+    fn checking_a_statement_runs_nothing_past_the_server() {
+        let server = checking();
+        let refused = |text: &str| run(&server, |host| runs_while_checked(&[text.to_string()], host)).0;
+        // A call the server computes as it reads: no column among its arguments, a parameter's
+        // value, a name a WITH clause gives a constant, a lambda's parameter over a constant; and an
+        // AI function by a name that stands for it, and a SQL function whose definition calls one.
+        for text in ["constant", "ai", "parameter", "with", "lambda", "wrapped"] {
+            let why = refused(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(why.contains("materialize(…), ClickHouse's own function that turns a constant into a full column"), "{text}: {why}");
+        }
+        // generateSerialID, computed only as it runs, but in a subquery that gives a value.
+        assert!(refused("serial").is_none());
+        assert!(refused("scalar").is_some_and(|why| why.contains("outside the subquery")));
+        // A command a table or a table function runs as the statement is described, and a view's query.
+        for text in ["table", "qualified", "function"] {
+            assert!(refused(text).is_some_and(|why| why.contains("runs the command")), "{text}");
+        }
+        assert!(refused("view").is_some_and(|why| why.contains("materialize")));
+        // What the server leaves to the run: a column among the arguments, or one materialize(…)
+        // makes; a FROM's subquery that does so.
+        for text in ["column", "wrapped column", "materialized", "from"] {
+            assert_eq!(refused(text), None, "{text}");
+        }
+        // A name whose line break parts a call's line.
+        assert!(refused("parted").is_some_and(|why| why.contains("line break")));
     }
 
     #[test]
