@@ -24,9 +24,14 @@ impl Database for Sqlserver {
         crate::sqlserver::analyze_text(sql, host)
     }
 
-    /// Whether the batch only reads, as its tree says ([`crate::reads`]).
-    fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
-        Some(analysis.read_only)
+    /// Whether the batch only reads: what it may do, as its tree and the catalog say, is read named
+    /// tables and nothing more.
+    fn read_only(analysis: &Analysis, host: &Host) -> Lazy<bool> {
+        Some(crate::capabilities::of(analysis, host)?.is_some_and(|c| c.only_reads()))
+    }
+
+    fn capabilities(analysis: &Analysis, host: &Host) -> Lazy<Option<reylo_engine_core::types::Capabilities>> {
+        crate::capabilities::of(analysis, host)
     }
 }
 

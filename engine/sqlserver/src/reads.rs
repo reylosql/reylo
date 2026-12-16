@@ -1,67 +1,255 @@
-//! Whether a batch only reads: one walk over every node of every statement, so that no rule turns on
-//! where in the tree a construct stands (an arm of a UNION, a WITH query, a subquery, a branch of an
-//! `if`). A statement does more than read where it:
+//! What a batch does, read off its tree: one walk over every node of every statement, so that no
+//! rule turns on where in the tree a construct stands (an arm of a UNION, a WITH query, a subquery,
+//! a branch of an `if`). It reads:
 //!
-//! - writes rows: an INSERT, an UPDATE, a DELETE or a MERGE, WITH-led or not, or a `select … into`;
-//! - locks the rows it reads until its transaction ends: a table hint that holds its locks, in
-//!   `with (…)` or in the parentheses T-SQL still reads hints in after a table's name;
-//! - leaves state on the connection: a `set` of anything but the batch's own variables, or a cursor
-//!   declared by a name, which is global unless the database says otherwise;
-//! - reaches past the database: a linked server's table (a name of four parts), `openquery`,
-//!   `openrowset` and `opendatasource`, or `raiserror … with log`, which writes the server's log;
-//! - or is a statement the engine does not follow: a procedure, a transaction's statements, DDL.
+//! - each name the batch uses in a table's place, with the most it does to the rows: reads them,
+//!   locks them until its transaction ends (a table hint that holds its locks, in `with (…)` or in
+//!   the parentheses T-SQL still reads hints in after a table or its alias), or writes them (an
+//!   INSERT, an UPDATE, a DELETE or a MERGE, WITH-led or not, an `output … into`, a `select … into`);
+//! - each function a user may define that it calls: in a table's place, or by a name with a schema;
+//! - what it does beyond rows: DDL (a `select … into` makes a table); a transaction begun or ended;
+//!   state left on the connection (a `set` of anything but the batch's own variables, a cursor
+//!   declared by a name, which is global unless the database says otherwise, a temporary table it
+//!   makes, a `use`); and what reaches past the database (a linked server's table, `openquery`,
+//!   `openrowset`, `opendatasource`, a RAISERROR the server may log);
+//! - and statements it does not follow (a procedure, DDL), which may do anything.
 //!
-//! What a read sets off writes no row: SQL Server lets no user-defined function or view change the
-//! database's data, and runs no trigger on a read. What one may still do past reading is out of the
-//! statement's tree, and so of this walk: a function that calls an extended stored procedure or a
-//! CLR function with external access, a view that holds locks or reads a linked server, a synonym
-//! that names one. Seeing those takes the catalog (what each synonym names, each module's
-//! dependencies and definition), which the walk does not read.
+//! What the names are, and what reading or writing each sets off (a view's tables, a synonym's
+//! object, a trigger, a foreign key's action), the catalog says ([`crate::capabilities`]).
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{DeclareType, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, RaisErrorOption, Select, Set, Statement, TableFactor, Value, Visit, Visitor};
-
-/// Whether every statement of the batch only reads.
-pub fn only_reads(statements: &[Statement]) -> bool {
-    statements.iter().all(|s| s.visit(&mut Reads).is_continue())
-}
+use reylo_engine_core::types::Access;
+use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, RaisErrorOption, Select, Set, Statement, TableFactor, TableObject, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor};
 
 /// The table hints that hold the locks they take until the transaction ends. The others choose a
 /// lock's grain (`rowlock`), skip locked rows (`readpast`) or take no lock (`nolock`).
-const HELD: &[&str] = &["holdlock", "serializable", "repeatableread", "updlock", "xlock", "tablockx"];
+pub(crate) const HELD: &[&str] = &["holdlock", "serializable", "repeatableread", "updlock", "xlock", "tablockx"];
 
 /// The table functions that read another server's data or a file.
-const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
+pub(crate) const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
 
-/// Stops at the first node that does more than read.
-struct Reads;
+/// What a batch does, as its tree says.
+#[derive(Debug, Default)]
+pub struct Reading {
+    /// Each name the batch uses in a table's place, as it writes it, with the most it does to the
+    /// rows: a table, a view or a synonym, which the catalog tells apart.
+    pub named: Vec<(String, Access)>,
+    /// Each name it calls with arguments, with the most it does to the rows: in a table's place a
+    /// table function's, or a table's whose hints the parser reads as arguments (`t (nolock)`), and
+    /// elsewhere a function's of a schema (`dbo.f(…)`). One the catalog holds no object of is a
+    /// built-in function, or a column's method (`c.doc.value(…)`), which the parser reads as a name.
+    pub called: Vec<(String, Access)>,
+    /// The tables it makes (`select … into`), which the catalog holds no object of yet.
+    pub made: Vec<String>,
+    /// The temporary tables it names (`#t`), the session's own, with the most it does to each.
+    pub temporary: Vec<(String, Access)>,
+    pub ddl: bool,
+    pub transaction: bool,
+    pub session: bool,
+    pub external: bool,
+    /// Whether it holds a statement whose effect the engine does not read, which may do anything.
+    pub unread: bool,
+    /// Whether it deletes or updates rows, which a foreign key's action carries to the rows that
+    /// refer to them.
+    pub cascades: bool,
+}
 
-impl Visitor for Reads {
-    type Break = ();
+impl Reading {
+    /// Whether, as far as its tree says, it only reads.
+    pub fn only_reads(&self) -> bool {
+        self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && self.made.is_empty() && !(self.ddl || self.transaction || self.session || self.external || self.unread)
+    }
+}
 
-    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
-        let reads = match statement {
-            _ if crate::sqlserver::write(statement).is_some() => false,
-            Statement::Query(_) | Statement::If(_) | Statement::While(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) => true,
-            // `begin … end` is a block, `begin tran` starts a transaction.
-            Statement::StartTransaction { transaction: None, modifier: None, .. } => true,
-            Statement::Declare { stmts } => stmts.iter().all(|d| d.declare_type != Some(DeclareType::Cursor) || d.names.iter().all(variable)),
-            Statement::Set(set) => sets_variables(set),
-            // A message raised by its number may have been added to be logged (`sp_addmessage`).
-            Statement::RaisError { message, options, .. } => !options.contains(&RaisErrorOption::Log) && !matches!(message.as_ref(), Expr::Value(v) if matches!(v.value, Value::Number(..))),
-            _ => false,
-        };
-        if reads {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
+/// What the batch does.
+pub fn read(statements: &[Statement]) -> Reading {
+    let mut walk = Walk::default();
+    for statement in statements {
+        let _ = statement.visit(&mut walk);
+    }
+    walk.into_reading()
+}
+
+/// Whether, as far as its tree says, every statement of the batch only reads.
+pub fn only_reads(statements: &[Statement]) -> bool {
+    read(statements).only_reads()
+}
+
+#[derive(Default)]
+struct Walk {
+    /// Each name in a table's place, with the most done to it.
+    named: Vec<(String, Access)>,
+    called: Vec<(String, Access)>,
+    /// Each name a write writes, as it writes it: a table, an alias of one or a WITH query.
+    targets: Vec<String>,
+    made: Vec<String>,
+    /// Each alias, with the name of what it stands for.
+    aliases: Vec<(String, String)>,
+    /// Each WITH query's name, with the names in a table's place inside it.
+    ctes: Vec<(String, Vec<String>)>,
+    ddl: bool,
+    transaction: bool,
+    session: bool,
+    external: bool,
+    unread: bool,
+    cascades: bool,
+    /// Whether an isolation level that holds its read locks is set: every read locks then.
+    holds_reads: bool,
+}
+
+impl Walk {
+    fn touch(&mut self, name: String, access: Access) {
+        match self.named.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, a)) => *a = (*a).max(access),
+            None => self.named.push((name, access)),
         }
     }
 
+    /// A statement whose effect the engine does not read.
+    fn unread(&mut self) {
+        self.unread = true;
+        (self.ddl, self.transaction, self.session, self.external) = (true, true, true, true);
+    }
+
+    fn into_reading(mut self) -> Reading {
+        // A write through a WITH query writes the tables it reads, and through an alias the table
+        // the alias stands for.
+        let mut written = Vec::new();
+        let mut pending = std::mem::take(&mut self.targets);
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(target) = pending.pop() {
+            if seen.contains(&target) {
+                continue;
+            }
+            seen.push(target.clone());
+            let ctes: Vec<String> = self.ctes.iter().map(|(n, _)| n.clone()).collect();
+            if crate::sqlserver::names_cte(&ctes, &target) {
+                pending.extend(self.ctes.iter().filter(|(n, _)| crate::sqlserver::names_cte(std::slice::from_ref(n), &target)).flat_map(|(_, inner)| inner.iter().cloned()));
+                continue;
+            }
+            let aliased: Vec<String> = self.aliases.iter().filter(|(a, _)| crate::sqlserver::names_cte(std::slice::from_ref(a), &target)).map(|(_, n)| n.clone()).collect();
+            if aliased.is_empty() {
+                written.push(target);
+            } else {
+                written.extend(aliased);
+            }
+        }
+        for name in written {
+            self.touch(name, Access::Write);
+        }
+        let ctes: Vec<String> = self.ctes.iter().map(|(n, _)| n.clone()).collect();
+        let held = self.holds_reads;
+        let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
+        // A temporary table with its hints as arguments (`#t (nolock)`) is the table.
+        let (called_temporary, called): (Vec<_>, Vec<_>) = self.called.into_iter().partition(|(name, _)| temporary(name));
+        self.named.extend(called_temporary);
+        let mut reading = Reading { called, made: self.made, ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, cascades: self.cascades, ..Reading::default() };
+        for (name, access) in self.named {
+            let access = if held { access.max(Access::Readlock) } else { access };
+            if name.starts_with('@') || crate::sqlserver::names_cte(&ctes, &name) {
+                continue;
+            }
+            if temporary(&name) {
+                reading.temporary.push((name, access));
+            } else if !reading.made.contains(&name) {
+                reading.named.push((name, access));
+            }
+        }
+        reading
+    }
+}
+
+/// The names in a table's place inside a query, WITH queries' names included.
+fn names_in(q: &Query) -> Vec<String> {
+    let mut walk = Walk::default();
+    let _ = q.visit(&mut walk);
+    walk.named.into_iter().map(|(n, _)| n).collect()
+}
+
+impl Visitor for Walk {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            self.ctes.push((cte.alias.name.value.clone(), names_in(&cte.query)));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        let into = |w: &Statement, walk: &mut Walk| {
+            if let Some(sqlparser::ast::OutputClause::Output { into_table: Some(into), .. }) = crate::sqlserver::output(w) {
+                walk.targets.extend(into.targets.iter().filter_map(crate::sqlserver::filled));
+            }
+        };
+        match statement {
+            Statement::Insert(i) => {
+                if let TableObject::TableName(name) = &i.table {
+                    self.targets.push(name.to_string());
+                }
+                into(statement, self);
+            }
+            Statement::Update(u) => {
+                if let TableFactor::Table { name, .. } = &u.table.relation {
+                    self.targets.push(name.to_string());
+                }
+                self.cascades = true;
+                into(statement, self);
+            }
+            Statement::Delete(d) => {
+                let from = match &d.from {
+                    FromTable::WithFromKeyword(f) | FromTable::WithoutKeyword(f) => f,
+                };
+                match d.tables.as_slice() {
+                    [] => self.targets.extend(from.iter().take(1).filter_map(|t| match &t.relation {
+                        TableFactor::Table { name, .. } => Some(name.to_string()),
+                        _ => None,
+                    })),
+                    tables => self.targets.extend(tables.iter().map(ObjectName::to_string)),
+                }
+                self.cascades = true;
+                into(statement, self);
+            }
+            Statement::Merge(m) => {
+                if let TableFactor::Table { name, .. } = &m.table {
+                    self.targets.push(name.to_string());
+                }
+                self.cascades = true;
+                into(statement, self);
+            }
+            Statement::Query(_) | Statement::If(_) | Statement::While(_) | Statement::Print(_) | Statement::Return(_) | Statement::Throw(_) => {}
+            // `begin … end` is a block, `begin tran` starts a transaction.
+            Statement::StartTransaction { transaction: None, modifier: None, .. } => {}
+            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => self.transaction = true,
+            Statement::Declare { stmts } => self.session |= stmts.iter().any(|d| d.declare_type == Some(DeclareType::Cursor) && !d.names.iter().all(variable)),
+            Statement::Set(set) => {
+                if !sets_variables(set) {
+                    self.session = true;
+                }
+                if let Set::SetTransaction { modes, .. } = set {
+                    self.holds_reads |= modes.iter().any(|m| matches!(m, TransactionMode::IsolationLevel(TransactionIsolationLevel::RepeatableRead | TransactionIsolationLevel::Serializable)));
+                }
+            }
+            // A message raised by its number may have been added to be logged (`sp_addmessage`).
+            Statement::RaisError { message, options, .. } => self.external |= options.contains(&RaisErrorOption::Log) || matches!(message.as_ref(), Expr::Value(v) if matches!(v.value, Value::Number(..))),
+            Statement::Use(_) => self.session = true,
+            Statement::Kill { .. } => self.external = true,
+            _ => self.unread(),
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        if select.into.is_some() {
-            return ControlFlow::Break(());
+        for name in select.into.iter().flat_map(|i| &i.targets).filter_map(crate::sqlserver::filled) {
+            // A temporary table it makes is the session's; any other is a table of the database's.
+            if name.rsplit('.').next().unwrap_or(&name).trim_start_matches('[').starts_with('#') {
+                self.session = true;
+            } else {
+                self.ddl = true;
+                self.made.push(name.clone());
+            }
+            self.targets.push(name);
         }
         ControlFlow::Continue(())
     }
@@ -69,7 +257,13 @@ impl Visitor for Reads {
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
         let TableFactor::Table { name, alias, args, with_hints, .. } = factor else { return ControlFlow::Continue(()) };
         let function = name.0.last().and_then(|p| p.as_ident()).filter(|i| i.quote_style.is_none() && args.is_some());
-        let outside = function.is_some_and(|f| OUTSIDE.iter().any(|o| f.value.eq_ignore_ascii_case(o)));
+        if function.is_some_and(|f| OUTSIDE.iter().any(|o| f.value.eq_ignore_ascii_case(o))) {
+            self.external = true;
+            return ControlFlow::Continue(());
+        }
+        if let Some(alias) = alias {
+            self.aliases.push((alias.name.value.clone(), name.to_string()));
+        }
         // Hints in `with (…)`, and without it in parentheses after the table, which the parser reads
         // as a call of the table, or after its alias, which it reads as the alias's column names.
         let mut hints = with_hints
@@ -80,8 +274,22 @@ impl Visitor for Reads {
                 _ => None,
             }))
             .chain(alias.iter().flat_map(|a| &a.columns).map(|c| &c.name));
-        if outside || hints.any(held) {
-            return ControlFlow::Break(());
+        let access = if hints.any(held) { Access::Readlock } else { Access::Read };
+        // A name with arguments is a table function's, or a table's whose hints the parser reads as
+        // arguments: the catalog tells which.
+        if args.is_some() {
+            self.called.push((name.to_string(), access));
+        } else if name.0.len() < 4 {
+            self.touch(name.to_string(), access);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(f) = e {
+            if f.name.0.len() > 1 {
+                self.called.push((f.name.to_string(), Access::Read));
+            }
         }
         ControlFlow::Continue(())
     }
@@ -89,7 +297,7 @@ impl Visitor for Reads {
     /// A table named by four parts is a linked server's.
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
         if name.0.len() > 3 {
-            return ControlFlow::Break(());
+            self.external = true;
         }
         ControlFlow::Continue(())
     }

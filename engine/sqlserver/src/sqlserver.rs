@@ -618,7 +618,7 @@ fn tables(statement: &Statement) -> Tables {
 
 /// The table a `select … into` or an `output … into` fills, as the statement names it; none where
 /// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
-fn filled(target: &Expr) -> Option<String> {
+pub(crate) fn filled(target: &Expr) -> Option<String> {
     let name = match target {
         Expr::Function(f) => f.name.to_string(),
         e => e.to_string(),
