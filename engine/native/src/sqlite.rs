@@ -173,7 +173,7 @@ fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>>
         Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
     };
     let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
-    crate::scans::sqlite(&ops, automatic, || scan_catalog(db, &opened))
+    crate::scans::sqlite_reading(&ops, automatic, || scan_catalog(db, &opened))
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
@@ -414,7 +414,7 @@ impl File {
         };
         // A held file's connection reads its copy, which `open_copy` keeps while it stands.
         #[cfg(not(target_family = "wasm"))]
-        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(unmoved), None) };
+        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| unmoved(db, &self.path)), None) };
         let db = match kept {
             Some(db) => db,
             None => Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?,
@@ -575,21 +575,22 @@ fn tolerate_turso(db: &Db) -> rusqlite::Result<()> {
     }
 }
 
-/// Whether the path SQLite opened (its links resolved) still names the file `db` reads, by its
-/// inode: one renamed or deleted since, or put in its place, is not the file a new connection would
-/// read. Windows refuses to move a file a connection holds open.
+/// Whether `path` still leads to the file `db` reads, as a new connection would read it: to the
+/// path SQLite opened, its links resolved (a link pointed at another file since leads elsewhere),
+/// and there to the same file, by its inode (one renamed or deleted since, or put in its place, is
+/// another). Windows refuses to move a file a connection holds open; SQLite there keeps the path
+/// as it was given, so a link pointed elsewhere since is not told.
 #[cfg(not(target_family = "wasm"))]
-fn unmoved(db: &Db) -> bool {
+fn unmoved(db: &Db, path: &str) -> bool {
+    let resolved = |path: &str| std::fs::canonicalize(path).ok();
+    let led = db.path().and_then(resolved).is_some_and(|opened| resolved(path) == Some(opened));
     #[cfg(unix)]
     {
         let mut moved = 0;
-        db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved)).is_ok() && moved == 0
+        led && db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved)).is_ok() && moved == 0
     }
     #[cfg(not(unix))]
-    {
-        let _ = db;
-        true
-    }
+    led
 }
 
 /// A database file and its logs as they stood: each one's size and time, where it exists.
@@ -893,7 +894,8 @@ mod tests {
         let db = file.reopen(Some(db)).unwrap();
         assert!(kept(&db));
         assert_eq!(scans(&db), 0);
-        // A file put in the path's place is read by a new connection.
+        // A file put in the path's place is read by a new connection, and so is the file a link
+        // to the database is pointed at since.
         #[cfg(unix)]
         let db = {
             let next = dir.join("next.db");
@@ -902,6 +904,18 @@ mod tests {
             let db = file.reopen(Some(db)).unwrap();
             assert!(!kept(&db));
             assert_eq!(scans(&db), 1);
+            let link = dir.join("current.db");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let linked = File::new(link.to_str().unwrap());
+            let other = marked(linked.open().unwrap());
+            assert_eq!(scans(&other), 1);
+            let indexed = dir.join("indexed.db");
+            Db::open(&indexed).unwrap().execute_batch(&format!("{SCHEMA} create index users_email on users (email);")).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&indexed, &link).unwrap();
+            let other = linked.reopen(Some(other)).unwrap();
+            assert!(!kept(&other));
+            assert_eq!(scans(&other), 0);
             marked(db)
         };
         // A lock another process takes sends the next statement to a copy, whose connection is
