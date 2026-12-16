@@ -30,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 /// 1 locks, 2 writes; kind 0 a name in a table's place, 1 a table the batch makes, 2 a name it
 /// calls), and `@P1` whether the batch deletes or updates rows. One row for each object the walk reaches from
 /// each name, by the path it takes: `(id, via, access, unread, root, kind, type, schema, name,
-/// definition, ms_shipped, root's schema, root's name)`, where `via` is the object it was reached
+/// definition, ms_shipped, root's schema, root's name, depth, whether the session may see every
+/// object's definition, how many DDL triggers the database has)`, where `via` is the object it was reached
 /// through (none for a name of the batch's, whose `root` and `kind` the row carries), `access` 3 an
 /// indexed view's rows, which a write keeps up and which reads its tables, and `unread` why what it
 /// reaches is unknown: `server` (a linked server's), `database` (another database's) or
@@ -48,7 +49,7 @@ pub const CATALOG: &str = "with roots as ( \
         cast(case when d.referenced_server_name is not null then 'server' \
           when d.referenced_database_name is not null and d.referenced_database_name <> db_name() then 'database' \
           when d.referenced_id is null then 'unresolved' end as nvarchar(16)) as unread, \
-        case when o.type = 'V' then 0 when o.type = 'D' then 2 else 1 end as carries, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
+        case when o.type in ('V', 'IF') then 0 when o.type = 'D' then 2 else 1 end as carries, case when o.type in ('D', 'C') then 1 else 0 end as on_write \
       from sys.sql_expression_dependencies d join sys.objects o on o.object_id = d.referencing_id \
       where d.referencing_class = 1 and d.referenced_class = 1 and o.type in ('V', 'FN', 'IF', 'TF', 'D', 'C', 'U', 'SP') \
       union all select s.object_id, object_id(s.base_object_name), \
@@ -61,6 +62,14 @@ pub const CATALOG: &str = "with roots as ( \
         case when @P1 = 1 and (f.delete_referential_action > 0 or f.update_referential_action > 0) then 2 else 1 end, 1 \
       from sys.foreign_keys f where f.is_disabled = 0 \
       union all select f.parent_object_id, f.referenced_object_id, cast(null as nvarchar(16)), 1, 1 from sys.foreign_keys f where f.is_disabled = 0 \
+      union all select c.from_object_id, e.parent_object_id, cast(null as nvarchar(16)), case when @P1 = 1 and e.delete_referential_action = 1 then 2 else 1 end, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
+      union all select c.to_object_id, e.parent_object_id, cast(null as nvarchar(16)), case when @P1 = 1 and e.delete_referential_action = 1 then 2 else 1 end, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
+      union all select e.parent_object_id, c.from_object_id, cast(null as nvarchar(16)), 1, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
+      union all select e.parent_object_id, c.to_object_id, cast(null as nvarchar(16)), 1, 1 \
+      from sys.edge_constraints e join sys.edge_constraint_clauses c on c.object_id = e.object_id where e.is_disabled = 0 \
       union all select t.object_id, t.history_table_id, cast(null as nvarchar(16)), 0, 0 from sys.tables t where t.history_table_id is not null \
       union all select p.target_object_id, p.object_id, cast(null as nvarchar(16)), 1, 0 \
       from sys.security_predicates p join sys.security_policies s on s.object_id = p.object_id where s.is_enabled = 1 \
@@ -75,7 +84,8 @@ pub const CATALOG: &str = "with roots as ( \
       where w.depth < 16 and (e.on_write = 0 or w.access = 2)) \
     select w.id, w.via, w.access, w.unread, w.root, w.kind, t.type, object_schema_name(w.id), object_name(w.id), \
       case when t.type in ('V', 'FN', 'IF', 'TF') then object_definition(w.id) end, objectproperty(w.id, 'IsMSShipped'), \
-      coalesce(parsename(w.root, 2), schema_name()), parsename(w.root, 1) \
+      coalesce(parsename(w.root, 2), schema_name()), parsename(w.root, 1), w.depth, has_perms_by_name(db_name(), 'DATABASE', 'VIEW DEFINITION'), \
+      (select count(*) from sys.triggers d where d.parent_class = 0 and d.is_disabled = 0) \
     from walk w left join sys.objects o on o.object_id = w.id \
       cross apply (select cast(coalesce(o.type, cast(objectpropertyex(w.id, 'BaseType') as char(2))) as nvarchar(4)) as type) t \
     option (maxrecursion 64)";
@@ -96,7 +106,7 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     for (name, access) in &reading.temporary {
         capabilities.touch(name.clone(), *access);
     }
-    let mut unknown = reading.unread;
+    let mut unknown = reading.unread || reading.unknown;
     let roots: Vec<String> = reading
         .named
         .iter()
@@ -107,7 +117,7 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .collect();
     if !roots.is_empty() {
         match host.query(&CATALOG.replace("{roots}", &roots.join(", ")), vec![json!(reading.cascades)], Scope::Statement)? {
-            Ok(rows) => unknown |= reached(&rows, &mut capabilities),
+            Ok(rows) => unknown |= reached(&rows, reading.ddl, &mut capabilities),
             // A catalog the session may not read says nothing of what the names are.
             Err(_) => unknown = true,
         }
@@ -139,11 +149,16 @@ struct Reached<'a> {
     definition: Option<&'a str>,
     shipped: bool,
     root: Option<String>,
+    depth: i64,
+    /// Whether the session sees the whole catalog: without VIEW DEFINITION, a login sees no
+    /// security policy, nor the keys and triggers of a table it holds no permission on.
+    seen: bool,
+    ddl_triggers: i64,
 }
 
 /// The tables the rows name into `capabilities`, and its flags; whether it may also touch tables
 /// they cannot name.
-fn reached(rows: &[Vec<Value>], capabilities: &mut Capabilities) -> bool {
+fn reached(rows: &[Vec<Value>], ddl: bool, capabilities: &mut Capabilities) -> bool {
     fn int(v: Option<&Value>) -> Option<i64> {
         v.and_then(|v| v.as_i64().or_else(|| as_str(v)?.trim().parse().ok()))
     }
@@ -167,15 +182,30 @@ fn reached(rows: &[Vec<Value>], capabilities: &mut Capabilities) -> bool {
             definition: r.get(9).and_then(as_str),
             shipped: int(r.get(10)) == Some(1) || r.get(10).and_then(Value::as_bool) == Some(true),
             root: text(r.get(11)).zip(text(r.get(12))).map(|(schema, name)| qualified(schema, name)),
+            depth: int(r.get(13)).unwrap_or(0),
+            seen: int(r.get(14)) == Some(1),
+            ddl_triggers: int(r.get(15)).unwrap_or(0),
         })
         .collect();
     let mut unknown = false;
     // The views and functions whose bodies hold locks: what is reached through them is locked.
     let mut locking: HashSet<i64> = HashSet::new();
+    // Code the engine does not read may reach past the database, and any table.
+    let unread = |capabilities: &mut Capabilities| capabilities.external = true;
     for row in &rows {
-        if let Some(why) = row.unread {
+        // A catalog the session does not see whole, and a walk cut off past its depth, may hide what
+        // a name sets off.
+        if !row.seen || row.depth >= 16 {
             unknown = true;
-            capabilities.external |= why == "server";
+        }
+        // A database's DDL trigger runs on the DDL the batch does, and its code is not read.
+        if row.ddl_triggers > 0 && ddl {
+            unknown = true;
+            (capabilities.ddl, capabilities.transaction, capabilities.session, capabilities.external) = (true, true, true, true);
+        }
+        if row.unread.is_some() {
+            unknown = true;
+            unread(capabilities);
             continue;
         }
         let Some(id) = row.id else {
@@ -194,7 +224,10 @@ fn reached(rows: &[Vec<Value>], capabilities: &mut Capabilities) -> bool {
         };
         match row.ty {
             // Another database's object, which this one's catalog does not hold.
-            None => unknown = true,
+            None => {
+                unknown = true;
+                unread(capabilities);
+            }
             Some("U" | "S" | "IT" | "SO") => {}
             Some("V" | "FN" | "IF" | "TF") if row.shipped => {}
             Some("V" | "FN" | "IF" | "TF") => match row.definition.map(words) {
@@ -202,10 +235,18 @@ fn reached(rows: &[Vec<Value>], capabilities: &mut Capabilities) -> bool {
                     if body.iter().any(|w| HELD.iter().any(|h| w.eq_ignore_ascii_case(h))) {
                         locking.insert(id);
                     }
-                    capabilities.external |= body.iter().any(|w| OUTSIDE.iter().any(|o| w.eq_ignore_ascii_case(o)));
+                    // Another server's data, or an extended procedure, the one thing a function may
+                    // execute: either may reach this database again, and any table.
+                    if body.iter().any(|w| OUTSIDE.iter().chain(&["exec", "execute"]).any(|o| w.eq_ignore_ascii_case(o))) {
+                        unknown = true;
+                        unread(capabilities);
+                    }
                 }
                 // A body the server does not show, or one the tokenizer does not read.
-                _ => unknown = true,
+                _ => {
+                    unknown = true;
+                    unread(capabilities);
+                }
             },
             Some("SN" | "SP") => {}
             // A trigger's code, which the engine does not read, may do anything.
@@ -279,12 +320,12 @@ mod tests {
     /// A row of [`CATALOG`]: the object, the one it was reached through, the access, why it is
     /// unread, the root and its kind, the object's type, schema, name and body.
     fn row(id: Option<i64>, via: Option<i64>, access: i64, unread: Option<&str>, root: Option<(&str, i64)>, ty: Option<&str>, name: Option<&str>, definition: Option<&str>) -> Vec<Value> {
-        vec![json!(id), json!(via), json!(access), json!(unread), json!(root.map(|r| r.0)), json!(root.map_or(-1, |r| r.1)), json!(ty), json!(name.map(|_| "dbo")), json!(name), json!(definition), json!(0), json!("dbo"), json!(root.map(|r| r.0))]
+        vec![json!(id), json!(via), json!(access), json!(unread), json!(root.map(|r| r.0)), json!(root.map_or(-1, |r| r.1)), json!(ty), json!(name.map(|_| "dbo")), json!(name), json!(definition), json!(0), json!("dbo"), json!(root.map(|r| r.0)), json!(1), json!(1), json!(0)]
     }
 
     fn caps(rows: &[Vec<Value>]) -> (Capabilities, bool) {
         let mut c = Capabilities::default();
-        let unknown = reached(rows, &mut c);
+        let unknown = reached(rows, false, &mut c);
         (c, unknown)
     }
 
@@ -330,8 +371,26 @@ mod tests {
         assert!(unknown && c.external);
         let (c, _) = caps(&[row(Some(10), None, 2, None, Some(("t", 0)), Some("U"), Some("t"), None), row(Some(30), Some(10), 2, None, None, Some("TR"), Some("t_audit"), None)]);
         assert!(c.ddl && c.transaction && c.session && c.external);
-        let (c, _) = caps(&[row(Some(10), None, 0, None, Some(("dbo.f", 2)), Some("FN"), Some("f"), Some("create function f() returns int as begin return (select count(*) from openquery(lnk, 'select 1 as a')) end"))]);
-        assert!(c.external);
+        // Another server's data in a body, or an extended procedure it executes, may reach this
+        // database again: any table.
+        for body in ["create function f() returns int as begin return (select count(*) from openquery(lnk, 'select 1 as a')) end", "create function f() returns int as begin exec master.dbo.xp_msver; return 1 end"] {
+            let (c, unknown) = caps(&[row(Some(10), None, 0, None, Some(("dbo.f", 2)), Some("FN"), Some("f"), Some(body))]);
+            assert!(c.external && unknown, "{body}");
+        }
+        // Code the engine does not read may reach past the database.
+        assert!(caps(&[row(None, None, 0, Some("database"), Some(("other.dbo.t", 0)), None, None, None)]).0.external);
+        // A catalog the session does not see whole, a walk cut off, a DDL trigger on DDL.
+        let mut hidden = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
+        hidden[14] = json!(0);
+        assert!(caps(&[hidden]).1);
+        let mut deep = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
+        deep[13] = json!(16);
+        assert!(caps(&[deep]).1);
+        let mut triggered = row(Some(10), None, 0, None, Some(("t", 0)), Some("U"), Some("t"), None);
+        triggered[15] = json!(1);
+        assert!(!caps(std::slice::from_ref(&triggered)).1);
+        let mut c = Capabilities::default();
+        assert!(reached(&[triggered], true, &mut c) && c.ddl && c.transaction && c.session && c.external);
     }
 
     #[test]
