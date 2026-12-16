@@ -10,6 +10,7 @@ import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
 import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import type { BuildInputs } from "./build-inputs.ts";
+import { canonical } from "./file-stamp.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
 import { NotPrepared, openProjectDrivers, placeRefusal, projectDriverVersions, type SqliteDriver } from "./sqlite-drivers.ts";
@@ -637,12 +638,16 @@ export class Session {
   /**
    * The server, without credentials, that names this session's entries: none with no URL, which
    * writes none. The URL's parameters that choose the server or the database follow it, so that
-   * two databases they tell apart keep an entry each.
+   * two databases they tell apart keep an entry each. A SQLite file is named from the project's
+   * directory in its one canonical spelling, so that the type check and a bundler that reach it
+   * through a link, a Windows short name or another drive-letter case share an entry, and the
+   * bundler's watch sees the type check's. The file itself is as the URL writes it, so that a
+   * database that is a link keeps its name where it leads elsewhere.
    */
   #server(): string {
     const { dialect, url, root } = this.project;
     if (!url) return "";
-    if (dialect === "sqlite") return sqlitePath(url, root);
+    if (dialect === "sqlite") return sqlitePath(url, canonical(root));
     return serverName(url, dialect);
   }
 

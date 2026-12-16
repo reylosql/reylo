@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { engine } from "../src/engine.ts";
@@ -510,6 +511,30 @@ test("reylo/.cache/ names an entry by its statement, then its server: never by u
   assert.equal((await entry("allow_untyped_params: false\n", {}))[0], statement);
   // Another dialect is another statement.
   assert.notEqual((await entry("allow_untyped_params: false\n", { DATABASE_URL: "mysql://root@127.0.0.1:3306/app" }))[0], statement);
+});
+
+test("reylo/.cache/ names a SQLite database's entry one way however the project's directory is spelled", async () => {
+  const dir = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./app.db\n" });
+  const entry = async (at: string) => {
+    const session = await Session.open(at, {});
+    await session.close();
+    return basename(session.entryFile("select 1"));
+  };
+  const link = `${dir}-link`;
+  symlinkSync(dir, link, "dir");
+  const real = realpathSync.native(dir);
+  const server = createHash("sha256").update(join(real, "app.db")).digest("hex").slice(0, 16);
+  const spellings = [dir, link, real];
+  if (process.platform === "win32") spellings.push(real[0]!.toLowerCase() + real.slice(1), real.toUpperCase());
+  for (const at of spellings) assert.ok((await entry(at)).endsWith(`-${server}.json`), at);
+  // A database that is a link keeps its name where it leads elsewhere, so that a watched entry is
+  // the one the next analysis writes.
+  for (const to of ["one.db", "two.db"]) {
+    rmSync(join(dir, "app.db"), { force: true });
+    writeFileSync(join(dir, to), "");
+    symlinkSync(join(dir, to), join(dir, "app.db"), "file");
+    assert.ok((await entry(dir)).endsWith(`-${server}.json`), to);
+  }
 });
 
 test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {
