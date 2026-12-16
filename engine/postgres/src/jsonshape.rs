@@ -202,7 +202,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, statement, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };

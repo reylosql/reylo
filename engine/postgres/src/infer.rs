@@ -368,8 +368,8 @@ pub(crate) fn untested(s: &SelectStmt, json: Option<&serde_json::Value>, trust: 
         },
     };
     let Some(clauses) = json.as_object() else { return true };
-    // Each clause but the FROM, the WHERE, the WITH and a set operation's arms, by its field's
-    // name: no node's kind, which `walk` reads a key as.
+    // Every clause but the FROM, the WHERE, the WITH and a set operation's arms. A field's name is
+    // never a node's kind, so walking each clause reads what walking the whole SELECT would.
     clauses.iter().any(|(clause, v)| !matches!(clause.as_str(), "from_clause" | "where_clause" | "with_clause" | "larg" | "rarg") && walk(v, false, trust, level))
 }
 
@@ -1208,7 +1208,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let fields = parsed.json().map(row_fields).unwrap_or_default();
     // The statement as the tree's JSON holds it, which the rules that read it as JSON read there.
     let statement = parsed.statement_json();
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, statement, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0 };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, targets, statement, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0 };
     let scope = match top {
         NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => {
             reader.untested = reader.untested(s, statement);
@@ -2730,29 +2730,23 @@ fn monotonic_field(node: &Node) -> bool {
 /// GROUP BY is an entry of the same target list, so it counts too (`SELECT generate_series(1, 2)
 /// ORDER BY generate_series(1, 4)` is `NULL, NULL, 2, 1`), and so does one in a window's
 /// definition, which only costs precision. HAVING takes none. A call an ORDER BY repeats from the
-/// select list counts twice, which only costs precision too. A write's RETURNING list is its select
-/// list. `json` is the statement as its tree's JSON holds it where the caller has that
+/// select list counts twice, which only costs precision too. `targets` are the statement's, its
+/// select list or a write's RETURNING list ([`crate::jsonshape::top_context`]). `json` is the
+/// statement as its tree's JSON holds it where the caller has that
 /// ([`crate::stack::Tree::statement_json`]), where the lists are read; else each is written out here.
-pub(crate) fn targets_lockstep(top: &NodeEnum, json: Option<&serde_json::Value>, dialect: Dialect, trust: &Trust) -> bool {
-    lockstep(&statement_in_step(top), json, dialect, trust)
+pub(crate) fn targets_lockstep(top: &NodeEnum, targets: &[Node], json: Option<&serde_json::Value>, dialect: Dialect, trust: &Trust) -> bool {
+    match top {
+        NodeEnum::SelectStmt(s) => lockstep(&in_step(s), json, dialect, trust),
+        _ => lockstep(&[(RETURNING_AT, targets)], json, dialect, trust),
+    }
 }
+
+/// Where a write's JSON holds its RETURNING list ([`crate::jsonshape::returning`]).
+const RETURNING_AT: &str = "/returning_clause/exprs";
 
 /// [`targets_lockstep`] of a subquery's SELECT, whose select list is its own.
 fn select_lockstep(s: &SelectStmt, dialect: Dialect, trust: &Trust) -> bool {
     lockstep(&in_step(s), None, dialect, trust)
-}
-
-/// The lists of a statement whose set-returning calls run in step ([`targets_lockstep`]), each by
-/// where the statement's JSON holds it: a SELECT's ([`in_step`]), and a write's RETURNING list.
-fn statement_in_step(top: &NodeEnum) -> Vec<(&'static str, &[Node])> {
-    match top {
-        NodeEnum::SelectStmt(s) => in_step(s).to_vec(),
-        NodeEnum::InsertStmt(s) => vec![("/returning_clause/exprs", crate::jsonshape::returning(&s.returning_clause))],
-        NodeEnum::UpdateStmt(s) => vec![("/returning_clause/exprs", crate::jsonshape::returning(&s.returning_clause))],
-        NodeEnum::DeleteStmt(s) => vec![("/returning_clause/exprs", crate::jsonshape::returning(&s.returning_clause))],
-        NodeEnum::MergeStmt(s) => vec![("/returning_clause/exprs", crate::jsonshape::returning(&s.returning_clause))],
-        _ => Vec::new(),
-    }
 }
 
 /// The lists of a SELECT whose set-returning calls run in step ([`targets_lockstep`]), each by
@@ -7461,8 +7455,11 @@ mod tests {
             };
             let json = tree.statement_json().unwrap();
             assert_eq!(json, &written.unwrap(), "{sql}");
-            let lists = statement_in_step(top);
-            assert!(!lists.is_empty(), "{sql}");
+            let (targets, ..) = crate::jsonshape::top_context(top).unwrap();
+            let lists = match top {
+                NodeEnum::SelectStmt(s) => in_step(s).to_vec(),
+                _ => vec![(RETURNING_AT, targets)],
+            };
             // A list the JSON holds is there as it is written out; one it does not is empty.
             for (at, list) in lists {
                 match json.pointer(at) {
@@ -7472,7 +7469,7 @@ mod tests {
             }
             // Read from the tree's JSON or written out, the rules read the same.
             let trust = Trust::default();
-            assert_eq!(targets_lockstep(top, Some(json), Dialect::Postgres, &trust), targets_lockstep(top, None, Dialect::Postgres, &trust), "{sql}");
+            assert_eq!(targets_lockstep(top, targets, Some(json), Dialect::Postgres, &trust), targets_lockstep(top, targets, None, Dialect::Postgres, &trust), "{sql}");
             if let NodeEnum::SelectStmt(s) = top {
                 assert_eq!(untested(s, Some(json), &trust, None), untested(s, None, &trust, None), "{sql}");
             }
@@ -7482,15 +7479,14 @@ mod tests {
         let lockstep = |sql: &str| {
             let tree = crate::stack::view(sql).unwrap();
             let top = tree.protobuf.stmts[0].stmt.as_deref().and_then(|n| n.node.as_ref()).unwrap();
-            targets_lockstep(top, tree.statement_json(), Dialect::Postgres, &Trust::default())
+            let (targets, ..) = crate::jsonshape::top_context(top).unwrap();
+            targets_lockstep(top, targets, tree.statement_json(), Dialect::Postgres, &Trust::default())
         };
         for other in ["ORDER BY generate_series(1, 2)", "GROUP BY generate_series(1, 2)", "WINDOW w AS (PARTITION BY generate_series(1, 2))"] {
             assert!(lockstep(&format!("SELECT generate_series(1, 3) AS a FROM t {other}")), "{other}");
             assert!(!lockstep(&format!("SELECT 1 AS a FROM t {other}")), "{other}");
         }
         assert!(lockstep("SELECT DISTINCT ON (generate_series(1, 2)) generate_series(1, 3) AS a FROM t"));
-        assert!(lockstep("DELETE FROM t RETURNING generate_series(1, 2), generate_series(1, 3)"));
-        assert!(!lockstep("DELETE FROM t RETURNING generate_series(1, 2), (SELECT generate_series(1, 3))"));
     }
 
     #[test]

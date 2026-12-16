@@ -1,3 +1,3 @@
--- Set-returning calls the select list's run in step with: in ORDER BY, DISTINCT ON, GROUP BY and a window, a function of a user's, a built-in's name a user also defined, a call under a cast, and a subquery's own.
+-- Set-returning calls that run in step with the select list's: a function of a user's, a user's overload of a built-in's name, a call under a cast, and one in a WINDOW clause.
 create function two() returns setof int language sql as 'select 1 union all select 2';
 create function lower(integer) returns setof text language sql as $$select 'a' union all select 'b'$$;

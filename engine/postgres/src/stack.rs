@@ -93,9 +93,9 @@ impl Tree {
         Ok(self.json.get_or_init(|| json))
     }
 
-    /// The first statement's fields as [`Tree::json`] holds them, under the key that names its kind
-    /// (`{"SelectStmt": {…}}`): what a pass reads of the statement as JSON, taken from the tree's
-    /// rather than written out again.
+    /// The first statement as [`Tree::json`] holds it: the object of its fields, inside the key that
+    /// names its kind (`{"SelectStmt": {…}}`), as `serde_json::to_value` writes the statement itself.
+    /// What a pass reads of the statement as JSON, taken from the tree's rather than written out again.
     pub(crate) fn statement_json(&self) -> Option<&serde_json::Value> {
         self.json().ok()?.pointer("/stmts/0/stmt/node")?.as_object()?.values().next()
     }
