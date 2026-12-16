@@ -747,6 +747,16 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   assert.equal(executed.length, 4);
   // A query defined by hand without its placeholders' places can't take the values into its text.
   await assert.rejects(async () => execute(pool, { ...bits64, marks: undefined }, { b: Uint8Array.of(0x80, 0, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e.message === "reylo cannot run this mysql statement through mysql2 here: a BIT parameter holds 2^53 or more, which no number holds, and mysql2's execute() binds a BigInt as its digits, which MySQL writes into a BIT as text, so Reylo writes the values into the statement, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
+  // One that reads the session's sql_mode first keeps its turn on the connection: a run called after it goes to the driver after it.
+  const order: string[] = [];
+  const connection = {
+    escape: (v: unknown) => `'${String(v)}'`,
+    execute: async () => (order.push("execute"), [[], []] as [unknown, unknown]),
+    query: async (options: { sql: string }) => (order.push(options.sql), (options.sql === "select @@session.sql_mode" ? [[["STRICT_TRANS_TABLES"]], []] : [[], []]) as [unknown, unknown]),
+  };
+  const built = { ...bits64, sqlMode: { backslashEscapes: true, ansiQuotes: false } };
+  await Promise.all([execute(connection, built, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 1), n: 1 }), execute(connection, built, { b: Uint8Array.of(5), n: 2 })]);
+  assert.deepEqual(order, ["select @@session.sql_mode", "select id from t where b = 9007199254740993 and n = 1", "execute"]);
 });
 
 // A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:

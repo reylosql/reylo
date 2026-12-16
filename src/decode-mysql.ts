@@ -341,7 +341,7 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
   const proto = columns?.some(([name]) => name === "__proto__") || values.some((v) => typeof v === "string" && PRIVATE_NAMES.has(v.replace(/^[\x00-\x20]+/, ""))) ? { disableEval: true } : {};
   const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: exact ? exactTextCast : mysql2TextCast, ...(signal ? { signal } : {}) };
   const pool = typeof m.getConnection === "function" && typeof m.release !== "function";
-  return await inTurn(pool ? undefined : (m.connection ?? m), false, async (handed) => {
+  return await inTurn(mysql2Turn(m), false, async (handed) => {
     // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
     if (built === undefined && !wide && !values.some((v) => textOf(v)?.includes("\\"))) return await handing(m.query({ sql: inlineMysql(text, marks, values, m, true), ...options }), handed);
     // A promise Pool hands out a PoolConnection, so that the probe and the statement share one session.
@@ -364,6 +364,9 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
   });
 }
 
+/** The connection a mysql2 run takes its turn on (`inTurn`): none for a pool, which runs each statement on whichever connection is free. */
+const mysql2Turn = (m: AnyClient): object | undefined => (typeof m.getConnection === "function" && typeof m.release !== "function" ? undefined : (m.connection ?? m));
+
 /**
  * mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared
  * statements or `wideBits`, the statement binds a BIT no number holds (`bindsWideBits`).
@@ -378,7 +381,8 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
   } else {
     try {
       // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
-      answer = await m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values);
+      // In its turn, after a run through query() called before it that reads the session first.
+      answer = await inTurn(mysql2Turn(m), false, (handed) => handing(m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values), handed));
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
