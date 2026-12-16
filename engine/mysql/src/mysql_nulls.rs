@@ -979,13 +979,14 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
 /// time where it reads a time from one that is NULL: measured on 8.4.11, `second(cast(NULL as
 /// double))` is 0, `extract(second from …)` too, and `cast(… as time)` of one is `00:00:00`, in 18
 /// of the date and time functions of [`STRICT_FUNCTIONS`] (and with no NO_ZERO_DATE in the mode,
-/// those that give a date). Read through anything else it is NULL (`second(-cast(NULL as
-/// double))`). So [`answering`] follows no call or cast into one.
+/// those that give a date). So does a CASE that may give one. Read through anything else it is
+/// NULL (`second(-cast(NULL as double))`). So [`answering`] follows no call or cast into one.
 fn floating_cast(e: &Expr) -> bool {
     use ast::DataType as T;
     let floating = |t: &T| matches!(t, T::Float(_) | T::FloatUnsigned(_) | T::Float4 | T::Float8 | T::Float32 | T::Float64 | T::Real | T::RealUnsigned | T::Double(_) | T::DoubleUnsigned(_) | T::DoublePrecision | T::DoublePrecisionUnsigned);
     match strip(e) {
         Expr::Cast { data_type, .. } | Expr::Convert { data_type: Some(data_type), .. } => floating(data_type),
+        Expr::Case { conditions, else_result, .. } => conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).any(floating_cast),
         _ => false,
     }
 }
@@ -1642,6 +1643,8 @@ mod tests {
             "extract(second from cast(p.n as float)) = 0",
             "cast(cast(p.n as double) as time) is not null",
             "date_format(cast(p.n as double precision), '%s') = '00'",
+            "second(case when p.k then cast(p.n as double) end) = 0",
+            "hour(case p.k when 1 then 0 else case when p.m then convert(p.n, float) end end) = 0",
         ] {
             assert_eq!(strict(test), Vec::<String>::new(), "{test}");
         }
@@ -1785,6 +1788,7 @@ mod tests {
             "select sum(amt), json_arrayagg(id) from sales having not is_ipv4(max(amt))",
             "select sum(amt), json_arrayagg(id) from sales having json_valid(max(amt)) = 0",
             "select sum(amt), json_arrayagg(id) from sales having second(cast(max(amt) as double)) is not null",
+            "select sum(amt), json_arrayagg(id) from sales having second(case when count(*) >= 0 then cast(max(amt) as double) end) is not null",
             "select sum(amt), json_arrayagg(id) from sales group by store with rollup having count(amt) > 0",
             "select sum(1), json_arrayagg(1) where false",
             "select sum(1), json_arrayagg(1) from dual where 1 = 1",
