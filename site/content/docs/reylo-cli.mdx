@@ -276,11 +276,11 @@ How `reylo lint` checks your queries:
 - **SQLite triggers and foreign keys.** On SQLite, the check also covers tables read by triggers and foreign-key actions such as `on delete cascade`. Each finding names the scanned table and sits at the statement's first word when that table isn't named. Postgres and MySQL don't check triggers or foreign-key actions.
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
-Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+Missing-index warnings also show in your editor hover and `reylo generate:typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
 
 ## `reylo generate` [preview]
 
-Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a built-in generator selected with `-g`, or a command passed after `--`.
+Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, or a command passed after `--`.
 
 Run every configured generator, or select specific ones with `-g` / `--generator` (repeatable):
 
@@ -317,21 +317,29 @@ How `reylo generate` runs custom generators:
 - **Query discovery.** Auto-discovery and explicit paths skip `node_modules`, build folders, and git-ignored files. They also skip Reylo's `dir` folder so migrations aren't treated as queries, unless targeted directly. Projects with zero `.sql` files still run with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
 
-Run the built-in `typescript` generator with `-g typescript` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
+`reylo generate:typescript` writes every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
-$ reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
+$ reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
 ✓ Wrote src/queries.ts
 ```
 
 <Rust>
-Pass `-g rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
+`reylo generate:rust-sqlx` writes them for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
-reylo generate -g rust-sqlx --out src/queries.rs
+reylo generate:rust-sqlx --out src/queries.rs
 ```
 
 </Rust>
+
+A built-in runs beside your other generators when it's the command of a `generators:` entry:
+
+```yaml title=".reylo.yaml"
+generators:
+  queries: [generate:typescript, src/queries, --out, src/queries.ts]
+  zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
+```
 
 ### Custom codegen
 

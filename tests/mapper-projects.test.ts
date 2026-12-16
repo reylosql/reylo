@@ -800,7 +800,7 @@ test("a workspace package takes its repository's project until it has a project 
   // Its queries are named from the repository's root, the project's.
   assert.match(built.outputFiles[0]!.text, /packages\/db\/q\/get_user\.sql/);
   // `reylo generate` from the package reads it too.
-  const generated = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate", "q/get_user.sql", "-g", "typescript", "--out", "queries.ts"], { cwd: db, encoding: "utf8", env: { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) } });
+  const generated = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate:typescript", "q/get_user.sql", "--out", "queries.ts"], { cwd: db, encoding: "utf8", env: { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) } });
   assert.equal(generated.status, 0, generated.stderr);
   assert.match(readFileSync(join(db, "queries.ts"), "utf8"), /id: number/);
   // An env file alone does not move the project.

@@ -168,7 +168,7 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 
 /// [`analyze`], with a relative `REYLO_CONFIG` and every path a message names read from `cwd`, on the
 /// database `url` names in place of the project's, whose own is then never read:
-/// `reylo generate -g rust-sqlx --url`.
+/// `reylo generate:rust-sqlx --url`.
 pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;

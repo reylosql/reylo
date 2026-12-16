@@ -34,7 +34,7 @@ Formats:
   yaml                      The type descriptor, a YAML document per statement
   typescript                Its parameters and what .run() resolves to, as
                             TypeScript types
-  rust                      Its module for sqlx, as reylo generate -g rust-sqlx
+  rust                      Its module for sqlx, as reylo generate:rust-sqlx
                             writes it
 
 The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
@@ -56,7 +56,7 @@ enum Format {
     Yaml,
     /// Its parameters and what `.run()` resolves to ([`crate::typescript`]).
     TypeScript,
-    /// Its module for sqlx, as `reylo generate -g rust-sqlx` writes it.
+    /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
 }
 

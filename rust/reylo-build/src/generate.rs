@@ -1,4 +1,4 @@
-//! The modules `#[reylo::query]` expands to, written to one file: `reylo generate -g rust-sqlx` writes
+//! The modules `#[reylo::query]` expands to, written to one file: `reylo generate:rust-sqlx` writes
 //! every module to the file `--out` names, and a build script (`reylo_build::rust_sqlx()`) to one
 //! file in Cargo's `OUT_DIR`. Each `.sql` file's module sits at the top of the file, named after the
 //! file in snake_case, whatever directory it is in, so `get_user.sql` and `getUser.sql` are each
@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
 
 /// The first line of every file the generator writes, which it looks for before it writes over one.
-const MARK: &str = "// Written by `reylo generate -g rust-sqlx`";
-/// The header written before `reylo generate` took `-g`, still accepted when writing over a file.
-const OLD_MARK: &str = "// Written by `reylo generate rust-sqlx`";
+const MARK: &str = "// Written by `reylo generate:rust-sqlx`";
+/// The headers earlier versions wrote, still accepted when writing over a file.
+const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g rust-sqlx`", "// Written by `reylo generate rust-sqlx`"];
 
 /// The files to read and where to write their modules. Made by [`rust_sqlx`].
 #[derive(Clone, Debug, Default)]
@@ -337,7 +337,7 @@ fn options_from_package(own: &Value, building: bool) -> Options {
             }
         }
     } else if let Some(table) = own["features"].as_object() {
-        // Outside a build script (`reylo generate -g rust-sqlx`), Cargo's active feature env vars
+        // Outside a build script (`reylo generate:rust-sqlx`), Cargo's active feature env vars
         // are absent; follow the crate's `default` feature transitively so features forwarded from
         // `default` (such as `reylo/sqlx_0_8` or `reylo/chrono`) are seen too.
         let mut stack = vec!["default"];
@@ -498,7 +498,7 @@ fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
     // Lines end in LF, whichever way the checkout writes them: `same_text` reads CRLF as LF.
     let sql = std::fs::read_to_string(file).map_err(|e| Error(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let message = format!("{name} changed after its module was written: run `reylo generate -g rust-sqlx` again");
+    let message = format!("{name} changed after its module was written: run `reylo generate:rust-sqlx` again");
     Ok(quote! {
         const _: () = assert!(reylo::__private::same_text(include_str!(#include), #sql), #message);
     })
@@ -515,7 +515,7 @@ fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
 fn write(path: &Path, text: &str) -> Result<Written, Error> {
     match std::fs::read_to_string(path) {
         Ok(old) if old == text => return Ok(Written { path: path.to_path_buf(), changed: false }),
-        Ok(old) if !old.starts_with(MARK) && !old.starts_with(OLD_MARK) => return Err(Error(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
+        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
         _ => {}
     }
     if let Some(dir) = path.parent() {
@@ -636,9 +636,11 @@ mod tests {
         let text = format!("{MARK} from get_user.sql\n");
         assert_eq!(write(&path, &text).unwrap().changed, true);
         assert_eq!(write(&path, &text).unwrap().changed, false);
-        // A file written before `-g` was added is still overwritten cleanly.
-        std::fs::write(&path, format!("{OLD_MARK} from get_user.sql\n")).unwrap();
-        assert_eq!(write(&path, &text).unwrap().changed, true);
+        // A file an earlier version wrote, under either of its headers, is still overwritten cleanly.
+        for old in OLD_MARKS {
+            std::fs::write(&path, format!("{old} from get_user.sql\n")).unwrap();
+            assert_eq!(write(&path, &text).unwrap().changed, true);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

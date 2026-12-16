@@ -1142,7 +1142,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     return root;
   };
   const generated = (root: string) => {
-    const run = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
+    const run = spawnSync(nativeBinary(), ["generate:rust-sqlx", "q.sql", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr + run.stdout);
     return readFileSync(join(root, "queries.rs"), "utf8");
   };
@@ -1193,7 +1193,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     assert.equal(a.analyzedAt, b.previous.at);
     assert.equal(a.previous.schema, b.schema);
     await sql.unsafe("alter table orders alter ships_on drop not null");
-    const ts = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "typescript", "--out", "queries.ts"], { cwd: shared, encoding: "utf8" });
+    const ts = spawnSync(nativeBinary(), ["generate:typescript", "q.sql", "--out", "queries.ts"], { cwd: shared, encoding: "utf8" });
     assert.equal(ts.status, 0, ts.stderr + ts.stdout);
     assert.equal(JSON.parse(entry(shared).text).analyzedAt, b.at);
     await sql.unsafe("alter table orders alter ships_on set not null");

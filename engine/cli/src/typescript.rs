@@ -1571,7 +1571,7 @@ pub(crate) struct FileDiagnostic {
     pub(crate) start: usize,
 }
 
-/// Full module types as `reylo generate -g typescript` writes them (src/module-types.ts, `ModuleTypes`).
+/// Full module types as `reylo generate:typescript` writes them (src/module-types.ts, `ModuleTypes`).
 pub(crate) struct FullModuleTypes {
     pub(crate) diagnostics: Vec<FileDiagnostic>,
     pub(crate) params: String,

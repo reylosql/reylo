@@ -9,6 +9,7 @@
 
 use crate::analyze::{check, failed_at, reported, Session};
 use reylo_engine::project::{self, Project};
+use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
@@ -130,6 +131,10 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
         for name in selected_names {
             match project.config.generators.get(name.as_str()) {
                 Some(cmd) => out.push(Target { name: Some(name.as_str()), command: cmd, work_dir: &project.root }),
+                None if BUILTIN_GENERATORS.contains(&name.as_str()) => {
+                    eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a `generators:` entry whose command is [generate:{name}, ...] (reylo generate:{name} --help)");
+                    return 2;
+                }
                 None => {
                     let names = available_generators(&project);
                     eprintln!("reylo generate: no generator {name}: use {names} (reylo generate --help)");
@@ -142,11 +147,15 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
         // Catch the pre-`-g` spelling (`reylo generate typescript ...` or `reylo generate zod ...`)
         // when the first positional does not exist on disk and names a built-in or configured generator.
         if let Some(first) = paths.first() {
-            if !cwd.join(first).exists()
-                && (matches!(first.as_str(), "typescript" | "rust-sqlx") || project.config.generators.contains_key(first.as_str()))
-            {
-                eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate -g {first}` (paths are positional; reylo generate --help)");
-                return 2;
+            if !cwd.join(first).exists() {
+                if project.config.generators.contains_key(first.as_str()) {
+                    eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate -g {first}` (paths are positional; reylo generate --help)");
+                    return 2;
+                }
+                if BUILTIN_GENERATORS.contains(&first.as_str()) {
+                    eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate:{first}` (reylo generate:{first} --help)");
+                    return 2;
+                }
             }
         }
         if project.config.generators.is_empty() {
@@ -155,7 +164,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 .as_deref()
                 .map(|p| shown(&cwd, p))
                 .unwrap_or_else(|| ".reylo.yaml".to_string());
-            eprintln!("reylo generate: no generators configured under `generators:` in {file}; pass -g typescript --out <file>, -g rust-sqlx --out <file>, or -- <command> (reylo generate --help)");
+            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run reylo generate:typescript or reylo generate:rust-sqlx, or pass -- <command> (reylo generate --help)");
             return 2;
         }
         project
@@ -172,6 +181,19 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             eprintln!("reylo generate: {message}");
             return 2;
         }
+    }
+
+    // A run of built-in entries alone needs no analysis of its own: each built-in reads its own files.
+    if selected.iter().all(|target| builtin(target.command).is_some()) {
+        let url = match url.as_deref().map(crate::named_url).transpose() {
+            Ok(url) => url,
+            Err(why) => {
+                eprintln!("reylo generate: {why} (reylo generate --help)");
+                return 2;
+            }
+        };
+        let failed = selected.iter().fold(false, |failed, target| run_builtin(target, url.as_deref()) != 0 || failed);
+        return i32::from(failed);
     }
 
     // Resolve the database URL and dialect.
@@ -231,11 +253,40 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
 
 fn available_generators(project: &Project) -> String {
     if project.config.generators.is_empty() {
-        "typescript or rust-sqlx".to_string()
+        "a name configured under `generators:` in .reylo.yaml".to_string()
     } else {
-        let mut available = vec!["typescript", "rust-sqlx"];
-        available.extend(project.config.generators.keys().map(String::as_str));
-        available.join(", ")
+        project.config.generators.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// The built-in generator a configured command runs, `typescript` for `[generate:typescript, ...]`.
+fn builtin(command: &[String]) -> Option<&str> {
+    command.first()?.strip_prefix("generate:")
+}
+
+/// Runs a `generators:` entry whose command is a built-in generator as that command,
+/// `reylo generate:<name> <args>...`, from the entry's directory, the project's root: the run's
+/// positional paths scope only the analysis handed to the other generators, since a built-in writes
+/// one whole file from the files its own arguments name. `url` is the run's `--url`, written out in full.
+fn run_builtin(target: &Target<'_>, url: Option<&str>) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("{} {}: cannot find the reylo binary to run: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"));
+            return 1;
+        }
+    };
+    let mut command = Command::new(exe);
+    command.args(target.command).current_dir(target.work_dir).env(crate::matched::MATCHED, "1");
+    if let Some(url) = url {
+        command.arg("--url").arg(url);
+    }
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("{} {}: cannot run {}: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"), target.command[0]);
+            1
+        }
     }
 }
 
@@ -411,7 +462,12 @@ async fn run_all(
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
     let mut failed = false;
+    let given_url = if given { crate::named_url(url).ok() } else { None };
     for target in selected {
+        if builtin(target.command).is_some() {
+            failed |= run_builtin(target, given_url.as_deref()) != 0;
+            continue;
+        }
         let params = GenerateParams {
             version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect_version,
