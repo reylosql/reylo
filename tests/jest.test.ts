@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,8 +98,19 @@ function cachedProject() {
     db.close();
   };
   exec("create table users (id integer primary key, name text not null, email text)");
+  // The type check, here its session, as the content mapper opens one, which writes the statement's
+  // entry to `reylo/.cache/`, the entry its module is built from.
+  const typeCheck = async (at = dir) => {
+    const session = await Session.open(at, {});
+    try {
+      const outcome = await session.analyze(readFileSync(`${dir}/by-email.sql`, "utf8"));
+      assert.ok(outcome.ok, outcome.ok ? "" : outcome.message);
+    } finally {
+      await session.close();
+    }
+  };
   const seen = () => (existsSync(`${dir}/seen.txt`) ? readFileSync(`${dir}/seen.txt`, "utf8").trim().split("\n") : []);
-  return { dir, exec, seen };
+  return { dir, exec, typeCheck, seen };
 }
 
 test("Vitest's module cache makes a .sql module again after a migration", { skip }, () => {
@@ -116,27 +127,39 @@ test("Vitest's module cache makes a .sql module again after a migration", { skip
 });
 
 test("Vitest's watch mode makes a .sql module again when the type check analyzes it anew", { skip }, async () => {
-  const { dir, exec, seen } = cachedProject();
-  // The type check (here its session, as the content mapper opens one) writes the statement's entry
-  // to `reylo/.cache/`, which the module is built from; it is there before Vitest starts, so that its
-  // first run writes none. It reaches the project through a link, as an editor may, where Vite spells
-  // the directory its own way.
+  const { dir, exec, typeCheck, seen } = cachedProject();
+  // The entry is there before Vitest starts, so that its first run writes none. The type check
+  // reaches the project through a link, as an editor may, where Vite spells the directory its own way.
   const link = `${dir}-link`;
   symlinkSync(dir, link, "dir");
-  const typeCheck = async () => {
-    const session = await Session.open(link, {});
-    try {
-      const outcome = await session.analyze(readFileSync(`${dir}/by-email.sql`, "utf8"));
-      assert.ok(outcome.ok, outcome.ok ? "" : outcome.message);
-    } finally {
-      await session.close();
-    }
-  };
-  await typeCheck();
+  await typeCheck(link);
   const watch = watching(dir, seen);
   try {
     await watch.until("many");
     exec("create unique index users_email on users(email)");
+    await typeCheck(link);
+    await watch.until("maybeOne");
+    assert.deepEqual(watch.carried(), ["many", "maybeOne"]);
+  } finally {
+    watch.kill();
+  }
+});
+
+test("Vitest's watch mode makes a .sql module again when the database's directory is a link pointed at another database", { skip }, async () => {
+  const { dir, exec, typeCheck, seen } = cachedProject();
+  mkdirSync(`${dir}/v1`);
+  mkdirSync(`${dir}/v2`);
+  copyFileSync(`${dir}/app.db`, `${dir}/v1/app.db`);
+  exec("create unique index users_email on users(email)");
+  copyFileSync(`${dir}/app.db`, `${dir}/v2/app.db`);
+  symlinkSync(`${dir}/v1`, `${dir}/current`, "dir");
+  writeFileSync(`${dir}/.reylo.yaml`, "direct_url: file:./current/app.db\n");
+  await typeCheck();
+  const watch = watching(dir, seen);
+  try {
+    await watch.until("many");
+    rmSync(`${dir}/current`);
+    symlinkSync(`${dir}/v2`, `${dir}/current`, "dir");
     await typeCheck();
     await watch.until("maybeOne");
     assert.deepEqual(watch.carried(), ["many", "maybeOne"]);

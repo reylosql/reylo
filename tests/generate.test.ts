@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -425,26 +425,27 @@ test("reylo generate:typescript omits EXPLAIN scan notes while keeping them in t
   assert.match(offlineText, /Statement nests past the analysis depth limit\./);
 });
 
-test("reylo generate:typescript and the type check keep one entry for a SQLite statement, however each spells the project", async () => {
-  for (const url of ["file:./app.db", "sqlite:app.db"]) {
+const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
+
+test("the generators and the type check keep one entry for a SQLite statement, however each spells the project", async () => {
+  for (const url of ["file:./app.db", "sqlite:app.db", "file:./.data//db/app.db"]) {
     const root = project({ "src/q.sql": "select id from users where id = :id\n" }, { sqlite: SQLITE });
+    mkdirSync(join(root, ".data", "db"), { recursive: true });
+    copyFileSync(join(root, "app.db"), join(root, ".data", "db", "app.db"));
     writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
     const link = `${root}-link`;
     symlinkSync(root, link, "dir");
     const session = await Session.open(link, {});
-    try {
-      const checked = await session.analyze(readSqlFile(join(root, "src", "q.sql")));
-      assert.ok(checked.ok && checked.source === "database");
-      const run = reylo(root, ["generate:typescript", "src", "--out", "src/queries.ts"]);
+    const checked = await session.analyze(readSqlFile(join(root, "src", "q.sql")));
+    await session.close();
+    assert.ok(checked.ok && checked.source === "database");
+    for (const [command, out] of GENERATORS) {
+      const run = reylo(root, [command, "src", "--out", out]);
       assert.equal(run.status, 0, run.err);
-      assert.deepEqual(readdirSync(join(root, "reylo", ".cache", "queries")), [basename(checked.entry)], url);
-    } finally {
-      await session.close();
+      assert.deepEqual(readdirSync(join(root, "reylo", ".cache", "queries")), [basename(checked.entry)], `${command} on ${url}`);
     }
   }
 });
-
-const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
 
 test("the type check and the generators open the SQLite file the app opens, where a `..` climbs out of a linked directory", async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "reylo-climb-")));

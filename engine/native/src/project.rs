@@ -196,39 +196,8 @@ pub fn dialect_of(url: &str) -> Option<Dialect> {
     Dialect::of_scheme(scheme)
 }
 
-/// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
-pub use reylo_engine_core::url::{sqlite_path, sqlite_target};
-
-/// The name a SQLite URL's database keeps its entries in `reylo/.cache/` by (`sqliteName` in
-/// src/project.ts): the file [`sqlite_path`] names, its directory in the one spelling the system gives
-/// it, since the processes that share an entry may spell a directory two ways (through a link, by a
-/// Windows short name, in another drive-letter case). The file's own name is as written, so a database
-/// that is a link keeps its entry where it leads elsewhere.
-pub fn sqlite_name(url: &str, root: &Path) -> Result<String, String> {
-    let path = sqlite_path(url, root)?;
-    let file = Path::new(&path);
-    Ok(match (file.parent(), file.file_name()) {
-        (Some(dir), Some(name)) if path != ":memory:" => canonical(dir).join(name).to_string_lossy().into_owned(),
-        _ => path,
-    })
-}
-
-/// A directory as the system spells it, one that is missing through its nearest ancestor that is
-/// there, as Node's `realpathSync.native` writes it (`canonical` in src/file-stamp.ts): on Windows
-/// without the `\\?\` that `canonicalize` puts before a path.
-fn canonical(dir: &Path) -> PathBuf {
-    let Some((at, real)) = dir.ancestors().find_map(|at| Some((at, std::fs::canonicalize(at).ok()?))) else { return dir.to_path_buf() };
-    let text = real.to_string_lossy();
-    let plain = match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
-        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
-        (None, Some(path)) => PathBuf::from(path),
-        (None, None) => real.clone(),
-    };
-    match dir.strip_prefix(at) {
-        Ok(rest) if !rest.as_os_str().is_empty() => plain.join(rest),
-        _ => plain,
-    }
-}
+/// The file a SQLite URL names, what an analysis opens for it, and the name its entries are kept by: [`reylo_engine_core::url`].
+pub use reylo_engine_core::url::{sqlite_name, sqlite_path, sqlite_target};
 
 /// The variables an env file sets, none when it is missing or cannot be read: [`parse_env`]. A byte
 /// that is not UTF-8 reads as U+FFFD, as Node reads it.
@@ -851,30 +820,6 @@ mod tests {
         assert_eq!(url_parts("x$(echo").unwrap_err(), 1);
         assert_eq!(in_userinfo(&url_parts("postgres://u:$(p)@h/$(d)").unwrap()), vec![1]);
         assert_eq!(percent_encode("a/b@c"), "a%2Fb%40c");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_sqlite_database_has_one_name_however_its_directory_is_spelled() {
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("reylo-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        for dir in ["a", "b/proj/data"] {
-            std::fs::create_dir_all(base.join(dir)).unwrap();
-        }
-        let (real, link) = (base.join("b/proj"), base.join("a/link"));
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let file = |path: &str| real.join(path).to_string_lossy().into_owned();
-        for root in [&real, &link] {
-            for (url, path) in [("file:./app.db", "app.db"), ("sqlite:app.db", "app.db"), ("sqlite://data/app.db?mode=ro", "data/app.db"), ("file:./gone/app.db", "gone/app.db")] {
-                assert_eq!(sqlite_name(url, root).unwrap(), file(path), "{url} from {}", root.display());
-            }
-            assert_eq!(sqlite_name(&format!("file:{}/app.db", link.display()), root).unwrap(), file("app.db"));
-            assert_eq!(sqlite_name(":memory:", root).unwrap(), ":memory:");
-        }
-        // A database that is a link keeps its own name.
-        std::os::unix::fs::symlink(real.join("data/one.db"), real.join("app.db")).unwrap();
-        assert_eq!(sqlite_name("file:./app.db", &link).unwrap(), file("app.db"));
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

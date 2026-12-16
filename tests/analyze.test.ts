@@ -933,6 +933,27 @@ test("a build that cannot reach the database reads reylo/.cache/ with another UR
   assert.ok(moved.entry.startsWith(join(copy, "reylo", ".cache")));
 });
 
+test("a build whose database is in a linked directory that leads nowhere, as a volume not mounted, reads that database's own entry", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-analyze-volume-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  for (const [volume, type] of [["v1", "text"], ["v2", "text not null"]] as const) {
+    mkdirSync(join(root, volume));
+    const db = new DatabaseSync(join(root, volume, "app.db"));
+    db.exec(`create table users (id integer primary key, name ${type})`);
+    db.close();
+  }
+  symlinkSync(join(root, "v1"), join(root, "data"), "dir");
+  const own = await analyze(root, { DATABASE_URL: "file:./data/app.db" }, "select name from users");
+  // Another database's entry, written after it.
+  const other = await analyze(root, { DATABASE_URL: "file:./v2/app.db" }, "select name from users");
+  assert.ok(own.ok && other.ok);
+  assert.notEqual(own.entry, other.entry);
+  renameSync(join(root, "v1"), join(root, "unmounted"));
+  const offline = await analyze(root, { DATABASE_URL: "file:./data/app.db" }, "select name from users");
+  assert.ok(offline.ok);
+  assert.deepEqual([offline.source, offline.entry, offline.analysis], ["cache", own.entry, own.analysis]);
+});
+
 test("an entry is named by its server and the URL's parameters that choose the database as the URL writes them, as reylo-build names it", async () => {
   // reylo-build names its entries by the same cases but ClickHouse's (rust/reylo-build/src/analysis.rs), so that the two share reylo/.cache/.
   const cases: { case: string; url: string; server: string; env?: Record<string, string> }[] = JSON.parse(readFileSync(new URL("../rust/reylo-build/src/entry-name-cases.json", import.meta.url), "utf8"));

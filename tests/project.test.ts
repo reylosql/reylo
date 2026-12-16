@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { engine } from "../src/engine.ts";
 import { dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { projectFileReader } from "../src/migrate-host.ts";
@@ -513,40 +513,30 @@ test("reylo/.cache/ names an entry by its statement, then its server: never by u
   assert.notEqual((await entry("allow_untyped_params: false\n", { DATABASE_URL: "mysql://root@127.0.0.1:3306/app" }))[0], statement);
 });
 
-test("reylo/.cache/ names a SQLite database's entry one way however the project's directory is spelled", async () => {
-  const dir = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./app.db\n" });
-  const entry = async (at: string) => {
-    const session = await Session.open(at, {});
+test("reylo/.cache/ names a SQLite database's entry from the project's real directory, as the binary names it", async () => {
+  // The binary is held to the same cases (engine/core/src/url.rs). `<link>` is a link to the project,
+  // `<real>`; of what is below it, `current` and `linked.db` are links, and `dangling` one to nothing.
+  const cases: { root: string; url: string; name: string }[] = JSON.parse(readFileSync(new URL("../engine/core/src/sqlite-name-cases.json", import.meta.url), "utf8"));
+  const base = realpathSync.native(tree({ "b/proj/package.json": "{}", "a/shared.db": "", "elsewhere/v1/app.db": "" }));
+  const real = join(base, "b", "proj");
+  const link = join(base, "a", "link");
+  symlinkSync(real, link, "dir");
+  symlinkSync(join(base, "elsewhere", "v1"), join(real, "current"), "dir");
+  symlinkSync(join(base, "nowhere"), join(real, "dangling"), "dir");
+  symlinkSync(join(base, "elsewhere", "v1", "app.db"), join(real, "linked.db"), "file");
+  const named = async (root: string, url: string) => {
+    const session = await Session.open(root, { DATABASE_URL: url });
     await session.close();
     return basename(session.entryFile("select 1"));
   };
-  const link = `${dir}-link`;
-  symlinkSync(dir, link, "dir");
-  const real = realpathSync.native(dir);
-  const server = createHash("sha256").update(join(real, "app.db")).digest("hex").slice(0, 16);
-  const spellings = [dir, link, real];
-  if (process.platform === "win32") spellings.push(real[0]!.toLowerCase() + real.slice(1), real.toUpperCase());
-  for (const at of spellings) assert.ok((await entry(at)).endsWith(`-${server}.json`), at);
-  // An absolute URL, whichever spelling it writes, is the same database's.
-  for (const at of [link, real]) {
-    writeFileSync(join(dir, ".reylo.yaml"), `direct_url: ${sqliteUrl(join(at, "app.db"), "")}\n`);
-    assert.ok((await entry(dir)).endsWith(`-${server}.json`), `an absolute URL through ${at}`);
+  const suffix = (name: string) => `-${createHash("sha256").update(name).digest("hex").slice(0, 16)}.json`;
+  for (const c of cases) {
+    // A path from the project takes the system's separator, and an absolute one is as the URL writes it.
+    const name = c.name.startsWith("<real>") ? c.name.replaceAll("/", sep).replace("<real>", real) : c.name.replace("<base>", base);
+    assert.ok((await named(c.root === "<real>" ? real : link, c.url.replace("<base>", base))).endsWith(suffix(name)), `${c.url} from ${c.root}`);
   }
-  // A URL that climbs out of the project names the file it opens, beside the directory as spelled,
-  // so a project linked into two places keeps an entry for the database at each.
-  writeFileSync(join(dir, ".reylo.yaml"), "direct_url: file:../shared.db\n");
-  const beside = tree({});
-  symlinkSync(dir, join(beside, "app"), "dir");
-  assert.notEqual(await entry(join(beside, "app")), await entry(dir));
-  writeFileSync(join(dir, ".reylo.yaml"), "direct_url: file:./app.db\n");
-  // A database that is a link keeps its name where it leads elsewhere, so that a watched entry is
-  // the one the next analysis writes.
-  for (const to of ["one.db", "two.db"]) {
-    rmSync(join(dir, "app.db"), { force: true });
-    writeFileSync(join(dir, to), "");
-    symlinkSync(join(dir, to), join(dir, "app.db"), "file");
-    assert.ok((await entry(dir)).endsWith(`-${server}.json`), to);
-  }
+  // Windows spells one directory more ways yet: in any case, and by its short name, as the system's temporary directory may be.
+  if (process.platform === "win32") for (const at of [real[0]!.toLowerCase() + real.slice(1), real.toUpperCase(), join(tmpdir(), relative(realpathSync.native(tmpdir()), real))]) assert.ok((await named(at, "file:./app.db")).endsWith(suffix(join(real, "app.db"))), at);
 });
 
 test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {
