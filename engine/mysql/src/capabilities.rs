@@ -148,7 +148,12 @@ pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
             capabilities.external = true;
             capabilities.transaction = true;
         }
-        "kill" | "shutdown" | "restart" | "purge" | "binlog" | "clone" => capabilities.external = true,
+        "kill" | "shutdown" | "restart" | "purge" => capabilities.external = true,
+        // BINLOG replays the row events it is given, and CLONE replaces the data, into any table.
+        "binlog" | "clone" => {
+            capabilities.unknown_tables();
+            capabilities.external = true;
+        }
         // A procedure, a prepared statement, LOAD DATA and EXPLAIN ANALYZE run what the engine does not read; a procedure may commit.
         _ => {
             unread(&mut capabilities);
@@ -160,9 +165,11 @@ pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
     }
     // What its tree does beside what its kind does: a variable it sets or a named lock it takes, a
     // file it reads or a setting of the server's it reads, as a query's calls do; a subquery reads
-    // tables a command's capabilities do not name. A CREATE TABLE … SELECT runs its query.
+    // tables a command's capabilities do not name. A CREATE TABLE … SELECT runs its query, and a
+    // plan evaluates some of its statement's. A table it reads from may be a view, which runs what
+    // its definition calls, and which a command's reading does not look into.
     match crate::does::read(sql, opts) {
-        Some(read) if read.unlisted.is_empty() => {
+        Some(read) if read.unlisted.is_empty() && !read.from => {
             capabilities.session |= read.session;
             capabilities.external |= read.external;
             if read.subquery {
@@ -215,6 +222,8 @@ mod tests {
         assert_eq!(flags("create table t as select load_file('/etc/hosts') as f"), (true, true, true, false, true));
         assert_eq!(flags("create table t as select 1 as a"), (true, true, true, false, false));
         assert_eq!(flags("create temporary table t (a int)"), (true, true, true, true, false));
+        // A query that reads a table may read a view, whose calls the reading doesn't see.
+        assert_eq!(flags("create table t2 as select id from t"), (true, true, true, true, true));
         // A plugin is code loaded into the server.
         assert_eq!(flags("install plugin p soname 'p.so'"), (true, true, true, false, true));
         assert_eq!(flags("uninstall plugin p"), (true, true, true, false, true));
@@ -225,18 +234,22 @@ mod tests {
         // FLUSH … WITH READ LOCK leaves the session holding the lock.
         assert_eq!(flags("flush tables t with read lock"), (true, false, true, true, true));
         assert_eq!(flags("flush tables with read lock"), (true, false, true, true, true));
+        assert_eq!(flags("flush tables t for export"), (true, false, true, true, true));
         assert_eq!(flags("flush privileges"), (false, false, true, false, true));
+        // BINLOG replays row events into any table.
+        assert_eq!(flags("binlog 'AAAA'"), (true, false, false, false, true));
         // Replication statements commit the open transaction.
         let (_, _, transaction, _, external) = flags("change replication source to source_host = 'x'");
         assert!(transaction && external);
         // DO works out its values: what it calls, and what a subquery reads.
         assert_eq!(flags("do sleep(0)"), (false, false, false, false, false));
         assert_eq!(flags("do get_lock('jobs', 0)"), (false, false, false, true, false));
-        assert_eq!(flags("do (select max(id) from t)"), (true, false, false, false, false));
+        assert_eq!(flags("do (select 1)"), (true, false, false, false, false));
+        assert_eq!(flags("do (select max(id) from t)"), (true, true, false, true, true));
         assert_eq!(flags("do app.f()"), (true, true, false, true, true));
-        // A plan may evaluate a subquery, which reads tables.
-        assert_eq!(flags("explain select id from t where id in (select get_lock('jobs', 0))"), (true, false, false, true, false));
-        assert_eq!(flags("explain select id from t"), (false, false, false, false, false));
+        // A plan may evaluate a subquery, and what a view it reads calls.
+        assert_eq!(flags("explain select get_lock('jobs', 0) in (select 1)"), (true, false, false, true, false));
+        assert_eq!(flags("explain select id from t"), (true, true, false, true, true));
         assert_eq!(flags("show tables where get_lock('tables', 0)"), (false, false, false, true, false));
     }
 }

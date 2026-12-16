@@ -23,7 +23,11 @@ use serde_json::Value;
 /// reaches: the read tables and a view's. `fk` and `vt` are the foreign keys and the views' tables
 /// it follows, those of Reylo Migrate's shadows left out but the session's own, as the schema's
 /// fingerprint leaves them out ([`crate::schema_fingerprint`]): a shadow is made and dropped by
-/// each migration check, and no statement names one. [`ERRORS_QUERY`] and the tables of
+/// each migration check, and no statement names one. `information_schema` lists only what the
+/// session's account may see, so a foreign key of a schema the account holds no privilege on is
+/// none the walk follows: a view's tables it hides are caught by [`views`], a foreign key's are
+/// not, since nothing the account may read lists the foreign keys that refer to a table.
+/// [`ERRORS_QUERY`] and the tables of
 /// [`crate::capabilities`] are both read off this one walk, written where they say `{walk}`
 /// ([`walked`]), so that the errors a statement may raise and the tables it may touch are of the
 /// same tables.
@@ -140,13 +144,15 @@ pub fn errors(analysis: &Analysis, host: &Host) -> Lazy<Option<Errors>> {
 /// One row per view a read of, or a write through, the tables `{named}` of the session's database
 /// and `{others}` of another reaches, through the views it reads in turn, Reylo Migrate's shadows
 /// left out but the session's own, as [`WALK_QUERY`] leaves them out: its definition as the server
-/// normalizes it, empty where this session may not read it. `{others}` is a condition on a row of
-/// `information_schema.tables`, `false` where the statement names no table of another schema.
+/// normalizes it, empty where this session may not read it, and how many tables and views
+/// `information_schema` shows this session it reads, which leaves out each the session holds no
+/// privilege on. `{others}` is a condition on a row of `information_schema.tables`, `false` where
+/// the statement names no table of another schema.
 pub(crate) const VIEWS_QUERY: &str = "with recursive r(s, t) as ( \
       select table_schema, table_name from information_schema.tables where (table_schema = database() and table_name in ({named})) or {others} \
       union select u.table_schema, u.table_name from information_schema.view_table_usage u join r on u.view_schema = r.s and u.view_name = r.t \
         where u.table_schema = database() or left(u.table_schema, 13) <> 'reylo_shadow_') \
-    select cast(v.view_definition as char) from r \
+    select cast(v.view_definition as char), (select count(*) from information_schema.view_table_usage c where c.view_schema = r.s and c.view_name = r.t) from r \
     join information_schema.views v on v.table_schema = r.s and v.table_name = r.t";
 
 /// What each view the statement reads or writes through does, through the views it reads in turn
@@ -155,7 +161,11 @@ pub(crate) const VIEWS_QUERY: &str = "with recursive r(s, t) as ( \
 /// reads as the server does, whatever schema the view is of: a stored function's name is written
 /// quoted there, and a built-in's bare. `others` are the tables of another schema the statement
 /// names, as `(schema, table)`. `Some(None)` where this session may not read a definition, or the
-/// grammar refuses one, or the statement names a table by a name a catalog query can't hold.
+/// grammar refuses one, or the statement names a table by a name a catalog query can't hold, or a
+/// view reads a table or a view `information_schema` hides from this session (a definer's view of
+/// a schema the session's account holds no privilege on), whose tables and calls the walk can't
+/// follow: the definition names each table and view it reads by its schema, which
+/// `information_schema` lists one row for unless it hides it.
 pub(crate) fn views(tables: &Tables, others: &[(String, String)], host: &Host) -> Lazy<Option<Vec<Does>>> {
     let mut named: Vec<&str> = tables.read.iter().chain(&tables.write).map(String::as_str).collect();
     named.sort_unstable();
@@ -174,6 +184,14 @@ pub(crate) fn views(tables: &Tables, others: &[(String, String)], host: &Host) -
     let Ok(rows) = host.query(&query, Vec::new(), Scope::Statement)? else { return Some(None) };
     let read = |row: &Vec<Value>| {
         let definition = row.first().and_then(Value::as_str).filter(|d| !d.is_empty())?;
+        let shown = row.get(1).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))?;
+        let [statement] = <[_; 1]>::try_from(crate::mysql::parse_default(definition).ok()?).ok()?;
+        let mut named = crate::mysql_params::sources(&statement);
+        named.sort();
+        named.dedup();
+        if named.len() as u64 > shown {
+            return None;
+        }
         Some(crate::does::read(definition, syntax::mysql::Options::default())?.does(Some(StatementKind::Select)))
     };
     Some(rows.iter().map(read).collect())

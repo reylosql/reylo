@@ -309,6 +309,31 @@ go`);
   }
 });
 
+test("on MySQL, a view that reads what the session's account can't see is not read-only, and its type check keeps no lock it takes", { skip: mysqlLive }, async () => {
+  // A definer's view of a schema the app's account holds no privilege on: information_schema hides
+  // that schema's view, whose WHERE takes a named lock wherever MySQL folds it, its prepare included.
+  const hidden = await mysqlDatabase("read_only_hidden", "create table jobs (id bigint primary key); create view claiming as select id from jobs where id = get_lock('reylo_hidden_view', 0);");
+  const other = new URL(hidden.url).pathname.slice(1);
+  const db = await mysqlDatabase("read_only_shown", `create table jobs (id bigint primary key); create view mixed as select j.id from jobs j join ${other}.claiming c on c.id = j.id;`);
+  const own = new URL(db.url).pathname.slice(1);
+  const account = `reylo_shown_${process.pid}`;
+  await db.db.query(`create user '${account}'@'%'`);
+  await db.db.query(`grant all on ${own}.* to '${account}'@'%'`);
+  const url = new URL(db.url);
+  url.username = account;
+  url.password = "";
+  try {
+    assert.equal(await readOnly(url.href, "select id from mixed"), false);
+    assert.equal(((await db.rows("select is_used_lock('reylo_hidden_view') as holder")) as { holder: unknown }[])[0]!.holder, null);
+    assert.equal(await readOnly(url.href, "select id from jobs"), true);
+  } finally {
+    await closeSessions();
+    await db.db.query(`drop user '${account}'@'%'`);
+    await db.drop();
+    await hidden.drop();
+  }
+});
+
 test("on SQLite, a SELECT is read-only and a write is not", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-read-only-"));
   const path = join(root, "app.db");

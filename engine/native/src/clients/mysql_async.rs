@@ -95,7 +95,7 @@ impl Results {
 /// unanswered, and where it can't be, the analysis fails with why.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let mut results = Results::default();
-    let analysis = analyze_holding(conn, &mut results, sql, cache).await;
+    let analysis = replay(conn, &mut results, sql, cache).await;
     // A connection a prepare left unanswered serves nothing more, the setting's restore included.
     if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
         return analysis;
@@ -115,10 +115,10 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// with an integer column or written in an IN or a scalar subquery among them, so a GET_LOCK there
 /// is taken by the describe itself, on this connection, which the type check keeps open. The
 /// connection takes no named lock of its own, so where the statement, or a view it reads, may take
-/// one ([`reylo_engine_core::api::Analysis::does`]), every named lock it holds is let go of after.
+/// one, or the engine can't say whether it does ([`reylo_engine_core::api::Analysis::does`]), every
+/// named lock it holds is let go of after. A lent connection ([`analyze`]) is its lender's to clean.
 pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    results.hold(conn).await;
-    let analysis = crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await;
+    let analysis = replay(conn, results, sql, cache).await;
     let locks = match &analysis {
         Ok(analysis) => analysis.does.as_ref().is_none_or(|does| does.session),
         // A connection a prepare left unanswered serves nothing more.
@@ -129,6 +129,12 @@ pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, 
         let _ = conn.query_drop("do release_all_locks()").await;
     }
     analysis
+}
+
+/// The analysis of `sql` over `conn`, with `results` held ([`Results`]).
+async fn replay(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
+    results.hold(conn).await;
+    crate::replay::run_async::<Mysql, _>(sql, &mut Answers(conn), cache).await
 }
 
 /// The engine's needs, answered over a connection.

@@ -59,11 +59,11 @@ struct Connection {
     /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
     /// connection first ([`Connection::fresh`]).
     stale: bool,
-    /// The session's `lock_wait_timeout` as the last plan found it and left it ([`Connection::scans`]),
-    /// while nothing else may have set it: nothing the engine runs between plans does, and the
-    /// host's own query, the editor's setup, a connection opened again and a plan that couldn't put
-    /// it back each forget it.
-    lock_wait: Option<u64>,
+    /// The session's `lock_wait_timeout` and whether its `autocommit` is on, as the last plan found
+    /// and left them ([`Connection::scans`]), while nothing else may have set them: nothing the
+    /// engine runs between plans does, and the host's own query, the editor's setup, a connection
+    /// opened again and a plan that couldn't put them back each forget them.
+    lock_wait: Option<(u64, bool)>,
 }
 
 impl Connection {
@@ -98,17 +98,26 @@ impl Connection {
             return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
         }
         self.results.hold(&mut self.conn).await;
-        let kept: Option<u64> = match self.lock_wait.take() {
+        let kept: Option<(u64, bool)> = match self.lock_wait.take() {
             Some(kept) => Some(kept),
-            None => self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten(),
+            None => self.conn.query_first::<(u64, i64), _>("select @@session.lock_wait_timeout, @@session.autocommit").await.ok().flatten().map(|(wait, autocommit)| (wait, autocommit != 0)),
         };
         let bounded = match kept {
-            Some(1) | None => false,
+            Some((1, _)) | None => false,
             Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
         };
         let mut planned = plan(&mut self.conn, analysis).await;
         self.lock_wait = kept;
-        if let (true, Some(kept)) = (bounded, kept) {
+        // With autocommit off (a server's default, or an init_connect's), the plan's EXPLAIN opens a
+        // transaction that holds its tables' metadata locks until it ends, which stops another
+        // session's ALTER TABLE for as long as this one stays open: it is ended here.
+        if !kept.is_some_and(|(_, autocommit)| autocommit) {
+            if let Err(e) = self.conn.query_drop("rollback").await {
+                self.lock_wait = None;
+                planned = planned.and(Err(answers::failed(e, |m| m)));
+            }
+        }
+        if let (true, Some((kept, _))) = (bounded, kept) {
             if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
                 self.lock_wait = None;
                 planned = planned.and(Err(answers::failed(e, |m| m)));
@@ -1099,7 +1108,7 @@ mod tests {
             for sql in [format!("drop database if exists {name}"), format!("create database {name}"), format!("create table {name}.t (id int primary key, n varchar(20))"), format!("insert into {name}.t values (1, 'a'), (2, 'b')")] {
                 admin.query_drop(sql).await.unwrap();
             }
-            let asked = "select @@session.lock_wait_timeout";
+            let asked = "select @@session.lock_wait_timeout, @@session.autocommit";
             let set = |n: u64| format!("set session lock_wait_timeout = {n}");
             let writes = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session lock_wait_timeout")).cloned().collect::<Vec<_>>();
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
@@ -1118,6 +1127,16 @@ mod tests {
                 assert_eq!(writes(&ran), set_around, "{host:?}: {ran:?}");
             }
             assert_eq!(number(&session.query(asked).await.expect("rows")[0][0]), 1);
+            // With autocommit off, the plan's EXPLAIN opens a transaction that holds the table's
+            // metadata lock, which the plan ends: another session's ALTER TABLE goes through.
+            let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
+            assert!(planned.is_ok() && !ran.iter().any(|s| s == "rollback"), "{ran:?}");
+            session.query("set session autocommit = 0").await.expect("set");
+            let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;
+            assert!(planned.is_ok() && ran.iter().any(|s| s == "rollback"), "{ran:?}");
+            admin.query_drop("set session lock_wait_timeout = 2").await.unwrap();
+            admin.query_drop(format!("alter table {name}.t comment = 'planned'")).await.expect("the plan left no metadata lock");
+            session.query("set session autocommit = 1").await.expect("set");
             // The editor's setup, which a connection opened again runs too.
             session.for_an_editor(5).await.expect("set up");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;

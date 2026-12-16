@@ -67,6 +67,9 @@ pub(crate) struct Read {
     pub external: bool,
     /// A subquery, which reads tables a command's capabilities do not name.
     pub subquery: bool,
+    /// A FROM item that names a table, which may be a view, whose calls a command's reading does not
+    /// look into.
+    pub from: bool,
 }
 
 impl Read {
@@ -133,6 +136,7 @@ fn read_tree(tree: &Tree, top: NodeId, ignore_space: bool) -> Read {
             "OnDuplicateKeyUpdate" if node.end > node.start => out.upserts = true,
             "ReplaceIntoStmt" => out.replaces = true,
             "SubSelect" => out.subquery = true,
+            "TableFactor" if tree.children(id).first().is_some_and(|&c| kind_name(tree.node(c).kind) == "TableName") => out.from = true,
             _ => {}
         }
         for &child in tree.children(id).iter().rev() {
@@ -212,15 +216,15 @@ pub(crate) fn begins_transaction(sql: &str, opts: Options) -> bool {
     command_tree(sql, opts).is_some_and(|(tree, statement)| kind_name(tree.node(statement).kind) == "BeginTransactionStmt")
 }
 
-/// Whether a FLUSH leaves the session holding a lock: FLUSH TABLES … WITH READ LOCK, and a form
-/// the engine does not read, as FLUSH TABLES … FOR EXPORT.
+/// Whether a FLUSH leaves the session holding a lock on tables: FLUSH TABLES … WITH READ LOCK and
+/// FLUSH TABLES … FOR EXPORT, and a form the engine does not read.
 pub(crate) fn flush_locks(sql: &str, opts: Options) -> bool {
     match command_tree(sql, opts) {
         Some((tree, statement)) => {
             let mut stack = vec![statement];
             while let Some(id) = stack.pop() {
                 let node = tree.node(id);
-                if kind_name(node.kind) == "WithReadLockOpt" && node.end > node.start {
+                if (kind_name(node.kind) == "WithReadLockOpt" && node.end > node.start) || kind_name(node.kind) == "\"EXPORT\"" {
                     return true;
                 }
                 stack.extend(tree.children(id).iter().copied());
@@ -363,7 +367,7 @@ mod tests {
         // Built-ins, by the grammar's names and by the engine's list; a table, a WITH query or a
         // keyword before a parenthesis is no call.
         let plain = of("insert into total (n) with c (a) as (select 1) select coalesce(sum(a), 0) + abs (1) from c where a in (1, 2) and exists (select now(), substring(x from 1 for 3), values(n), json_extract(j, '$.a'), rank() over () from t)");
-        assert_eq!(plain, Read { subquery: true, ..Read::default() });
+        assert_eq!(plain, Read { subquery: true, from: true, ..Read::default() });
         // A schema's function that `sys` holds is a stored function.
         assert_eq!(of("select sys.format_bytes(1)").unlisted, ["sys.format_bytes"]);
         // A name the grammar reads itself is checked too: MySQL has no TIDB_CURRENT_TSO, and without
@@ -382,9 +386,9 @@ mod tests {
         assert_eq!(of("select a into @a from t").session, true);
         assert_eq!(of("select @a := 1").session, true);
         assert_eq!(of("update t set a := 1").session, false);
-        assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, ..Read::default() });
+        assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, from: true, ..Read::default() });
         assert_eq!(of("select get_lock('a', 1), load_file('/etc/hosts')"), Read { session: true, external: true, ..Read::default() });
-        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0), st_geometrycollectionfromtext(w) from t"), Read::default());
+        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0), st_geometrycollectionfromtext(w) from t"), Read { from: true, ..Read::default() });
         assert_eq!(of("select source_pos_wait('log', 4)"), Read { external: true, ..Read::default() });
         assert_eq!(of("select @@global.time_zone, @@session.sql_mode").external, true);
         assert_eq!(of("select @@sql_mode").external, false);
