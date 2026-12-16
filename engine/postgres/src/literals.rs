@@ -19,10 +19,10 @@ pub fn columns(sql: &str) -> Option<Vec<Option<Vec<Literal>>>> {
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         N::SelectStmt(s) => select(s),
-        N::InsertStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::UpdateStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::DeleteStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
-        N::MergeStmt(s) => targets(&crate::jsonshape::returning(&s.returning_clause)),
+        N::InsertStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::UpdateStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::DeleteStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
+        N::MergeStmt(s) => targets(crate::jsonshape::returning(&s.returning_clause)),
         _ => None,
     }
 }

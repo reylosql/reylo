@@ -354,8 +354,13 @@ const BUILTINS: &[(u32, &str, &str, u32, u32, &str)] = &[
 const MAX_DEPTH: usize = 16;
 
 impl TypeRegistry {
-    /// A registry holding [`BUILTINS`].
+    /// A registry holding [`BUILTINS`], read into one once and copied.
     pub fn with_builtins() -> TypeRegistry {
+        static BUILT_IN: std::sync::LazyLock<TypeRegistry> = std::sync::LazyLock::new(TypeRegistry::read_builtins);
+        BUILT_IN.clone()
+    }
+
+    fn read_builtins() -> TypeRegistry {
         let mut registry = TypeRegistry::default();
         let subtype = |oid: u32| match oid {
             3904 => Value::from(oid::INT4),

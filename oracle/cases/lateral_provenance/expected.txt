@@ -1,0 +1,20 @@
+bare_beside_union.sql: many () -> { title: text(¬NUL) }
+beside_nulled_reading.sql: many () -> { id: text(¬NUL), name: text(¬NUL) }
+beside_union.sql: many (id: text(¬NUL)) -> { id: text(¬NUL), name: text(¬NUL) }
+grouping_sets_beside_union.sql: many () -> { title: text(¬NUL)? }
+insert_union_returning.sql: many () -> { name: text(¬NUL) }
+json_beside_nulled_reading.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string })[] }
+json_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
+json_qualified_star_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
+json_star_beside_union.sql: at_most_one (id: text(¬NUL)) -> { children: jsonb ({ id: string, name: string })[] }
+left_join_beside_nulled_reading.sql: many () -> { id: text(¬NUL)? }
+left_join_beside_union.sql: many () -> { title: text(¬NUL)? }
+nested_beside_union.sql: many () -> { title: text(¬NUL) }
+nulled_inside_beside_union.sql: many () -> { title: text(¬NUL)? }
+qualified_bare_beside_union.sql: many () -> { title: text(¬NUL) }
+read_union_beside.sql: many () -> { title: text(¬NUL), k: int4 }
+renamed_beside_union.sql: many () -> { t: text(¬NUL) }
+renamed_star_beside_union.sql: many () -> { t: text(¬NUL) }
+star_beside_union.sql: many () -> { id: int8, title: text(¬NUL) }
+table_beside_union.sql: many () -> { title: text(¬NUL) }
+union_inside.sql: many () -> { t: text(¬NUL)? }

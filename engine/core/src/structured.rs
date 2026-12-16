@@ -1824,7 +1824,7 @@ fn session_text<D: Describe>(host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>>
 /// else.
 pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>> {
     let text = lex::MysqlText::default();
-    if dialect == Dialect::Mysql {
+    if dialect == Dialect::Mysql && lex::MysqlText::may_differ(sql) {
         let first = read_as(sql, dialect, text);
         if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
             return session_text(host);

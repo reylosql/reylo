@@ -740,19 +740,54 @@ const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotN
 /// keys, which only an `FkCounter 0` adding to it raises: where none does, a loop that runs only
 /// while it is above zero never runs.
 pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
-    let programs = listing.chunk_by(|a, b| b.addr > a.addr);
-    let mut automatic = automatic.iter();
+    match sqlite_reading(listing, || Ok::<_, std::convert::Infallible>(automatic.to_vec()), || Ok(catalog.clone())) {
+        Ok(scans) => scans,
+        Err(never) => match never {},
+    }
+}
+
+/// [`sqlite`], reading the automatic indexes' lists and the catalog only once a loop could be
+/// reported, and answering with the first that fails to be read: most programs (a lookup by key, a
+/// read of every row with no filter) have no such loop, and need neither.
+pub(crate) fn sqlite_reading<E>(listing: &[Op], automatic: impl FnOnce() -> Result<Vec<Vec<String>>, E>, catalog: impl FnOnce() -> Result<SqliteCatalog, E>) -> Result<Vec<Scan>, E> {
+    let (automatic, catalog) = (Lazy::new(automatic), Lazy::new(catalog));
     let breaks_keys = listing.iter().any(|o| o.opcode == "FkCounter" && o.p1 == 0 && o.p2 > 0);
     // One finding for a table and its columns, the first a program gives, which one index
     // serves: a foreign key's check in the statement's own program joins the child to the
     // parent's row, and its action's program filters the same rows by the key it is passed.
     let mut out: Vec<Scan> = Vec::new();
-    for scan in programs.flat_map(|ops| sqlite_program(ops, &mut automatic, breaks_keys, catalog)) {
-        if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
-            out.push(scan);
+    // How many automatic indexes the programs before this one build, whose lists come first.
+    let mut built = 0;
+    for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
+        for scan in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
+            if !out.iter().any(|s| s.table == scan.table && s.columns == scan.columns) {
+                out.push(scan);
+            }
         }
+        built += ops.iter().filter(|o| o.opcode == "OpenAutoindex").count();
     }
-    out
+    Ok(out)
+}
+
+/// What [`sqlite_reading`] reads the first time a loop needs it, and keeps for the statement's
+/// other loops. A read that fails is the answer it gives, which then asks nothing more of it.
+struct Lazy<T, F> {
+    value: std::cell::OnceCell<T>,
+    read: std::cell::Cell<Option<F>>,
+}
+
+impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
+    fn new(read: F) -> Self {
+        Lazy { value: std::cell::OnceCell::new(), read: std::cell::Cell::new(Some(read)) }
+    }
+
+    /// The value, read now where it isn't yet.
+    fn get(&self) -> Result<&T, E> {
+        if let Some(read) = self.read.take() {
+            let _ = self.value.set(read()?);
+        }
+        Ok(self.value.get().expect("asked again after its read failed"))
+    }
 }
 
 /// The scans of one SQLite program. SQLite's `explain query plan` writes `SCAN calls` for a table
@@ -766,17 +801,14 @@ pub fn sqlite(listing: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog
 /// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
 /// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
 /// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
-/// repairs, is read only where the statement can break a key (`breaks_keys`).
-fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>, breaks_keys: bool, catalog: &SqliteCatalog) -> Vec<Scan> {
-    let mut opened: HashMap<i64, &Btree> = HashMap::new();
-    for op in ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite") {
-        if let Some(b) = catalog.roots.get(&(op.p3, op.p2)) {
-            opened.insert(op.p1, b);
-        }
-    }
+/// repairs, is read only where the statement can break a key (`breaks_keys`). The program's
+/// automatic indexes take the statement's lists from the `built`-th on.
+fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteCatalog, impl FnOnce() -> Result<SqliteCatalog, E>>) -> Result<Vec<Scan>, E> {
+    // What each cursor reads, once a loop is to be held to the catalog.
+    let mut opened: Option<HashMap<i64, &Btree>> = None;
     // Each automatic index the program builds takes the next list, whatever fills it: a table's
     // loop, or a subquery's rows.
-    let autoindexes: Vec<(i64, i64, Vec<String>)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").map(|o| (o.addr, o.p1, automatic.next().cloned().unwrap_or_default())).collect();
+    let autoindexes: Vec<(i64, i64, usize)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").enumerate().map(|(k, o)| (o.addr, o.p1, built + k)).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // The last instruction before `at` that writes register `reg`.
@@ -791,9 +823,17 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
         // The loop that fills an automatic index, in its own body rather than a loop inside it,
         // with the columns of the index it fills: the last opened on that cursor before it.
         let fills = ops.iter().filter(own).find_map(|i| (i.opcode == "IdxInsert").then(|| autoindexes.iter().filter(|(at, c, _)| *c == i.p1 && *at < i.addr).last()).flatten());
-        if let Some((_, _, columns)) = fills {
-            let columns = columns.clone();
+        // The tests that skip a row.
+        let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
+        // A loop that does neither reads its table whole for no condition an index could serve.
+        if fills.is_none() && skips.is_empty() {
+            continue;
+        }
+        let catalog = catalog.get()?;
+        let opened = &*opened.get_or_insert_with(|| ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").filter_map(|op| catalog.roots.get(&(op.p3, op.p2)).map(|b| (op.p1, b))).collect());
+        if let Some(&(_, _, list)) = fills {
             if let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) {
+                let columns = automatic.get()?.get(list).cloned().unwrap_or_default();
                 out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
             }
             continue;
@@ -813,10 +853,9 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
             .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1) && own_key(o)).map(|o| o.p1))
             .collect();
-        // The tests that skip a row, and, where the condition is an OR, the earlier branches'
-        // tests, which jump forward into the body when they hold.
-        let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
-        let Some(last) = skips.iter().map(|o| o.addr).max() else { continue };
+        // Where the condition is an OR, the earlier branches' tests, which jump forward into the
+        // body when they hold.
+        let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
         // Each test's columns of this table, read bare or through a function, and whether it reads
         // another table's.
@@ -894,7 +933,7 @@ fn sqlite_program(ops: &[Op], automatic: &mut std::slice::Iter<'_, Vec<String>>,
         }
         out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
     }
-    out
+    Ok(out)
 }
 
 /// The register an instruction writes.
@@ -929,50 +968,95 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The scans of a MySQL plan, `explain format=json`'s answer. MySQL plans with the parameters'
-/// values, and reads every row of a table by `"access_type": "ALL"`, or `"index"` for an index read
-/// end to end, with its condition in `attached_condition`. On a table with few rows it may read
-/// all of it even where an index serves the condition, so a table is reported only where no index
-/// on it starts with a column the condition compares (held to the catalog, as the module's comment
-/// says). `tables` maps each name the plan gives a table to the table, and `leading` each table's
-/// indexes to their first column. A plan MySQL cut short at a key lookup that found no row says
-/// nothing of the tables after it, which `unchecked` says.
-pub fn mysql(plan: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
-    let mut out = Vec::new();
-    let mut unchecked = None;
-    mysql_node(plan, tables, leading, &mut out, &mut unchecked);
-    Planned { scans: distinct(out), unchecked }
+/// The scans of a MySQL plan, `explain format=json`'s answer, read in the order the catalog answers
+/// what each needs ([`MysqlPlan`]). MySQL plans with the parameters' values, and reads every row of
+/// a table by `"access_type": "ALL"`, or `"index"` for an index read end to end, with its condition
+/// in `attached_condition`. On a table with few rows it may read all of it even where an index
+/// serves the condition, so a table is reported only where no index on it starts with a column the
+/// condition compares (held to the catalog, as the module's comment says). A plan MySQL cut short
+/// at a key lookup that found no row says nothing of the tables after it, which `unchecked` says.
+pub fn mysql(plan: &Value) -> MysqlPlan {
+    let mut read = MysqlPlan::default();
+    mysql_node(plan, &mut read);
+    read
 }
 
-fn mysql_node(node: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>, out: &mut Vec<Scan>, unchecked: &mut Option<String>) {
+/// A MySQL plan's tables read whole by a condition that compares one of their columns as an index
+/// serves, each a scan unless an index on its table starts with such a column. Only these need the
+/// catalog: the name the plan gives each is a table the statement as MySQL rewrote it names
+/// ([`mysql_aliases`]), and that table's indexes say whether one serves the condition. A plan with
+/// none, as a key lookup's, needs neither.
+#[derive(Default)]
+pub struct MysqlPlan {
+    whole: Vec<MysqlWhole>,
+    unchecked: Option<String>,
+}
+
+/// A table [`MysqlPlan`] holds: the name the plan gives it, its condition and the columns that reads.
+struct MysqlWhole {
+    name: String,
+    condition: String,
+    refs: Vec<(String, String, bool)>,
+}
+
+impl MysqlWhole {
+    /// The table and its database, where `aliases` names it and it is not the server's own: one the
+    /// rewritten statement doesn't name (a derived table) has no indexes to read.
+    fn table(&self, aliases: &HashMap<String, (String, String)>) -> Option<(String, String)> {
+        aliases.get(&self.name).filter(|(db, _)| !["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str())).cloned()
+    }
+}
+
+impl MysqlPlan {
+    /// Whether the plan reads a table whole by a condition an index could serve.
+    pub fn reads_whole(&self) -> bool {
+        !self.whole.is_empty()
+    }
+
+    /// The tables read whole, each once, as `aliases` names them: those whose indexes
+    /// [`MysqlPlan::planned`] needs.
+    pub fn tables(&self, aliases: &HashMap<String, (String, String)>) -> Vec<(String, String)> {
+        let mut tables: Vec<(String, String)> = self.whole.iter().filter_map(|whole| whole.table(aliases)).collect();
+        tables.sort();
+        tables.dedup();
+        tables
+    }
+
+    /// The scans, each table read whole as `aliases` names it, held to its indexes: `leading` maps
+    /// a table's indexes to their first column.
+    pub fn planned(self, aliases: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
+        let scans = self.whole.into_iter().filter_map(|whole| {
+            let key = whole.table(aliases)?;
+            let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
+            // Served as the condition's AND's and OR's nest ([`mysql_served`]).
+            if mysql_served(&whole.condition, &whole.name, &firsts) {
+                return None;
+            }
+            let columns = unique(whole.refs.iter().filter(|(t, _, indexable)| *t == whole.name && *indexable).map(|(_, c, _)| c.clone()).collect());
+            let (_, table) = key;
+            let alias = Some(whole.name.clone()).filter(|n| *n != table);
+            Some(Scan { table, alias, join: whole.refs.iter().any(|(t, _, _)| *t != whole.name), condition: None, columns })
+        });
+        Planned { scans: distinct(scans.collect()), unchecked: self.unchecked }
+    }
+}
+
+fn mysql_node(node: &Value, read: &mut MysqlPlan) {
     match node {
-        Value::Array(items) => items.iter().for_each(|v| mysql_node(v, tables, leading, out, unchecked)),
+        Value::Array(items) => items.iter().for_each(|v| mysql_node(v, read)),
         Value::Object(fields) => {
             if let Some(message) = node["message"].as_str() {
                 if message.contains("const table") || message.starts_with("Impossible WHERE") {
-                    *unchecked = Some("at a key lookup that found no row, so the tables joined after it weren't checked".to_string());
+                    read.unchecked = Some("at a key lookup that found no row, so the tables joined after it weren't checked".to_string());
                 }
             }
-            if let (Some(name), Some(access), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
-                // A table the rewritten statement doesn't name (a derived table) has no indexes to read.
-                let key = tables.get(name).cloned();
-                let system = key.as_ref().is_some_and(|(db, _)| ["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str()));
-                if (access == "ALL" || access == "index") && !system && key.is_some() {
-                    let key = key.unwrap_or_default();
-                    let table = key.1.clone();
-                    let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
-                    let refs = mysql_columns(condition);
-                    let mine: Vec<&(String, String, bool)> = refs.iter().filter(|(t, _, indexable)| t == name && *indexable).collect();
-                    // Served as the condition's AND's and OR's nest ([`mysql_served`]).
-                    let served = mysql_served(condition, name, &firsts);
-                    if !mine.is_empty() && !served {
-                        let columns = unique(mine.iter().map(|(_, c, _)| c.clone()).collect());
-                        let alias = Some(name.to_string()).filter(|n| *n != table);
-                        out.push(Scan { table, alias, join: refs.iter().any(|(t, _, _)| t != name), condition: None, columns });
-                    }
+            if let (Some(name), Some("ALL" | "index"), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
+                let refs = mysql_columns(condition);
+                if refs.iter().any(|(t, _, indexable)| t == name && *indexable) {
+                    read.whole.push(MysqlWhole { name: name.to_string(), condition: condition.to_string(), refs });
                 }
             }
-            fields.values().for_each(|v| mysql_node(v, tables, leading, out, unchecked));
+            fields.values().for_each(|v| mysql_node(v, read));
         }
         _ => {}
     }
@@ -1337,6 +1421,19 @@ mod tests {
     }
 
     #[test]
+    fn a_sqlite_listing_reads_its_catalog_and_automatic_indexes_only_for_a_loop_that_could_be_reported() {
+        let unread = |ops: &[Op]| sqlite_reading(ops, || Err("the automatic indexes"), || Err("the catalog"));
+        // A lookup by key (`where id = ?1`), and a read of every row with no condition.
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Variable", 1, 1, 0), op(3, "SeekRowid", 0, 6, 1), op(4, "Column", 0, 3, 2), op(5, "ResultRow", 2, 1, 0)]), Ok(vec![]));
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 6, 0), op(3, "Column", 0, 3, 1), op(4, "ResultRow", 1, 1, 0), op(5, "Next", 0, 3, 0)]), Ok(vec![]));
+        // A loop that skips rows on a test is held to the catalog; one that fills an automatic
+        // index takes its columns from `explain query plan` too.
+        assert_eq!(unread(&[op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 3, 1), op(4, "Ne", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)]), Err("the catalog"));
+        let filled = [op(1, "OpenRead", 0, 4, 0), op(2, "OpenAutoindex", 1, 2, 0), op(3, "Rewind", 0, 7, 0), op(4, "Column", 0, 0, 1), op(5, "IdxInsert", 1, 1, 0), op(6, "Next", 0, 4, 0)];
+        assert_eq!(sqlite_reading(&filled, || Err("the automatic indexes"), || Ok(sample(&[]))), Err("the automatic indexes"));
+    }
+
+    #[test]
     fn a_sqlite_test_on_another_tables_column_is_a_join_and_a_plain_loop_or_a_null_test_is_nothing() {
         // `select w.name, c.id from workspaces w join calls c on c.model = w.name where w.id = ?1`.
         let ops = [op(1, "OpenRead", 0, 2, 0), op(2, "OpenRead", 1, 5, 0), op(4, "SeekRowid", 0, 13, 1), op(5, "Rewind", 1, 13, 0), op(6, "Column", 1, 2, 2), op(7, "Column", 0, 1, 3), op(8, "Ne", 3, 12, 2), op(9, "Column", 0, 1, 4), op(10, "Rowid", 1, 5, 0), op(11, "ResultRow", 4, 2, 0), op(12, "Next", 1, 6, 0)];
@@ -1413,6 +1510,70 @@ mod tests {
         assert_eq!(sqlite(&listing, &automatic, &sample(&[])).iter().map(|s| s.message("SQLite")).collect::<Vec<_>>(), ["SQLite reads every row of models: no index serves its join on name", "SQLite reads every row of models: no index serves its join on provider"]);
     }
 
+    /// A MySQL plan read through its stages, `tables` naming what the plan calls each table and
+    /// `leading` the indexes of each.
+    fn mysql_planned(plan: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
+        mysql(plan).planned(tables, leading)
+    }
+
+    #[test]
+    fn a_mysql_plan_needs_the_catalog_only_for_a_table_it_reads_whole_by_a_condition_an_index_could_serve() {
+        // A key lookup, a lookup through an index, a range, a table read whole by a condition no
+        // index serves and one read whole with none: nothing to name or hold to an index.
+        let settled = json!({"query_block": {"select_id": 1, "nested_loop": [
+            {"table": {"table_name": "p", "access_type": "const", "key": "PRIMARY"}},
+            {"table": {"table_name": "a", "access_type": "ref", "key": "by_name", "attached_condition": "(`s`.`a`.`name` = 'x')"}},
+            {"table": {"table_name": "v", "access_type": "range", "attached_condition": "(`s`.`v`.`id` > 3)"}},
+            {"table": {"table_name": "t", "access_type": "ALL", "attached_condition": "((`s`.`t`.`label` <> 'a') and (lower(`s`.`t`.`name`) = 'b') and (`s`.`a`.`id` = 1))"}},
+            {"table": {"table_name": "u", "access_type": "ALL"}}
+        ]}});
+        let read = mysql(&settled);
+        assert!(!read.reads_whole());
+        assert_eq!(read.planned(&HashMap::new(), &HashMap::new()), Planned::default());
+        // A plan cut short at a key lookup that found no row says so with nothing else to read.
+        let cut = mysql(&json!({"query_block": {"select_id": 1, "message": "Impossible WHERE noticed after reading const tables"}}));
+        assert!(!cut.reads_whole());
+        assert_eq!(cut.planned(&HashMap::new(), &HashMap::new()).unchecked.as_deref(), Some("at a key lookup that found no row, so the tables joined after it weren't checked"));
+
+        // Two blocks of a UNION, a derived table and a subquery each: the tables read whole, named
+        // once each across databases, leaving out the derived table and the server's own.
+        let plan = json!({"query_block": {"union_result": {"query_specifications": [
+            {"query_block": {"nested_loop": [
+                {"table": {"table_name": "p", "access_type": "ALL", "attached_condition": "((`s`.`p`.`topic` = 'a') and (`s`.`p`.`score` > 1))"}},
+                {"table": {"table_name": "c", "access_type": "ALL", "attached_condition": "(`archive`.`c`.`post` = `s`.`p`.`id`)"}},
+                {"table": {"table_name": "x", "access_type": "ALL", "attached_condition": "(`x`.`n` = 2)", "materialized_from_subquery": {"query_block": {"table": {"table_name": "posts", "access_type": "index", "attached_condition": "(`s`.`posts`.`author` = 1)"}}}}}
+            ]}},
+            {"query_block": {"table": {"table_name": "p", "access_type": "ALL", "attached_condition": "(`s`.`p`.`topic` = 'b')", "attached_subqueries": [
+                {"query_block": {"table": {"table_name": "tables", "access_type": "ALL", "attached_condition": "(`information_schema`.`tables`.`table_name` = 'x')"}}},
+                {"query_block": {"table": {"table_name": "é`x", "access_type": "ALL", "attached_condition": "(`s`.`é``x`.`n` = `s`.`p`.`id`)"}}}
+            ]}}}
+        ]}}});
+        let aliases: HashMap<String, (String, String)> = [("p", "s", "posts"), ("posts", "s", "posts"), ("c", "archive", "calls"), ("calls", "archive", "calls"), ("tables", "information_schema", "tables"), ("é`x", "s", "café"), ("café", "s", "café")].into_iter().map(|(a, db, t)| (a.to_string(), (db.to_string(), t.to_string()))).collect();
+        let read = mysql(&plan);
+        assert!(read.reads_whole());
+        let named = read.tables(&aliases);
+        assert_eq!(named, [("archive".to_string(), "calls".to_string()), ("s".to_string(), "café".to_string()), ("s".to_string(), "posts".to_string())]);
+        // Indexes read for those tables alone plan as every table's do.
+        let indexes = |pairs: &[(&str, &str, &str)]| -> HashMap<(String, String), HashMap<String, String>> {
+            let mut out: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+            for (db, table, column) in pairs {
+                out.entry((db.to_string(), table.to_string())).or_default().insert(format!("by_{column}"), column.to_string());
+            }
+            out
+        };
+        let every = indexes(&[("s", "posts", "author"), ("s", "posts", "id"), ("archive", "calls", "id"), ("s", "authors", "post"), ("archive", "posts", "topic"), ("s", "café", "id")]);
+        let only: HashMap<_, _> = every.clone().into_iter().filter(|(key, _)| named.contains(key)).collect();
+        let planned = read.planned(&aliases, &only);
+        assert_eq!(planned, mysql_planned(&plan, &aliases, &every));
+        assert_eq!(planned.scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), [
+            "MySQL reads every row of posts: no index serves its filter on topic, score",
+            "MySQL reads every row of calls: no index serves its join on post",
+            "MySQL reads every row of posts: no index serves its filter on topic",
+            "MySQL reads every row of café: no index serves its join on n",
+        ]);
+        assert_eq!(planned.scans[3].alias.as_deref(), Some("é`x"));
+    }
+
     #[test]
     fn a_mysql_full_scan_is_reported_unless_an_index_starts_with_the_condition_and_an_implied_null_test_is_none() {
         let tables: HashMap<String, (String, String)> = [("m", "models"), ("c", "calls"), ("calls", "calls"), ("models", "models")].into_iter().map(|(a, t)| (a.into(), ("sample".into(), t.into()))).collect();
@@ -1421,33 +1582,33 @@ mod tests {
             {"table": {"table_name": "m", "access_type": "ALL", "possible_keys": ["PRIMARY"], "attached_condition": "(`sample`.`m`.`provider` = 'a')"}},
             {"table": {"table_name": "c", "access_type": "ALL", "attached_condition": "(`sample`.`c`.`model` = `sample`.`m`.`name`)"}}
         ]}});
-        assert_eq!(mysql(&plan, &tables, &leading).scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of models: no index serves its filter on provider", "MySQL reads every row of calls: no index serves its join on model"]);
+        assert_eq!(mysql_planned(&plan, &tables, &leading).scans.iter().map(|s| s.message("MySQL")).collect::<Vec<_>>(), ["MySQL reads every row of models: no index serves its filter on provider", "MySQL reads every row of calls: no index serves its join on model"]);
         let served = json!({"query_block": {"table": {"table_name": "calls", "access_type": "index", "possible_keys": ["workspace_id"], "attached_condition": "(`sample`.`calls`.`workspace_id` > 'a')"}}});
-        assert_eq!(mysql(&served, &tables, &leading), Planned::default());
+        assert_eq!(mysql_planned(&served, &tables, &leading), Planned::default());
         let implied = json!({"query_block": {"table": {"table_name": "c", "access_type": "ALL", "attached_condition": "(`sample`.`c`.`model` is not null)"}}});
-        assert_eq!(mysql(&implied, &tables, &leading), Planned::default());
+        assert_eq!(mysql_planned(&implied, &tables, &leading), Planned::default());
         let quoted = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`sample`.`calls`.`status` = '`x`.`y`')"}}});
-        assert_eq!(mysql(&quoted, &tables, &leading).scans[0].columns, ["status"]);
+        assert_eq!(mysql_planned(&quoted, &tables, &leading).scans[0].columns, ["status"]);
         // An OR one of whose branches no index serves, and a comparison no index serves.
         let or = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "((`sample`.`calls`.`workspace_id` = 1) or (`sample`.`calls`.`status` = 'a'))"}}});
-        assert_eq!(mysql(&or, &tables, &leading).scans[0].columns, ["workspace_id", "status"]);
+        assert_eq!(mysql_planned(&or, &tables, &leading).scans[0].columns, ["workspace_id", "status"]);
         for condition in ["(`sample`.`calls`.`status` <> 'a')", "(lower(`sample`.`calls`.`status`) like 'a%')", "(`sample`.`calls`.`at` < `sample`.`calls`.`created`)", "((`sample`.`calls`.`status` = 'l''été') and (`sample`.`calls`.`id` = 1))"] {
             let plan = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": condition}}});
-            assert_eq!(mysql(&plan, &tables, &leading), Planned::default(), "{condition}");
+            assert_eq!(mysql_planned(&plan, &tables, &leading), Planned::default(), "{condition}");
         }
         let null = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`sample`.`calls`.`deleted_at` is null)"}}});
-        assert_eq!(mysql(&null, &tables, &leading).scans[0].columns, ["deleted_at"]);
+        assert_eq!(mysql_planned(&null, &tables, &leading).scans[0].columns, ["deleted_at"]);
         // A table of another database is held to that database's indexes, which here are none.
         let mut elsewhere = tables.clone();
         elsewhere.insert("calls".into(), ("archive".into(), "calls".into()));
         let served = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`archive`.`calls`.`workspace_id` = 1)"}}});
-        assert_eq!(mysql(&served, &elsewhere, &leading).scans.len(), 1);
+        assert_eq!(mysql_planned(&served, &elsewhere, &leading).scans.len(), 1);
         assert_eq!(mysql_split("((`t`.`a` = 'l''été or x') or (`t`.`b` = 1))", " or "), ["(`t`.`a` = 'l''été or x')", "(`t`.`b` = 1)"]);
         // An OR nested in an AND needs an index on each of its branches.
         let nested = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(((`sample`.`calls`.`workspace_id` = 1) or (`sample`.`calls`.`status` = 'a')) and (`sample`.`calls`.`at` > '2000-01-01'))"}}});
-        assert_eq!(mysql(&nested, &tables, &leading).scans.len(), 1);
+        assert_eq!(mysql_planned(&nested, &tables, &leading).scans.len(), 1);
         let cut = json!({"query_block": {"select_id": 1, "message": "no matching row in const table"}});
-        assert!(mysql(&cut, &tables, &leading).unchecked.is_some());
+        assert!(mysql_planned(&cut, &tables, &leading).unchecked.is_some());
     }
 
     #[test]

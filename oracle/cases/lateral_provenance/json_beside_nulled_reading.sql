@@ -1,0 +1,1 @@
+with me as (select n.id from nodes n where n.id = :id::text), a as (select id from nodes), b as (select id from nodes), j as (select case when b.id is null then 0 else 1 end as k from a left join b on a.id = b.id) select coalesce((select jsonb_agg(jsonb_build_object('id', c.id)) from (select x.id from nodes x where x.parent_id = s.id) c), '[]'::jsonb) as children from me s

@@ -232,11 +232,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    // `@p_n` binds the parameters in their order, so the `i`th is declared `i`th.
     let params: Vec<Param> = lexed
         .params
         .iter()
-        .map(|name| {
-            let declared = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i)?.as_ref());
+        .enumerate()
+        .map(|(i, name)| {
+            let declared = deduced.get(i).and_then(Option::as_ref);
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
             let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
@@ -618,7 +620,7 @@ fn tables(statement: &Statement) -> Tables {
 
 /// The table a `select … into` or an `output … into` fills, as the statement names it; none where
 /// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
-fn filled(target: &Expr) -> Option<String> {
+pub(crate) fn filled(target: &Expr) -> Option<String> {
     let name = match target {
         Expr::Function(f) => f.name.to_string(),
         e => e.to_string(),

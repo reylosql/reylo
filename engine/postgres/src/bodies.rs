@@ -1140,7 +1140,7 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
 
 /// What replaces one call.
 #[allow(clippy::too_many_arguments)]
-fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, next: &mut usize, host: &Host) -> Lazy<Option<Piece>> {
+fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, next: &mut usize, host: &Host, session: &postgres::Session) -> Lazy<Option<Piece>> {
     let Some((mut args, _)) = arguments_of(sql, opaque, call, f, nullable) else { return Some(None) };
     let Ok(parsed) = crate::stack::view(&body.text) else { return Some(None) };
     let Ok(value) = parsed.json() else { return Some(None) };
@@ -1178,7 +1178,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     // A user's cast can return NULL for a value, written or implicit: an argument is certain only
     // where each cast it writes, and the one to the type the function takes, keep its nullability.
     let uncertain: Vec<usize> = if f.strict {
-        let trust = postgres::trust(host)?;
+        let trust = session.trust(host)?;
         let keeps = |name: &String| trust.cast_targets.as_ref().is_none_or(|t| t.contains(name));
         (0..args.len()).filter(|i| !(args[*i].never_null && args[*i].casts.iter().all(keeps) && f.input_typenames.get(*i).is_some_and(keeps))).collect()
     } else {
@@ -1281,8 +1281,8 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
                 let analyzed = analyze::analyze(&statement).ok();
                 let functions = analyzed.as_ref().map(|a| a.functions.clone()).unwrap_or_default();
                 let relations: Vec<String> = analyzed.iter().flat_map(|a| a.read_set.iter().cloned()).collect();
-                let catalog = postgres::catalog(host, &functions, &relations);
-                let trust = postgres::trust(host);
+                let catalog = postgres::catalog_in(host, &functions, &relations, session);
+                let trust = session.trust(host).cloned();
                 let (Some(mut catalog), Some(mut trust)) = (catalog, trust) else { return None };
                 trust.null_equals = crate::infer::compares_with_null(&text);
                 catalog.null_equals = trust.null_equals;
@@ -1516,7 +1516,7 @@ fn largest_parameter(sql: &str) -> Option<usize> {
 
 /// `sql` with each call of a function whose body is read replaced by that body; `Some(None)` where
 /// nothing is replaced.
-pub fn expand(sql: &str, nullable: &HashSet<String>, host: &Host) -> Lazy<Option<Expanded>> {
+pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session: &postgres::Session) -> Lazy<Option<Expanded>> {
     let mut current = sql.to_string();
     let mut read: Vec<String> = Vec::new();
     let mut fresh: Vec<String> = Vec::new();
@@ -1558,7 +1558,7 @@ pub fn expand(sql: &str, nullable: &HashSet<String>, host: &Host) -> Lazy<Option
             if called_names(&body_value).contains(&f.name) {
                 continue;
             }
-            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host) {
+            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host, session) {
                 None => waiting = true,
                 Some(Some(piece)) => {
                     match volatile_note(call, f, &body, host) {

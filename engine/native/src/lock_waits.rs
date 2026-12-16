@@ -197,13 +197,18 @@ fn every_mysql_request_answers_a_lock_as_one() {
             async { holder.borrow_mut().query_drop("unlock tables").await.unwrap() },
         )
         .await;
-        // A command line's session (`reylo lint`), as on Postgres.
+        // A command line's session (`reylo lint`), as on Postgres, with a `lock_wait_timeout` of its
+        // own, which each plan puts back, the second taking it from the first.
         let mut session = crate::mysql::Session::open(&url).await.expect("the test server");
+        session.query("set session lock_wait_timeout = 7").await.expect("set");
         let analysis = session.analyze(&analyzed(&table)).await.expect("analyzed");
         holder.borrow_mut().query_drop(format!("lock tables {table} write")).await.unwrap();
         planned_at_the_lock(session.scans(&analysis)).await;
+        planned_at_the_lock(session.scans(&analysis)).await;
         holder.borrow_mut().query_drop("unlock tables").await.unwrap();
         session.scans(&analysis).await.expect("planned once the lock is gone");
+        let kept = session.query("select @@session.lock_wait_timeout").await.expect("rows");
+        assert_eq!(kept[0][0].to_string().trim_matches('"'), "7");
         setup.query_drop(format!("drop database {database}")).await.unwrap();
     });
 }

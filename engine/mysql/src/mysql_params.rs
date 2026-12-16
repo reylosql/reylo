@@ -50,13 +50,34 @@ pub(crate) type Names = HashMap<(u64, u64), String>;
 
 pub(crate) fn names(rewritten: &lex::Rewritten) -> Names {
     let mut out = Names::new();
-    for (i, &(_, _, start, _)) in rewritten.spans.iter().enumerate() {
-        let before = &rewritten.sql[..start.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
+    for (i, place) in line_columns(rewritten).into_iter().enumerate() {
         if let Some(name) = rewritten.order.get(i) {
-            out.insert((line, column), name.clone());
+            out.insert(place, name.clone());
         }
+    }
+    out
+}
+
+/// Where each `?` of the rewritten text stands, as the parser counts: lines and characters from 1,
+/// one per span, read in one pass over the text.
+pub(crate) fn line_columns(rewritten: &lex::Rewritten) -> Vec<(u64, u64)> {
+    let sql = &rewritten.sql;
+    let (mut line, mut column, mut at) = (1, 1, 0);
+    let mut out = Vec::with_capacity(rewritten.spans.len());
+    for &(_, _, start, _) in &rewritten.spans {
+        let start = start.min(sql.len());
+        if start < at {
+            (line, column, at) = (1, 1, 0);
+        }
+        for c in sql[at..start].chars() {
+            if c == '\n' {
+                (line, column) = (line + 1, 1);
+            } else {
+                column += 1;
+            }
+        }
+        at = start;
+        out.push((line, column));
     }
     out
 }
@@ -625,7 +646,7 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 /// schema is left out, since the catalog is read from the current one; a write that names one, or
 /// that writes through something that is no table, lists nothing it writes.
 pub(crate) fn tables(statement: &Statement) -> Tables {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     let target = |relation: &TableFactor| match relation {
         TableFactor::Table { name, .. } => table_name(name),
@@ -870,9 +891,12 @@ struct Env {
 }
 
 /// A walk of the statement for the tables of the current schema its FROM items read.
+#[derive(Default)]
 struct Walk {
     /// Each table of the current schema a FROM item reads, as the statement names it.
     tables: Vec<String>,
+    /// Each table a FROM item names by its schema, as the statement names both.
+    qualified: Vec<(String, String)>,
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
@@ -881,9 +905,18 @@ struct Walk {
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
 /// included), which [`tables`] leaves out, or is one its walk doesn't read.
 pub(crate) fn reads_by_schema(statement: &Statement) -> bool {
-    let mut walk = Walk { tables: Vec::new(), by_schema: false };
+    let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.by_schema
+}
+
+/// Every table a FROM item of the statement reads, in subqueries and WITH queries too, as it names
+/// it: with its schema where it gives one, else `None` for the current schema's. A WITH query is no
+/// table.
+pub(crate) fn sources(statement: &Statement) -> Vec<(Option<String>, String)> {
+    let mut walk = Walk::default();
+    walk.statement(statement, &Env::default());
+    walk.tables.into_iter().map(|table| (None, table)).chain(walk.qualified.into_iter().map(|(schema, table)| (Some(schema), table))).collect()
 }
 
 impl Walk {
@@ -974,6 +1007,9 @@ impl Walk {
                         self.tables.push(name);
                     }
                 }
+                if let (Some(schema), Some(name)) = (table.schema_name.as_deref(), table.table_name.as_deref()) {
+                    self.qualified.push((unquoted(schema), unquoted(name)));
+                }
             }
         }
     }
@@ -1035,6 +1071,9 @@ impl Walk {
                 // one a server may read as a table counts as one.
                 let table = table_name(name);
                 self.by_schema |= table.is_none();
+                if let [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() {
+                    self.qualified.push((schema.value.clone(), table.value.clone()));
+                }
                 if !table.as_ref().is_some_and(|t| matches!(crate::mysql_names::with_query(env.ctes.iter().map(String::as_str), t), Reads::With(_))) {
                     self.tables.extend(table);
                 }
@@ -1421,4 +1460,19 @@ mod tests {
         assert_eq!(may_be_null("update users set email = :e::nullable(text), bio = :b::nullable(json('{\"type\": \"object\"}')) where id = :id"), ["e", "b"]);
     }
 
+    #[test]
+    fn each_placeholder_stands_where_the_parser_counts_it() {
+        use crate::dialect::Dialect;
+        use crate::lex::{self, Target};
+        // Lines and characters from 1, a character past ASCII one, as counted from the text's start.
+        let counted = |sql: &str, at: usize| {
+            let before = &sql[..at];
+            (before.matches('\n').count() as u64 + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1)
+        };
+        for sql in ["select :a, :b", "select :a,\n  :b, 'é\n:x' as \"ü\"\r\n, :a\n\n:c", "select 'αβγ', :a -- :z\n, :b /* \n */ :c", "\n\n:a"] {
+            let rewritten = lex::rewrite(sql, &lex::lex(sql, Dialect::Mysql).unwrap(), Target::Question);
+            let expected: Vec<(u64, u64)> = rewritten.spans.iter().map(|&(_, _, start, _)| counted(&rewritten.sql, start)).collect();
+            assert_eq!(super::line_columns(&rewritten), expected, "{sql}");
+        }
+    }
 }
