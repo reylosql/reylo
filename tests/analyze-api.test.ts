@@ -339,6 +339,14 @@ test("analyze says what a ClickHouse statement may do: the tables it reads throu
     assert.deepEqual(fedInsert!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(deleted!.capabilities, { tables: { [t("plain_view")]: "read", [t("t")]: "write" } });
     assert.deepEqual(updated!.capabilities, { tables: { [t("t")]: "write" } });
+    // ClickHouse computes a call with no column among its arguments as it describes the statement,
+    // so the check refuses one to a function that reaches past the server (an AI function, on a
+    // server that has them) before anything is described.
+    const listed = await db.client.query({ query: "select count() as n from system.functions where name = 'aiGenerate'", format: "JSONEachRow" });
+    if (Number(((await listed.json()) as { n: string | number }[])[0]!.n) > 0) {
+      const [constant] = await same(db.url, ["select aiGenerate({prompt:String}) as answer"]);
+      assert.match(constant!.diagnostics.map((d) => d.message).join("\n"), /materialize\(…\), ClickHouse's own function that turns a constant into a full column/);
+    }
   } finally {
     await db.drop();
   }

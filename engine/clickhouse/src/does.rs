@@ -227,7 +227,7 @@ UNION ALL SELECT 'table', database, name, engine, as_select FROM system.tables W
 UNION ALL SELECT 'database', currentDatabase(), '', '', ''";
 
 /// Whether the type check would set code running past the server as it describes the statements
-/// `texts` (a SELECT, or what a write is checked as), and if so why. ClickHouse computes a call
+/// `statements` (a SELECT, or what a write is checked as), and if so why. ClickHouse computes a call
 /// whose arguments hold no column as it reads a statement, and runs a subquery it reads as a value
 /// then too, and the type check describes a statement several times, so a call in either place
 /// would run each time: one to an executable or a WebAssembly function, a command of the server's,
@@ -237,10 +237,10 @@ UNION ALL SELECT 'database', currentDatabase(), '', '', ''";
 /// same by its query, and a SQL function by its definition. The question is asked of the parse
 /// (`EXPLAIN QUERY TREE run_passes = 0`), which the server builds and runs nothing for, before
 /// anything is described.
-pub fn runs_while_checked(texts: &[String], host: &Host) -> Lazy<Option<String>> {
+pub fn runs_while_checked(statements: &[String], host: &Host) -> Lazy<Option<String>> {
     let catalog = host.query(RUNS, Vec::new(), Scope::Statement);
     let parsed = |text: &String| host.query(&format!("{}{text}", crate::clickhouse::PARSED), Vec::new(), Scope::Statement);
-    let first: Vec<_> = texts.iter().map(parsed).collect();
+    let first: Vec<_> = statements.iter().map(parsed).collect();
     let Ok(rows) = catalog? else { return Some(None) };
     let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).collect();
     let current = rows.iter().find(|row| row.first() == Some(&"database")).and_then(|row| row.get(1).copied()).unwrap_or_default();
