@@ -68,10 +68,10 @@ test("unevaluatedProperties: false sees the keys every applicator at its place e
     assert.deepEqual(validate(schema, { a: 1, b: 2 }), { path: "/b", message: "is a key the schema does not allow" }, JSON.stringify(schema));
   }
   for (const every of [{ unevaluatedProperties: true }, { additionalProperties: true }]) assert.equal(validate(closed({ anyOf: [every] }), { a: 1, b: 2 }), undefined);
-  // A subschema that fails evaluates nothing, nor does one at another place or inside `not`.
-  const b = { properties: { b: true }, required: ["c"] };
-  for (const schema of [closed({ anyOf: [a, b] }), closed({ if: b, else: a }), closed({ ...a, not: { properties: { b: true }, required: ["d"] } }), closed({ ...a, properties: { a: { properties: { b: true } } } })]) {
-    assert.deepEqual(validate(schema, { a: {}, b: 2 }), { path: "/b", message: "is a key the schema does not allow" }, JSON.stringify(schema));
+  // A subschema that fails after evaluating `b` evaluates nothing, nor does one inside `not` or at another place.
+  const b = { properties: { b: true }, allOf: [false] };
+  for (const schema of [closed({ anyOf: [a, b] }), closed({ if: b, else: a }), closed({ ...a, not: b }), closed({ properties: { a: { properties: { b: true } } } })]) {
+    assert.deepEqual(validate(schema, { a: { b: 2 }, b: 2 }), { path: "/b", message: "is a key the schema does not allow" }, JSON.stringify(schema));
   }
   // One closed at another place closes only its own.
   const inner = { properties: { a: closed({ allOf: [{ properties: { x: true } }] }) } };
