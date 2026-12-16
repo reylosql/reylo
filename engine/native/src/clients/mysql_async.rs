@@ -122,14 +122,18 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// which a later statement on the session reads, and is planned by. So a session is spent where a
 /// prepare on it ran and the statement, itself or through a view it reads, may leave state there, or
 /// the engine can't say ([`reylo_engine_core::api::Analysis::does`]), whether or not the statement
-/// was then refused; and where a prepare went unanswered, whose reply may yet come.
+/// was then refused; and where a prepare went unanswered, whose reply may yet come. One that answers
+/// lets go of its named locks here, before the analysis is given: a server is told of a session's end
+/// without a reply, and ends it, locks and all, in its own time.
 pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> (Result<Analysis, ReplayError<HostError>>, bool) {
     let (analysis, ran) = replay(conn, results, sql, cache).await;
-    let spent = match &analysis {
-        Ok(analysis) => ran && analysis.does.as_ref().is_none_or(|does| does.session),
-        Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered => true,
-        Err(_) => ran,
-    };
+    if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
+        return (analysis, true);
+    }
+    let spent = ran && analysis.as_ref().map_or(true, |analysis| analysis.does.as_ref().is_none_or(|does| does.session));
+    if spent {
+        let _ = conn.query_drop("do release_all_locks()").await;
+    }
     (analysis, spent)
 }
 
