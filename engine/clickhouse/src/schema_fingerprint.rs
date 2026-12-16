@@ -40,8 +40,9 @@ fn at_least(version: &str, oldest: (u32, u32)) -> bool {
 const ROWS: &[&str] = &[
     "SELECT cityHash64('c', database = currentDatabase(), if(database = currentDatabase(), '', database), table, name, position, type, default_kind, default_expression, comment) AS x FROM system.columns WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')",
     "SELECT cityHash64('t', database = currentDatabase(), if(database = currentDatabase(), '', database), name, engine, sorting_key, as_select) FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')",
-    // A materialized view's target, which its definition alone names on every server.
-    "SELECT cityHash64('m', database = currentDatabase(), if(database = currentDatabase(), '', database), name, create_table_query) FROM system.tables WHERE engine = 'MaterializedView' AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')",
+    // A materialized view's target, which its definition alone names on every server, with the
+    // connection's database's name left out of it as it is out of every other line.
+    "SELECT cityHash64('m', database = currentDatabase(), if(database = currentDatabase(), '', database), name, replaceAll(replaceAll(create_table_query, concat('`', currentDatabase(), '`.'), ''), concat(currentDatabase(), '.'), '')) FROM system.tables WHERE engine = 'MaterializedView' AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')",
     "SELECT cityHash64('f', name, toString(origin), create_query) FROM system.functions WHERE origin <> 'System'",
     "SELECT cityHash64('y', database = currentDatabase(), if(database = currentDatabase(), '', database), name, toString(`key.names`), toString(`key.types`), toString(`attribute.names`), toString(`attribute.types`)) FROM system.dictionaries",
     "SELECT cityHash64('s', name, value) FROM system.settings WHERE changed",
