@@ -24,18 +24,24 @@
 //! every user, with NULL in `m` for those with no post, and so does `where u.id = p.m` with `2 as
 //! m`. So a test proves the row of the column it tests only where that column [`tracks`] it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
 
-/// The views the statement may read, by name in lower case, and the queries the engine holds of
-/// them: what a column read through a view is.
-#[derive(Default)]
-pub struct Views {
-    pub names: HashSet<String>,
+/// Which names are views' ([`crate::mysql::Views`]), and the queries the engine holds of those of
+/// the session's database, by name in lower case: what a column read through a view is.
+pub struct Views<'a> {
+    pub viewed: &'a crate::mysql::Views,
     pub definitions: HashMap<String, Query>,
     /// Each view's columns in order, in lower case, which name its query's select list by place:
     /// the server stores a view's column list apart from its query.
     pub columns: HashMap<String, Vec<String>>,
+}
+
+impl<'a> Views<'a> {
+    /// The views `viewed` names, with no query of any held.
+    pub fn over(viewed: &'a crate::mysql::Views) -> Views<'a> {
+        Views { viewed, definitions: HashMap::new(), columns: HashMap::new() }
+    }
 }
 
 /// A WITH query, and whether the WITH that declares it says RECURSIVE.
@@ -142,7 +148,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views) -> Scope<'a> {
+    fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views<'a>) -> Scope<'a> {
         Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, left: std::cell::Cell::new(WORK) } }
     }
 
@@ -157,7 +163,7 @@ impl<'a> Scope<'a> {
 /// of a table that reads several in turn would otherwise take a time that grows as their count
 /// raised to the depth.
 struct Cx<'a> {
-    views: &'a Views,
+    views: &'a Views<'a>,
     left: std::cell::Cell<usize>,
 }
 
@@ -216,7 +222,7 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
                     crate::mysql_names::Reads::Unknown => false,
                     crate::mysql_names::Reads::Table => {
                         let last = last.value.to_ascii_lowercase();
-                        match (cx.views.names.contains(&last), cx.views.definitions.get(&last), cx.views.columns.get(&last)) {
+                        match (cx.views.viewed.names(table), cx.views.definitions.get(&last), cx.views.columns.get(&last)) {
                             (false, ..) => true,
                             (true, Some(view), Some(columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
                             _ => false,
@@ -1165,8 +1171,13 @@ mod tests {
         }
     }
 
+    /// No name a view's.
+    fn none() -> Views<'static> {
+        Views::over(Box::leak(Box::new(crate::mysql::Views::default())))
+    }
+
     fn reduced(sql: &str) -> Option<String> {
-        reduce(&query(sql), &Views::default()).map(|q| q.to_string())
+        reduce(&query(sql), &none()).map(|q| q.to_string())
     }
 
     fn strict(test: &str) -> Vec<String> {
@@ -1216,7 +1227,7 @@ mod tests {
             format!("with posts as (select user_id, 2 as m from posts) select p.m {join} posts p on p.user_id = u.id where u.id = p.m"),
         ] {
             assert_eq!(reduced(&sql), None, "{sql}");
-            assert_eq!(tested(&query(&sql), &Views::default()), Vec::<usize>::new(), "{sql}");
+            assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
         }
         // A column read as it is tracks its row, and so does one computed from a column of the row
         // outside an IS NULL, and every column of a table MySQL materializes, which DISTINCT, GROUP
@@ -1246,23 +1257,24 @@ mod tests {
         ] {
             assert_eq!(reduced(&sql), None, "{sql}");
         }
-        assert_eq!(tested(&query(&format!("select u.id, `1 + 1` as m {join} (select user_id, 1 + 1 from posts) p on p.user_id = u.id where `1 + 1` is not null")), &Views::default()), Vec::<usize>::new());
+        assert_eq!(tested(&query(&format!("select u.id, `1 + 1` as m {join} (select user_id, 1 + 1 from posts) p on p.user_id = u.id where `1 + 1` is not null")), &none()), Vec::<usize>::new());
         let starred = format!("select u.id, p.`1 + 1` as m {join} (select posts.*, 1 + 1 from posts) p on p.user_id = u.id where p.`1 + 1` is not null");
         assert_eq!(reduced(&starred), None);
-        assert_eq!(tested(&query(&starred), &Views::default()), Vec::<usize>::new());
+        assert_eq!(tested(&query(&starred), &none()), Vec::<usize>::new());
         // A bare name inside a LATERAL table that may be its own column holds as that column would:
         // here `d`'s, which a LEFT JOIN null-extends.
         let maybe_own = "select u.id, p.m from users u join lateral (select x.m from (select m from users v left join (select user_id, 1 + 1 as m from posts) d on d.user_id = v.id where v.id = u.id) x) p on true where p.m is not null";
-        assert_eq!(tested(&query(maybe_own), &Views::default()), Vec::<usize>::new());
+        assert_eq!(tested(&query(maybe_own), &none()), Vec::<usize>::new());
         // Columns that each read two of the table below, at every level, take bounded work: past
         // it they prove nothing.
         let nested = (0..20).fold("select user_id as a, user_id as b from posts".to_string(), |inner, _| format!("select a + b as a, a - b as b from ({inner}) x"));
         assert_eq!(reduced(&format!("select p.a {join} ({nested}) p on p.a = u.id where p.b is not null")), None);
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
-        assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &Views::default()), vec![0]);
+        assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
         // A view's own query, as the server stores it, its names qualified with its schema.
+        let v = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(2)]], Vec::new());
         let view = |columns: [&str; 2], text: &str| Views {
-            names: HashSet::from(["v".to_string()]),
+            viewed: &v,
             definitions: HashMap::from([("v".to_string(), query(text))]),
             columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
         };
@@ -1285,7 +1297,7 @@ mod tests {
         assert!(reduce(&query(&sql), &passed).is_some());
         assert_eq!(tested(&query(&sql), &passed), vec![0]);
         // A view whose query the engine does not hold proves nothing; a table proves its row.
-        let unread = Views { names: HashSet::from(["v".to_string()]), ..Views::default() };
+        let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
     }
@@ -1426,10 +1438,10 @@ mod tests {
         ] {
             assert_eq!(reduced(sql), None, "{sql}");
         }
-        assert_eq!(tested(&query("select a.c as ac from t A left join t a on a.id = A.id + 100 where A.c is not null"), &Views::default()), Vec::<usize>::new());
+        assert_eq!(tested(&query("select a.c as ac from t A left join t a on a.id = A.id + 100 where A.c is not null"), &none()), Vec::<usize>::new());
         // One item alone in another case is that item, as on a server that folds names.
         assert!(reduced("select p.title from users U left join posts P on P.user_id = U.id where p.title like 'h%'").is_some());
-        assert_eq!(tested(&query("select P.title from users u left join posts p on p.user_id = u.id where p.title is not null"), &Views::default()), vec![0]);
+        assert_eq!(tested(&query("select P.title from users u left join posts p on p.user_id = u.id where p.title is not null"), &none()), vec![0]);
     }
 
     #[test]

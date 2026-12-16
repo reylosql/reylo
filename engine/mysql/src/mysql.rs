@@ -1017,8 +1017,8 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     let q_read = materialized.as_ref().unwrap_or(q);
     // The views' own queries, which say whether a test of a view's column proves its row
     // (`mysql_nulls::tracks`): asked where the query reads a view, before anything turns on them.
-    let mut definitions = crate::mysql_nulls::Views { names: views.clone(), ..Default::default() };
-    if crate::mysql_keys::tables_anywhere(q, None).iter().any(|t| views.contains(&t.to_ascii_lowercase())) {
+    let mut definitions = crate::mysql_nulls::Views::over(views);
+    if crate::mysql_keys::tables_anywhere(q, None).into_iter().any(|t| views.names(&ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new(t))]))) {
         let keys = catalog(host, q)?;
         definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.to_ascii_lowercase(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
         definitions.definitions = keys.views.into_iter().map(|(name, view)| (name.to_ascii_lowercase(), view)).collect();
