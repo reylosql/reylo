@@ -1,4 +1,5 @@
 aggregate.sql: many () -> { id: int, user_id: int, n: bigint }
+all_counted.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 computed.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 computed_from_rows.sql: many () -> { id: int, user_id: int, m: bigint }
 counted_between.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
@@ -13,6 +14,7 @@ lateral_bare.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 lateral_maybe_own.sql: many () -> { id: int, m: bigint | int? }
 lateral_nested.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 lateral_with.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
+listed_space.sql: many () -> { id: int,  v: int?, v: bigint | int? }
 literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
@@ -30,6 +32,7 @@ view_column_list_bare.sql: many () -> { id: int, user_id: int | bigint?, m: bigi
 view_reads_rows.sql: many () -> { id: int, user_id: int | bigint, size: bigint }
 volatile.sql: many () -> { id: int, v: int | bigint? }
 windowed.sql: many () -> { id: int, user_id: int, m: bigint }
+windowed_case.sql: many () -> { id: int, user_id: int, m: int }
 with_case.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_query.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_shadows_table.sql: many () -> { id: int, user_id: int?, m: bigint | int? }

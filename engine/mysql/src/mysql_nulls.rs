@@ -294,10 +294,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     };
     // How a name the query writes for a column reads as `name`: certainly, not at all, or as a
     // server's folding of case past ASCII may make it ([`crate::mysql_names::may_match`]), which
-    // proves nothing. MySQL drops the spaces a column's name begins with.
-    let name = name.trim_start();
-    let reads = |written: &str| {
-        let written = written.trim_start();
+    // proves nothing. MySQL drops the spaces an alias (`AS`) begins with, and keeps those of a name
+    // a column or a column list gives.
+    let reads = |written: &str, alias: bool| {
+        let written = if alias { written.trim_start() } else { written };
         if written.eq_ignore_ascii_case(name) {
             Some(true)
         } else if crate::mysql_names::may_match(written, name) {
@@ -309,10 +309,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     let place = if renames.is_empty() {
         None
     } else {
-        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r) != Some(false));
+        let mut read = renames.iter().enumerate().filter(|(_, r)| reads(r, false) != Some(false));
         match (read.next(), read.next()) {
             (None, _) => return reading.bare,
-            (Some((i, r)), None) if reads(r) == Some(true) => Some(i),
+            (Some((i, r)), None) if reads(r, false) == Some(true) => Some(i),
             _ => return false,
         }
     };
@@ -320,13 +320,13 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     let (mut held, mut unnamed, mut unsure) = (false, false, false);
     for (i, item) in s.projection.iter().enumerate() {
         let written = match item {
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
-            SelectItem::UnnamedExpr(expr) => parts(expr).and_then(|c| c.last().cloned()),
+            SelectItem::ExprWithAlias { alias, .. } => Some((alias.value.clone(), true)),
+            SelectItem::UnnamedExpr(expr) => parts(expr).and_then(|c| c.last().cloned()).map(|column| (column, false)),
             _ => None,
         };
         let e = match item {
             SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place == Some(i) => expr,
-            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_deref().map(reads) {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) if place.is_none() => match written.as_ref().map(|(written, alias)| reads(written, *alias)) {
                 Some(Some(true)) => expr,
                 Some(Some(false)) => continue,
                 Some(None) => {
@@ -1278,6 +1278,7 @@ mod tests {
             format!("select p.m {join} (select user_id, count(*) as m from posts group by user_id) p on p.user_id = u.id where p.m > 0"),
             format!("select p.m {join} (select distinct user_id, 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("select p.m {join} (select user_id, 1 + 1 as m from posts limit 10) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select user_id, case when row_number() over (partition by user_id order by id) = 1 then 1 else 0 end as m from posts) p on p.user_id = u.id where p.m = 1"),
             format!("with c as (select user_id, title as m from posts) select c.m {join} c on c.user_id = u.id where c.m is not null"),
             format!("with recursive c (user_id, m) as (select 1, 1 union all select user_id + 1, 1 from c where user_id < 3) select c.m {join} c on c.user_id = u.id where c.m is not null"),
             format!("with recursive c as (select user_id, 1 + 1 as m from posts) select c.m {join} c on c.user_id = u.id where c.user_id is not null"),
@@ -1302,6 +1303,11 @@ mod tests {
             "select u.id, é.m from users u left join (select id as i, 1 + 1 as m from users) É on É.i = u.id + 100 where é.m is not null",
             "select u.id, p.v from users u left join (select id as i, 1 + 1 as ` v` from users) p on p.i = u.id + 100 where p.v is not null",
             "select u.id, p.é from users u left join (select id, 1 + 1 from users) p (i, É) on p.i = u.id + 100 where p.é is not null",
+            // A column list keeps the spaces a name begins with, so ` v` is not `v`.
+            "select u.id, p.` v`, p.v from users u left join (select d.` v`, 1 + 1 as v from (select id from users) d (` v`)) p on p.` v` = u.id + 100 where p.v is not null",
+            // An aggregate of a subquery's own is no aggregate of the table's.
+            "select u.id, p.m from users u left join (select id, 1 < all (select count(*) from posts group by user_id) as m from users) p on p.id = u.id + 100 where p.m is not null",
+            "select u.id, p.m from users u left join (select id, 1 < any (select count(*) from posts group by user_id) as m from users) p on p.id = u.id + 100 where p.m is not null",
         ] {
             assert_eq!(reduced(sql), None, "{sql}");
             assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
