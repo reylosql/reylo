@@ -327,10 +327,10 @@ generators:
 
 How `generators` behaves:
 
-- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators (`-g typescript`<Rust> and `-g rust-sqlx`</Rust>).
+- **Built-in generators.** An entry calling `reylo generate:typescript`<Rust> or `reylo generate:rust-sqlx`</Rust> runs that built-in from your project root with the same `reylo` binary (such as `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`). No entry names are reserved.
 - **Command lists.** Every entry needs a non-empty command list. Reylo expands `${VAR}` and `${VAR:-fallback}` in command arguments, refusing an unset variable only when that generator runs. Each command spawns from your project root with your resolved `.env` environment.
-- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name (or only those named with `-g`).
-- **Protocol.** Each generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
+- **Execution order.** Running `reylo generate` runs every generator sequentially by name (or only those named with `-g`), analyzing your schema and queries once, when the first one that isn't a built-in runs.
+- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
 
 ## `shadow_url`
 

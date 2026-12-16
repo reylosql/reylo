@@ -1,7 +1,7 @@
 //! The `reylo` a Rust or JavaScript project locks. Installed once (Homebrew, the install script,
 //! cargo-binstall), `reylo` run inside a Rust project runs the version `Cargo.lock` locks the
 //! `reylo` crate at, and inside a JavaScript project runs the version `node_modules/reylo/package.json`
-//! installs (so `reylo generate -g typescript` emits code matching the project's `reylo/module` run
+//! installs (so `reylo generate:typescript` emits code matching the project's `reylo/module` run
 //! time). Where that is another version than this one, the release's binary of it for this platform,
 //! fetched once into the user's cache and checked against the release's `SHA256SUMS`, runs in its
 //! place — never a binary inside `node_modules/`. npm's `reylo` command pins its own version, and
@@ -87,40 +87,25 @@ fn resolve_lock(cwd: &Path, js_anchor: &Path) -> Result<Option<(PathBuf, String)
     }
 }
 
-/// For `reylo generate -g typescript --out <file>`, anchors `node_modules/reylo` resolution to the
+/// For `reylo generate:typescript --out <file>`, anchors `node_modules/reylo` resolution to the
 /// target output file's directory (so monorepo builds match the importing package's `reylo`);
 /// otherwise uses `cwd`.
 fn js_anchor_dir(args: &[String], cwd: &Path) -> PathBuf {
-    if args.first().map(String::as_str) != Some("generate") {
+    if args.first().map(String::as_str) != Some("generate:typescript") {
         return cwd.to_path_buf();
     }
-    let before_dash = match args.iter().position(|a| a == "--") {
-        Some(pos) => &args[1..pos],
-        None => &args[1..],
-    };
-    let mut is_ts = false;
     let mut out: Option<&str> = None;
-    let mut i = 0;
-    while i < before_dash.len() {
-        let a = before_dash[i].as_str();
-        if (a == "-g" || a == "--generator") && before_dash.get(i + 1).map(String::as_str) == Some("typescript") {
-            is_ts = true;
-            i += 2;
-            continue;
-        }
-        if a == "-g=typescript" || a == "--generator=typescript" {
-            is_ts = true;
-        } else if (a == "--out" || a == "-o") && i + 1 < before_dash.len() {
-            out = Some(before_dash[i + 1].as_str());
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if (a == "--out" || a == "-o") && i + 1 < args.len() {
+            out = Some(args[i + 1].as_str());
             i += 2;
             continue;
         } else if let Some(file) = a.strip_prefix("--out=") {
             out = Some(file);
         }
         i += 1;
-    }
-    if !is_ts {
-        return cwd.to_path_buf();
     }
     let Some(out_file) = out else { return cwd.to_path_buf() };
     let target = crate::ts_drivers::normalize_path(&cwd.join(out_file));
@@ -357,7 +342,7 @@ mod tests {
         std::fs::write(app.join("node_modules/reylo/package.json"), r#"{"name":"reylo","version":"0.11.0"}"#).unwrap();
 
         // Anchoring to `--out apps/web/src/queries.ts` finds apps/web's node_modules/reylo.
-        let args: Vec<String> = ["generate", "-g", "typescript", "sql", "--out", "apps/web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["generate:typescript", "sql", "--out", "apps/web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
         let anchor = js_anchor_dir(&args, &dir);
         assert_eq!(anchor, app);
         assert_eq!(locked_js(&anchor).unwrap().map(|(_, v)| v), Some("0.11.0".into()));
@@ -387,7 +372,7 @@ mod tests {
         // Relative `--out` with `..` normalizes past sibling directories.
         let api = dir.join("apps/api");
         std::fs::create_dir_all(&api).unwrap();
-        let rel_args: Vec<String> = ["generate", "-g", "typescript", "sql", "--out", "../web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
+        let rel_args: Vec<String> = ["generate:typescript", "sql", "--out", "../web/src/queries.ts"].iter().map(|s| s.to_string()).collect();
         assert_eq!(js_anchor_dir(&rel_args, &api), app);
 
         std::fs::remove_dir_all(&dir).unwrap();

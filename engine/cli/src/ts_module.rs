@@ -1,5 +1,5 @@
-//! The TypeScript query module emitter: the single implementation shared by `reylo generate -g
-//! typescript` and every JavaScript bundler (`reylo/vite`, `reylo/esbuild`, `reylo/webpack`,
+//! The TypeScript query module emitter: the single implementation shared by `reylo generate:typescript`
+//! and every JavaScript bundler (`reylo/vite`, `reylo/esbuild`, `reylo/webpack`,
 //! `reylo/turbopack`, `reylo/next`, `reylo/jest`, `reylo/register`) through `reylo engine <db>`'s
 //! `emit` op.
 //!

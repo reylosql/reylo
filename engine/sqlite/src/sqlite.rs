@@ -57,7 +57,7 @@ pub const DDL_QUERY: &str = "select sql from sqlite_schema where sql is not null
 /// hands the rows to [`Extras::host`] through [`host_functions`]. A SQLite that cannot answer (an
 /// old one whose pragma lacks these columns, or a service that refuses the pragma) is taken to
 /// have what the embedded one has.
-pub const FUNCTIONS_QUERY: &str = "select name, narg, type from pragma_function_list";
+pub const FUNCTIONS_QUERY: &str = "select name, narg, type, builtin from pragma_function_list";
 
 /// One row of [`FUNCTIONS_QUERY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,10 @@ pub struct HostFunction {
     pub arity: i32,
     /// `s` for a scalar function, `a` for an aggregate, `w` for a window function.
     pub kind: char,
+    /// Whether it is one SQLite builds in, rather than one the host's connection registers or an
+    /// extension loads, which may stand in for a built-in of the same name (an application's own
+    /// `lower()`).
+    pub builtin: bool,
 }
 
 /// The rows of [`FUNCTIONS_QUERY`] as the host's function list; `None` when there is none to
@@ -78,7 +82,8 @@ pub fn host_functions(rows: &[Vec<serde_json::Value>]) -> Option<Vec<HostFunctio
             let name = row.first().and_then(as_str)?.to_string();
             let arity = row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(-1) as i32;
             let kind = row.get(2).and_then(as_str).and_then(|k| k.chars().next()).unwrap_or('s');
-            Some(HostFunction { name, arity, kind })
+            let builtin = row.get(3).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).is_none_or(|b| b != 0);
+            Some(HostFunction { name, arity, kind, builtin })
         })
         .collect();
     (!listed.is_empty()).then_some(listed)
@@ -342,7 +347,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     if let lex::Statement::Command(kind) = statement {
         let columns: Vec<Column> = t.columns.iter().map(|c| Column::new(c.name.clone(), Type::unknown(), true)).collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
-        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, t.pragma.as_ref());
+        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, &t);
         let analysis = Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -430,6 +435,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {table}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
     }
     let (cardinality, reason) = a.cardinality();
+    let (capabilities, reads) = crate::capabilities::of_statement(&t);
     let mut analysis = Analysis {
         kind: (!kind.is_empty()).then(|| StatementKind::of(&kind)),
         comment: None,
@@ -453,8 +459,9 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         unresolved: Vec::new(),
         structured: Vec::new(),
         errors: None,
-        capabilities: Some(crate::capabilities::of_statement(&t)),
-        read_only: false,
+        capabilities: Some(capabilities),
+        // A SELECT writes no row of its own on SQLite, which has no locking clause.
+        read_only: reads && !kind.is_empty() && StatementKind::of(&kind) == StatementKind::Select,
         notes: Vec::new(),
         tables: Some(tables(&t)),
         domains: Default::default(),
@@ -496,9 +503,10 @@ fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
     analysis.diagnostics.extend(found);
 }
 
-/// The host's functions as the walker takes them.
+/// The host's functions as the walker takes them, the kind of one SQLite does not build in in
+/// capitals.
 fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
-    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
+    host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, if f.builtin { f.kind } else { f.kind.to_ascii_uppercase() })).collect())
 }
 
 /// Whether a row an INSERT writes may change a key a foreign key refers to, as the embedded SQLite
@@ -523,6 +531,19 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
         _ => false,
     };
     Some(t.tables.get(&dml.table).is_none_or(replaces) || dml.upserts.iter().any(|u| u.do_update))
+}
+
+/// The tables of the host's schema whose own schema calls a function of the host's
+/// ([`tree::Tree::host_tables`]), by the names the replay of it gives them, from the answers the
+/// analysis read; none where the host can't say its schema, which the analysis refuses first.
+pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<(String, tree::HostTable)>> {
+    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let (Ok(rows), functions) = (schema?, functions?) else { return Some(Vec::new()) };
+    let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
+    let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
+    let t = tree::analyze(&ddl, "select 1", "select 1", &[], listed(host_functions.as_deref()).as_deref()).ok();
+    Some(t.map(|t| t.host_tables.into_iter().collect()).unwrap_or_default())
 }
 
 /// Whether a WITH query reads itself: an arm of its statement has a FROM item SQLite marks as the
@@ -4733,7 +4754,7 @@ mod tests {
             assert!(t.error.is_none(), "{sql}: {:?}", t.error);
             let mut tables = tables(&t).read;
             tables.sort();
-            let named = match crate::capabilities::of_statement(&t).tables {
+            let named = match crate::capabilities::of_statement(&t).0.tables {
                 crate::types::CapabilityTables::Named(named) => named.into_keys().collect::<Vec<_>>(),
                 other => panic!("{other:?}"),
             };
@@ -5287,12 +5308,248 @@ mod tests {
         assert_eq!(odd("select id from ordered"), 0);
     }
 
+    /// What a statement may do, as the analysis says it, on a schema with an index, an FTS5 table
+    /// and its vocabulary, an FTS4 table, a dbstat table and a view.
+    fn capabilities_of(sql: &str, extras: &Extras) -> crate::types::Capabilities {
+        analysis_of(sql, extras).capabilities.unwrap()
+    }
+
+    fn read_only(sql: &str, extras: &Extras) -> bool {
+        analysis_of(sql, extras).read_only
+    }
+
+    fn analysis_of(sql: &str, extras: &Extras) -> Analysis {
+        let schema = [
+            "create table t (id integer primary key, name text, data text)",
+            "create index t_name on t (name)",
+            "create table other (id integer primary key, name text)",
+            "create view names as select name from other",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table words using fts5vocab (docs, row)",
+            "create virtual table pages using dbstat",
+            "create virtual table notes using fts4 (body)",
+        ]
+        .map(String::from);
+        let analysis = analyze_ddl(sql, &schema, extras).analysis;
+        assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+        analysis
+    }
+
+    fn named(tables: &[(&str, crate::types::Access)]) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities::default();
+        for (table, access) in tables {
+            capabilities.touch(*table, *access);
+        }
+        capabilities
+    }
+
+    /// Any table, with the effects named.
+    fn any_table(ddl: bool, session: bool, external: bool) -> crate::types::Capabilities {
+        let mut capabilities = crate::types::Capabilities { ddl, session, external, ..Default::default() };
+        capabilities.unknown_tables();
+        capabilities
+    }
+
     #[test]
-    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
-        let schema = vec!["create table t (id integer primary key)".to_string()];
-        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
-            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
-            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+    fn a_pragma_does_the_same_as_a_command_and_as_a_table() {
+        use crate::types::Access::Read;
+        // PRAGMA optimize may run ANALYZE, which makes and writes sqlite_stat1; a check reads every
+        // table and changes nothing.
+        for (pragma, changes) in [("optimize", true), ("integrity_check", false), ("quick_check", false), ("foreign_key_check", false)] {
+            let expected = any_table(changes, false, false);
+            for sql in [format!("pragma {pragma}"), format!("select * from pragma_{pragma}"), format!("select * from main.pragma_{pragma}"), format!("select * from pragma_{pragma} where arg = 1"), format!("select count(*) as n from t, pragma_{pragma}"), format!("select * from pragma_{pragma}(1)")] {
+                assert_eq!(capabilities_of(&sql, &Extras::default()), expected, "{sql}");
+                assert_eq!(read_only(&sql, &Extras::default()), sql.starts_with("select") && !changes, "{sql}");
+            }
+        }
+        // One that reads a setting or the schema reads no table's rows, with or without parentheses.
+        for sql in ["select * from pragma_table_info('t')", "select * from pragma_table_info where arg = 't'", "select name from pragma_index_list('t')", "select * from pragma_journal_mode", "select * from pragma_user_version", "select name from pragma_function_list"] {
+            assert_eq!(capabilities_of(sql, &Extras::default()), named(&[]), "{sql}");
+        }
+        assert_eq!(capabilities_of("select t.id, c.name from t join pragma_table_info('t') c", &Extras::default()), named(&[("t", Read)]));
+        // A value sets something, but a table to describe or a number of errors to report.
+        assert_eq!(capabilities_of("pragma user_version = 5", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, ..named(&[]) });
+        assert_eq!(capabilities_of("pragma table_info(t)", &Extras::default()), named(&[]));
+        // A limit on the heap is the whole process's.
+        assert_eq!(capabilities_of("pragma hard_heap_limit = 1000", &Extras::default()), crate::types::Capabilities { ddl: true, session: true, external: true, ..named(&[]) });
+        assert_eq!(capabilities_of("pragma integrity_check(5)", &Extras::default()), any_table(false, false, false));
+    }
+
+    #[test]
+    fn sqlite_s_own_functions_and_modules_reach_nothing_the_statement_does_not_name() {
+        use crate::types::Access::Read;
+        let none = Extras::default();
+        for (sql, tables) in [
+            ("select data ->> '$.a' as a, data -> 'b' as b from t", vec![("t", Read)]),
+            ("select value from json_each('[1,2]')", vec![]),
+            ("select t.id from t, json_each(t.data) j where j.value = 1", vec![("t", Read)]),
+            ("select body from docs where docs match 'x'", vec![("docs", Read)]),
+            ("select body from docs('x')", vec![("docs", Read)]),
+            ("select highlight(docs, 0, '[', ']') as h from docs where docs match 'x' order by rank", vec![("docs", Read)]),
+            ("select term from words where term like 'a%'", vec![("words", Read)]),
+            ("select fts5_source_id() as v, sqlite_version() as w, unistr('a') as u", vec![]),
+            ("select name from names", vec![("names", Read), ("other", Read)]),
+            ("select value from generate_series(1, 3)", vec![]),
+            ("select uuid4() as id, vector_extract(vector('[1]')) as v", vec![]),
+            ("select id from t where name regexp 'x'", vec![("t", Read)]),
+            // Functions SQLite does not mark innocuous, but which read only what they are given.
+            ("select snippet(notes) as s, offsets(notes) as o, matchinfo(notes) as m from notes where notes match 'x'", vec![("notes", Read)]),
+            ("select median(id) as m, percentile(id, 50) as p from t", vec![("t", Read)]),
+            // A FILTER's subquery, and an UPDATE's FROM below, read their tables too.
+            ("select count(*) filter (where id in (select id from other)) as n from t", vec![("other", Read), ("t", Read)]),
+        ] {
+            assert_eq!(capabilities_of(sql, &none), named(&tables), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
+        }
+        // FTS3's optimize() merges the table's index, a write through a SELECT.
+        assert_eq!(capabilities_of("select optimize(notes) as o from notes limit 1", &none), any_table(false, false, false));
+        assert!(!read_only("select optimize(notes) as o from notes limit 1", &none));
+        // An upsert's DO UPDATE reads what its subquery reads, which SQLite resolves after the INSERT.
+        assert_eq!(capabilities_of("insert into t (id, name) values (1, 'x') on conflict (id) do update set name = (select name from other) where t.id in (select id from names)", &none), named(&[("names", Read), ("other", Read), ("t", crate::types::Access::Write)]));
+        let mut written = named(&[("other", Read), ("t", crate::types::Access::Write)]);
+        assert_eq!(capabilities_of("update t set name = o.name from other o where o.id = t.id", &none), written, "update from");
+        written.touch("names", Read);
+        assert_eq!(capabilities_of("update t set name = n.name from names n", &none), written, "update from a view");
+        // dbstat and sqlite_dbpage read every table's pages, by their module's own table or one of the schema.
+        for sql in ["select * from dbstat", "select * from dbstat('main')", "select name from pages", "select pgno from sqlite_dbpage", "select rtreecheck('boxes') as r"] {
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+            assert!(read_only(sql, &none), "{sql}");
+        }
+        // A write to a virtual table writes what its module keeps, which the statement does not name.
+        for sql in ["insert into docs (body) values ('x')", "insert into docs (docs) values ('optimize')", "insert into sqlite_dbpage (pgno, data) values (1, x'00')"] {
+            assert_eq!(capabilities_of(sql, &none), any_table(false, false, false), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_function_of_the_hosts_runs_code_the_engine_does_not_read() {
+        let unread = || any_table(true, true, true);
+        let registered = Extras { total: vec![TotalFunction { name: "slugify".into(), arity: 1, returns: Affinity::Text }], host: None };
+        assert!(!read_only("select slugify(name) as s from t", &registered));
+        for sql in [
+            "select slugify(name) as s from t",
+            "select count(*) filter (where slugify(name) = 'x') as n from t",
+            "select id from t where id in (select id from other where slugify(name) = 'x')",
+            "update t set name = o.n from (select id, slugify(name) as n from other) o where o.id = t.id",
+            "insert into t (name) values (slugify('A')) returning slugify(name) as s",
+        ] {
+            assert_eq!(capabilities_of(sql, &registered), unread(), "{sql}");
+        }
+        // In a view the statement reads, too.
+        let schema = ["create table t (id integer primary key, name text)", "create view slugs as select slugify(name) as s from t"].map(String::from);
+        assert_eq!(analyze_ddl("select s from slugs", &schema, &registered).analysis.capabilities.unwrap(), unread());
+        // A function the host's SQLite lists that this one lacks is the host's, load_extension
+        // among them, which this SQLite leaves out: without the host's list, a call to it is refused.
+        let listing = |names: &[&str]| Extras { total: vec![], host: Some(names.iter().map(|&name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) };
+        assert_eq!(capabilities_of("select load_extension('x') as e", &listing(&["load_extension"])), unread());
+        let refused = analyze_ddl("select load_extension('x') as e", &[], &Extras::default()).analysis;
+        assert!(refused.diagnostics.iter().any(|d| d.message.contains("no such function: load_extension")), "{:?}", refused.diagnostics);
+        // One both have is this SQLite's, but where the host's SQLite lists one of the name that it
+        // does not build in, which the host's connection registers in the built-in's place.
+        assert_eq!(capabilities_of("select lower(name) as n from t", &listing(&["lower"])), named(&[("t", crate::types::Access::Read)]));
+        let mut replaced = listing(&["lower"]);
+        replaced.host.as_mut().unwrap().push(HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false });
+        assert_eq!(capabilities_of("select lower(name) as n from t", &replaced), unread());
+        assert!(!read_only("select lower(name) as n from t", &replaced));
+        // An extension's function the host lists as not built in, as SQLite lists FTS5's, is one
+        // this build has too, and no stand-in.
+        let mut extension = listing(&["match"]);
+        extension.host.as_mut().unwrap().push(HostFunction { name: "match".into(), arity: 2, kind: 's', builtin: false });
+        assert!(read_only("select body from docs where docs match 'x'", &extension));
+        // A default, a CHECK or an index that calls one runs it as a row is written, and a read does not.
+        let schema = [
+            "create table ids (id text default (app_id()), n integer)",
+            "create table checked (data text check (app_valid(data)))",
+            "create table indexed (name text)",
+            "create index by_slug on indexed (slugify(name))",
+            "create table plain (n integer)",
+        ]
+        .map(String::from);
+        let calls = Extras { total: ["app_id", "app_valid"].map(|name| TotalFunction { name: name.into(), arity: if name == "app_id" { 0 } else { 1 }, returns: Affinity::Any }).to_vec(), host: None };
+        // SQLite checks no function a DEFAULT names as it makes the table, so where the replay
+        // knows none of these names either, the INSERT that takes the default still prepares.
+        for extras in [&calls, &Extras::default()] {
+            for sql in ["insert into ids (n) values (1)", "insert into checked (data) values ('{}')", "update checked set data = '{}'", "delete from indexed", "select * from pragma_integrity_check", "pragma quick_check"] {
+                let analysis = analyze_ddl(sql, &schema, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                assert_eq!(analysis.capabilities.unwrap(), unread(), "{sql}");
+                assert!(!analysis.read_only, "{sql}");
+            }
+            // A DELETE runs no default or CHECK, and a read or a key check none of the schema's.
+            for (sql, capabilities) in [
+                ("select data from checked", named(&[("checked", crate::types::Access::Read)])),
+                ("select name from indexed", named(&[("indexed", crate::types::Access::Read)])),
+                ("delete from checked", named(&[("checked", crate::types::Access::Write)])),
+                ("insert into plain (n) values (1)", named(&[("plain", crate::types::Access::Write)])),
+                ("select * from pragma_foreign_key_check", any_table(false, false, false)),
+            ] {
+                assert_eq!(analyze_ddl(sql, &schema, extras).analysis.capabilities.unwrap(), capabilities, "{sql}");
+            }
+        }
+        // A VIRTUAL generated column is computed where a statement reads it, through another
+        // generated column and a view too; a STORED one where a row is written.
+        let generated = [
+            "create table docs (id integer primary key, body text, valid int generated always as (app_valid(body)) virtual, flag int generated always as (valid + 1) virtual, slug text generated always as (lower(body)) virtual, kept int generated always as (app_valid(body)) stored, kept_flag int generated always as (kept + 1) virtual)",
+            "create table marks (id integer primary key, x int)",
+            "create view checked_docs as select valid from docs",
+        ]
+        .map(String::from);
+        for extras in [&calls, &Extras::default()] {
+            // A VIRTUAL column that reads a STORED one reads its stored value.
+            for (sql, runs) in [("select valid from docs", true), ("select flag from docs", true), ("select * from docs", true), ("select valid from checked_docs", true), ("select slug, kept, kept_flag, body from docs", false), ("select count(*) as n from docs", false)] {
+                let analysis = analyze_ddl(sql, &generated, extras).analysis;
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                let expected = if runs { unread() } else { named(&[("docs", crate::types::Access::Read)]) };
+                assert_eq!(analysis.capabilities.unwrap(), expected, "{sql}");
+                assert_eq!(analysis.read_only, !runs, "{sql}");
+            }
+            // So is one an upsert's DO UPDATE reads.
+            let upsert = "insert into marks (id, x) values (1, 2) on conflict (id) do update set x = (select valid from docs limit 1)";
+            assert_eq!(analyze_ddl(upsert, &generated, extras).analysis.capabilities.unwrap(), unread(), "{upsert}");
+        }
+        // A check of the tables runs no default.
+        let defaults = ["create table ids (id text default (app_id()), n integer)".to_string()];
+        for sql in ["select * from pragma_integrity_check", "pragma quick_check"] {
+            let analysis = analyze_ddl(sql, &defaults, &Extras::default()).analysis;
+            assert_eq!(analysis.capabilities.unwrap(), any_table(false, false, false), "{sql}");
+            assert_eq!(analysis.read_only, sql.starts_with("select"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn every_table_of_a_statement_is_named_however_many() {
+        let tables: Vec<String> = (0..300).map(|k| format!("t{k}")).collect();
+        let schema: Vec<String> = tables.iter().map(|t| format!("create table {t} (a integer)")).collect();
+        let union = tables.iter().map(|t| format!("select a from {t}")).collect::<Vec<_>>().join(" union all ");
+        let capabilities = analyze_ddl(&union, &schema, &Extras::default()).analysis.capabilities.unwrap();
+        assert_eq!(capabilities, named(&tables.iter().map(|t| (t.as_str(), crate::types::Access::Read)).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn what_a_virtual_table_prepares_as_it_connects_is_not_the_statement() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema, which
+        // SQLite then unloads, so the next statement on an FTS5 or R*Tree table connects it, and
+        // its module prepares statements of its own while SQLite prepares this one.
+        let schema = [
+            "create table notes (id integer primary key, body text)",
+            "create virtual table docs using fts5 (body)",
+            "create virtual table boxes using rtree (id, x0, x1)",
+            "create virtual table vecs using app_module (embedding)",
+        ]
+        .map(String::from);
+        for (sql, kind, tables) in [
+            ("insert into docs (rowid, body) values (1, 'x')", StatementKind::Insert, None),
+            ("insert into boxes (id, x0, x1) values (1, 2, 3)", StatementKind::Insert, None),
+            ("delete from notes where id in (select rowid from docs where docs match 'x')", StatementKind::Delete, Some(named(&[("docs", crate::types::Access::Read), ("notes", crate::types::Access::Write)]))),
+            ("select id from boxes where x0 > 1", StatementKind::Select, Some(named(&[("boxes", crate::types::Access::Read)]))),
+        ] {
+            let analysis = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            assert_eq!(analysis.kind, Some(kind), "{sql}");
+            assert_eq!(analysis.read_only, kind == StatementKind::Select, "{sql}");
+            match tables {
+                Some(tables) => assert_eq!(analysis.capabilities.unwrap(), tables, "{sql}"),
+                None => assert!(analysis.capabilities.unwrap().tables_unknown(), "{sql}"),
+            }
         }
     }
 
@@ -5430,7 +5687,7 @@ mod tests {
 
     /// The SQLite that reads the file lists none of libSQL's functions, as the engine's program's does.
     fn sqlite_host() -> Extras {
-        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).to_vec()) }
+        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).to_vec()) }
     }
 
     /// A schema as Turso's own engine (`@tursodatabase/database` 0.8.4) writes it into
@@ -5454,7 +5711,7 @@ mod tests {
         if libsql_too {
             names.push("libsql_vector_idx");
         }
-        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) }
+        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) }
     }
 
     #[test]
@@ -5646,7 +5903,7 @@ mod tests {
         // sqlite-jsonschema's function, which the application's connection loads and the type
         // check's does not: CREATE TABLE resolves the CHECK, and the table was left out.
         let ddl = vec!["create table docs (id integer primary key, doc text check (doc is null or jsonschema_matches('{\"type\":\"object\"}', doc)))".to_string()];
-        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's' }]) };
+        let without = Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: true }]) };
         for extras in [Extras::default(), without.clone()] {
             let read = analyze_ddl("select id, doc from docs", &ddl, &extras).analysis;
             assert!(read.diagnostics.is_empty(), "{:?}", read.diagnostics);
@@ -6116,7 +6373,8 @@ mod tests {
         assert_eq!(col(&on_host("select reylo_html(name) as h from users", &ddl(), &[], html), "h"), ("text".into(), false));
         // No list at all is no list: every SQLite has functions.
         assert_eq!(host_functions(&[]), None);
-        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's' }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("abs"), serde_json::json!("1"), serde_json::json!("s")]]), Some(vec![HostFunction { name: "abs".into(), arity: 1, kind: 's', builtin: true }]));
+        assert_eq!(host_functions(&[vec![serde_json::json!("lower"), serde_json::json!(1), serde_json::json!("s"), serde_json::json!(0)]]), Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin: false }]));
     }
 
     #[test]
@@ -7052,7 +7310,7 @@ mod tests {
         let sql = "select json_object('id', id, 'name') as j from users";
         let odd = |extras: &Extras| analyze_ddl(sql, &ddl(), extras).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
         assert_eq!(odd(&Extras::default()), 1);
-        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's' }).collect()) };
+        let listed = |arities: &[i32]| Extras { total: vec![], host: Some(arities.iter().map(|&arity| HostFunction { name: "json_object".into(), arity, kind: 's', builtin: true }).collect()) };
         assert_eq!(odd(&listed(&[-1])), 1);
         // A function of the name the host registers is called in the built-in's place.
         assert_eq!(odd(&listed(&[-1, 3])), 0);

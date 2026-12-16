@@ -5,7 +5,8 @@
 //! transaction (validation blocks no writes), a `not null` proven by a validated check first, an
 //! index built `concurrently` in a file of its own. An index the plan replaces is dropped only once
 //! its replacement is built, in one transaction with what takes the new one in its place, so that
-//! the table is never without it. `lock_safe` writes a plan in those shapes, as several files;
+//! the table is never without it; a unique one that must go first is built again in the drop's own
+//! transaction, which blocks writes. `lock_safe` writes a plan in those shapes, as several files;
 //! `run_watched` runs a file on a shadow and says which of its statements still hold such a lock,
 //! reading the parse tree for the scans and the tables' storage for the rewrites, so that whether a
 //! statement copies a table is Postgres's own answer, not a list of rules.
@@ -26,7 +27,7 @@ pub struct Existing {
     /// name a statement on the search path writes it with and under its qualified name, to its
     /// qualified name.
     pub tables: BTreeMap<String, String>,
-    /// Each index of those, under both names.
+    /// Each index of those and of partitioned tables, under both names.
     pub indexes: BTreeMap<String, Index>,
     /// The name of every relation, as the server stores it: a temporary name is one none holds.
     pub names: BTreeSet<String>,
@@ -64,6 +65,9 @@ pub struct Index {
     pub name: String,
     /// The kind of constraint it is the index of: `p`, `u` or `x`, or a space for none.
     pub key: char,
+    /// Whether it refuses a second row of the same key: a primary key's, a unique constraint's or
+    /// a unique index.
+    pub unique: bool,
 }
 
 /// What waits for a table's last build, each a statement of the plan.
@@ -97,8 +101,17 @@ impl Existing {
     /// kind `key` (`p`, `u` or `x`) or a space for none.
     pub fn with_index(mut self, index: &str, table: &str, key: char) -> Existing {
         let name = crate::sql::last_written(index);
-        self.indexes.insert(index.to_string(), Index { table: table.to_string(), name: name.clone(), key });
+        self.indexes.insert(index.to_string(), Index { table: table.to_string(), name: name.clone(), key, unique: matches!(key, 'p' | 'u') });
         self.names.insert(name);
+        self
+    }
+
+    /// With a unique index named `index` on `table`, of no constraint.
+    pub fn with_unique_index(mut self, index: &str, table: &str) -> Existing {
+        self = self.with_index(index, table, ' ');
+        if let Some(i) = self.indexes.get_mut(index) {
+            i.unique = true;
+        }
         self
     }
 }
@@ -115,11 +128,11 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
         .await?;
     let indexes = db
         .rows(&format!(
-            "select i.indexrelid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relname as stored, format('%I.%I', tn.nspname, t.relname) as table_name,
+            "select i.indexrelid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relname as stored, format('%I.%I', tn.nspname, t.relname) as table_name, i.indisunique as is_unique,
               coalesce((select co.contype::text from pg_constraint co where co.conindid = i.indexrelid and co.conrelid = i.indrelid and co.contype in ('p', 'u', 'x')), ' ') as key
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace
               join pg_class t on t.oid = i.indrelid join pg_namespace tn on tn.oid = t.relnamespace
-            where t.relkind in ('r', 'm') and {OWN}"
+            where t.relkind in ('r', 'm', 'p') and {OWN}"
         ))
         .await?;
     let names = db.rows(&format!("select c.relname as stored, c.oid::regclass::text as shown, format('%I.%I', n.nspname, c.relname) as qualified, c.relkind in ('r', 'm', 'p') as table from pg_class c join pg_namespace n on n.oid = c.relnamespace where {OWN}")).await?;
@@ -175,7 +188,7 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
     }
     for r in &indexes {
         for name in [r.text("shown"), r.text("qualified")] {
-            out.indexes.insert(name.to_string(), Index { table: r.text("table_name").to_string(), name: r.text("stored").to_string(), key: r.text("key").chars().next().unwrap_or(' ') });
+            out.indexes.insert(name.to_string(), Index { table: r.text("table_name").to_string(), name: r.text("stored").to_string(), key: r.text("key").chars().next().unwrap_or(' '), unique: r.flag("is_unique") });
         }
     }
     Ok(out)
@@ -718,6 +731,24 @@ fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, 
     }
 }
 
+/// The table, as the statement names it, on which a statement makes a unique index, a unique
+/// constraint or a primary key.
+fn unique_made(tree: Option<&N>) -> Option<String> {
+    match tree? {
+        N::IndexStmt(i) if i.unique => i.relation.as_ref().map(named),
+        N::AlterTableStmt(a) => {
+            let key = |c: &syntax::postgres::protobuf::Node| match &c.node {
+                Some(N::AlterTableCmd(c)) if is(c.subtype, At::AtAddConstraint) => {
+                    matches!(c.def.as_ref().and_then(|d| d.node.as_ref()), Some(N::Constraint(k)) if is(k.contype, ConstrType::ConstrUnique) || is(k.contype, ConstrType::ConstrPrimary))
+                }
+                _ => false,
+            };
+            a.cmds.iter().any(key).then(|| a.relation.as_ref().map(named)).flatten()
+        }
+        _ => None,
+    }
+}
+
 /// The index a statement drops on a table in `tables`: `drop index`, or a constraint dropped whose
 /// index is named for it (a unique constraint, a primary key or an exclusion constraint).
 fn dropped_index(tree: Option<&N>, existing: &Existing, tables: &BTreeMap<String, String>) -> Option<Index> {
@@ -1155,87 +1186,125 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
     // the place of one dropped (renamed from a temporary name, or a key added over it), what names
     // those, then the foreign keys back. A build that takes a dropped one's name is built under a
     // temporary one; an exclusion constraint is never built concurrently, so its drop stays.
-    let mut waits: BTreeMap<usize, Waits> = BTreeMap::new();
+    //
+    // A unique index or key whose drop can't wait so (a statement between needs it gone) is built
+    // again in its drop's transaction, as the plan writes it, and so is every build between the
+    // two, which would end that file: built concurrently in a later file, it would leave the table
+    // taking rows it refuses, and `on conflict` with no index to name, until that file ran. Its
+    // build then blocks writes, which `--blocking` accepts. Each such build leaves the others'
+    // waits, which are worked out again without it.
+    let drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &tables).map(|i| (k, i))).collect();
+    // Every table's, a partitioned one's included, whose indexes the plan builds partition by
+    // partition before the parent's.
+    let relations: BTreeMap<String, String> = existing.relations.iter().filter(|(_, t)| !made.contains(*t)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let unique_drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &relations).filter(|i| i.unique).map(|i| (k, i))).collect();
+    let mut in_place: BTreeSet<usize> = BTreeSet::new();
+    let mut waits: BTreeMap<usize, Waits>;
     // The statements that wait for a build, emitted there and not where the plan has them.
-    let mut deferred: BTreeSet<usize> = BTreeSet::new();
+    let mut deferred: BTreeSet<usize>;
     // The builds whose finish waits for their table's last build, by that build.
-    let mut held: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut temporary_names: BTreeMap<usize, String> = BTreeMap::new();
-    if build_first {
-        let builds: Vec<(usize, &Build)> = shapes.iter().enumerate().filter_map(|(k, s)| match s {
-            Some(Shape::Built(b)) => Some((k, b)),
-            _ => None,
-        }).collect();
-        let mut taken = existing.names.clone();
-        taken.extend(trees.iter().flat_map(|t| names_made(t.as_ref())));
-        let drops: Vec<(usize, Index)> = trees.iter().enumerate().filter_map(|(k, t)| dropped_index(t.as_ref(), existing, &tables).map(|i| (k, i))).collect();
-        for (k, index) in drops.iter().filter(|(_, i)| i.key != 'x') {
-            let Some(at) = builds.iter().filter(|(j, b)| j > k && b.table == index.table).map(|(j, _)| *j).last() else { continue };
-            let on: Vec<&(usize, &Build)> = builds.iter().filter(|(j, b)| j > k && *j <= at && b.table == index.table).collect();
-            let renamed: Vec<usize> = on.iter().filter(|(_, b)| b.name == index.name).map(|(j, _)| *j).collect();
-            if on.iter().any(|(j, b)| renamed.contains(j) && (!b.renamable() || temporary_names.contains_key(j))) {
-                continue;
+    let mut held: BTreeMap<usize, usize>;
+    let mut temporary_names: BTreeMap<usize, String>;
+    loop {
+        waits = BTreeMap::new();
+        deferred = BTreeSet::new();
+        held = BTreeMap::new();
+        temporary_names = BTreeMap::new();
+        if build_first {
+            let builds: Vec<(usize, &Build)> = shapes.iter().enumerate().filter_map(|(k, s)| match s {
+                Some(Shape::Built(b)) if !in_place.contains(&k) => Some((k, b)),
+                _ => None,
+            }).collect();
+            let mut taken = existing.names.clone();
+            taken.extend(trees.iter().flat_map(|t| names_made(t.as_ref())));
+            for (k, index) in drops.iter().filter(|(_, i)| i.key != 'x') {
+                let Some(at) = builds.iter().filter(|(j, b)| j > k && b.table == index.table).map(|(j, _)| *j).last() else { continue };
+                let on: Vec<&(usize, &Build)> = builds.iter().filter(|(j, b)| j > k && *j <= at && b.table == index.table).collect();
+                let renamed: Vec<usize> = on.iter().filter(|(_, b)| b.name == index.name).map(|(j, _)| *j).collect();
+                if on.iter().any(|(j, b)| renamed.contains(j) && (!b.renamable() || temporary_names.contains_key(j))) {
+                    continue;
+                }
+                // Nothing between may need it gone: a column it covers dropped, its name taken. What
+                // names the new one after it is built follows the swap.
+                let follows = |m: usize| renamed.first().is_some_and(|j| m > *j) && names_index(trees[m].as_ref(), &index.name);
+                if (k + 1..at).any(|m| !follows(m) && disturbs(trees[m].as_ref(), &index.table, &index.name, &tables)) || (k + 1..=at).any(|m| !renamed.contains(&m) && names_made(trees[m].as_ref()).contains(&index.name)) {
+                    continue;
+                }
+                deferred.insert(*k);
+                waits.entry(at).or_default().drops.push(*k);
+                for j in renamed {
+                    temporary_names.insert(j, temporary(&index.name, &mut taken));
+                    held.insert(j, at);
+                }
+                // A primary key is added once the old one is gone.
+                if index.key == 'p' {
+                    held.extend(on.iter().filter(|(_, b)| b.primary()).map(|(j, _)| (*j, at)));
+                }
             }
-            // Nothing between may need it gone: a column it covers dropped, its name taken. What
-            // names the new one after it is built follows the swap.
-            let follows = |m: usize| renamed.first().is_some_and(|j| m > *j) && names_index(trees[m].as_ref(), &index.name);
-            if (k + 1..at).any(|m| !follows(m) && disturbs(trees[m].as_ref(), &index.table, &index.name, &tables)) || (k + 1..=at).any(|m| !renamed.contains(&m) && names_made(trees[m].as_ref()).contains(&index.name)) {
-                continue;
+            // What names an index whose finish waits, between its build and that wait, follows it.
+            for (&j, &at) in &held {
+                let Some(name) = builds.iter().find(|(b, _)| *b == j).map(|(_, b)| b.name.clone()) else { continue };
+                for m in j + 1..at {
+                    if !deferred.contains(&m) && names_index(trees[m].as_ref(), &name) {
+                        deferred.insert(m);
+                        waits.entry(at).or_default().named.push(m);
+                    }
+                }
             }
-            deferred.insert(*k);
-            waits.entry(at).or_default().drops.push(*k);
-            for j in renamed {
-                temporary_names.insert(j, temporary(&index.name, &mut taken));
-                held.insert(j, at);
-            }
-            // A primary key is added once the old one is gone.
-            if index.key == 'p' {
-                held.extend(on.iter().filter(|(_, b)| b.primary()).map(|(j, _)| (*j, at)));
-            }
-        }
-        // What names an index whose finish waits, between its build and that wait, follows it.
-        for (&j, &at) in &held {
-            let Some(name) = builds.iter().find(|(b, _)| *b == j).map(|(_, b)| b.name.clone()) else { continue };
-            for m in j + 1..at {
-                if !deferred.contains(&m) && names_index(trees[m].as_ref(), &name) {
-                    deferred.insert(m);
-                    waits.entry(at).or_default().named.push(m);
+            // A foreign key on a key the plan drops goes in the same transaction, where every drop on
+            // the key's table waits, and comes back there once its key is in place.
+            for k in 0..trees.len() {
+                let Some((table, name, referenced, adds)) = dropped_foreign_key(&trees, k, existing) else { continue };
+                let on: Vec<&(usize, Index)> = drops.iter().filter(|(d, i)| i.table == referenced && *d > k).collect();
+                let Some(at) = waits.iter().find(|(_, w)| on.iter().any(|(d, _)| w.drops.contains(d))).map(|(at, _)| *at) else { continue };
+                let relations = &existing.relations;
+                if on.iter().any(|(d, _)| !deferred.contains(d)) || (k + 1..at).any(|m| disturbs(trees[m].as_ref(), &table, &name, relations)) {
+                    continue;
+                }
+                // Back in that transaction, under whatever name, but where a statement between them
+                // changes either table.
+                let moving: Vec<usize> = adds
+                    .into_iter()
+                    .filter(|added| !deferred.contains(added))
+                    .filter(|&added| {
+                        let between = if added < at { added + 1..at } else { at + 1..added };
+                        !between.into_iter().any(|m| disturbs(trees[m].as_ref(), &table, &name, relations) || disturbs(trees[m].as_ref(), &referenced, &name, relations))
+                    })
+                    .collect();
+                // Nor where a statement before the swap that stays where it is gives its table a
+                // constraint of its name.
+                if (k + 1..=at).any(|m| !moving.contains(&m) && takes_constraint_name(trees[m].as_ref(), &table, &name, relations)) {
+                    continue;
+                }
+                deferred.insert(k);
+                let w = waits.entry(at).or_default();
+                w.keys.push(k);
+                for added in moving {
+                    deferred.insert(added);
+                    w.back.push(added);
                 }
             }
         }
-        // A foreign key on a key the plan drops goes in the same transaction, where every drop on
-        // the key's table waits, and comes back there once its key is in place.
-        for k in 0..trees.len() {
-            let Some((table, name, referenced, adds)) = dropped_foreign_key(&trees, k, existing) else { continue };
-            let on: Vec<&(usize, Index)> = drops.iter().filter(|(d, i)| i.table == referenced && *d > k).collect();
-            let Some(at) = waits.iter().find(|(_, w)| on.iter().any(|(d, _)| w.drops.contains(d))).map(|(at, _)| *at) else { continue };
-            let relations = &existing.relations;
-            if on.iter().any(|(d, _)| !deferred.contains(d)) || (k + 1..at).any(|m| disturbs(trees[m].as_ref(), &table, &name, relations)) {
-                continue;
-            }
-            // Back in that transaction, under whatever name, but where a statement between them
-            // changes either table.
-            let moving: Vec<usize> = adds
-                .into_iter()
-                .filter(|added| !deferred.contains(added))
-                .filter(|&added| {
-                    let between = if added < at { added + 1..at } else { at + 1..added };
-                    !between.into_iter().any(|m| disturbs(trees[m].as_ref(), &table, &name, relations) || disturbs(trees[m].as_ref(), &referenced, &name, relations))
-                })
-                .collect();
-            // Nor where a statement before the swap that stays where it is gives its table a
-            // constraint of its name.
-            if (k + 1..=at).any(|m| !moving.contains(&m) && takes_constraint_name(trees[m].as_ref(), &table, &name, relations)) {
-                continue;
-            }
-            deferred.insert(k);
-            let w = waits.entry(at).or_default();
-            w.keys.push(k);
-            for added in moving {
-                deferred.insert(added);
-                w.back.push(added);
-            }
+        let mut more = BTreeSet::new();
+        for (k, index) in unique_drops.iter().filter(|(k, _)| !deferred.contains(k)) {
+            // Up to the last statement that makes a unique index or key on its table again, under
+            // whatever name (a key renamed with its column) and in whatever shape (a deferrable key
+            // the plan keeps as written): a build between would end the file before it. A parent's
+            // index made `on only` holds nothing until its partitions' are attached, at any depth,
+            // so after one nothing is built concurrently at all.
+            let again = |m: usize| unique_made(trees[m].as_ref()).and_then(|t| relations.get(&t)) == Some(&index.table);
+            let Some(j) = (k + 1..shapes.len()).rfind(|&m| again(m)) else { continue };
+            let only = (k + 1..=j).any(|m| again(m) && matches!(&trees[m], Some(N::IndexStmt(i)) if i.relation.as_ref().is_some_and(|r| !r.inh)));
+            let end = if only { shapes.len() - 1 } else { j };
+            more.extend((k + 1..=end).filter(|m| matches!(&shapes[*m], Some(Shape::Built(_))) && !in_place.contains(m)));
         }
+        if more.is_empty() {
+            break;
+        }
+        in_place.extend(more);
+    }
+    for k in in_place {
+        shapes[k] = Some(Shape::Kept);
     }
 
     // A not null that anything but a primary key built concurrently needs first stays where it is.
@@ -4727,6 +4796,62 @@ mod tests {
         // As the shape that drops first writes it.
         let files = lock_safe_dropping_first(&plan(&["drop index t_a", "create index t_a on t (m)"]), &at).unwrap();
         assert_eq!(files, vec![strings(&["drop index t_a"]), strings(&["create index concurrently t_a on t (m)"])]);
+    }
+
+    #[test]
+    fn builds_a_unique_index_again_where_its_drop_cannot_wait() {
+        // A partial unique index dropped around its column's change of type comes back in the same
+        // transaction, so the table never takes a row it refuses.
+        let at = existing(&["jobs"]).with_unique_index("jobs_one_queued", "jobs");
+        let statements = ["drop index jobs_one_queued", "alter table jobs alter column status type text", "drop type job_status", "create unique index jobs_one_queued on jobs (user_id) where (status = 'queued')"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        // A unique constraint, and a primary key, the same way.
+        let at = existing(&["t"]).with_index("t_code_key", "t", 'u').with_index("t_pkey", "t", 'p');
+        for (drop, add) in [("alter table t drop constraint t_code_key", "alter table t add constraint t_code_key unique (code)"), ("alter table t drop constraint t_pkey", "alter table t add constraint t_pkey primary key (code)")] {
+            assert_eq!(lock_safe(&plan(&[drop, "alter table t alter column code type bigint", add]), &at), None, "{add}");
+        }
+        // Built first where nothing between needs it gone, as before.
+        let files = lock_safe(&plan(&["drop index jobs_one_queued", "create unique index jobs_one_queued on jobs (user_id)"]), &existing(&["jobs"]).with_unique_index("jobs_one_queued", "jobs")).unwrap();
+        assert_eq!(files[0], strings(&["create unique index concurrently jobs_one_queued_new on jobs (user_id)"]));
+    }
+
+    #[test]
+    fn builds_what_lies_between_a_unique_index_and_its_drop_in_place() {
+        // A build between would end the file before the unique index comes back: it is built in the
+        // same transaction too, and what comes after is still built concurrently.
+        let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
+        let statements = ["drop index t_a", "drop index t_b", "alter table t alter column n type text", "create index t_b on t (m) where (n = 'x')", "create unique index t_a on t (m) where (n = 'y')", "create index u_x on u (x)"];
+        assert_eq!(lock_safe(&plan(&statements), &at).unwrap(), vec![strings(&statements[..5]), strings(&["create index concurrently u_x on u (x)"])]);
+        // A key the plan keeps as it writes it, built after another table's index, the same way.
+        let at = existing(&["t", "u"]).with_index("t_k", "t", 'u');
+        let statements = ["alter table t drop constraint t_k", "alter table t alter column code type bigint", "create index u_x on u (x)", "alter table t add constraint t_k unique (code) deferrable"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        assert_eq!(lock_safe_dropping_first(&plan(&statements), &at), None);
+        // A key renamed with its column, as Postgres names an unnamed one; a comment on it after is
+        // no rebuild.
+        let at = existing(&["t", "u"]).with_index("t_a_key", "t", 'u');
+        let statements = ["alter table t drop constraint t_a_key", "alter table t rename column a to x", "alter table t alter column x type bigint", "create index u_x on u (x)", "alter table t add constraint t_x_key unique (x)", "comment on index t_x_key is 'x'", "create index u_y on u (y)"];
+        for files in [lock_safe(&plan(&statements), &at), lock_safe_dropping_first(&plan(&statements), &at)] {
+            assert_eq!(files.unwrap(), vec![strings(&statements[..6]), strings(&["create index concurrently u_y on u (y)"])]);
+        }
+        // An index of one name in two schemas, each matched on its own table.
+        let at = existing(&["a.jobs", "b.jobs"]).with_unique_index("a.jobs_q", "a.jobs").with_unique_index("b.jobs_q", "b.jobs");
+        let statements = ["drop index a.jobs_q", "drop index b.jobs_q", "alter table a.jobs alter column s type text", "alter table b.jobs alter column s type text", "create unique index jobs_q on a.jobs (u) where (s = 'q')", "create unique index jobs_q on b.jobs (u) where (s = 'q')"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // A partitioned table's, built on each partition before the parent's.
+        let mut at = existing(&["p_1"]);
+        at.relations.insert("p".to_string(), "p".to_string());
+        let at = at.with_unique_index("p_k", "p");
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_1_k on p_1 (u, s)", "create unique index p_k on p (u, s)"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        // Made `on only`: nothing after it is built concurrently, through every partition's attach.
+        let statements = ["drop index p_k", "alter table p alter column s type text", "create unique index p_k on only p (u, s)", "create unique index q_k on p (u, w)", "create unique index p_1_k on p_1 (u, s)", "alter index p_k attach partition p_1_k"];
+        assert_eq!(lock_safe(&plan(&statements), &at), None);
+        let at = existing(&["t", "u"]).with_unique_index("t_a", "t").with_index("t_b", "t", ' ');
+        // A unique index replacing one that refused nothing is built concurrently, as a new one is.
+        let files = lock_safe(&plan(&["drop index t_b", "alter table t alter column n type text", "create unique index t_b on t (m)"]), &at).unwrap();
+        assert_eq!(files, vec![strings(&["drop index t_b", "alter table t alter column n type text"]), strings(&["create unique index concurrently t_b on t (m)"])]);
     }
 
     #[test]

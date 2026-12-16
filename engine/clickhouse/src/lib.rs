@@ -5,13 +5,15 @@
 //! ([`types`]). A parameter is written with its type, `{name:Type}`, so the engine infers none of
 //! those either; what it settles is that no parameter's value can change a result's type, which
 //! ClickHouse otherwise allows ([`clickhouse`]). How many rows a statement returns it reads from
-//! the server's query tree ([`tree`]).
+//! the server's query tree ([`tree`]), and what running it may do, whether it writes nothing among
+//! it, from that tree and the server's catalog ([`does`]).
 //!
 //! Its hosts are `reylo-engine` (`engine/native`), which the oracle links and whose program the
 //! `reylo` binary serves. Every need is a query: ClickHouse's describe is one.
 
 pub mod api;
 pub mod clickhouse;
+pub mod does;
 pub mod host;
 pub mod schema_fingerprint;
 pub mod tree;

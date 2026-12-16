@@ -40,6 +40,7 @@ export default function turbopack(this: Context, source: string, map?: unknown):
     async: () => this.async(),
     cacheable: (flag) => this.cacheable?.(flag),
     emitWarning: (warning) => this.emitWarning?.(warning),
+    getOptions: () => this.getOptions?.(),
     addDependency: watch(),
     addMissingDependency: watch(this.addMissingDependency),
     addContextDependency: watch(this.addContextDependency),

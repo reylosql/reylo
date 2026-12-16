@@ -85,7 +85,7 @@ fn needed_here(sql: &str) -> bool {
             _ => false,
         }
     }
-    crate::stack::parse(sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_some_and(|tree| walk(&tree))
+    crate::stack::view(sql).is_ok_and(|parsed| parsed.json().is_ok_and(walk))
 }
 
 /// The columns a FROM item or a query shows. A name that is `None` is a column whose name is not

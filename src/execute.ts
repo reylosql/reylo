@@ -1395,6 +1395,6 @@ function unsupported(c: unknown, { dialect, runtime, drivers }: QueryModule): Ty
               : "";
   // The drivers' own clients first, then the wrappers over them.
   const labels = drivers && [...drivers.filter((d) => d.run || d.atOnce), ...drivers.filter((d) => !d.run && !d.atOnce)].map((d) => d.label).concat("a Drizzle database over one of them");
-  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
+  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate:typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
   return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. ${takes}${hint}`);
 }

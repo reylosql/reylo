@@ -100,10 +100,11 @@ const KINDS: [string, RegExp][] = [
   ["UNIQUE_KEYS_QUERY", /indimmediate/],
   ["ARBITERS_QUERY", /NOT i\.indisexclusion/],
   ["COLUMNS_QUERY", /'S'::pg_catalog/],
+  // Before FUNCTIONS_QUERY, whose first columns it shares.
+  ["ATTRIBUTE_FUNCTIONS_QUERY", /p\.pronargs OPERATOR\(pg_catalog\.-\) p\.pronargdefaults/],
   ["FUNCTIONS_QUERY", /bool_or\(p\.proretset\)/],
   ["BODIES_QUERY", /pg_function_is_visible/],
   ["SET_RETURNING_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.proretset/],
-  ["SET_RETURNING_ATTRIBUTES_QUERY", /WHERE p\.proretset AND p\.pronargs/],
   ["MUTABLE_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.provolatile/],
   ["TRIGGERS_QUERY", /AS skipping/],
   ["RELATION_TYPES_QUERY", /wanted AS/],
@@ -269,6 +270,14 @@ test("every catalog query answers the same rows under a search path that puts a 
           const ownRows = (rs: unknown[][]) => rs.filter((r) => r[1] === "pg_catalog").map((r) => [...r.slice(0, 2), ...r.slice(3)]);
           again = ownRows(again);
           expected = ownRows(expected);
+        }
+        // The attribute query lists the functions of a user's one argument can call, as the hostile
+        // ones are: the server's rows hold, but for their names.
+        if (kind === "ATTRIBUTE_FUNCTIONS_QUERY") {
+          const defined = new Set([...hostile().matchAll(/create (?:function|aggregate) \w+\.(\w+)\(/g)].map((m) => m[1]));
+          const servers = (rs: unknown[][]) => rs.filter((r) => !defined.has(r[0] as string));
+          again = servers(again);
+          expected = servers(expected);
         }
         // The functions query says which names have a function of a user's, as the hostile ones are,
         // and so which are aggregates alone.

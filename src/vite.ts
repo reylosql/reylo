@@ -16,6 +16,7 @@ import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 import type { WorkspaceListing, workspaceWatch } from "./installed-drivers.ts";
 import { canonical, listedChildren, stamp, type FileStamp } from "./file-stamp.ts";
+import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-options.ts";
 
 type WorkspaceWatch = ReturnType<typeof workspaceWatch>;
 
@@ -118,9 +119,12 @@ function sameBaseline(a: WorkspaceListing, b: WorkspaceListing) {
   return true;
 }
 
-export default function reylo() {
-  // The project whose migrations the bundle carries: Vite's root, else the working directory.
+export default function reylo(options?: PluginOptions) {
+  const given = pluginOptions(options);
+  // The build's root: Vite's, else the working directory. The bundle carries the migrations of its
+  // project, or of the project the `project` option names.
   let root = process.cwd();
+  let viteRoot = false;
   let build: object | undefined;
   let disabled = false;
   let polling = false;
@@ -439,14 +443,19 @@ export default function reylo() {
   return {
     name: "reylo",
     enforce: "pre" as const,
-    options(options: { watch?: false | { include?: unknown; exclude?: unknown; skipWrite?: boolean | undefined } | undefined }) {
+    options(options: { cwd?: unknown; watch?: false | { include?: unknown; exclude?: unknown; skipWrite?: boolean | undefined } | undefined }) {
       if (build) throw new Error(concurrentBuild);
+      // Rolldown's own working directory, which a workspace build (tsdown's) sets to the package it
+      // builds while the process runs from the workspace's root, read again for each build of a
+      // plugin reused across them. Vite's root, read before, wins.
+      if (!viteRoot) root = typeof options.cwd === "string" ? resolve(options.cwd) : process.cwd();
       const watch = options.watch;
       filtered = !!watch && (watch.include != null || watch.exclude != null);
       skipWrite = !!watch && !!watch.skipWrite;
     },
     configResolved(config: { root: string; server?: { watch?: unknown } }) {
       root = config.root;
+      viteRoot = true;
       const options = config.server?.watch;
       disabled = options === null;
       polling = usesPolling(options);
@@ -476,8 +485,16 @@ export default function reylo() {
     // Vite's dev server bundles a dependency before any plugin's `load` runs, which would leave the
     // placeholder empty: reylo stays out of that, in every environment (the Cloudflare plugin's
     // Worker is one of its own), and is served as its modules are.
-    config() {
-      return { optimizeDeps: { exclude: ["reylo"] } };
+    //
+    // Vitest loads a package from node_modules with Node's own loader, which no plugin sees, so the
+    // placeholder of an installed reylo would stay empty there and `migrate` would read the
+    // migrations of whatever directory the tests run in. Vitest runs reylo through the plugins
+    // instead, so that tests and their global setup run the migrations a build of the same config
+    // embeds. A config that inlines every dependency already does.
+    // Vite's own config type has no `test`, which Vitest adds, so the hook takes any config.
+    config(config: object = {}) {
+      const inline = (config as { test?: { server?: { deps?: { inline?: unknown } } } }).test?.server?.deps?.inline === true ? {} : { test: { server: { deps: { inline: ["reylo"] } } } };
+      return { optimizeDeps: { exclude: ["reylo"] }, ...inline };
     },
     configEnvironment() {
       return { optimizeDeps: { exclude: ["reylo"] } };
@@ -501,13 +518,15 @@ export default function reylo() {
         if (!makes(id)) return null;
         // reylo's placeholder takes the project's migrations, for `migrate`.
         if (!id.endsWith(".sql")) {
-          const { code, watched, dirs: listed, warning } = await (await tooling(root)).embeddedModule(root);
+          const { dir, named } = migrationsRoot(given, root);
+          const { code, watched, dirs: listed, warning, error } = await (await tooling(root)).embeddedModule(dir, named);
           if (warning) this.warn(warning);
           for (const file of [...watched, ...listed]) this.addWatchFile(file);
           for (const dir of listed) {
             const key = canonical(dir);
             listers.set(key, (listers.get(key) ?? new Set()).add(id.replace(/\?.*$/, "")));
           }
+          if (error !== undefined) throw new Error(`reylo: ${error}`);
           return { code, map: null };
         }
         if (!dev && this.meta) start(this);
@@ -667,8 +686,12 @@ export default function reylo() {
     // file, which rebuilds it and reruns what imports it, as an edit to a migration does. The
     // placeholder is a module on every platform, where a directory is not: Vite keeps a directory
     // it watches under the path as given, which on Windows is not the path Vitest looks it up by.
-    configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir" | "change", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
-      dev = server.watcher;
+    // The watcher is chokidar's, an EventEmitter, though Vite 8's type of it declares no `emit`, so
+    // the type here leaves it optional for Vite's to fit, and the hook reads it as it is.
+    configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir" | "change", listener: (path: string) => void): unknown; emit?(event: "change", path: string): boolean } }) {
+      const watcher = server.watcher as typeof server.watcher & NonNullable<typeof dev>;
+      const emit = (path: string) => watcher.emit("change", path);
+      dev = watcher;
       if ("options" in server.watcher) polling ||= usesPolling(server.watcher.options);
       let notifying = false;
       const changed = (path: string, directory = false) => {
@@ -685,7 +708,7 @@ export default function reylo() {
           for (const [id, { files, dirs, workspace }] of selectors) {
             if (!files.has(key) && !(directory && dirs.has(dirname(key)))) continue;
             if (directory || manifest) workspace?.invalidate();
-            server.watcher.emit("change", id);
+            emit(id);
           }
         } finally {
           notifying = false;
@@ -694,7 +717,7 @@ export default function reylo() {
       const listed = (path: string, directory: boolean) => {
         changed(path, directory);
         const placeholders = listers.size ? listers.get(canonical(dirname(path))) : undefined;
-        for (const placeholder of placeholders ?? []) server.watcher.emit("change", placeholder);
+        for (const placeholder of placeholders ?? []) emit(placeholder);
       };
       for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, (path) => {
         if (event === "unlink" && path.endsWith(".sql")) {

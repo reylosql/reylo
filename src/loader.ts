@@ -3,7 +3,7 @@
 // order, each parameter's type, the row count the analysis proved), so that the running code reads
 // no file and asks no database. The analysis comes from `src/analyze.ts`, and the module's source
 // text is emitted by the native `reylo` binary (`engine/cli/src/ts_module.rs`, through `reylo
-// engine <database>`'s `emit` op), so every bundler and `reylo generate -g typescript` share one
+// engine <database>`'s `emit` op), so every bundler and `reylo generate:typescript` share one
 // emitter.
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { connect, createServer, type AddressInfo, type Server } from "node:net";
+import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Session } from "../src/analyze.ts";
 import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
@@ -410,6 +410,141 @@ test("Postgres: a window interrupted by a disconnect finishes on a replacement s
   }
 });
 
+/** A proxy in front of the TCP server `url` names, which keeps what its clients send, to count the statements in it and the sends that carried them. */
+async function recording(url: string): Promise<{ url: string; count: (text: string) => number; sends: () => number; close: () => void }> {
+  const { hostname, port } = new URL(url);
+  let sent = "";
+  let sends = 0;
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    const upstream = connect(Number(port), hostname);
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    client.on("data", (bytes: Buffer) => {
+      sends++;
+      sent += bytes.toString("latin1");
+      upstream.write(bytes);
+    });
+    upstream.pipe(client);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const at = new URL(url);
+  at.hostname = "127.0.0.1";
+  at.port = String((server.address() as AddressInfo).port);
+  return {
+    url: at.href,
+    count: (text) => sent.split(text).length - 1,
+    sends: () => sends,
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+/** `reylo engine postgres`, driven as a host drives it: `ask` gives the answers to its requests, which it writes in one write, so that the program has every line of them when it reads the first, as it has the requests a type check sends at once whenever they reach it before it reads. */
+function engineProcess(signal: AbortSignal) {
+  // Stopped with the test, so that one that times out leaves no engine waiting.
+  const child = spawn(nativeBinary(), ["engine", "postgres"], { stdio: ["pipe", "pipe", "inherit"], signal });
+  let buffered = "";
+  const waiting: { done: (answer: any) => void; failed: (error: Error) => void }[] = [];
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      waiting.shift()?.done(JSON.parse(line));
+    }
+  });
+  // An engine that stops fails what it has not answered, rather than leave the test waiting on it.
+  const stopped = (why: string) => {
+    for (const request of waiting.splice(0)) request.failed(new Error(`the engine ${why} with a request unanswered`));
+  };
+  child.on("error", (e) => stopped(`could not start: ${e.message}`));
+  child.on("close", (code, signal) => stopped(`stopped (${code ?? signal})`));
+  child.stdin.on("error", () => {});
+  return {
+    ask: (requests: object[]): Promise<any[]> => {
+      const answers = requests.map(() => new Promise<any>((done, failed) => waiting.push({ done, failed })));
+      child.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+      return Promise.all(answers);
+    },
+    end: () => child.stdin.end(),
+  };
+}
+
+test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
+  // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
+  const proxy = await recording(`${url}?sslmode=disable&options=-c%20datestyle%3DSQL%2CDMY%20-c%20lock_timeout%3D1s`);
+  const statements = [
+    "select id, n from free where n = :n",
+    "select id from free where n + 1 = :n",
+    "select missing from free",
+    "select at from free",
+    "select f.id from free f join held h on h.id = f.n",
+    "insert into held (id) values (:id) returning id",
+    // The same statement twice, as two files can hold it.
+    "select id from free where n + 1 = :n",
+  ];
+  const catalog = "x.indkey[0]";
+  const plans = "explain (verbose, format json, costs off)";
+  type Asked = (p: ReturnType<typeof engineProcess>, runs: object[]) => Promise<any[]>;
+  const oneAtATime: Asked = async (p, runs) => {
+    const answers = [];
+    for (const run of runs) answers.push(...(await p.ask([run])));
+    return answers;
+  };
+  const atOnce: Asked = (p, runs) => p.ask(runs);
+  const answered = async (asked: Asked, texts = statements, options = {}) => {
+    const p = engineProcess(t.signal);
+    try {
+      const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
+      assert.equal(opened.status, "opened", JSON.stringify(opened));
+      const [catalogs, explains, sends] = [proxy.count(catalog), proxy.count(plans), proxy.sends()];
+      const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1, ...options })));
+      assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, sends: proxy.sends() - sends };
+    } finally {
+      p.end();
+    }
+  };
+  try {
+    const alone = await answered(oneAtATime);
+    const together = await answered(atOnce);
+    assert.deepEqual(together.answers, alone.answers);
+    assert.deepEqual(alone.answers.map((answer) => [answer.status, answer.analysis?.diagnostics.length]), [["analysis", 0], ["analysis", 0], ["analysis", 1], ["analysis", 1], ["analysis", 0], ["analysis", 0], ["analysis", 0]]);
+    assert.match(alone.answers[1].analysis.notes.join("\n"), /every row/);
+    assert.match(alone.answers[3].analysis.diagnostics[0].message, /DateStyle/);
+    // Each statement's plan in a transaction of its own, and the catalog of every table they read once.
+    assert.equal(together.explains, alone.explains);
+    assert.equal(alone.explains, 5);
+    assert.equal(alone.catalogs, alone.explains);
+    assert.equal(together.catalogs, 1);
+    // Without plans, the analyses alone: their needs asked together reach the server in fewer sends than one statement's at a time.
+    const [aloneUnplanned, togetherUnplanned] = [await answered(oneAtATime, statements, { scans: false }), await answered(atOnce, statements, { scans: false })];
+    assert.deepEqual(togetherUnplanned.answers, aloneUnplanned.answers);
+    assert.ok(togetherUnplanned.sends < aloneUnplanned.sends, `${togetherUnplanned.sends} sends together, ${aloneUnplanned.sends} one at a time`);
+    // Another session's lock is the statement's own that names its table: the statements queued behind it on the session the lock retired are analyzed on another.
+    const locked = [statements[0]!, "select id from held", statements[1]!];
+    const during = await sql.begin(async (tx: any) => {
+      await tx.unsafe("lock table held in access exclusive mode");
+      return answered(atOnce, locked);
+    });
+    assert.deepEqual(during.answers.map((answer: any) => answer.status), ["analysis", "locked", "analysis"]);
+    assert.deepEqual([during.answers[0], during.answers[2]], [alone.answers[0], alone.answers[1]].map((answer, at) => ({ ...answer, id: [1, 3][at] })));
+  } finally {
+    proxy.close();
+    await drop();
+  }
+});
+
 test("reylo analyze and reylo generate stop waiting on another session's lock at 10 s, as the type check does", { skip: pgLive }, async () => {
   const { url, sql, drop } = await postgresDatabase("reylo_lock_wait_cli", "create table users (id bigint primary key, name text not null)");
   const project = mkdtempSync(join(tmpdir(), "reylo-lock-project-"));
@@ -422,7 +557,7 @@ test("reylo analyze and reylo generate stop waiting on another session's lock at
       // The generator runs under no lock_timeout of its own, so only the engine's bound ends its wait; it reads the schema's fingerprint first, whose catalog functions wait on the same lock. The analysis takes a shorter one from its URL.
       for (const [args, said] of [
         [["analyze", "q.sql", "--url", `${url}?options=-c%20lock_timeout%3D1s`], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
-        [["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
+        [["generate:rust-sqlx", "q.sql", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
       ] as const) {
         const run = spawnSync(nativeBinary(), args, { cwd: project, encoding: "utf8", timeout: 20_000 });
         assert.equal(run.signal, null, `reylo ${args.join(" ")} was still waiting after 20 s`);
