@@ -197,10 +197,10 @@ pub fn postgres_reads(plan: &Value, placeholders: &HashMap<String, String>, cata
         // reads nothing: the scan beneath it reads the rows it changes.
         if let (Some(schema), Some(relation), false) = (node["Schema"].as_str(), node["Relation Name"].as_str(), node["Node Type"] == "ModifyTable") {
             let alias = node["Alias"].as_str().unwrap_or(relation);
-            let mut conditions: Vec<String> = Vec::new();
+            let mut conditions: Vec<reylo_engine_core::types::Condition> = Vec::new();
             let mut add = |text: &str| {
                 for conjunct in conjuncts(text) {
-                    let condition = column_first(&unqualified(&written(&conjunct, placeholders), alias));
+                    let condition = condition(&conjunct, alias, placeholders);
                     if !conditions.contains(&condition) {
                         conditions.push(condition);
                     }
@@ -230,6 +230,61 @@ pub fn postgres_reads(plan: &Value, placeholders: &HashMap<String, String>, cata
     }
     walk(plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan), placeholders, catalog, &mut out);
     out
+}
+
+/// One conjunct of a read's conditions, of the table named `alias`: its text, and the comparison it
+/// is where it compares one of the table's columns, read with Postgres's parser.
+fn condition(conjunct: &str, alias: &str, placeholders: &HashMap<String, String>) -> reylo_engine_core::types::Condition {
+    let sql = column_first(&unqualified(&written(conjunct, placeholders), alias));
+    #[allow(unused_mut)]
+    let mut condition = reylo_engine_core::types::Condition { sql, ..Default::default() };
+    #[cfg(feature = "postgres")]
+    {
+        if let Some((column, op, operand)) = own_comparison(conjunct, alias) {
+            use reylo_engine_postgres::conditions::Side;
+            condition.column = Some(column);
+            condition.op = Some(op);
+            match operand {
+                None => {}
+                Some(Side::Param(n)) => {
+                    let written = placeholders.get(&format!("${n}")).cloned().unwrap_or_else(|| format!("${n}"));
+                    condition.param = Some(written.strip_prefix(':').map_or(written.clone(), String::from));
+                }
+                Some(Side::Column { qualifier: Some(q), name }) if q != alias => condition.value = Some(format!("{q}.{name}")),
+                Some(Side::Column { name, .. }) => condition.value = Some(name),
+                Some(Side::Sql(text)) => condition.value = Some(unqualified(&written(&text, placeholders), alias)),
+            }
+        }
+    }
+    condition
+}
+
+/// The column of the table named `alias` a condition compares, the operator with that column on
+/// its left, and what it is compared with: `$1 = i.org_id` is `org_id`, `=` and `$1`. None where
+/// the condition is no comparison of one of the table's columns, or one whose operator has no
+/// mirror to put the column first with.
+#[cfg(feature = "postgres")]
+fn own_comparison(conjunct: &str, alias: &str) -> Option<(String, String, Option<reylo_engine_postgres::conditions::Side>)> {
+    use reylo_engine_postgres::conditions::{comparison, Side};
+    let c = comparison(conjunct)?;
+    let own = |side: &Side| match side {
+        Side::Column { qualifier, name } if qualifier.as_deref().is_none_or(|q| q == alias) => Some(name.clone()),
+        _ => None,
+    };
+    if let Some(column) = own(&c.left) {
+        return Some((column, c.op, c.right));
+    }
+    let column = c.right.as_ref().and_then(own)?;
+    let mirror = match c.op.as_str() {
+        "=" => "=",
+        "<>" => "<>",
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        _ => return None,
+    };
+    Some((column, mirror.to_string(), Some(c.left)))
 }
 
 /// The indexes whose every entry a scan's rows come from: an index scan's own, and a bitmap
@@ -1364,7 +1419,7 @@ mod tests {
     }
 
     fn reads(plan: &Value, names: &[&str], catalog: &PgCatalog) -> Vec<(String, Vec<String>)> {
-        postgres_reads(plan, &placeholders(names), catalog).into_iter().map(|r| (r.table, r.conditions)).collect()
+        postgres_reads(plan, &placeholders(names), catalog).into_iter().map(|r| (r.table, r.conditions.into_iter().map(|c| c.sql).collect())).collect()
     }
 
     fn read(table: &str, conditions: &[&str]) -> (String, Vec<String>) {
@@ -1397,6 +1452,21 @@ mod tests {
         // A string or a quoted name holding a parenthesis or ` AND ` splits nothing.
         let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "notes", "Schema": "public", "Alias": "My Notes", "Filter": "((\"My Notes\".body = 'a AND (b'::text) AND (\"My Notes\".\"x AND y\" = $1))"}}]);
         assert_eq!(reads(&plan, &["x"], &catalog()), [read("public.notes", &["body = 'a AND (b'::text", "\"x AND y\" = :x"])]);
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn a_condition_on_the_tables_own_column_says_its_column_operator_and_operand() {
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "invoices", "Schema": "public", "Alias": "i", "Filter": "(($1 = i.org_id) AND (i.deleted_at IS NULL) AND ((i.status)::text = 'paid'::text) AND (i.expires_at > now()) AND (o.id = i.org_id) AND ((i.org_id = $1) OR (i.cents = 0)))"}}]);
+        let conditions: Vec<Value> = postgres_reads(&plan, &placeholders(&["org_id"]), &catalog()).remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+        assert_eq!(conditions, [
+            json!({"sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id"}),
+            json!({"sql": "deleted_at IS NULL", "column": "deleted_at", "op": "IS NULL"}),
+            json!({"sql": "(status)::text = 'paid'::text", "column": "status", "op": "=", "value": "'paid'::text"}),
+            json!({"sql": "expires_at > now()", "column": "expires_at", "op": ">", "value": "now()"}),
+            json!({"sql": "org_id = o.id", "column": "org_id", "op": "=", "value": "o.id"}),
+            json!({"sql": "(org_id = :org_id) OR (cents = 0)"}),
+        ]);
     }
 
     #[test]

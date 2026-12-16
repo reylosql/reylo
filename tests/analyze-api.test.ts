@@ -191,8 +191,9 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     ]);
     assert.deepEqual(effects(read), { tables: { "public.users": "read" } });
     // Each read of a table in the statement's plan, with the conditions every row it reads meets.
-    assert.deepEqual(read!.capabilities!.reads, [{ table: "public.users", conditions: ["id = :id"] }]);
-    assert.deepEqual(triggered!.capabilities!.reads, [{ table: "public.jobs", conditions: ["id = :id"] }]);
+    const byId = { sql: "id = :id", column: "id", op: "=", param: "id" };
+    assert.deepEqual(read!.capabilities!.reads, [{ table: "public.users", conditions: [byId] }]);
+    assert.deepEqual(triggered!.capabilities!.reads, [{ table: "public.jobs", conditions: [byId] }]);
     assert.equal(begin!.capabilities!.reads, undefined);
     // A view reads the tables it is made of.
     assert.deepEqual(effects(view), { tables: { "public.posts": "read", "public.titles": "read", "public.users": "read" } });

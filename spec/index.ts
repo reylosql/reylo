@@ -544,7 +544,7 @@ export interface Capabilities {
   session?: true;
   /** Reaches past the connection and the data: the server's settings (`ALTER SYSTEM`, `SET GLOBAL`), another session (`NOTIFY`, ending a backend), a file or the network. */
   external?: true;
-  /** Each read of a table in the database's own plan of the statement, with the conditions every row it reads meets: a statement whose read of `public.invoices` lists `org_id = :org_id` reads only rows of that org there. Absent where no plan was read, so a table in `tables` that no read names may be read under any condition. Postgres only, from the generic plan `reylo lint` reads. */
+  /** Each read of a table in the database's own plan of the statement, with the conditions every row it reads meets: a read of `public.invoices` whose conditions hold `org_id = :org_id` reads only that org's rows. Absent where no plan was read, so a table in `tables` that no read names may be read under any condition. Postgres only, from the generic plan `reylo lint` reads. */
   reads?: TableRead[];
 }
 
@@ -555,6 +555,20 @@ export type Access = "read" | "readlock" | "write";
 export interface TableRead {
   /** The table, qualified as in `tables`: a partition's read names its partitioned table. */
   table: string;
-  /** Each condition the database applies to every row it reads here, one conjunct each, written as the database writes it, the table's own columns unqualified and each parameter as the statement names it (`deleted_at IS NULL`, `org_id = :org_id`). A partial index's predicate the read relies on is one too. */
-  conditions: string[];
+  /** Each condition the database applies to every row read here, one conjunct each. A partial index's predicate the read relies on is one too. */
+  conditions: Condition[];
+}
+
+/** A condition every row of a read meets. Where it compares one of the table's columns, `column`, `op` and `param` or `value` say how: `org_id = :org_id` is `org_id`, `=` and the parameter `org_id`. */
+export interface Condition {
+  /** The condition as the database writes it, the table's own columns unqualified and each parameter as the statement names it: `deleted_at IS NULL`, `(org_id = :org_id) OR (cents = 0)`. */
+  sql: string;
+  /** The table's column the condition compares. */
+  column?: string;
+  /** The operator, with `column` on its left, as the database names it: `=`, `<>`, `>`, `~~` for `LIKE`, `= ANY` against an array's elements, `IS NULL`, `IS NOT NULL`. */
+  op?: string;
+  /** The parameter `column` is compared with, by its name. */
+  param?: string;
+  /** Anything else `column` is compared with, as the database writes it: `now()`, `'paid'::text`, another table's column (`o.id`). */
+  value?: string;
 }

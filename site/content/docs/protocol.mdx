@@ -401,7 +401,15 @@ export interface Capabilities {
   transaction?: true;
   session?: true;
   external?: true;
-  reads?: { table: string; conditions: string[] }[]; // Postgres
+  reads?: { table: string; conditions: Condition[] }[]; // Postgres
+}
+
+export interface Condition {
+  sql: string;     // e.g. "org_id = :org_id"
+  column?: string; // the table's column it compares
+  op?: string;     // e.g. "=", ">", "IS NULL", with column on its left
+  param?: string;  // the parameter it's compared with
+  value?: string;  // or anything else, e.g. "now()"
 }
 
 export interface Diagnostic {
