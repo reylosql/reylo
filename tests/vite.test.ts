@@ -270,7 +270,7 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
 // An app or test package of a workspace runs the migrations another package owns, which the
 // plugin's `project` option names, relative to Vite's root; a project there with no migrations
 // fails the build.
-test("reylo/vite takes the migrations of the project its project option names, and fails the build where it names none", async () => {
+test("reylo/vite takes the migrations of the project its project option names, and fails the build where it names none", async (t) => {
   const { db, app } = workspace();
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   const load = (plugin: ReturnType<typeof reylo>) => plugin.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder) as Promise<{ code: string } | null>;
@@ -285,7 +285,9 @@ test("reylo/vite takes the migrations of the project its project option names, a
   const rolldown = reylo({ project: "../../packages/db" });
   rolldown.options({ cwd: app });
   assert.match((await load(rolldown))?.code ?? "", /^export const embedded = \[\{"name":"init\.sql"/);
-  // The next build of the same plugin, with no working directory of its own, reads the process's.
+  // The next build of the same plugin, with no working directory of its own, reads the process's,
+  // here a directory of the fixture's from which the relative path names none.
+  t.mock.method(process, "cwd", () => join(db, "reylo"), { times: 1 });
   rolldown.options({});
   await assert.rejects(load(rolldown), /which is not a directory/);
   const vite = reylo({ project: "../../packages/db" });
