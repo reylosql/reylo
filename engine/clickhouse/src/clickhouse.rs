@@ -1281,6 +1281,21 @@ fn unvalued(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, colum
 /// The rows of an `INSERT … VALUES` that are each checked: a statement of more is checked by its first.
 const ROWS_CHECKED: usize = 32;
 
+/// What the server is asked of a row of VALUES, but for the number in each stand-in's comment
+/// ([`crate::tree::mark`]): the row's text between its placeholders, and each placeholder's type,
+/// where it stands and how long its comment is. The server reads past a comment in a type's name,
+/// so it answers two rows of one shape alike, with each parameter written any one way.
+fn shape<'a>(body: &'a str, lexed: &Lexed, parameters: &'a Parameters, (start, end): (usize, usize)) -> (Vec<(&'a str, &'a Named, Position, usize)>, &'a str) {
+    let mut from = start;
+    let mut held = Vec::new();
+    let first = lexed.placeholders.partition_point(|p| p.start < start);
+    for (k, p) in lexed.placeholders.iter().enumerate().skip(first).take_while(|(_, p)| p.end <= end) {
+        held.push((&body[from..p.start], &parameters.types[k], parameters.positions[k], crate::tree::mark(k).len()));
+        from = p.end;
+    }
+    (held, &body[from..end])
+}
+
 /// Where the refusal of a value a write computes points.
 #[derive(Clone, Copy)]
 enum Spot {
@@ -1457,7 +1472,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // Whether the text reads as the SELECT it is checked as.
     let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
     // Asked with the rest, where which rows are asked does not wait on the table's columns.
-    let early = values.is_none().then(|| (asked_as(&columns, &[], false), asked_as(&first, &[], false)));
+    let early = values.is_none().then(|| asked_as(&columns, &[], false));
     // The session's settings that change what a conversion gives: asked where one may bear on a value.
     let conversions = (!lexed.placeholders.is_empty()).then(|| host.query(CONVERSION_SETTINGS, Vec::new(), Scope::Session));
     let parsed = match parsed? {
@@ -1822,34 +1837,56 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         Some(into) => into.iter().any(|(_, described)| by_type(described)),
         None => of_table.as_ref().is_some_and(|rows| rows.iter().any(|row| by_type(&text(row, 1)))),
     };
-    let rows: Vec<(usize, usize)> = values.map(|(_, rows)| rows.iter().copied().filter(|&(start, end)| reads_as_select(body, lexed, &code, start, end)).take(ROWS_CHECKED).collect()).unwrap_or_default();
-    let (as_columns, as_first) = early.unwrap_or_else(|| (asked_as(&columns, &rows, by_column), asked_as(&first, &rows, by_column)));
-    // Each question is one the server takes with the parameters written one way or the other.
+    let mut rows: Vec<(usize, usize)> = values.map(|(_, rows)| rows.iter().copied().filter(|&(start, end)| reads_as_select(body, lexed, &code, start, end)).take(ROWS_CHECKED).collect()).unwrap_or_default();
+    // Of the rows of one shape, the first is asked for all: the server answers each alike, and
+    // where it refuses them, the first is the one whose refusal is the statement's.
+    let mut shapes = Vec::with_capacity(rows.len());
+    rows.retain(|&row| {
+        let of = shape(body, lexed, parameters, row);
+        let new = !shapes.contains(&of);
+        if new {
+            shapes.push(of);
+        }
+        new
+    });
+    // Each question is one the server takes with the parameters written one way or another: each
+    // where a value goes a column, or, where the server refuses that, each its first constant, or,
+    // where it refuses that too, any later one of every parameter at once, since a value may have
+    // been computed with.
     let mut failed: Vec<(usize, DbError)> = Vec::new();
-    let count = as_columns.len();
-    for (i, (one, other)) in as_columns.into_iter().zip(as_first).enumerate() {
-        if let (Err(e), Err(_)) = (one?, other?) {
+    for (i, answer) in early.unwrap_or_else(|| asked_as(&columns, &rows, by_column)).into_iter().enumerate() {
+        if let Err(e) = answer? {
             failed.push((i, e));
         }
     }
-    if !failed.is_empty() {
-        // A value may have been computed with: each later value of every parameter at once.
-        let later: Vec<Vec<Lazy<Described>>> = (1..most).map(|j| asked_as(&parameters.joint(j), &rows, by_column)).collect();
-        let mut taken = vec![false; count];
-        for answers in later {
-            for (i, answer) in answers.into_iter().enumerate() {
-                taken[i] |= answer?.is_ok();
+    for constants in [0..1, 1..most] {
+        if failed.is_empty() {
+            break;
+        }
+        // Each refused question, asked again with every parameter its constant numbered `j`.
+        let again: Vec<Vec<Lazy<Described>>> = constants
+            .map(|j| {
+                let texts = questions(&parameters.joint(j), &rows, by_column);
+                failed.iter().map(|&(i, _)| ask(texts[i].clone())).collect()
+            })
+            .collect();
+        let mut taken = vec![false; failed.len()];
+        for answers in again {
+            for (t, answer) in answers.into_iter().enumerate() {
+                taken[t] |= answer?.is_ok();
             }
         }
-        if let Some((i, e)) = failed.iter().find(|(i, _)| !taken[*i]) {
-            let message = parameters.authored(sql, lexed, &message_of(e));
-            return refuse(vec![match rows.get(*i) {
-                // A row of VALUES, at the row: its `(` to its `)`.
-                Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
-                None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
-                None => whole(sql, message, 6, e.code.clone()),
-            }]);
-        }
+        let mut taken = taken.into_iter();
+        failed.retain(|_| taken.next() == Some(false));
+    }
+    if let Some((i, e)) = failed.first() {
+        let message = parameters.authored(sql, lexed, &message_of(e));
+        return refuse(vec![match rows.get(*i) {
+            // A row of VALUES, at the row: its `(` to its `)`.
+            Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
+            None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
+            None => whole(sql, message, 6, e.code.clone()),
+        }]);
     }
     // A statement the server takes. A value it writes with a parameter is held by nothing where
     // the text does not say its column,
@@ -3783,6 +3820,116 @@ mod tests {
         let sql = "INSERT INTO t (id, v) VALUES (1, 5), (2, nonexistent + 1)";
         let unknown = run(sql, &variant);
         assert_eq!(unknown.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect::<Vec<_>>(), ["(2, nonexistent + 1)"]);
+    }
+
+    /// A server whose table `t` has the columns `a UInt64` and `b UInt8`, and that refuses each
+    /// question `refuses` names, with an error that names the first stand-in the question holds,
+    /// as a server's names the value it fails on. Each question it is asked is logged in `asked`.
+    fn rows_table<'a>(asked: &'a std::cell::RefCell<Vec<String>>, refuses: &'a dyn Fn(&str) -> bool) -> impl Fn(&str) -> Result<Vec<Vec<Value>>, DbError> + 'a {
+        move |sent| {
+            asked.borrow_mut().push(sent.to_string());
+            match sent {
+                "DESCRIBE TABLE `t`" => Ok(vec![vec![json!("a"), json!("UInt64"), json!("")], vec![json!("b"), json!("UInt8"), json!("")]]),
+                _ if refuses(sent) => {
+                    let at = sent.find("materialize(").or(sent.find("CAST(")).unwrap_or(0);
+                    let stand_in = &sent[at..at + sent[at..].find("*/')").map_or(0, |end| end + 4)];
+                    let stand_in = if stand_in.starts_with("materialize(") { format!("{stand_in})") } else { stand_in.to_string() };
+                    Err(error(&format!("Code: 70. DB::Exception: Cannot convert {stand_in}. (CANNOT_CONVERT_TYPE) (version 26.9)"), "70"))
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_one_shape_are_checked_by_the_first_of_them() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let pipelines = || asked.borrow().iter().filter(|s| s.starts_with(PIPELINE)).cloned().collect::<Vec<_>>();
+        let none = |_: &str| false;
+        let row = |k: usize| format!("materialize(defaultValueOfTypeName('UInt64 /*reylo {k}*/')), materialize(defaultValueOfTypeName('UInt8 /*reylo {}*/'))", k + 1);
+        // Twelve rows of one shape, whatever their parameters are named, are asked two questions: one
+        // for the rows whose comments' numbers have one digit and one for those with two, since a
+        // longer question may run into a limit a shorter one does not. No constant is asked of a
+        // row the server takes with its parameters columns.
+        let rows: Vec<String> = (0..12).map(|i| format!("({{a{i}:UInt64}}, {{b{}:UInt8}})", i % 3)).collect();
+        let sql = format!("INSERT INTO t (a, b) VALUES {}", rows.join(", "));
+        assert!(run(&sql, &rows_table(&asked, &none)).diagnostics.is_empty());
+        assert_eq!(pipelines(), [0, 10].map(|k| format!("{PIPELINE}INSERT INTO t (a, b) SELECT {}", row(k))));
+        // A row's text is its shape's, its spaces and its comments included, a value it computes
+        // too, and so is each parameter's type and where it stands: a repeated parameter is one of
+        // its type like any other.
+        asked.borrow_mut().clear();
+        let sql = "INSERT INTO t (a, b) VALUES ({a:UInt64}, {b:UInt8}), ({g:UInt64}, toUInt8({h:UInt8})), ({i:UInt64}, toUInt8({j:UInt8})), ({a:UInt64}, {b:UInt8}), ({c:UInt64},{d:UInt8} /* d */)";
+        let computes = |sent: &str| match sent.strip_prefix(DESCRIBE).or(sent.strip_prefix(TREE)) {
+            Some(select) if select.starts_with("SELECT\n(") => Ok(written(&[("UInt8", true), ("UInt8", true)], sent).unwrap_or_default()),
+            _ => rows_table(&asked, &none)(sent),
+        };
+        let analysis = run(sql, &computes);
+        assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+        assert_eq!(pipelines().iter().map(|s| s.split("/*reylo ").nth(1).unwrap().split("*/").next().unwrap().to_string()).collect::<Vec<_>>(), ["0", "2", "8"]);
+        // Rows past the first that are checked, of any shape, are checked by nothing: a refusal
+        // in the 32nd row is found, and one in the 33rd is not.
+        let refuses = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("nonexistent");
+        for (bad, found) in [(30, true), (31, true), (32, false)] {
+            let rows: Vec<String> = (0..36).map(|i| if i == bad { format!("({{x{i}:UInt64}}, nonexistent)") } else { format!("({{a{i}:UInt64}}, {{b{i}:UInt8}})") }).collect();
+            let sql = format!("INSERT INTO t (a, b) VALUES {}", rows.join(", "));
+            let analysis = run(&sql, &rows_table(&asked, &refuses));
+            let at: Vec<&str> = analysis.diagnostics.iter().map(|d| &sql[d.start..d.start + d.length]).collect();
+            assert_eq!(at, if found { vec![format!("({{x{bad}:UInt64}}, nonexistent)")] } else { Vec::new() }, "row {bad}");
+        }
+    }
+
+    #[test]
+    fn a_question_the_server_refuses_is_asked_again_with_constants_and_no_other() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let pipelines = || asked.borrow().iter().filter(|s| s.starts_with(PIPELINE)).cloned().collect::<Vec<_>>();
+        // The second row, of a shape of its own, is refused with its parameters columns and taken
+        // with their first constants, which no other row is asked with.
+        let column_two = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("materialize(defaultValueOfTypeName('UInt64 /*reylo 2*/'))");
+        let sql = "INSERT INTO t (a, b) VALUES ({a0:UInt64}, {b0:UInt8}), ({a1:UInt64},{b1:UInt8}), ({a2:UInt64}, {b2:UInt8})";
+        assert!(run(sql, &rows_table(&asked, &column_two)).diagnostics.is_empty());
+        let sent = pipelines();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[2], format!("{PIPELINE}INSERT INTO t (a, b) SELECT CAST(1, 'UInt64 /*reylo 2*/'),CAST(1, 'UInt8 /*reylo 3*/')"));
+        // Refused every way, it is asked with each later constant, and refused at the row, with the
+        // server's error to the question of its parameters as columns, in its own parameter's name.
+        asked.borrow_mut().clear();
+        let two = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("/*reylo 2*/");
+        let refused = run(sql, &rows_table(&asked, &two));
+        assert_eq!(refused.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.as_str(), d.code)).collect::<Vec<_>>(), [("({a1:UInt64},{b1:UInt8})", "Cannot convert {a1:UInt64}. (CANNOT_CONVERT_TYPE)", 6)]);
+        let sent = pipelines();
+        assert_eq!(sent.len(), 2 + WHOLE.len(), "{sent:?}");
+        assert!(sent[2..].iter().all(|s| s.contains("/*reylo 2*/") && !s.contains("materialize(")), "{sent:?}");
+        // Of rows of one shape that the server refuses, the first is the statement's error, named by its own parameter.
+        asked.borrow_mut().clear();
+        let sql = "INSERT INTO t (a, b) VALUES ({a0:UInt64}, 1), ({a1:UInt64}, nonexistent), ({a2:UInt64}, nonexistent), ({a3:UInt64}, nonexistent)";
+        let unknown = |sent: &str| sent.starts_with(PIPELINE) && sent.contains("nonexistent");
+        let first = run(sql, &rows_table(&asked, &unknown));
+        assert_eq!(first.diagnostics.iter().map(|d| (&sql[d.start..d.start + d.length], d.message.as_str())).collect::<Vec<_>>(), [("({a1:UInt64}, nonexistent)", "Cannot convert {a1:UInt64}. (CANNOT_CONVERT_TYPE)")]);
+        assert!(pipelines().iter().all(|s| !s.contains("/*reylo 2*/") && !s.contains("/*reylo 3*/")), "{:?}", pipelines());
+        // A statement checked whole is asked with constants only where the server refuses its columns.
+        asked.borrow_mut().clear();
+        let none = |_: &str| false;
+        assert!(run("DELETE FROM t WHERE a = {a:UInt64}", &rows_table(&asked, &none)).diagnostics.is_empty());
+        assert!(!asked.borrow().iter().any(|s| s.contains("CAST(")), "{:?}", asked.borrow());
+        asked.borrow_mut().clear();
+        let columns = |sent: &str| sent.starts_with(DESCRIBE) && sent.contains("materialize(");
+        assert!(run("DELETE FROM t WHERE a = {a:UInt64}", &rows_table(&asked, &columns)).diagnostics.is_empty());
+        assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nSELECT 1 FROM t WHERE a = CAST(1, 'UInt64 /*reylo 0*/')\n)"), "{:?}", asked.borrow());
+        // Where VALUES reads a value by its column's type, each shape's row is described alone, and the statement still built whole.
+        asked.borrow_mut().clear();
+        let variant = |sent: &str| {
+            asked.borrow_mut().push(sent.to_string());
+            match sent {
+                "DESCRIBE TABLE `t`" => Ok(vec![vec![json!("id"), json!("UInt8"), json!("")], vec![json!("v"), json!("Variant(String, UInt64)"), json!("")]]),
+                _ => Ok(Vec::new()),
+            }
+        };
+        let sql = "INSERT INTO t (id, v) VALUES ({i0:UInt8}, 'x'), ({i1:UInt8}, 'x'), ({i2:UInt8}, 'x')";
+        assert!(run(sql, &variant).diagnostics.is_empty());
+        let sent = asked.borrow();
+        assert_eq!(sent.iter().filter(|s| s.starts_with("DESCRIBE (\nSELECT")).collect::<Vec<_>>(), ["DESCRIBE (\nSELECT materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x'\n)"]);
+        assert!(sent.iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO t (id, v) VALUES (materialize(defaultValueOfTypeName('UInt8 /*reylo 0*/')), 'x'), (materialize(defaultValueOfTypeName('UInt8 /*reylo 1*/')), 'x'), (materialize(defaultValueOfTypeName('UInt8 /*reylo 2*/')), 'x')"), "{sent:?}");
     }
 
     #[test]
