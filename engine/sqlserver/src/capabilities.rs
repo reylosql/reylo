@@ -34,7 +34,9 @@ use std::collections::{HashMap, HashSet};
 /// through (none for a name of the batch's, whose `root` and `kind` the row carries), `access` 3 an
 /// indexed view's rows, which a write keeps up and which reads its tables, and `unread` why what it
 /// reaches is unknown: `server` (a linked server's), `database` (another database's) or
-/// `unresolved` (no object of the name).
+/// `unresolved` (no object of the name). An object's type is the catalog's, and a system object's,
+/// which the database's catalog does not list, its base type, which for a synonym would be its
+/// object's.
 pub const CATALOG: &str = "with roots as ( \
       select cast(r.name as nvarchar(4000)) as name, r.access, r.kind, \
         case when parsename(r.name, 4) is not null or (parsename(r.name, 3) is not null and parsename(r.name, 3) <> db_name()) then null else object_id(r.name) end as id, \
@@ -71,10 +73,12 @@ pub const CATALOG: &str = "with roots as ( \
         e.unread, cast(null as nvarchar(4000)), -1, w.depth + 1 \
       from walk w join edges e on e.from_id = w.id \
       where w.depth < 16 and (e.on_write = 0 or w.access = 2)) \
-    select w.id, w.via, w.access, w.unread, w.root, w.kind, cast(objectpropertyex(w.id, 'BaseType') as nvarchar(4)), object_schema_name(w.id), object_name(w.id), \
-      case when objectpropertyex(w.id, 'BaseType') in ('V', 'FN', 'IF', 'TF') then object_definition(w.id) end, objectproperty(w.id, 'IsMSShipped'), \
+    select w.id, w.via, w.access, w.unread, w.root, w.kind, t.type, object_schema_name(w.id), object_name(w.id), \
+      case when t.type in ('V', 'FN', 'IF', 'TF') then object_definition(w.id) end, objectproperty(w.id, 'IsMSShipped'), \
       coalesce(parsename(w.root, 2), schema_name()), parsename(w.root, 1) \
-    from walk w option (maxrecursion 64)";
+    from walk w left join sys.objects o on o.object_id = w.id \
+      cross apply (select cast(coalesce(o.type, cast(objectpropertyex(w.id, 'BaseType') as char(2))) as nvarchar(4)) as type) t \
+    option (maxrecursion 64)";
 
 /// What the batch may do, or `None` for a statement the engine refused, of which it says nothing.
 pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
