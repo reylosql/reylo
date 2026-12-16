@@ -2239,6 +2239,16 @@ pub(crate) fn figured_name(rt: &ResTarget) -> Option<String> {
     figure(rt.val.as_deref()?).map(|(name, _)| name)
 }
 
+/// The name the result column carries for certain: its alias, or the one the port of `FigureColname`
+/// figures at full strength (a column's, a function's, a construct's own). A weaker one (a cast's
+/// type, `case`) stands where the port reads no name for the operand, which Postgres may.
+pub(crate) fn certain_name(rt: &ResTarget) -> Option<String> {
+    if !rt.name.is_empty() {
+        return Some(rt.name.clone());
+    }
+    figure(rt.val.as_deref()?).filter(|(_, strength)| *strength == 2).map(|(name, _)| name)
+}
+
 /// The name Postgres gives a target with no alias, as its `FigureColname` does for the
 /// expressions a constructor target is: a function's own name, `coalesce`, a cast's operand's
 /// name before the type's, and a scalar subquery's column's. `?column?` where it finds none.

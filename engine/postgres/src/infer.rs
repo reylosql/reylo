@@ -1355,8 +1355,9 @@ fn groups_formed_from_rows(s: &SelectStmt) -> bool {
 }
 
 /// The entries of a select list a GROUP BY may name, anywhere in its grouping sets: the one at a
-/// position (`GROUP BY 2`), and for a bare name each one with that alias or with none, whose name
-/// Postgres derives from its expression (`(regexp_matches(…))[1]::int` goes by `regexp_matches`).
+/// position (`GROUP BY 2`), and for a bare name each one that goes by it, or whose name the build
+/// can't tell for certain ([`crate::jsonshape::certain_name`]), which may be it
+/// (`(regexp_matches(…))[1]::int` goes by `regexp_matches`).
 fn named_entries<'t>(items: &[Node], targets: &'t [Node]) -> Vec<&'t Node> {
     let mut named = Vec::new();
     for item in items {
@@ -1366,7 +1367,7 @@ fn named_entries<'t>(items: &[Node], targets: &'t [Node]) -> Vec<&'t Node> {
             Some(NodeEnum::AConst(_)) => named.extend(integer_literal(item).and_then(|at| usize::try_from(at).ok()?.checked_sub(1)).and_then(|at| targets.get(at))),
             Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => {
                 let Some(NodeEnum::String(name)) = c.fields[0].node.as_ref() else { continue };
-                named.extend(targets.iter().filter(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.name.is_empty() || rt.name == name.sval)));
+                named.extend(targets.iter().filter(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if crate::jsonshape::certain_name(rt).is_none_or(|n| n == name.sval))));
             }
             _ => {}
         }
@@ -6439,6 +6440,7 @@ mod tests {
             // A set-returning call the GROUP BY does not name runs after the grouping.
             "SELECT json_agg(x), generate_series(1, 2) FROM (VALUES (1)) v (x) GROUP BY ()",
             "SELECT json_agg(x), generate_series(1, 2) AS g, x AS k FROM (VALUES (1)) v (x) GROUP BY ROLLUP (k, 3)",
+            "SELECT json_agg(x), generate_series(1, 2), x FROM (VALUES (1)) v (x) GROUP BY ROLLUP (x)",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x) GROUP BY ROLLUP (x)",
             "SELECT json_agg(x) FROM (SELECT count(*) AS x FROM todos) c",
