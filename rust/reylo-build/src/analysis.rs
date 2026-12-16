@@ -437,6 +437,13 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
             Err(other) => return Err(other.to_string()),
         };
         let analysis = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
+        // A session the analysis may have left state on is closed, and the next statement opens a
+        // new one.
+        if reylo_engine::clients::mysql_async::leaves_state(&analysis) {
+            if let Some((conn, _)) = session.conn.take() {
+                let _ = conn.disconnect().await;
+            }
+        }
         if analysis.is_err() {
             // The connection may be what failed: the next statement opens a new one.
             session.conn = None;

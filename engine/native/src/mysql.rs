@@ -179,13 +179,16 @@ impl Connection {
         Ok(())
     }
 
-    /// The connection opened again where the server dropped it, as the old one is.
+    /// The connection opened again, as the old one was, where the server dropped it or an analysis
+    /// may have left state on its session ([`answers::leaves_state`]): the old one is closed, which
+    /// lets go of what it held, as a named lock.
     async fn reopen(&mut self) -> Result<(), Value> {
         let mut conn = connect(&self.url, self.bridge.as_deref()).await?.0;
         if let Some(setup) = &self.setup {
             mysql_async::prelude::Queryable::query_drop(&mut conn, setup).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
         }
-        self.conn = conn;
+        let old = std::mem::replace(&mut self.conn, conn);
+        let _ = tokio::time::timeout(Duration::from_secs(1), old.disconnect()).await;
         self.results = Results::default();
         self.lock_wait = None;
         Ok(())
@@ -202,8 +205,9 @@ impl Connection {
             result = answers::analyze_holding(&mut self.conn, &mut self.results, sql, &mut self.answers).await;
         }
         // A prepare left unanswered: its reply may still come on this connection, which nothing asks
-        // again; the statement's analysis fails with why, and the next request opens another.
-        if unanswered(&result) {
+        // again; the statement's analysis fails with why, and the next request opens another. One
+        // that may have left state on the session is opened again now, or by the next request.
+        if unanswered(&result) || (answers::leaves_state(&result) && self.reopen().await.is_err()) {
             self.stale = true;
         }
         match result {

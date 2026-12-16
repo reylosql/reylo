@@ -110,26 +110,29 @@ pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describ
 /// [`analyze`] over a connection of Reylo's own, which keeps `results` held from one analysis to the
 /// next. Whatever reads text in the session's own character set restores it first, a connection that
 /// replaces this one starts from the default, and a caller that stops waiting gives the connection up.
-///
-/// MySQL's prepare evaluates what it folds of a statement's constant expressions, a call compared
-/// with an integer column or written in an IN or a scalar subquery among them, so a GET_LOCK there
-/// is taken by the describe itself, on this connection, which the type check keeps open, and waited
-/// for where another session holds it, as long as the call says, up to the prepare's deadline. The
-/// connection takes no named lock of its own, so where the statement, or a view it reads, may take
-/// one, or the engine can't say whether it does ([`reylo_engine_core::api::Analysis::does`]), every
-/// named lock it holds is let go of after. A lent connection ([`analyze`]) is its lender's to clean.
+/// One whose analysis may have left state on the session is replaced after it ([`leaves_state`]).
 pub async fn analyze_holding(conn: &mut Conn, results: &mut Results, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
-    let analysis = replay(conn, results, sql, cache).await;
-    let locks = match &analysis {
-        Ok(analysis) => analysis.does.as_ref().is_none_or(|does| does.session),
-        // A connection a prepare left unanswered serves nothing more.
-        Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered => false,
-        Err(_) => true,
-    };
-    if locks {
-        let _ = conn.query_drop("do release_all_locks()").await;
+    replay(conn, results, sql, cache).await
+}
+
+/// Whether an analysis may have left state on its session, which a connection of Reylo's own is
+/// then replaced for, closed rather than kept. MySQL's prepare evaluates what it folds of a
+/// statement's constant expressions, a call compared with an integer column or written in an IN or
+/// a scalar subquery among them, as an optimizer's plan does: a GET_LOCK there is taken by the
+/// describe itself, and waited for where another session holds it, as long as the call says, up to
+/// the prepare's deadline; an assignment sets its variable, which a later statement analyzed on the
+/// session reads, and is planned by. So where the statement, or a view it reads, may do either
+/// ([`reylo_engine_core::api::Analysis::does`]), or the server prepared a statement whose calls the
+/// engine can't read, the session goes. One the server refused ran nothing, and a lent connection
+/// ([`analyze`]) is its lender's.
+pub fn leaves_state(analysis: &Result<Analysis, ReplayError<HostError>>) -> bool {
+    match analysis {
+        Ok(analysis) => match &analysis.does {
+            Some(does) => does.session,
+            None => analysis.diagnostics.is_empty(),
+        },
+        Err(_) => false,
     }
-    analysis
 }
 
 /// The analysis of `sql` over `conn`, with `results` held ([`Results`]).

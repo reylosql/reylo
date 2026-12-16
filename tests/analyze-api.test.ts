@@ -805,7 +805,7 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
   }
 });
 
-test("the type check of a MySQL statement leaves no named lock or insert id behind, and plans only what planning runs nothing of", { skip: mysqlLive }, async () => {
+test("the type check of a MySQL statement leaves no named lock, variable or insert id behind, and plans only what planning runs nothing of", { skip: mysqlLive }, async () => {
   const db = await mysqlDatabase("reylo_analyze_api_plan", `
     create table jobs (id bigint primary key, done bool not null default false, owner varchar(20) not null);
     create view claimable as select id, done from jobs where get_lock('reylo_plan_view', 0) = 1;
@@ -833,8 +833,10 @@ test("the type check of a MySQL statement leaves no named lock or insert id behi
       assert.equal(scanned(analysis.notes), false, sql);
     }
     for (const lock of ["reylo_plan_lock", "reylo_plan_update", "reylo_plan_subquery", "reylo_plan_view"]) assert.equal(await holder(lock), null, lock);
-    const [[insertId]] = (await c.query("select last_insert_id()", [])) as [[unknown]];
-    assert.equal(Number(insertId), 0);
+    // Nor does a variable a prepare assigned outlast its analysis, which the next statement's plan would read.
+    const [[planned, insertId]] = (await c.query("select @planned, last_insert_id()", [])) as [[unknown, unknown]];
+    assert.deepEqual([planned, Number(insertId)], [null, 0]);
+    assert.ok(scanned((await c.analyze("select id from jobs where @planned is null and owner = :owner")).notes));
   } finally {
     await c.close();
     await db.drop();
