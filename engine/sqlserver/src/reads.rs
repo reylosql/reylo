@@ -87,6 +87,8 @@ struct Walk {
     /// Each name in a table's place, with the most done to it.
     named: Vec<(String, Access)>,
     called: Vec<(String, Access)>,
+    /// The names of the functions its expressions call, which are no table's place.
+    scalars: Vec<String>,
     made: Vec<String>,
     /// The WITH queries in scope, a frame for each query that holds some, innermost last: each one's
     /// name, with what it reads.
@@ -233,14 +235,21 @@ fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
 fn names_in(q: &Query) -> Vec<Named> {
     let mut walk = Walk::default();
     let _ = q.visit(&mut walk);
-    walk.named.into_iter().map(|(name, _)| Named { name, called: false }).chain(walk.called.into_iter().map(|(name, _)| Named { name, called: true })).collect()
+    places(walk)
 }
 
 /// The names in a table's place inside a table factor.
 fn names_in_factor(factor: &TableFactor) -> Vec<Named> {
     let mut walk = Walk::default();
     let _ = factor.visit(&mut walk);
-    walk.named.into_iter().map(|(name, _)| Named { name, called: false }).chain(walk.called.into_iter().map(|(name, _)| Named { name, called: true })).collect()
+    places(walk)
+}
+
+/// The names a walk found in a table's place. A function its expressions call is in none: a write
+/// through the query writes no rows of it, and a hint on the query locks none.
+fn places(walk: Walk) -> Vec<Named> {
+    let Walk { named, called, scalars, .. } = walk;
+    named.into_iter().map(|(name, _)| Named { name, called: false }).chain(called.into_iter().filter(|(n, _)| !scalars.contains(n)).map(|(name, _)| Named { name, called: true })).collect()
 }
 
 /// The table functions SQL Server reserves that search a table, which their first argument names.
@@ -428,6 +437,7 @@ impl Visitor for Walk {
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = e {
             if f.name.0.len() > 1 {
+                self.scalars.push(f.name.to_string());
                 self.call(f.name.to_string(), Access::Read);
             }
         }
@@ -635,6 +645,9 @@ mod tests {
             // An alias spelled as its table's name is the table.
             ("update jobs set attempts = attempts + 1 from jobs as jobs", &[("jobs", Write)]),
             ("delete jobs from jobs as jobs where id = 1", &[("jobs", Write)]),
+            // A write through a WITH query writes the tables in its FROM, not the methods it calls.
+            ("with c as (select id from dbo.docs where doc.exist('/a') = 1) delete from c", &[("dbo.docs", Write)]),
+            ("delete d from (select id from dbo.docs where doc.exist('/a') = 1) d", &[("dbo.docs", Write)]),
             // An alias in brackets is the same alias.
             ("update [j] set n = n + 1 from dbo.jobs as [j]", &[("dbo.jobs", Write)]),
             ("delete [j] from dbo.jobs as [j]", &[("dbo.jobs", Write)]),
@@ -653,6 +666,7 @@ mod tests {
         // A WITH query that reads a table with its hints as arguments, or a table function, writes them.
         assert_eq!(reading("with next_job as (select top (1) id from jobs (readpast) order by id) delete from next_job output deleted.id").called, [("jobs".to_string(), Access::Write)]);
         assert_eq!(reading("with x as (select id from dbo.tvf(@p_1)) delete from x").called, [("dbo.tvf".to_string(), Access::Write)]);
+        assert_eq!(reading("with c as (select id from dbo.docs where doc.exist('/a') = 1) delete from c").called, [("doc.exist".to_string(), Access::Read)]);
         assert!(reading("update users set name = 'x'").cascades && reading("delete from users").cascades && !reading("insert into users (id) values (1)").cascades);
     }
 
