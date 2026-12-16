@@ -95,7 +95,7 @@ Runs the generators configured under `generators:` in .reylo.yaml, each with
 its own command and arguments, or an ad-hoc command after `--`.
 
   generators:
-    queries: [generate:typescript, src/queries, --out, src/queries.ts]
+    queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]
     zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
   reylo generate 'queries/*.sql' -- node scripts/gen-zod.ts
 
@@ -104,9 +104,9 @@ With no -g flag, `reylo generate` runs every generator declared under
 `-- <command> [<args>...]` to run one command directly with no .reylo.yaml
 required (using DATABASE_URL or --url).
 
-A command that starts with generate:typescript or generate:rust-sqlx runs that
-built-in generator, as `reylo generate:typescript ...` would from the project's
-directory. Every other command receives a one-shot NDJSON JSON-RPC 2.0
+A command `reylo generate:typescript ...` or `reylo generate:rust-sqlx ...` runs
+that built-in generator, with this reylo, from the project's directory. Every
+other command receives a one-shot NDJSON JSON-RPC 2.0
 `generate` request on stdin carrying `schema` and analyzed `queries` (with
 exact-token `text` parts and `bind` order), writes its own files, and replies
 with one JSON-RPC response line on stdout. Positional paths or globs scope the

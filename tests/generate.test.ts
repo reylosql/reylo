@@ -367,7 +367,7 @@ test("a generators: entry whose command is a built-in runs it beside the other g
     {
       "q/get_user.sql": "select id from users where id = :id\n",
       "gen.mjs": 'import { readFileSync, writeFileSync } from "node:fs";\nconst { params } = JSON.parse(readFileSync(0, "utf8"));\nwriteFileSync("names.txt", params.queries.map((q) => q.file).join("\\n"));\nconsole.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { files: ["names.txt"] } }));\n',
-      ".reylo.yaml": "generators:\n  typescript: [generate:typescript, q, --out, queries.ts]\n  names: [node, gen.mjs]\n",
+      ".reylo.yaml": "generators:\n  typescript: [reylo, generate:typescript, q, --out, queries.ts]\n  names: [node, gen.mjs]\n",
     },
     { sqlite: "create table users (id integer primary key)" },
   );
@@ -380,9 +380,9 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   const one = reylo(root, ["generate", "-g", "typescript"]);
   assert.equal(one.status, 0, one.err);
   assert.equal(existsSync(join(root, "queries.ts")), true);
-  // A generate: command that names no built-in is refused when the project file is read.
-  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [generate:typescipt, q, --out, queries.ts]\n");
+  // A reylo command that is no built-in generator is refused when the project file is read.
+  writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescipt, q, --out, queries.ts]\n");
   const typo = reylo(root, ["generate"]);
   assert.equal(typo.status, 2);
-  assert.match(typo.err, /generator `ts` runs generate:typescipt, which is no built-in generator: use generate:typescript or generate:rust-sqlx/);
+  assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript or reylo generate:rust-sqlx/);
 });

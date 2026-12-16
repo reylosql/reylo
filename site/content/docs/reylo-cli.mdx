@@ -337,7 +337,7 @@ A built-in runs beside your other generators when it's the command of a `generat
 
 ```yaml title=".reylo.yaml"
 generators:
-  queries: [generate:typescript, src/queries, --out, src/queries.ts]
+  queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]
   zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
 ```
 

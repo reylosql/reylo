@@ -327,7 +327,7 @@ generators:
 
 How `generators` behaves:
 
-- **Built-in generators.** A command that starts with `generate:typescript`<Rust> or `generate:rust-sqlx`</Rust> runs that built-in, as `reylo generate:typescript` would from your project root: `queries: [generate:typescript, src/queries, --out, src/queries.ts]`.
+- **Built-in generators.** A command `reylo generate:typescript`<Rust> or `reylo generate:rust-sqlx`</Rust> runs that built-in from your project root, with the same `reylo`: `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`.
 - **Command lists.** Every entry needs a non-empty command list. Reylo expands `${VAR}` and `${VAR:-fallback}` in command arguments, refusing an unset variable only when that generator runs. Each command spawns from your project root with your resolved `.env` environment.
 - **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name (or only those named with `-g`).
 - **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.

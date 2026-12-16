@@ -132,7 +132,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             match project.config.generators.get(name.as_str()) {
                 Some(cmd) => out.push(Target { name: Some(name.as_str()), command: cmd, work_dir: &project.root }),
                 None if BUILTIN_GENERATORS.contains(&name.as_str()) => {
-                    eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a `generators:` entry whose command is [generate:{name}, ...] (reylo generate:{name} --help)");
+                    eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a `generators:` entry whose command is [reylo, generate:{name}, ...] (reylo generate:{name} --help)");
                     return 2;
                 }
                 None => {
@@ -259,13 +259,16 @@ fn available_generators(project: &Project) -> String {
     }
 }
 
-/// The built-in generator a configured command runs, `typescript` for `[generate:typescript, ...]`.
+/// The built-in generator a configured command runs, `typescript` for `[reylo, generate:typescript, ...]`.
 fn builtin(command: &[String]) -> Option<&str> {
-    command.first()?.strip_prefix("generate:")
+    match command {
+        [reylo, sub, ..] if reylo == "reylo" => sub.strip_prefix("generate:"),
+        _ => None,
+    }
 }
 
-/// Runs a `generators:` entry whose command is a built-in generator as that command,
-/// `reylo generate:<name> <args>...`, from the entry's directory, the project's root: the run's
+/// Runs a `generators:` entry whose command is a built-in generator, `reylo generate:<name> <args>...`,
+/// with this reylo, from the entry's directory, the project's root: the run's
 /// positional paths scope only the analysis handed to the other generators, since a built-in writes
 /// one whole file from the files its own arguments name. `url` is the run's `--url`, written out in full.
 fn run_builtin(target: &Target<'_>, url: Option<&str>) -> i32 {
@@ -277,14 +280,14 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>) -> i32 {
         }
     };
     let mut command = Command::new(exe);
-    command.args(target.command).current_dir(target.work_dir).env(crate::matched::MATCHED, "1");
+    command.args(&target.command[1..]).current_dir(target.work_dir).env(crate::matched::MATCHED, "1");
     if let Some(url) = url {
         command.arg("--url").arg(url);
     }
     match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("{} {}: cannot run {}: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"), target.command[0]);
+            eprintln!("{} {}: cannot run {}: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"), target.command[1]);
             1
         }
     }

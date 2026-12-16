@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
-/// when its command starts with `generate:<name>`.
+/// when its command is `[reylo, generate:<name>, ...]`.
 pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -910,7 +910,7 @@ impl Masked {
 }
 
 /// Checks each entry under `generators:`: a non-empty name, a non-empty command list whose program
-/// (`command[0]`) is non-empty, and a `generate:<name>` program that names a built-in generator.
+/// (`command[0]`) is non-empty, and, where that program is `reylo`, a built-in generator after it.
 fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -> Result<(), ConfigError> {
     let section = text.find("generators:").unwrap_or(0);
     let locate = |needle: &str| -> (usize, usize) {
@@ -927,11 +927,12 @@ fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -
             let (start, end) = locate(name);
             return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end, unset: None });
         }
-        if let Some(builtin) = cmd[0].strip_prefix("generate:") {
-            if !BUILTIN_GENERATORS.contains(&builtin) {
-                let (start, end) = locate(&cmd[0]);
-                let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("generate:{b}")).collect();
-                return Err(ConfigError { message: format!("generator `{name}` runs {}, which is no built-in generator: use {}", cmd[0], known.join(" or ")), start, end, unset: None });
+        if cmd[0] == "reylo" {
+            let sub = cmd.get(1).map(String::as_str).unwrap_or("");
+            if !sub.strip_prefix("generate:").is_some_and(|builtin| BUILTIN_GENERATORS.contains(&builtin)) {
+                let (start, end) = locate(if sub.is_empty() { name } else { sub });
+                let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
+                return Err(ConfigError { message: format!("generator `{name}` runs `reylo {sub}`, which is no generator: a generator that runs reylo runs {}", known.join(" or ")), start, end, unset: None });
             }
         }
     }
@@ -1104,12 +1105,14 @@ mod tests {
         assert_eq!(p.generators["zod"], ["node", "scripts/gen-zod.ts", "--out", "src/zod.ts"]);
         assert_eq!(p.generators["py"], ["uvx", "reylo-gen-python", "--banner", "${BANNER}"]);
         // A built-in generator runs as an entry's command, under any name, the built-in's own included.
-        let p = parse("generators:\n  typescript: [generate:typescript, src/queries, --out, src/queries.ts]\n  rust: [generate:rust-sqlx, --out, src/queries.rs]\n").unwrap();
-        assert_eq!(p.generators["typescript"][0], "generate:typescript");
-        assert_eq!(p.generators["rust"][0], "generate:rust-sqlx");
-        // A `generate:` command that names no built-in, and an empty command, are refused.
-        let e = parse("generators:\n  ts: [generate:typescipt, --out, q.ts]\n").unwrap_err();
-        assert!(e.message.contains("no built-in generator") && e.message.contains("generate:typescript"), "{}", e.message);
+        let p = parse("generators:\n  typescript: [reylo, generate:typescript, src/queries, --out, src/queries.ts]\n  rust: [reylo, generate:rust-sqlx, --out, src/queries.rs]\n").unwrap();
+        assert_eq!(p.generators["typescript"][..2], ["reylo", "generate:typescript"]);
+        assert_eq!(p.generators["rust"][..2], ["reylo", "generate:rust-sqlx"]);
+        // A reylo command that is no built-in generator, and an empty command, are refused.
+        for (cmd, sub) in [("[reylo, generate:typescipt, --out, q.ts]", "generate:typescipt"), ("[reylo, analyze, q.sql]", "analyze"), ("[reylo]", "")] {
+            let e = parse(&format!("generators:\n  ts: {cmd}\n")).unwrap_err();
+            assert!(e.message.contains(&format!("runs `reylo {sub}`, which is no generator")) && e.message.contains("reylo generate:typescript or reylo generate:rust-sqlx"), "{}", e.message);
+        }
         let e = parse("generators:\n  empty: []\n").unwrap_err();
         assert!(e.message.contains("non-empty command"), "{}", e.message);
         // Legacy `{ command, options }` mapping form gives a targeted migration error.

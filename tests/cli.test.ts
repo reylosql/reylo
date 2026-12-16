@@ -342,7 +342,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   const help = reylo(project(), ["generate", "--help"]);
   assert.equal(help.status, 0, help.err);
   assert.match(help.out, /^Usage: reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}\[-g <name>\]\.\.\. \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\] \[--url <url>\]\n {22}-- <command>/);
-  assert.match(help.out, /\n {4}queries: \[generate:typescript, src\/queries, --out, src\/queries\.ts\]\n/);
+  assert.match(help.out, /\n {4}queries: \[reylo, generate:typescript, src\/queries, --out, src\/queries\.ts\]\n/);
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
   assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript or reylo generate:rust-sqlx, or pass -- <command>/);
@@ -358,7 +358,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   assert.match(positional.err, /`reylo generate typescript` is now `reylo generate:typescript`/);
   const flagged = reylo(project(), ["generate", ".", "-g", "rust-sqlx"]);
   assert.equal(flagged.status, 2);
-  assert.match(flagged.err, /^reylo generate: -g rust-sqlx is now its own command, reylo generate:rust-sqlx, or a `generators:` entry whose command is \[generate:rust-sqlx, \.\.\.\]/);
+  assert.match(flagged.err, /^reylo generate: -g rust-sqlx is now its own command, reylo generate:rust-sqlx, or a `generators:` entry whose command is \[reylo, generate:rust-sqlx, \.\.\.\]/);
   const mixed = reylo(project(), ["generate", "-g", "zod", "--", "node", "gen.ts"]);
   assert.equal(mixed.status, 2);
   assert.match(mixed.err, /cannot be combined with -g/);
