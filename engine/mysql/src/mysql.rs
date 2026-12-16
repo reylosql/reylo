@@ -37,23 +37,23 @@ pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
 pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(), @@lower_case_table_names from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
 
 /// The views [`VIEWS_QUERY`] answered with, each by its schema and name as `information_schema`
-/// writes them, and the tables of the session's database the statement reads. A name is a view's
-/// only in its own schema, so a table the statement reads is no view for a view of its name in
-/// another database, as `sys` has `metrics` and `session` on every server.
+/// writes them, and the tables the statement reads. A name is a view's only in its own schema, so a
+/// table the statement reads is no view for a view of its name in another database, as `sys` has
+/// `metrics` and `session` on every server.
 #[derive(Debug, Default)]
 pub(crate) struct Views {
     of: Vec<(String, String)>,
     /// The session's database and how the server compares names: none where no view answered, or
     /// no database is in use.
     own: Option<crate::mysql_names::Current>,
-    /// The tables of the session's database the statement reads, as it names them
-    /// ([`crate::mysql_params::tables`]).
-    read: Vec<String>,
+    /// The tables the statement reads, each with the schema it names, `None` for the session's
+    /// database ([`crate::mysql_params::sources`]).
+    read: Vec<(Option<String>, String)>,
 }
 
 impl Views {
     /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
-    pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<String>) -> Views {
+    pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<(Option<String>, String)>) -> Views {
         Views {
             of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
             own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
@@ -64,7 +64,7 @@ impl Views {
     /// The session's views, asked once for a session, for a statement that reads `read`; `None`
     /// where the server refused the query.
     fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
-        let read = read.map(|statement| crate::mysql_params::tables(statement).read).unwrap_or_default();
+        let read = read.map(crate::mysql_params::sources).unwrap_or_default();
         Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
     }
 
@@ -95,16 +95,18 @@ impl Views {
     }
 
     /// Whether a result column may be a view's: a view has the name of the table the prepare
-    /// names, unless the statement reads a table of that name in the session's database, which has
-    /// no view of it. Through a derived table or a WITH query the prepare may name a view another
-    /// view reads beside the outer view's schema, so a table is trusted only where the statement
-    /// itself reads it.
+    /// names, unless the statement reads a table of that schema and name, which has no view of it.
+    /// Through a derived table or a WITH query the prepare may name a view another view reads beside
+    /// the outer view's schema, so a table is trusted only where the statement itself reads it,
+    /// matched only as the server is sure to compare names ([`crate::mysql_names::Current::same`]).
     pub(crate) fn holds(&self, c: &crate::api::MysqlColumn) -> bool {
         let Some(table) = c.org_table.as_deref().filter(|table| !table.is_empty()) else { return false };
-        match (c.schema.as_deref(), &self.own) {
-            (Some(schema), Some(own)) if own.is(schema) && self.read.iter().any(|read| own.same(read, table)) => self.viewed(Some(schema), table),
-            _ => self.viewed(None, table),
-        }
+        let schema = c.schema.as_deref().filter(|schema| !schema.is_empty());
+        let same = |a: &str, b: &str| self.own.as_ref().map_or(a == b, |own| own.same(a, b));
+        let read = schema.is_some_and(|schema| {
+            self.read.iter().any(|(s, t)| same(t, table) && s.as_deref().map_or_else(|| self.own.as_ref().is_some_and(|own| own.is(schema)), |s| same(s, schema)))
+        });
+        self.viewed(if read { schema } else { None }, table)
     }
 }
 
@@ -5374,6 +5376,9 @@ mod tests {
         // A table whose name differs from a view's elsewhere in case alone, or only past ASCII.
         assert_eq!(types("select id, ok from `Session`", own("Session"), others.clone()), "int, tinyint(1)");
         assert_eq!(types("select id, ok from 订单", own("订单"), others.clone()), "int, tinyint(1)");
+        // A table read by its schema, beside a view of its name elsewhere, its schema's or the session's.
+        assert_eq!(types("select id, ok from warehouse.metrics", vec![column("id", 3, 11, "warehouse", "metrics"), column("ok", 1, 1, "warehouse", "metrics")], others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select s.id from app.scores s join other.scores v on v.id = s.id", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
         // Read by its schema, the other database's view is one.
         assert_eq!(types("select id, ok from sys.metrics", vec![column("id", 3, 11, "sys", "metrics"), column("ok", 1, 1, "sys", "metrics")], others), "int | bigint, tinyint");
         // Through a derived table, a view `app.report` that reads `other.summary` names `other`'s
