@@ -48,6 +48,9 @@ const LOCK_WAIT: &str = "set session autocommit = 1, lock_wait_timeout = cast(le
 /// or parameters grow with the statement.
 const TABLES_AT_ONCE: usize = 64;
 
+/// What every use of a [`Connection`]'s connection rests on ([`Connection::fresh`]).
+const OPEN: &str = "a request opens its connection first";
+
 #[derive(Default)]
 pub struct Mysql {
     connections: HashMap<u64, Connection>,
@@ -55,7 +58,9 @@ pub struct Mysql {
 }
 
 struct Connection {
-    conn: Conn,
+    /// None where the last one was spent or lost, until the next request opens another
+    /// ([`Connection::fresh`]).
+    conn: Option<Conn>,
     /// The URL it was opened from, and the token of the host's bridge to a Unix socket, to open it again.
     url: String,
     bridge: Option<String>,
@@ -66,9 +71,6 @@ struct Connection {
     /// Its `character_set_results`, held at NULL from the first analysis to the host's next query
     /// ([`Connection::query`]), which a plan reads under too, and the schema's fingerprint either way.
     results: Results,
-    /// A prepare left unanswered on it, whose reply may yet come: the next request opens another
-    /// connection first ([`Connection::fresh`]).
-    stale: bool,
     /// Whether the server compares table names and aliases without case, `lower_case_table_names` 1
     /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]), once a plan has read it.
     fold: Option<bool>,
@@ -141,14 +143,15 @@ impl Connection {
         if let Some(why) = unplanned(analysis) {
             return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
         }
-        self.results.hold(&mut self.conn).await;
+        self.fresh().await?;
+        self.results.hold(self.conn.as_mut().expect(OPEN)).await;
         let own = match self.kept.take() {
             Some(own) => Some(own),
             None => self.settings().await,
         };
         // Those of the session's own settings the plan sets its own over, where the server took them.
         let mut over = own.map_or_else(Settings::default, |own| Settings { lock_wait: own.lock_wait.filter(|&n| n != 1), row_lock_wait: own.row_lock_wait.filter(|&n| n != 1), format: own.format.filter(|&v| v != 1) });
-        let took = set(&mut self.conn, over.plan()).await.is_ok();
+        let took = set(self.conn.as_mut().expect(OPEN), over.plan()).await.is_ok();
         // A statement is explained only where the session answers in the first version of explain's
         // JSON, as the plan set it or found it, or the server has no other: another's plan wouldn't
         // be read, and on MySQL 8.3 and 8.4 an explain prepared under another keeps it for as long
@@ -157,12 +160,12 @@ impl Connection {
             Some(own) => own.format.is_none_or(|v| v == 1) || took,
             None => !self.formats,
         };
-        let mut planned = if first { plan(&mut self.conn, analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()) }) };
+        let mut planned = if first { plan(self.conn.as_mut().expect(OPEN), analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(UNSET.to_string()) }) };
         if !took {
             over = Settings::default();
         }
         self.kept = own;
-        if let Err(e) = set(&mut self.conn, over).await {
+        if let Err(e) = set(self.conn.as_mut().expect(OPEN), over).await {
             self.kept = None;
             planned = planned.and(Err(answers::failed(e, |m| m)));
         }
@@ -191,7 +194,7 @@ impl Connection {
             if self.fold.is_none() {
                 asked.push("@@lower_case_table_names");
             }
-            match self.conn.query_first::<mysql_async::Row, _>(format!("select {}", asked.join(", "))).await {
+            match self.conn.as_mut().expect(OPEN).query_first::<mysql_async::Row, _>(format!("select {}", asked.join(", "))).await {
                 Ok(row) => {
                     let row = row?;
                     let mut values = (0..asked.len()).map(|i| row.get_opt::<u64, _>(i).and_then(Result::ok));
@@ -244,72 +247,74 @@ impl Connection {
     /// [`Connection::rows`], once over the connection as it is.
     async fn read(&mut self, text: String, own: bool) -> mysql_async::Result<Vec<Vec<Value>>> {
         if own {
-            self.results.restore(&mut self.conn).await?;
+            self.results.restore(self.conn.as_mut().expect(OPEN)).await?;
         }
-        rows(&mut self.conn, text).await
+        rows(self.conn.as_mut().expect(OPEN), text).await
     }
 
     /// Whether the connection is gone, after a call failed with something other than the server's
     /// answer: mysql_async tells a lost connection apart from no other failure, so it is asked.
     async fn lost(&mut self) -> bool {
-        self.conn.ping().await.is_err()
-    }
-
-    /// The connection opened again where a prepare left it unanswered ([`Connection::stale`]); until
-    /// that succeeds, every request tries again.
-    async fn fresh(&mut self) -> Result<(), Value> {
-        if self.stale {
-            self.reopen().await?;
-            self.stale = false;
+        match &mut self.conn {
+            Some(conn) => conn.ping().await.is_err(),
+            None => true,
         }
-        Ok(())
     }
 
-    /// The connection opened again, as the old one was, where the server dropped it or an analysis
-    /// may have left state on its session ([`answers::leaves_state`]): the old one is closed, which
-    /// lets go of what it held, as a named lock.
+    /// The connection opened where there is none; until that succeeds, every request tries again.
+    async fn fresh(&mut self) -> Result<(), Value> {
+        match self.conn {
+            Some(_) => Ok(()),
+            None => self.reopen().await,
+        }
+    }
+
+    /// The connection closed, with what its session held, as a named lock.
+    async fn close(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), conn.disconnect()).await;
+        }
+    }
+
+    /// The connection opened again, as the old one was, which is closed first: an account may be held
+    /// to one at a time.
     async fn reopen(&mut self) -> Result<(), Value> {
+        self.close().await;
         let mut conn = connect(&self.url, self.bridge.as_deref()).await?.0;
         if let Some(setup) = &self.setup {
             mysql_async::prelude::Queryable::query_drop(&mut conn, setup).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
         }
-        let old = std::mem::replace(&mut self.conn, conn);
-        let _ = tokio::time::timeout(Duration::from_secs(1), old.disconnect()).await;
+        self.conn = Some(conn);
         self.results = Results::default();
         self.kept = None;
         Ok(())
     }
 
     /// The analysis of one statement over the connection, opened again once where the server
-    /// dropped it; a failure is the answer the program gives for it.
+    /// dropped it, and closed after where the analysis spent it ([`answers::analyze_holding`]); a
+    /// failure is the answer the program gives for it.
     async fn analyze(&mut self, sql: &str) -> Result<Analysis, Value> {
         self.fresh().await?;
         let unanswered = |result: &Result<Analysis, ReplayError<crate::HostError>>| matches!(result, Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Unanswered);
-        let mut result = answers::analyze_holding(&mut self.conn, &mut self.results, sql, &mut self.answers).await;
+        let (mut result, mut spent) = answers::analyze_holding(self.conn.as_mut().expect(OPEN), &mut self.results, sql, &mut self.answers).await;
         if !unanswered(&result) && matches!(result, Err(ReplayError::Host(_))) && self.lost().await {
             self.reopen().await?;
-            result = answers::analyze_holding(&mut self.conn, &mut self.results, sql, &mut self.answers).await;
+            (result, spent) = answers::analyze_holding(self.conn.as_mut().expect(OPEN), &mut self.results, sql, &mut self.answers).await;
         }
-        // A prepare left unanswered: its reply may still come on this connection, which nothing asks
-        // again; the statement's analysis fails with why, and the next request opens another. One
-        // that may have left state on the session is opened again; where the server won't open
-        // another (an account held to one connection), the session keeps on and lets go of every
-        // named lock it holds, which another session would wait on.
-        if unanswered(&result) {
-            self.stale = true;
-        } else if answers::leaves_state(&result) && self.reopen().await.is_err() {
-            let _ = self.conn.query_drop("do release_all_locks()").await;
-        }
-        match result {
+        let answer = match result {
             Ok(analysis) => Ok(analysis),
-            Err(e) if self.stale => Err(crate::failed(&e, false)),
+            Err(e) if matches!(&e, ReplayError::Host(h) if h.kind == HostErrorKind::Unanswered) => Err(crate::failed(&e, false)),
             // Another session's lock: the database answers, and the next analysis asks again. A
             // connection that went while the engine asked: the database cannot be reached.
             Err(e) => {
                 let gone = matches!(&e, ReplayError::Host(h) if h.kind != HostErrorKind::Locked) && self.lost().await;
                 Err(crate::failed(&e, gone))
             }
+        };
+        if spent {
+            self.close().await;
         }
+        answer
     }
 }
 
@@ -408,7 +413,7 @@ impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, fold: None, formats: true, row_locks: true, kept: None }, version })
+        Ok(Session { connection: Connection { conn: Some(conn), url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), fold: None, formats: true, row_locks: true, kept: None }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -416,11 +421,12 @@ impl Session {
         self.connection.answers.clear();
     }
 
-    /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement here runs none of its code.
+    /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. It stays writable, since MySQL refuses to prepare a write in a read-only session, and preparing a statement writes none of its rows.
     pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
         let setup = format!("set session autocommit = 1, lock_wait_timeout = {seconds}");
         self.connection.kept = None;
-        mysql_async::prelude::Queryable::query_drop(&mut self.connection.conn, &setup).await.map_err(|e| e.to_string())?;
+        self.connection.fresh().await.map_err(|answer| Failure::of(&answer).to_string())?;
+        mysql_async::prelude::Queryable::query_drop(self.connection.conn.as_mut().expect(OPEN), &setup).await.map_err(|e| e.to_string())?;
         self.connection.setup = Some(setup);
         Ok(())
     }
@@ -500,7 +506,7 @@ impl Program for Mysql {
                     Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, fold: None, formats: true, row_locks: true, kept: None });
+                        self.connections.insert(self.next, Connection { conn: Some(conn), url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), fold: None, formats: true, row_locks: true, kept: None });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -555,7 +561,9 @@ impl Program for Mysql {
             },
             crate::Op::Close => {
                 if let Some(c) = self.connections.remove(&id) {
-                    let _ = c.conn.disconnect().await;
+                    if let Some(conn) = c.conn {
+                        let _ = conn.disconnect().await;
+                    }
                 }
                 json!({ "status": "ok" })
             }
@@ -835,7 +843,7 @@ mod tests {
 
     /// A count the server keeps of the session's own statements.
     async fn count(connection: &mut Connection, status: &str) -> u64 {
-        let (_, n): (String, u64) = connection.conn.query_first(format!("show session status like '{status}'")).await.unwrap().expect("a count");
+        let (_, n): (String, u64) = connection.conn.as_mut().expect(OPEN).query_first(format!("show session status like '{status}'")).await.unwrap().expect("a count");
         n
     }
 
@@ -971,14 +979,14 @@ mod tests {
         live(|base| async move {
             let url = relay(&base, Some("set session character_set_results = latin1"), None).await;
             let mut connection = Session::open(&url).await.expect("the test server").connection;
-            connection.conn.query_drop("set character_set_results = 'latin1'").await.unwrap();
+            connection.conn.as_mut().expect(OPEN).query_drop("set character_set_results = 'latin1'").await.unwrap();
             assert!(held(&mut connection, "a").await);
             for _ in 0..2 {
                 let failure = connection.query("set @ran = 1".to_string()).await.expect_err("refused");
                 assert!(failure["message"].as_str().unwrap().starts_with("cannot put back the session's character_set_results: "), "{failure}");
                 assert!(held(&mut connection, "b").await);
             }
-            let ran: Option<Option<u64>> = connection.conn.query_first("select @ran").await.unwrap();
+            let ran: Option<Option<u64>> = connection.conn.as_mut().expect(OPEN).query_first("select @ran").await.unwrap();
             assert_eq!(ran, Some(None));
         });
     }
@@ -993,7 +1001,7 @@ mod tests {
                 let mut connection = Session::open(&url).await.expect("the test server").connection;
                 for alias in ["a", "b"] {
                     assert!(!held(&mut connection, alias).await, "{refused}");
-                    let own: Option<String> = connection.conn.query_first("select @@character_set_results").await.unwrap();
+                    let own: Option<String> = connection.conn.as_mut().expect(OPEN).query_first("select @@character_set_results").await.unwrap();
                     assert_eq!(own.as_deref(), Some("utf8mb4"), "{refused}");
                 }
                 assert_eq!(connection.query("select convert('é' using latin1)".to_string()).await.expect("rows"), [[json!("é")]], "{refused}");
@@ -1038,7 +1046,7 @@ mod tests {
                 assert!(held(&mut connection, "b").await);
                 let failure = connection.analyze(stalled).await.expect_err("unanswered");
                 assert!(failure["message"].as_str().unwrap().contains("did not answer"), "{failure}");
-                assert!(connection.stale);
+                assert!(connection.conn.is_none());
                 assert!(held(&mut connection, "c").await);
                 let now = session(&mut connection).await;
                 assert_eq!(now.0, "utf8mb4");
@@ -1104,7 +1112,7 @@ mod tests {
                 let sql = format!("select id from `café` where `{column}` = '{}'", literal.replace('\'', "''"));
                 let analysis = connection.analyze(&sql).await.expect("analyzed");
                 assert_eq!(analysis.diagnostics.len(), 0, "{sql}");
-                let results: Option<Option<String>> = connection.conn.query_first("select @@character_set_results").await.unwrap();
+                let results: Option<Option<String>> = connection.conn.as_mut().expect(OPEN).query_first("select @@character_set_results").await.unwrap();
                 assert_eq!(results, Some(None), "{sql}");
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
@@ -1144,7 +1152,7 @@ mod tests {
                 admin.query_drop(sql).await.unwrap();
             }
             let mut connection = Session::open(&url).await.expect("the test server").connection;
-            let session = connection.conn.id();
+            let session = connection.conn.as_ref().expect(OPEN).id();
             let wide = (0..70).map(|i| format!("select id from wide_{i}{} where n = :n", if i % 7 == 0 { " ignore index (by_n)" } else { "" })).collect::<Vec<_>>().join(" union all ");
             let unindexed: Vec<String> = (0..70).filter(|i| i % 7 != 0).map(|i| format!("MySQL reads every row of wide_{i}: no index serves its filter on n")).collect();
             let unindexed: Vec<&str> = unindexed.iter().map(String::as_str).collect();
@@ -1243,7 +1251,7 @@ mod tests {
             // A session that starts with autocommit off, as a server's default or init_connect may
             // start one: the connection opened again runs with it on.
             session.query("set session autocommit = 0").await.expect("set");
-            admin.query_drop(format!("kill {}", session.connection.conn.id())).await.unwrap();
+            admin.query_drop(format!("kill {}", session.connection.conn.as_ref().expect(OPEN).id())).await.unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed on a connection opened again");
             let (planned, ran) = planned_with(&sent, &mut session.connection, &analysis).await;

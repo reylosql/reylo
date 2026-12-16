@@ -235,14 +235,6 @@ pub(crate) fn flush_locks(sql: &str, opts: Options) -> bool {
     }
 }
 
-/// Whether the statement `sql`, as a session with the default `sql_mode` reads it, assigns a
-/// variable or calls a built-in that leaves state on the session (a named lock, the last insert id),
-/// itself rather than through a view, read off its text, which a statement the server refused has
-/// too: false where the grammar refuses it, as the server's parser then did.
-pub fn sets_session(sql: &str) -> bool {
-    read(sql, Options::default()).is_some_and(|read| read.session)
-}
-
 /// How many tables and views a view's definition, as the server stores it, reads: each is written
 /// with its schema there, and a WITH query's name bare, so the names with a schema are those.
 /// `None` where the grammar refuses the definition.
@@ -474,11 +466,6 @@ mod tests {
         assert!(!explain_runs("describe t", opts));
         assert!(explain_runs("explain analyze select 1", opts));
         assert!(temporary("create temporary table t (a int)", opts));
-        // What a statement sets on its session, read off its text, also where the server refuses it.
-        assert!(sets_session("select id from jobs where id = get_lock('jobs', 0) order by ow"));
-        assert!(sets_session("select id from jobs where id = (@v := 9)"));
-        assert!(!sets_session("select id from jobs where owner = ? order by ow"));
-        assert!(!sets_session("select id from jobs where"));
         assert!(temporary("drop temporary table t", opts));
         assert!(!temporary("create table t (a int)", opts));
     }

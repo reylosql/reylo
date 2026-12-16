@@ -362,6 +362,24 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     } else {
         (dialect, read, past_bounds)
     };
+    // What the statement does beside its rows, off the tree as the session reads it, where the engine
+    // reads the statement as the server does, and through the views it reads, whatever schema each is
+    // of: nothing where it can't be read, as a command's isn't here. Every read after the analysis (its
+    // errors, whether it writes nothing, its capabilities) and the host take it from here, the host
+    // for a statement refused below too: MySQL folds a comparison before it resolves the names after
+    // it, so a prepare it refuses may have run some of the statement.
+    let read_does = read.as_ref().filter(|_| misread.is_none() && !matches!(statement, lex::Statement::Command(_))).and_then(|_| crate::does::read(&reading, dialect.options()));
+    // From the tree as the session reads the statement, also where it reads some part of it
+    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
+    let tables = read.as_ref().map(crate::mysql_params::tables);
+    let does = match (&read_does, &read, &tables) {
+        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
+            Some(others) => crate::errors::through_views(read_does.does(kind(Some(statement))), tables, &others, host)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let refusal = |diagnostic: Diagnostic| Some(Analysis { does: does.clone(), ..crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![diagnostic]) });
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
     let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
@@ -391,7 +409,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         };
         let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
         // Refused as the database refuses a statement: it fails the build, and nothing is typed.
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
+        return refusal(Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None });
     }
     let raw = match raw {
         Ok(r) => r,
@@ -403,7 +421,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() });
         }
     };
     // Where the engine's lexer and the server part text from code differently, a placeholder of
@@ -415,7 +433,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             raw.params.len(),
             rewritten.order.len()
         );
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None }]));
+        return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None });
     }
     // A command (DDL, a session setting, SHOW, EXPLAIN) has no tree to read: the prepare says what
     // it takes and returns, and nothing says where a column comes from, so each may be NULL. One
@@ -423,7 +441,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let lex::Statement::Command(kind) = statement {
         if raw.columns.is_empty() && MAY_RETURN_ROWS.contains(&kind.as_str()) {
             let message = format!("MySQL does not describe the rows of {} before it runs, so they cannot be typed", kind.to_ascii_uppercase());
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None });
         }
         let columns: Vec<Column> = raw
             .columns
@@ -737,25 +755,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => (Cardinality::Many, Some(misread.unwrap_or_else(|| "the engine could not parse the statement, so nothing bounds its rows".into()))),
     };
     let targets = read.as_ref().and_then(result_targets);
-    // What it does beside its rows, off the tree as the session reads it, where the engine reads
-    // the statement as the server does: its errors, whether it writes nothing and its capabilities
-    // read it.
-    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
     // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
     // them; a statement whose locks the reading could not give takes no clauses.
     let locks = read_does.as_ref().map(|read| read.locks);
-    // From the tree as the session reads the statement, also where it reads some part of it
-    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
-    let tables = read.as_ref().map(crate::mysql_params::tables);
-    // What it does through the views it reads too, whatever schema each is of, which every read
-    // after the analysis and a host's plan take from here: nothing where one can't be read.
-    let does = match (read_does, &parsed, &tables) {
-        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
-            Some(others) => crate::errors::through_views(read_does.does(kind), tables, &others, host)?,
-            None => None,
-        },
-        _ => None,
-    };
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,

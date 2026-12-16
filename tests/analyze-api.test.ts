@@ -808,40 +808,72 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
 test("the type check of a MySQL statement leaves no named lock, variable or insert id behind, and plans only what planning runs nothing of", { skip: mysqlLive }, async () => {
   const db = await mysqlDatabase("reylo_analyze_api_plan", `
     create table jobs (id bigint primary key, done bool not null default false, owner varchar(20) not null);
-    create view claimable as select id, done from jobs where get_lock('reylo_plan_view', 0) = 1;
+    create view claimable as select id, done from jobs where get_lock('reylo_plan', 0) = 1;
+    create view locked_jobs as select id, done, owner from jobs where id = get_lock('reylo_plan', 0);
     create function owner_of(n bigint) returns varchar(20) deterministic return 'x';
   `);
   const c = await (await engine("mysql")).open(db.url);
+  const strict = await (await engine("mysql")).open(db.url);
   try {
-    const holder = async (lock: string) => ((await db.rows(`select is_used_lock('${lock}') as holder`)) as { holder: unknown }[])[0]!.holder;
     const scanned = (notes: string[] | undefined) => (notes ?? []).some((note) => note.startsWith("MySQL reads every row of jobs"));
+    /** The analysis of `sql`, once it is seen, before another can replace the session, to have left nothing on it. */
+    const clean = async (sql: string, on = c) => {
+      const analysis = await on.analyze(sql);
+      const [lock] = (await db.rows("select is_used_lock('reylo_plan') as holder")) as { holder: unknown }[];
+      const [[planned, insertId]] = (await on.query("select @planned, last_insert_id()", [])) as [[unknown, unknown]];
+      assert.deepEqual([lock!.holder, planned, Number(insertId)], [null, null, 0], sql);
+      return analysis;
+    };
     // MySQL's optimizer evaluates what it can of a statement's expressions, and of a view's it
     // reads, as it plans, and its prepare what it folds of a comparison with a column or a
     // subquery: a statement that calls none of what leaves state behind is planned.
-    assert.ok(scanned((await c.analyze("select id from jobs where owner = :owner")).notes));
+    assert.ok(scanned((await clean("select id from jobs where owner = :owner")).notes));
     for (const sql of [
-      "select id from jobs where owner = :owner and get_lock('reylo_plan_lock', 0) = 1",
-      "update jobs set done = true where id = get_lock('reylo_plan_update', 0)",
-      "select id from jobs where id in (select get_lock('reylo_plan_subquery', 0))",
+      "select id from jobs where owner = :owner and get_lock('reylo_plan', 0) = 1",
+      "update jobs set done = true where id = get_lock('reylo_plan', 0)",
+      "select id from jobs where id in (select get_lock('reylo_plan', 0))",
       "select id from jobs where owner = :owner and id = (@planned := 9)",
       "select id from jobs where owner = :owner and id = last_insert_id(41)",
       "select id from claimable where done",
+      "select id from locked_jobs where done",
       "select id from jobs where owner = owner_of(1)",
     ]) {
-      const analysis = await c.analyze(sql);
+      const analysis = await clean(sql);
       assert.deepEqual(analysis.diagnostics, [], sql);
       assert.equal(scanned(analysis.notes), false, sql);
     }
-    // A statement MySQL refuses may have run some of itself first: it folds a comparison before it
-    // resolves the names after it, as an ORDER BY's being typed.
-    for (const sql of ["select id from jobs where id = get_lock('reylo_plan_refused', 0) order by ow", "select id from jobs where id = (@refused := 9) order by ow"]) {
-      assert.notDeepEqual((await c.analyze(sql)).diagnostics, [], sql);
+    // A statement refused may have run some of itself first: MySQL folds a comparison before it
+    // resolves the names after it, as an ORDER BY's being typed, and Reylo refuses some it prepared.
+    for (const from of ["jobs where id = get_lock('reylo_plan', 0)", "jobs where id = (@planned := 9)", "locked_jobs"]) {
+      for (const key of ["ow", ":col"]) {
+        const sql = `select id from ${from} order by ${key}`;
+        assert.notDeepEqual((await clean(sql)).diagnostics, [], sql);
+      }
     }
-    for (const lock of ["reylo_plan_lock", "reylo_plan_update", "reylo_plan_subquery", "reylo_plan_view", "reylo_plan_refused"]) assert.equal(await holder(lock), null, lock);
-    // Nor does a variable a prepare assigned outlast its analysis, which the next statement's plan would read.
-    const [[planned, refused, insertId]] = (await c.query("select @planned, @refused, last_insert_id()", [])) as [[unknown, unknown, unknown]];
-    assert.deepEqual([planned, refused, Number(insertId)], [null, null, 0]);
-    assert.ok(scanned((await c.analyze("select id from jobs where @planned is null and owner = :owner")).notes));
+    // The statement is read as the session reads it, where a backslash escapes no quote.
+    await strict.query("set session sql_mode = 'NO_BACKSLASH_ESCAPES'", []);
+    assert.notDeepEqual((await clean("select id from jobs where owner = 'C:\\' and id = get_lock('reylo_plan', 0) order by ow", strict)).diagnostics, []);
+    // Nor does one analysis change how the next statement is planned.
+    assert.ok(scanned((await clean("select id from jobs where @planned is null and owner = :owner")).notes));
+  } finally {
+    await c.close();
+    await strict.close();
+    await db.drop();
+  }
+});
+
+test("a MySQL session is replaced only where a prepare may have left something on it", { skip: mysqlLive }, async () => {
+  const db = await mysqlDatabase("reylo_analyze_api_kept", "create table jobs (id bigint primary key, owner varchar(20) not null)");
+  const c = await (await engine("mysql")).open(db.url);
+  try {
+    const session = async () => Number(((await c.query("select connection_id()", [])) as [[unknown]])[0][0]);
+    const first = await session();
+    // Text being typed, which MySQL's parser or Reylo refuses before any of it runs, or whose names
+    // aren't there yet, keeps the connection, a session's call in it or not.
+    for (const sql of ["select id from jobs where", "select id from jobs where owner = 'x", "select id from jobs where id = get_lock('reylo_kept', 0) and", "select id from jobs order by ow", "select id from jobs where owner = :owner", "call nothing()"]) await c.analyze(sql);
+    assert.equal(await session(), first);
+    await c.analyze("select id from jobs where id = get_lock('reylo_kept', 0)");
+    assert.notEqual(await session(), first);
   } finally {
     await c.close();
     await db.drop();
