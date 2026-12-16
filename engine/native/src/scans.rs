@@ -929,6 +929,9 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Why a MySQL plan in another version of explain's JSON than the first says nothing.
+pub const MYSQL_UNREAD: &str = "in another version of explain's JSON than the first, which isn't read";
+
 /// The scans of a MySQL plan, `explain format=json`'s answer, read in the order the catalog answers
 /// what each needs ([`MysqlPlan`]). MySQL plans with the parameters' values, and reads every row of
 /// a table by `"access_type": "ALL"`, or `"index"` for an index read end to end, with its condition
@@ -945,15 +948,17 @@ pub fn mysql(plan: &Value, fold: bool) -> MysqlPlan {
     if plan.get("query_block").is_some() {
         mysql_node(plan, &mut read);
     } else {
-        read.unchecked = Some("in another version of explain's JSON than the first, which isn't read".to_string());
+        read.unchecked = Some(MYSQL_UNREAD.to_string());
     }
     read
 }
 
 /// A table's, a database's or an alias's name as the server compares it: where `fold`, a server
-/// whose `lower_case_table_names` is 1 or 2, which compares them without case, in lower case, as it
-/// writes each in a plan's conditions and in its rewritten statement, while the plan's `table_name`
-/// keeps the statement's own spelling and the catalog the one the table was made with.
+/// whose `lower_case_table_names` is 1 or 2, which compares them without case, in lower case. Such a
+/// server writes each in lower case in a plan's conditions and its rewritten statement, while the
+/// plan's `table_name` keeps the statement's own spelling and the catalog the one the table was made
+/// with, so every name the reader compares is held to this one rule, and none to MySQL's own case
+/// table, which is older Unicode.
 pub fn mysql_name(name: &str, fold: bool) -> String {
     if fold { name.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect() } else { name.to_string() }
 }
@@ -1005,11 +1010,12 @@ impl MysqlPlan {
     /// The scans, each table read whole as `aliases` names it, held to its indexes: `leading` maps
     /// a table's indexes to their first column.
     pub fn planned(self, aliases: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
+        let fold = self.fold;
         let scans = self.whole.into_iter().filter_map(|whole| {
             let key = whole.table(aliases)?;
             let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
             // Served as the condition's AND's and OR's nest ([`mysql_served`]).
-            if mysql_served(&whole.condition, &whole.name, &firsts) {
+            if mysql_served(&whole.condition, &whole.name, &firsts, fold) {
                 return None;
             }
             let columns = unique(whole.refs.iter().filter(|(t, _, indexable)| *t == whole.name && *indexable).map(|(_, c, _)| c.clone()).collect());
@@ -1034,7 +1040,7 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan) {
             }
             if let (Some(name), Some("ALL" | "index"), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
                 let (written, name) = (name.to_string(), mysql_name(name, read.fold));
-                let refs = mysql_columns(condition);
+                let refs = mysql_columns(condition, read.fold);
                 if refs.iter().any(|(t, _, indexable)| *t == name && *indexable) {
                     read.whole.push(MysqlWhole { written, name, condition: condition.to_string(), refs });
                 }
@@ -1048,17 +1054,17 @@ fn mysql_node(node: &Value, read: &mut MysqlPlan) {
 /// Whether an index serves a MySQL condition, read as its `and`'s and `or`'s nest, as [`served`]
 /// reads Postgres's: an `and` where one serves any term, an `or` where one serves every branch that
 /// compares a column of the table, a comparison where an index starts with its column.
-fn mysql_served(condition: &str, table: &str, firsts: &[&String]) -> bool {
+fn mysql_served(condition: &str, table: &str, firsts: &[&String], fold: bool) -> bool {
     let ors = mysql_split(condition, " or ");
     if ors.len() > 1 {
-        let reading: Vec<&str> = ors.into_iter().filter(|b| mysql_columns(b).iter().any(|(t, _, i)| t == table && *i)).collect();
-        return !reading.is_empty() && reading.iter().all(|b| mysql_served(b, table, firsts));
+        let reading: Vec<&str> = ors.into_iter().filter(|b| mysql_columns(b, fold).iter().any(|(t, _, i)| t == table && *i)).collect();
+        return !reading.is_empty() && reading.iter().all(|b| mysql_served(b, table, firsts, fold));
     }
     let ands = mysql_split(condition, " and ");
     if ands.len() > 1 {
-        return ands.iter().any(|t| mysql_served(t, table, firsts));
+        return ands.iter().any(|t| mysql_served(t, table, firsts, fold));
     }
-    mysql_columns(condition).iter().any(|(t, c, i)| t == table && *i && firsts.contains(&c))
+    mysql_columns(condition, fold).iter().any(|(t, c, i)| t == table && *i && firsts.contains(&c))
 }
 
 /// A MySQL condition's parts at its top level, its parentheses dropped, split at a word (` or `).
@@ -1106,7 +1112,7 @@ const MYSQL_BEFORE: [&str; 6] = [" = ", " < ", " > ", " <= ", " >= ", " <=> "];
 /// bare as an index serves ([`MYSQL_AFTER`]): `` `db`.`t`.`c` ``, or `` `t`.`c` `` in a condition
 /// MySQL writes without the database. A column MySQL tests only `is not null`, which it adds itself
 /// to a join's columns, is none of the statement's conditions.
-fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
+fn mysql_columns(condition: &str, fold: bool) -> Vec<(String, String, bool)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -1140,7 +1146,7 @@ fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
             if names.len() >= 2 && !after.starts_with(" is not null") {
                 let before = &condition[..began];
                 let indexable = MYSQL_AFTER.iter().any(|op| condition[end..].starts_with(op)) || MYSQL_BEFORE.iter().any(|op| before.ends_with(op));
-                out.push((names[names.len() - 2].clone(), names[names.len() - 1].clone(), indexable));
+                out.push((mysql_name(&names[names.len() - 2], fold), names[names.len() - 1].clone(), indexable));
                 spans.push((began, end));
             }
             names.clear();

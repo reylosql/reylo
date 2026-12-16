@@ -60,9 +60,10 @@ struct Connection {
     /// connection first ([`Connection::fresh`]).
     stale: bool,
     /// Whether the server compares table names and aliases without case, `lower_case_table_names` 1
-    /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]).
-    fold: bool,
-    /// Whether the server has `explain_json_format_version` ([`Settings::format`]).
+    /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]), once a plan has read it.
+    fold: Option<bool>,
+    /// Whether the server has `explain_json_format_version` ([`Settings::format`]), until it says it
+    /// hasn't.
     formats: bool,
     /// The session's settings as the last plan found them and left them ([`Connection::scans`]),
     /// while nothing else may have set them: nothing the engine runs between plans does, and the
@@ -115,15 +116,18 @@ impl Connection {
         self.results.hold(&mut self.conn).await;
         let own = match self.kept.take() {
             Some(own) => Some(own),
-            None if self.formats => self.conn.query_first::<(u64, u64), _>("select @@session.lock_wait_timeout, @@session.explain_json_format_version").await.ok().flatten().map(|(n, v)| Settings { lock_wait: Some(n), format: Some(v) }),
-            None => self.conn.query_first::<u64, _>("select @@session.lock_wait_timeout").await.ok().flatten().map(|n| Settings { lock_wait: Some(n), format: None }),
+            None => self.settings().await,
         };
         // Those of the session's own settings the plan sets its own over, where the server took them.
         let mut over = own.map_or_else(Settings::default, |own| Settings { lock_wait: own.lock_wait.filter(|&n| n != 1), format: own.format.filter(|&v| v != 1) });
-        if set(&mut self.conn, over.plan()).await.is_err() {
+        let took = set(&mut self.conn, over.plan()).await.is_ok();
+        // A session left in another version of explain's JSON isn't explained: its plan wouldn't be
+        // read, and on MySQL 8.3 and 8.4 an explain prepared under that version keeps it for as long
+        // as the driver keeps the statement prepared.
+        let mut planned = if took || over.format.is_none() { plan(&mut self.conn, analysis, self.fold == Some(true)).await } else { Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(crate::scans::MYSQL_UNREAD.to_string()) }) };
+        if !took {
             over = Settings::default();
         }
-        let mut planned = plan(&mut self.conn, analysis, self.fold).await;
         self.kept = own;
         if let Err(e) = set(&mut self.conn, over).await {
             self.kept = None;
@@ -134,6 +138,36 @@ impl Connection {
             Err(e) => {
                 let gone = e.kind != HostErrorKind::Locked && self.lost().await;
                 Err(crate::failed(&ReplayError::Host(e), gone))
+            }
+        }
+    }
+
+    /// The session's settings a plan sets for itself ([`Settings`]), in one query, and on the first
+    /// plan the server's `lower_case_table_names` ([`Connection::fold`]) with them; none where the
+    /// server didn't answer. A server that refuses `explain_json_format_version`, as one before MySQL
+    /// 8.3 does, is asked without it from then on.
+    async fn settings(&mut self) -> Option<Settings> {
+        loop {
+            let mut asked = vec!["@@session.lock_wait_timeout"];
+            if self.formats {
+                asked.push("@@session.explain_json_format_version");
+            }
+            if self.fold.is_none() {
+                asked.push("@@lower_case_table_names");
+            }
+            match self.conn.query_first::<mysql_async::Row, _>(format!("select {}", asked.join(", "))).await {
+                Ok(row) => {
+                    let row = row?;
+                    let mut values = (0..asked.len()).map(|i| row.get_opt::<u64, _>(i).and_then(Result::ok));
+                    let lock_wait = values.next().flatten();
+                    let format = if self.formats { values.next().flatten() } else { None };
+                    if self.fold.is_none() {
+                        self.fold = Some(values.next().flatten().is_some_and(|n| n != 0));
+                    }
+                    return lock_wait.map(|n| Settings { lock_wait: Some(n), format });
+                }
+                Err(mysql_async::Error::Server(_)) if self.formats => self.formats = false,
+                Err(_) => return None,
             }
         }
     }
@@ -297,7 +331,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate:
 /// A connection to the MySQL server a URL names, as the program opens one, refused where the
 /// server is MariaDB, and the server's `version()`, which the open asks for that check.
 pub async fn open(url: &str) -> Result<(Conn, String), Failure> {
-    connect(url, None).await.map(|(conn, version, _)| (conn, version)).map_err(|answer| Failure::of(&answer))
+    connect(url, None).await.map_err(|answer| Failure::of(&answer))
 }
 
 /// The statements of one command line's run, analyzed over one connection, which keeps the engine's
@@ -310,9 +344,9 @@ pub struct Session {
 
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
-        let (mut conn, version, fold) = connect(url, None).await.map_err(|answer| Failure::of(&answer))?;
+        let (mut conn, version) = open(url).await?;
         let setup = lock_wait(&mut conn).await;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, fold, formats: formats(&version), kept: None }, version })
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup, results: Results::default(), stale: false, fold: None, formats: true, kept: None }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -401,10 +435,10 @@ impl Program for Mysql {
                 let url = request["url"].as_str().unwrap_or_default();
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
-                    Ok((mut conn, version, fold)) => {
+                    Ok((mut conn, version)) => {
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, fold, formats: formats(&version), kept: None });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: crate::lasting(), setup, results: Results::default(), stale: false, fold: None, formats: true, kept: None });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -499,7 +533,7 @@ fn closed(id: u64) -> Value {
 /// A connection to the MySQL server a URL names, refused where the server is MariaDB. Where the URL
 /// is the host's bridge to a Unix socket (src/host-url.ts), the login carries the bridge's `token`
 /// as a connection attribute, which is how the bridge knows it from any other local process's.
-async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String, bool), Value> {
+async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Value> {
     let mut opts = parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
     if let Some(token) = bridge {
         opts = OptsBuilder::from_opts(opts).connect_attribute(BRIDGE_ATTRIBUTE, token).into();
@@ -509,9 +543,7 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String, bool)
         Ok(Err(e)) => return Err(failure(&e)),
         Ok(Ok(conn)) => conn,
     };
-    // Its version, which tells MariaDB apart, and whether it compares table names without case
-    // ([`Connection::fold`]).
-    let (version, fold) = conn.query_first::<(Option<String>, u64), _>("select version(), @@lower_case_table_names").await.map_err(|e| failure(&e))?.unwrap_or_default();
+    let version: Option<String> = conn.query_first("select version()").await.map_err(|e| failure(&e))?;
     if let Some(server) = mariadb(version.as_deref().unwrap_or_default()) {
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
@@ -526,13 +558,7 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String, bool)
             let _ = conn.query_drop("set session character_set_results = utf8mb4").await;
         }
     }
-    Ok((conn, version.unwrap_or_default(), fold != 0))
-}
-
-/// Whether a server of this `version()` has `explain_json_format_version`, which MySQL 8.3 added.
-fn formats(version: &str) -> bool {
-    let mut numbers = version.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
-    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (8, 3)
+    Ok((conn, version.unwrap_or_default()))
 }
 
 /// The server a `version()` names where it is MariaDB, as src/connection.ts's `notMysql` reads it.
@@ -665,12 +691,6 @@ mod tests {
         assert_eq!(mariadb("8.4.6").as_deref(), None);
         assert_eq!(mariadb("5.5.5-10.11.6-MariaDB-0+deb12u1").as_deref(), Some("MariaDB 10.11.6"));
         assert_eq!(mariadb("11.4.2-MariaDB").as_deref(), Some("MariaDB 11.4.2"));
-    }
-
-    #[test]
-    fn a_server_from_mysql_8_3_has_a_version_of_explains_json() {
-        let has = ["8.0.38", "8.2.0", "8.3.0", "8.4.11", "8.4.8-Vitess", "9.7.4", "26.10.0", "5.7.44-log"].map(formats);
-        assert_eq!(has, [false, false, true, true, true, true, true, false]);
     }
 
     #[test]
@@ -1026,7 +1046,7 @@ mod tests {
                 assert_eq!(results, Some(None), "{sql}");
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
-                assert_eq!(planned, plan(&mut plain, &analysis, connection.fold).await.expect("planned"), "{sql}");
+                assert_eq!(planned, plan(&mut plain, &analysis, connection.fold == Some(true)).await.expect("planned"), "{sql}");
             }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
@@ -1201,7 +1221,7 @@ mod tests {
             let mut session = Session::open(&url).await.expect("the test server");
             let number = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).expect("a number");
             let sets = |ran: &[String]| ran.iter().filter(|s| s.starts_with("set session")).cloned().collect::<Vec<_>>();
-            let asked = |ran: &[String]| ran.iter().any(|s| s == "select @@session.lock_wait_timeout, @@session.explain_json_format_version");
+            let asked = |ran: &[String]| ran.iter().any(|s| s.starts_with("select @@session.lock_wait_timeout, @@session.explain_json_format_version"));
             // The version the host sets, and what each plan after it sets and puts back. Only the
             // first asks the session what its settings are.
             let second = ["set session lock_wait_timeout = 1, explain_json_format_version = 1", "set session lock_wait_timeout = 8, explain_json_format_version = 2"].as_slice();
