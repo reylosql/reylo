@@ -113,9 +113,11 @@ set_arm_where.sql: many () -> { m: int4? }
 set_arms.sql: many () -> { m: int4, j: json }
 set_returning_source.sql: one () -> { s: int8?, j: json int32[]? }
 srf_group_alias.sql: many () -> { s: int8?, g: int4? }
+srf_group_figured_name.sql: many () -> { s: int8?, regexp_matches: text(¬NUL)? }
 srf_group_key.sql: many () -> { s: int8?, j: json int32[]? }
 srf_group_key_source.sql: one () -> { s: int8?, j: json int32[]? }
 srf_group_position.sql: many () -> { s: int8?, g: int4? }
+srf_output_beside_key.sql: many () -> { s: int8, g: int4, k: int4? }
 srf_output_only.sql: many () -> { s: int8, g: int4 }
 subquery_order_agg.sql: one () -> { s: int8? }
 ungrouped.sql: one () -> { s: int8?, a: numeric?, lo: int4?, hi: int4?, every: bool?, ids: int4[]?, j: json int32[]?, jb: jsonb int32[]? }

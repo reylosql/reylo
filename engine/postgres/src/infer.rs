@@ -1354,6 +1354,27 @@ fn groups_formed_from_rows(s: &SelectStmt) -> bool {
     !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set)
 }
 
+/// The entries of a select list a GROUP BY may name, anywhere in its grouping sets: the one at a
+/// position (`GROUP BY 2`), and for a bare name each one that goes by it, or whose name the build
+/// can't figure ([`crate::jsonshape::figured_name`]), which may be it (`(regexp_matches(…))[1]`
+/// goes by `regexp_matches`).
+fn named_entries<'t>(items: &[Node], targets: &'t [Node]) -> Vec<&'t Node> {
+    let mut named = Vec::new();
+    for item in items {
+        match item.node.as_ref() {
+            Some(NodeEnum::GroupingSet(set)) => named.extend(named_entries(&set.content, targets)),
+            Some(NodeEnum::RowExpr(row)) => named.extend(named_entries(&row.args, targets)),
+            Some(NodeEnum::AConst(_)) => named.extend(integer_literal(item).and_then(|at| usize::try_from(at).ok()?.checked_sub(1)).and_then(|at| targets.get(at))),
+            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => {
+                let Some(NodeEnum::String(name)) = c.fields[0].node.as_ref() else { continue };
+                named.extend(targets.iter().filter(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if crate::jsonshape::figured_name(rt).is_none_or(|n| n == name.sval))));
+            }
+            _ => {}
+        }
+    }
+    named
+}
+
 /// A WITH query a bare name in a FROM may read, and its body where that alone decides its rows: a
 /// SELECT of a WITH that is not RECURSIVE.
 #[derive(Clone, Copy)]
@@ -1386,15 +1407,7 @@ impl<'a> RowProof<'a> {
     /// row, and its items are crossed. `around` holds the WITH queries of the SELECTs around it, the
     /// innermost last.
     fn keeps_a_row(&self, s: &'a SelectStmt, around: &[Cte<'a>]) -> bool {
-        fn names_output(item: &Node, targets: &[Node]) -> bool {
-            match item.node.as_ref() {
-                Some(NodeEnum::GroupingSet(set)) => set.content.iter().any(|i| names_output(i, targets)),
-                Some(NodeEnum::RowExpr(row)) => row.args.iter().any(|i| names_output(i, targets)),
-                _ => crate::jsonshape::names_output(item, targets),
-            }
-        }
-        let named = || s.group_clause.iter().any(|g| names_output(g, &s.target_list));
-        if s.where_clause.is_some() || !self.one_value(&s.group_clause) || (named() && !self.one_value(&s.target_list)) {
+        if s.where_clause.is_some() || !self.one_value(&s.group_clause) || !named_entries(&s.group_clause, &s.target_list).into_iter().all(|t| one_value(t, Dialect::Postgres, self.trust)) {
             return false;
         }
         let mut scope = around.to_vec();
@@ -6406,6 +6419,7 @@ mod tests {
             "SELECT sum(1) GROUP BY ()",
             // A set-returning call the GROUP BY does not name runs after the grouping.
             "SELECT json_agg(x), generate_series(1, 2) FROM (VALUES (1)) v (x) GROUP BY ()",
+            "SELECT json_agg(x), generate_series(1, 2) AS g, x AS k FROM (VALUES (1)) v (x) GROUP BY ROLLUP (k, 3)",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x)",
             "SELECT json_agg(x) FROM (VALUES (1), (2)) v (x) GROUP BY ROLLUP (x)",
             "SELECT json_agg(x) FROM (SELECT count(*) AS x FROM todos) c",
@@ -6448,6 +6462,7 @@ mod tests {
             "SELECT json_agg(x), generate_series(1, 0) AS g FROM (VALUES (1)) v (x) GROUP BY GROUPING SETS ((), (2))",
             "SELECT json_agg(y) FROM (SELECT 1 AS y FROM (VALUES (1)) v (x) GROUP BY generate_series(1, 0)) s",
             "SELECT json_agg(x), generate_series(1, 0) AS g FROM (VALUES (1)) v (x) GROUP BY ROLLUP (g)",
+            "SELECT json_agg(x), (regexp_matches('abc', '([0-9]+)'))[1] FROM (VALUES (1)) v (x) GROUP BY ROLLUP (regexp_matches)",
             "WITH todos (n) AS (VALUES (1)) SELECT json_agg(n) FROM public.todos",
             "WITH RECURSIVE v (x) AS (VALUES (1)) SELECT json_agg(x) FROM v",
             "SELECT json_agg(n) FROM todos HAVING count(*) >= 0",
