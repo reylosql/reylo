@@ -60,3 +60,7 @@ CREATE TABLE t1_1097 (c0 Array(Int32)) ENGINE = Memory;
 CREATE TABLE t2_tuple (c0 UInt8) ENGINE = Memory;
 
 -- server_clock.sql: a condition on now(), which the server computes as it reads the statement, takes the choice to the aggregate in the morning and past it in the afternoon, so the type check can't count on the aggregate's one row.
+
+-- failing_branch.sql (--generate clickhouse --seed 49683598565 --case 2358): with every table read as empty and the parameter a value, a branch that fails as it is computed folds away, and the CASE, with no branch left, comes back as a Nullable(Nothing), which no array holds.
+CREATE TABLE t0_2358 (c0 Nullable(Enum8('a' = 1, 'b' = 2, 'c' = 3))) ENGINE = MergeTree ORDER BY tuple();
+INSERT INTO t0_2358 (c0) VALUES ('a'), ('a'), (NULL);

@@ -839,7 +839,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // column takes the one that keeps the others' values ([`types::kept`]); where none does, its
     // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
-    // stand in for these, and is refused.
+    // stand in for these, and is refused. Each state is described as the statement's own types
+    // are: with no value known, and where that fails, with the values it describes with, since a
+    // value lets ClickHouse fold away a branch it otherwise computes, and one that fails as it is
+    // computed (`CAST('a' AS Int64)` after a WHEN no value settles) is then never run.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
     let parsed_tree = Tree::read(&parsed_lines, &[]);
     if parsed_tree.as_ref().is_some_and(|tree| tree.setting("additional_table_filters")) {
@@ -847,9 +850,16 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     }
     let tables = parsed_tree.as_ref().map(Tree::tables).unwrap_or_default();
     let text = parameters.text(body, &lexed, &typed_with).sql;
-    let emptied = |names: &[&String]| {
+    let emptied = |names: &[&String]| -> Lazy<Described> {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
-        own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
+        let describe = |text: &str| own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement));
+        match describe(&text)? {
+            Err(e) if !matches!(e.code.as_deref(), Some("164" | "452")) => match &values {
+                Some(valued) if *valued != text => describe(valued),
+                _ => Some(Err(e)),
+            },
+            answer => Some(answer),
+        }
     };
     // ClickHouse's passes put the branch an `if` takes in its place where they know its condition,
     // as a scalar subquery's answer, so the tree the statement runs as may hold an aggregate that
@@ -859,7 +869,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // And the tree as the statement runs, each parameter the value it describes with: what a pass
     // rewrites only once a parameter is one shows there, as a tuple compared with a parameter's
     // tuple becomes an `and` of the comparisons of its parts.
-    let valued = values.map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
+    let valued = values.as_ref().map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {
@@ -3213,6 +3223,23 @@ mod tests {
         let f = run(sql, &two);
         assert!(f.diagnostics.is_empty(), "{:?}", f.diagnostics);
         assert_eq!(described(&f), [Some("Nullable(String)"), Some("Array(UInt8)"), Some("UInt8")]);
+        // A state that fails with each parameter a column is described with the values the
+        // statement describes with: here a value folds away the branch that fails, and with no
+        // branch left the column is NULL, which no array holds.
+        let one = [("FUNCTION", "alias: a, function_name: multiIf, function_type: ordinary")];
+        let folding = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                return Ok(parsed(&one));
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters") && text.contains("materialize(") => Err(error("Code: 6. DB::Exception: Cannot parse string 'a' as Int64. (CANNOT_PARSE_TEXT) (version 26.9)", "6")),
+                Some(text) if text.contains("additional_table_filters") => server(&[("a", "Nullable(Nothing)")], "QUERY id: 0")(sent),
+                _ => server(&[("a", "Array(Int32)")], "QUERY id: 0")(sent),
+            }
+        };
+        let g = run("SELECT CASE WHEN EXISTS (SELECT 1 FROM t) THEN [1] WHEN {p:Float64} / NULL > 0 THEN [CAST('a' AS Int64)] END AS a FROM t", &folding);
+        assert!(g.diagnostics.is_empty(), "{:?}", g.diagnostics);
+        assert_eq!((g.columns[0].ty.kind.name(), g.columns[0].nullable, g.columns[0].described.as_deref()), ("unknown", true, None));
     }
 
     #[test]
