@@ -72,6 +72,12 @@ impl Views {
         self.of.is_empty()
     }
 
+    /// Whether two names of databases or tables are one object's as the server is sure to compare
+    /// them ([`crate::mysql_names::Current::same`]): spelled the same where its rules are not known.
+    pub(crate) fn same(&self, a: &str, b: &str) -> bool {
+        self.own.as_ref().map_or(a == b, |own| own.same(a, b))
+    }
+
     /// Whether two names may be one object's: spelled the same, or the same in lower case on a
     /// server that folds names or one whose folding is not known.
     fn one(&self, a: &str, b: &str) -> bool {
@@ -1020,10 +1026,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     };
     let count = described.as_ref().map(|d| d.columns.len());
     let q_read = materialized.as_ref().unwrap_or(q);
+    // The views' own queries, which say whether a test of a view's column proves its row
+    // (`mysql_nulls::tracks`): asked where the query reads a view, before anything turns on them.
+    let mut definitions = crate::mysql_nulls::Views::over(views);
+    if crate::mysql_keys::tables_anywhere(q, None).into_iter().any(|t| views.names(&ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new(t))]))) {
+        let keys = catalog(host, q)?;
+        definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.clone(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
+        definitions.schema = keys.schema.clone();
+        definitions.definitions = keys.views;
+    }
     // What the WHERE proves (`mysql_nulls`): the columns it tests, and the statement with the outer
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
-    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q);
-    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read);
+    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
+    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);
     let q: &Query = reduced.as_ref().unwrap_or(q_read);
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.
     // Whose an aggregate in a scalar subquery is can turn on the columns of the subquery's
@@ -1077,12 +1092,12 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
         }
     }
     // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
-    match grouped_flags(q, host) {
+    match grouped_flags(q, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
     // A window aggregate over a frame that holds the current row: the argument's flag there.
-    match window_flags(q, count, host) {
+    match window_flags(q, count, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
@@ -1167,7 +1182,7 @@ fn rowless(q: &Query, width: usize, columns: &crate::mysql_shape::Columns, hidde
     (s.projection.iter().enumerate().filter(|(_, i)| item_expr(i).is_some_and(reads)).map(|(i, _)| i).collect(), flagged)
 }
 
-fn item_expr(item: &SelectItem) -> Option<&Expr> {
+pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
@@ -1273,7 +1288,7 @@ fn rowless_tables(q: &Query) -> Vec<String> {
 }
 
 /// A call's arguments that are expressions, and whether every argument is one.
-fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
+pub(crate) fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
     match &f.args {
         ast::FunctionArguments::None => (Vec::new(), true),
         ast::FunctionArguments::List(list) => {
@@ -1294,8 +1309,8 @@ fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
 
 /// Whether an expression calls an aggregate that is its query's: one at this level, not under
 /// OVER, or one in the WHERE of a subquery, which can only be an outer query's. An aggregate in a
-/// subquery's own select list is taken for the subquery's. A part the walk does not read counts by
-/// its text, an aggregate's name anywhere in it.
+/// subquery's own select list is taken for the subquery's. Every form MySQL writes is walked; a
+/// part the walk does not read counts by its text, an aggregate's name anywhere in it.
 pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     let hidden = |q: &Query| match q.body.as_ref() {
         SetExpr::Select(s) => s.selection.as_ref().is_some_and(calls_aggregate),
@@ -1309,15 +1324,75 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
                 || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
                 || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
-        Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(calls_aggregate) || conditions.iter().any(|c| calls_aggregate(&c.condition) || calls_aggregate(&c.result)) || else_result.as_deref().is_some_and(calls_aggregate)
-        }
+        Expr::MatchAgainst { .. } => false,
         Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => hidden(q),
         Expr::InSubquery { expr, subquery, .. } => calls_aggregate(expr) || hidden(subquery),
-        _ => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        _ => match operands(e) {
+            Some(operands) => operands.into_iter().any(calls_aggregate),
+            None => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        },
     }
+}
+
+/// Whether an expression surely calls an aggregate that is its own query block's: one in a form
+/// [`operands`] reads, outside a subquery. A form it does not read counts as none, where
+/// [`calls_aggregate`] counts its text.
+pub(crate) fn calls_aggregate_surely(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str())) || call_args(f).0.into_iter().any(calls_aggregate_surely),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_aggregate_surely)),
+    }
+}
+
+/// Whether an expression calls a window function anywhere in its own query block.
+pub(crate) fn calls_window_anywhere(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.over.is_some() || call_args(f).0.into_iter().any(calls_window_anywhere),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_window_anywhere)),
+    }
+}
+
+/// The expressions an expression computes its value from in its own query block, a subquery's
+/// own select list aside, for every form that has some but a call, a subquery and CASE's
+/// arms: `None` for a form this does not read. Every walk of a query block's expressions reads
+/// them here, so that none misses a form another reads.
+pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
+    Some(match e {
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::Convert { expr: x, .. }
+        | Expr::Extract { expr: x, .. }
+        | Expr::Ceil { expr: x, .. }
+        | Expr::Floor { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x)
+        | Expr::IsTrue(x)
+        | Expr::IsNotTrue(x)
+        | Expr::IsFalse(x)
+        | Expr::IsNotFalse(x)
+        | Expr::IsUnknown(x)
+        | Expr::IsNotUnknown(x)
+        | Expr::Prefixed { value: x, .. } => vec![x],
+        Expr::Interval(i) => vec![&i.value],
+        Expr::BinaryOp { left, right, .. } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => vec![left, right],
+        Expr::Position { expr, r#in } => vec![expr, r#in],
+        Expr::AtTimeZone { timestamp, time_zone } => vec![timestamp, time_zone],
+        Expr::Like { expr, pattern, escape_char, .. } => [&**expr, &**pattern].into_iter().chain(escape_char.as_deref()).collect(),
+        Expr::RLike { expr, pattern, .. } => vec![expr, pattern],
+        Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+        Expr::Between { expr, low, high, .. } => vec![expr, low, high],
+        Expr::Substring { expr, substring_from, substring_for, .. } => std::iter::once(&**expr).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect(),
+        Expr::Trim { expr, trim_what, trim_characters, .. } => std::iter::once(&**expr).chain(trim_what.as_deref()).chain(trim_characters.iter().flatten()).collect(),
+        Expr::MemberOf(m) => vec![&m.value, &m.array],
+        Expr::Tuple(items) => items.iter().collect(),
+        // A subquery's own block is its own: the value tested against one is this block's.
+        Expr::InSubquery { expr, .. } => vec![expr],
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => Vec::new(),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect(),
+        _ => return None,
+    })
 }
 
 /// Whether a SELECT with no GROUP BY is an aggregate by a call written in a query nested in its
@@ -1905,15 +1980,15 @@ fn branches(sql: &str, lexed: &Lexed) -> bool {
 /// aggregate, and one that follows its argument where the copy of the statement that selects the
 /// argument in its place flags it NOT NULL or the WHERE proves it. The server flags every such
 /// call nullable but the bit functions. `count` is how many columns the query has.
-fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>> {
+fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
     let Some((probe, follows, mut found)) = crate::mysql_nulls::window_probe(q) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
-                let tested = crate::mysql_nulls::tested(&probe);
+                let tested = crate::mysql_nulls::tested(&probe, views);
                 // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
-                let grouped = grouped_flags(&probe, host)?;
+                let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
             }
         }
@@ -1926,12 +2001,12 @@ fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>
 /// follows its argument where the statement that selects the arguments from the same FROM and
 /// WHERE flags that argument NOT NULL or the WHERE proves it. The server flags every such call
 /// nullable but the bit functions and `count`.
-fn grouped_flags(q: &Query, host: &Host) -> Lazy<Vec<usize>> {
+fn grouped_flags(q: &Query, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
     let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if d.columns.len() == follows.len() {
-                let tested = crate::mysql_nulls::tested(&probe);
+                let tested = crate::mysql_nulls::tested(&probe, views);
                 found.extend(follows.into_iter().enumerate().filter(|&(j, _)| d.columns[j].flags & 1 != 0 || tested.contains(&j)).map(|(_, i)| i));
             }
         }
@@ -3204,12 +3279,14 @@ fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Opti
 
 /// A parameter's type from the server's context guess. Every integer context comes back as
 /// LONGLONG, whatever the column's width, so an integer parameter is a plain number (the run
-/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A BIT
-/// context comes back as BIT with the length 64, whatever the column's, and a BIT(1) column is a
-/// truth value where a row holds it, so the parameter is either.
+/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A YEAR
+/// context stays a YEAR, which reads the number 0 as 0000 and its text as 2000, so the run time
+/// binds it as a number. A BIT context comes back as BIT with the length 64, whatever the
+/// column's, and a BIT(1) column is a truth value where a row holds it, so the parameter is either.
 fn param_type(code: u32, charset: u32) -> Type {
     match code {
-        1 | 2 | 3 | 8 | 9 | 13 => Type::integer(32),
+        13 => crate::mysql_types::of(13, 0, charset, None),
+        1 | 2 | 3 | 8 | 9 => Type::integer(32),
         16 => Type::union(vec![Type::boolean(), crate::mysql_types::bits(None)]),
         _ => crate::mysql_types::of(code, 0, charset, None),
     }
