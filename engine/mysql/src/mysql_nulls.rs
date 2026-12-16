@@ -196,11 +196,11 @@ const DEEPEST: usize = 16;
 
 /// Whether a test of `column`, as a SELECT over `from` reads it, is NULL wherever the column is:
 /// the column of a table, of a table function, or of a derived table, a WITH query or a view
-/// that MySQL materializes ([`materialized`]); or one that such a table MySQL merges passes on
-/// ([`passed_on`]). `extended` says whether an outer join around may null-extend the row the
-/// column is read from, as one here does each item on the side it nulls, and `outer` whether a
-/// bare name may be a column of an enclosing query, as it may anywhere inside a LATERAL table. A
-/// bare name is tested as each FROM item that may hold it; a name of a WITH query that the
+/// that MySQL materializes ([`crate::mysql_keys::materialized`]); or one that such a table MySQL
+/// merges passes on ([`passed_on`]). `extended` says whether an outer join around may null-extend
+/// the row the column is read from, as one here does each item on the side it nulls, and `outer`
+/// whether a bare name may be a column of an enclosing query, as it may anywhere inside a LATERAL
+/// table. A bare name is tested as each FROM item that may hold it; a name of a WITH query that the
 /// server's case rules leave open ([`crate::mysql_names::with_query`]), and a view whose query
 /// the engine does not hold, prove nothing.
 fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, extended: bool, outer: bool, depth: usize) -> bool {
@@ -264,26 +264,27 @@ struct Reading {
 
 /// Whether the query `q` of a FROM item gives its column `name` as a test of it reads it
 /// ([`tracks`]), the column at `name`'s place among `renames` (in lower case) where the item
-/// renames its columns. MySQL materializes a set operation, VALUES and the queries
-/// [`materialized`] names, and their columns are as they are stored. Merged, a column of the
+/// renames its columns. MySQL materializes the queries [`crate::mysql_keys::materialized`] names,
+/// and their columns are as they are stored. Merged, a column of the
 /// item's own FROM read as it is passes on whether it is NULL. Any other column holds where what it
 /// reads does, and where an outer join around may null-extend its row, only if it is no constant
 /// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
 /// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
-/// that is never NULL (`Item_func_isnull`). `1 + 1`, `2`, a parameter, a subquery and a column of
+/// that is never NULL (`Item_func_isnull`); and none holds that calls what may give another value
+/// each time, which MySQL calls again where the column is read. `1 + 1`, `2`, a parameter, a subquery and a column of
 /// the query around it read none. A column the query may hold under a name no item writes (`1 +
 /// 1`, named by its text) is not known to be another item's, a wildcard's included.
 fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
     let mut scope = ctes.to_vec();
     scope.extend(declared(q));
-    let s = match q.body.as_ref() {
-        SetExpr::Select(s) => s,
-        SetExpr::Query(inner) => return q.limit_clause.is_some() || passed_on(inner, renames, name, &scope, cx, reading, depth),
-        _ => return true,
-    };
-    if materialized(q, s) {
+    if crate::mysql_keys::materialized(q) {
         return true;
     }
+    let s = match q.body.as_ref() {
+        SetExpr::Select(s) => s,
+        SetExpr::Query(inner) => return passed_on(inner, renames, name, &scope, cx, reading, depth),
+        _ => return true,
+    };
     let place = match renames.iter().position(|r| r == name) {
         Some(i) => Some(i),
         None if renames.is_empty() => None,
@@ -334,8 +335,10 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         if let Some(c) = parts(e).filter(|c| mine(c)) {
             return tracks(&c, &s.from, &scope, cx, reading.extended, reading.outer, depth);
         }
+        // A call the engine cannot vouch gives one value ([`crate::mysql_keys::calls_unvouched`])
+        // is called again where the column is read, after the test, and may give NULL there.
         let mut read = Read::default();
-        if !walk(e, &mut read) {
+        if !walk(e, &mut read) || crate::mysql_keys::calls_unvouched(e) {
             return false;
         }
         for columns in [&mut read.columns, &mut read.rows] {
@@ -347,27 +350,6 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
     }
     // A name an item writes by its text may be the one a wildcard seemed to hold.
     !unnamed && (held || reading.bare)
-}
-
-/// Whether MySQL materializes a SELECT `s` of the query `q` that a FROM item is, rather than merge
-/// it into the query that reads it: one with an aggregate or a window function, DISTINCT, GROUP
-/// BY, HAVING, LIMIT, or no table (constructs MySQL's manual names, "Optimizing Derived Tables,
-/// View References, and Common Table Expressions with Merging or Materialization", which no MERGE
-/// hint or ALGORITHM overrides). The manual names a subquery in the select list too, which 8.4
-/// merges all the same. A select list item the walk does not read counts as none of these.
-fn materialized(q: &Query, s: &ast::Select) -> bool {
-    let grouped = match &s.group_by {
-        GroupByExpr::All(_) => true,
-        GroupByExpr::Expressions(exprs, modifiers) => !exprs.is_empty() || !modifiers.is_empty(),
-    };
-    let unmergeable = s.projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-            let mut read = Read::default();
-            walk(e, &mut read) && read.unmergeable
-        }
-        _ => false,
-    });
-    q.limit_clause.is_some() || s.from.is_empty() || s.distinct.is_some() || grouped || s.having.is_some() || unmergeable
 }
 
 /// Whether a WITH query of a WITH RECURSIVE reads itself, which MySQL materializes.
@@ -445,9 +427,6 @@ struct Read {
     columns: Vec<Vec<String>>,
     /// Those it names outside an IS NULL, IS UNKNOWN or `isnull()`.
     rows: Vec<Vec<String>>,
-    /// Whether it calls an aggregate or a window function: what keeps MySQL from merging a table
-    /// whose select list has one.
-    unmergeable: bool,
 }
 
 /// Read an expression into `out`; false where it has a part this does not read.
@@ -516,10 +495,8 @@ fn walk(e: &Expr, out: &mut Read) -> bool {
             let parts: Vec<&Expr> = operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect();
             all(&parts, out)
         }
-        Expr::Function(f) if f.over.is_some() || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()) => {
-            out.unmergeable = true;
-            true
-        }
+        // An aggregate's or a window's call reads the rows themselves, no one column of a row.
+        Expr::Function(f) if f.over.is_some() || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()) => true,
         Expr::Function(f) => {
             let (args, whole) = crate::mysql::call_args(f);
             all(&args, out) && whole
@@ -1242,6 +1219,8 @@ mod tests {
             // name of the table it reads, which no RECURSIVE makes read itself.
             format!("select p.m {join} (select user_id, (select count(*) from posts) as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("with posts as (select user_id, 2 as m from posts) select p.m {join} posts p on p.user_id = u.id where u.id = p.m"),
+            // SELECT ALL is merged, as a SELECT that says nothing is.
+            format!("select p.m {join} (select all user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
         ] {
             assert_eq!(reduced(&sql), None, "{sql}");
             assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
@@ -1286,6 +1265,14 @@ mod tests {
         // it they prove nothing.
         let nested = (0..20).fold("select user_id as a, user_id as b from posts".to_string(), |inner, _| format!("select a + b as a, a - b as b from ({inner}) x"));
         assert_eq!(reduced(&format!("select p.a {join} ({nested}) p on p.a = u.id where p.b is not null")), None);
+        // A merged column that calls what may give another value each time is called again where
+        // it is read, join or none.
+        for sql in [
+            "select x.v from (select id, if(rand() < 0.5, id, null) as v from users) x where x.v is not null",
+            "select x.v from (select id, next_sample(id) as v from users) x where x.v is not null",
+        ] {
+            assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
         // A view's own query, as the server stores it, its names qualified with its schema.

@@ -840,7 +840,7 @@ pub(crate) const BUILTINS: &[&str] = &[
 /// neither a built-in ([`BUILTINS`]) nor an aggregate, as a stored function the database declares
 /// `NOT DETERMINISTIC` may be; or holds a form the walk does not read. A select list that calls
 /// one varies ([`query_varies`]).
-fn calls_unvouched(e: &Expr) -> bool {
+pub(crate) fn calls_unvouched(e: &Expr) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => false,
         Expr::Function(f) => {
@@ -901,7 +901,7 @@ fn calls_unvouched(e: &Expr) -> bool {
 /// columns: one with a LIMIT, a set operation, DISTINCT, GROUP BY, HAVING or an aggregate, or no
 /// table (https://dev.mysql.com/doc/refman/8.4/en/derived-table-optimization.html). A LATERAL one
 /// is computed again for each row it is joined to.
-fn materialized(q: &Query) -> bool {
+pub(crate) fn materialized(q: &Query) -> bool {
     if q.limit_clause.is_some() {
         return true;
     }
