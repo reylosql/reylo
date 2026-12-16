@@ -182,10 +182,11 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     assert.equal(await one.run(pool), 1);
     await assert.rejects(sleep.run(pool, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
     // A connection lost under the statement rejects it, as on pool.query(), and its client goes.
-    const lost = sleep.run(pool, { s: 5 }, { signal: new AbortController().signal });
+    const lostSleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: "postgres", sql: "select pg_sleep($1)::text as lost", params: ["s"], value: true });
+    const lost = assert.rejects(lostSleep.run(pool, { s: 5 }, { signal: new AbortController().signal }), { code: "57P01" });
     await new Promise((r) => setTimeout(r, 100));
-    await client.query("select pg_terminate_backend(pid) from pg_stat_activity where query = 'select pg_sleep($1)::text'");
-    await assert.rejects(lost, { code: "57P01" });
+    await client.query("select pg_terminate_backend(pid) from pg_stat_activity where state = 'active' and query = 'select pg_sleep($1)::text as lost'");
+    await lost;
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(pool.totalCount, 0);
     // A connect listener's own statement on a new client runs before the cancel can reach anything.
