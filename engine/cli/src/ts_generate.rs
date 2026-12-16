@@ -655,7 +655,7 @@ fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> 
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {
     if dialect == Dialect::Sqlite {
-        project::sqlite_path(url, base).unwrap_or_default()
+        project::sqlite_name(url, base).unwrap_or_default()
     } else {
         server_name(url, dialect)
     }

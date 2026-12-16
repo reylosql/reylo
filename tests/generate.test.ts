@@ -6,10 +6,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { build } from "esbuild";
+import { Session } from "../src/analyze.ts";
 import { PLAY_USAGE } from "../src/play.ts";
 import { exportName, queryName } from "../src/query-module.ts";
+import { readSqlFile } from "../src/sql-text.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -421,6 +423,25 @@ test("reylo generate:typescript omits EXPLAIN scan notes while keeping them in t
   const offlineText = readFileSync(join(root, "src", "offline.ts"), "utf8");
   assert.doesNotMatch(offlineText, /reads every row/);
   assert.match(offlineText, /Statement nests past the analysis depth limit\./);
+});
+
+test("reylo generate:typescript and the type check keep one entry for a SQLite statement, however each spells the project", async () => {
+  for (const url of ["file:./app.db", "sqlite:app.db"]) {
+    const root = project({ "src/q.sql": "select id from users where id = :id\n" }, { sqlite: SQLITE });
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
+    const link = `${root}-link`;
+    symlinkSync(root, link, "dir");
+    const session = await Session.open(link, {});
+    try {
+      const checked = await session.analyze(readSqlFile(join(root, "src", "q.sql")));
+      assert.ok(checked.ok && checked.source === "database");
+      const run = reylo(root, ["generate:typescript", "src", "--out", "src/queries.ts"]);
+      assert.equal(run.status, 0, run.err);
+      assert.deepEqual(readdirSync(join(root, "reylo", ".cache", "queries")), [basename(checked.entry)], url);
+    } finally {
+      await session.close();
+    }
+  }
 });
 
 test("the help reylo generate:typescript and reylo play print fits 80 columns, as the native commands' does", () => {

@@ -527,6 +527,18 @@ test("reylo/.cache/ names a SQLite database's entry one way however the project'
   const spellings = [dir, link, real];
   if (process.platform === "win32") spellings.push(real[0]!.toLowerCase() + real.slice(1), real.toUpperCase());
   for (const at of spellings) assert.ok((await entry(at)).endsWith(`-${server}.json`), at);
+  // An absolute URL, whichever spelling it writes, is the same database's.
+  for (const at of [link, real]) {
+    writeFileSync(join(dir, ".reylo.yaml"), `direct_url: ${sqliteUrl(join(at, "app.db"), "")}\n`);
+    assert.ok((await entry(dir)).endsWith(`-${server}.json`), `an absolute URL through ${at}`);
+  }
+  // A URL that climbs out of the project names the file it opens, beside the directory as spelled,
+  // so a project linked into two places keeps an entry for the database at each.
+  writeFileSync(join(dir, ".reylo.yaml"), "direct_url: file:../shared.db\n");
+  const beside = tree({});
+  symlinkSync(dir, join(beside, "app"), "dir");
+  assert.notEqual(await entry(join(beside, "app")), await entry(dir));
+  writeFileSync(join(dir, ".reylo.yaml"), "direct_url: file:./app.db\n");
   // A database that is a link keeps its name where it leads elsewhere, so that a watched entry is
   // the one the next analysis writes.
   for (const to of ["one.db", "two.db"]) {

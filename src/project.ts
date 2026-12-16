@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
 import type { Response } from "./engine-core.ts";
 import { nativeBinary } from "./native.ts";
+import { canonical } from "./file-stamp.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 import { driverNames } from "./installed-drivers.ts";
 import { observe, type BuildInputs } from "./build-inputs.ts";
@@ -813,6 +814,19 @@ export function sqlitePath(url: string, baseDir: string): string {
   const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
   if (raw === ":memory:") return raw;
   return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+}
+
+/**
+ * The name a SQLite URL's database keeps its entries in `reylo/.cache/` by (`sqlite_name` in
+ * engine/native/src/project.rs): the file `sqlitePath` names, its directory in the one spelling the
+ * system gives it. The type check and a bundler may spell a directory two ways (through a link, by a
+ * Windows short name, in another drive-letter case), and a bundler watches the entry of the name it
+ * reads. The file's own name is as written, so a database that is a link keeps its entry where it
+ * leads elsewhere.
+ */
+export function sqliteName(url: string, baseDir: string): string {
+  const path = sqlitePath(url, baseDir);
+  return path === ":memory:" ? path : join(canonical(dirname(path)), basename(path));
 }
 
 /**
