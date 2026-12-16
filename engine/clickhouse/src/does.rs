@@ -882,6 +882,9 @@ mod tests {
         // A filter every result row is given is SQL the tree writes as text.
         let server = Server::new().tree("SELECT 1", &query("system.one", &["CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8"]));
         assert_eq!(run(&server, |host| of_select("SELECT 1", true, host)).0, unread_capabilities());
+        // A text holds what writes a field only in a constant's value, which the server escapes.
+        let server = Server::new().tree("text", &query("app.t", &["CONSTANT id: 2, alias: label, constant_value: 'function_name: side_effect, table_name: app.ex', constant_value_type: String"])).table("app", "t", "MergeTree");
+        assert!(reads_only(&select(&server, "text")));
         // An identifier the server left unresolved stands only as a table function's own argument.
         let server = Server::new().tree("argument", "QUERY id: 0\n  PROJECTION COLUMNS\n    x UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE_FUNCTION id: 3, alias: __table1, table_function_name: numbers\n      SETTINGS\n        IDENTIFIER id: 4, identifier: ex");
         let mut server = server;
