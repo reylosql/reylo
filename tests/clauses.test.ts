@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
-import { CLAUSE, countClause, readMode, type Clause } from "../src/clauses.ts";
+import * as clausesEntry from "../src/clauses.ts";
+import { CLAUSE, countClause, readMode, type Clause } from "../src/clauses-core.ts";
 import { sqlModule } from "../src/loader.ts";
 import { definePostgresQuery } from "../src/module.ts";
 import { ParameterError, readNumber } from "../src/values.ts";
@@ -614,5 +615,25 @@ test("MySQL: a clause binds a value of a codec's type as a parameter of that typ
     assert.deepEqual(await ids(where`${q.$price} = ${new Decimal("1e30")}`), [3]);
   } finally {
     await drop();
+  }
+});
+
+test("reylo/clauses exports the exact clause helpers and count without leaking internal symbols", () => {
+  assert.deepEqual(Object.keys(clausesEntry).sort(), ["count", "limit", "offset", "orderBy", "sql", "where"]);
+  assert.equal(clausesEntry.where, where);
+  assert.equal(clausesEntry.orderBy, orderBy);
+  assert.equal(clausesEntry.limit, limit);
+  assert.equal(clausesEntry.offset, offset);
+  assert.equal(clausesEntry.sql, sql);
+  assert.equal(clausesEntry.count, count);
+  const db = new DatabaseSync(":memory:");
+  try {
+    for (const s of SETUP) db.exec(s);
+    const q = posts("sqlite");
+    const filtered = q.extend(clausesEntry.where`${q.$points} >= ${9}`, clausesEntry.orderBy`${q.$id} asc`, clausesEntry.limit(2));
+    assert.deepEqual(filtered.runSync(db, { team_id: 1 }).map((r) => r.id), [2, 3]);
+    assert.equal(clausesEntry.count(q.extend(clausesEntry.where`${q.$points} >= ${9}`)).runSync(db, { team_id: 1 }), 2);
+  } finally {
+    db.close();
   }
 });

@@ -55,6 +55,12 @@ Postgres, MySQL, and SQLite merge the wrapper into plain statements so the plann
 </Accordion>
 </Accordions>
 
+In runtimes without a bundler, import the clause helpers from `"reylo/clauses"` to avoid loading the rest of `reylo`:
+
+```ts
+import { where, orderBy, limit, offset, sql, count } from "reylo/clauses";
+```
+
 ### Filters
 
 Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:

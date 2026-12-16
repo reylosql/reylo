@@ -275,7 +275,7 @@ impl Program for Clickhouse {
             crate::Op::Open => match connect(request["url"].as_str().unwrap_or_default()) {
                 Ok((server, version)) => {
                     self.next += 1;
-                    self.connections.insert(self.next, Connection::new(server, version.clone()));
+                    self.connections.insert(self.next, Connection { answers: crate::lasting(), ..Connection::new(server, version.clone()) });
                     json!({ "status": "opened", "conn": self.next, "version": version })
                 }
                 Err(failure) => failure,
