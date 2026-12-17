@@ -745,7 +745,7 @@ impl Builder<'_> {
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
-                let items = self.target(&inner);
+                let items = self.walk(&inner);
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
