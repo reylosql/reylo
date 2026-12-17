@@ -74,9 +74,10 @@ macro_rules! harmless_function {
 /// `(name, access, foreign, acted)` for each relation the statement reaches, qualified by its schema,
 /// with the most it may do to its rows (2 writes, 1 locks, 0 reads), whether it is a foreign table,
 /// and, the same in every row, whether a foreign key's action may fire on a relation the statement
-/// writes itself: a delete's on a delete, and on an update of a key's own partition, which moving a
-/// row to another partition deletes it from (of the partitioned table itself too before Postgres
-/// 15); an update's on an update that sets a column
+/// writes itself: a delete's on a delete, and on an update of a partition a key refers to itself
+/// (not through its partitioned table, whose key each partition copies), which moving a row to
+/// another partition deletes it from (of the partitioned table itself too before Postgres 15); an
+/// update's on an update that sets a column
 /// the key refers to (any, through a view, whose names the table's columns need not share, and a
 /// stored generated one, which a column it is made from sets), which changes rows outside the
 /// statement's plan; and a row with no
@@ -150,7 +151,8 @@ pub const TABLES_QUERY: &str = concat!(
         k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND ($9::pg_catalog.bool OR $10::pg_catalog.bool \
           AND pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '150000'::pg_catalog.numeric \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class p WHERE p.oid OPERATOR(pg_catalog.=) k.confrelid AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\") \
-          OR $10::pg_catalog.bool AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid OPERATOR(pg_catalog.=) k.confrelid)) \
+          OR $10::pg_catalog.bool AND k.conparentid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
+            AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid OPERATOR(pg_catalog.=) k.confrelid)) \
         OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND $10::pg_catalog.bool AND ( \
           '*'::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($11::pg_catalog.text[]) \
           OR EXISTS (SELECT 1 FROM named n JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) n.oid WHERE n.written AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
