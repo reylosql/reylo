@@ -280,6 +280,8 @@ where (input.email is null or starts_with(u.email, input.email))
 
 </InferenceCard>
 
+SQLite reads every row for this query, so add optional filters there with `.extend()` instead ([Dynamic queries](/docs/typescript#dynamic-queries)). Over postgres.js or Bun.sql, create the client with `connection: { plan_cache_mode: "force_custom_plan" }` to keep the index ([postgres.js](/docs/postgres#postgresjs)).
+
 ### Upserts and bulk inserts
 
 Single-row `on conflict do update returning` infers as `Row`, while `on conflict do nothing returning` infers as `Row | null`:
