@@ -9,7 +9,7 @@
 
 use crate::typescript::{
     admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_false_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays, NON_FINITE_TEXT,
+    last_of_each_name, leaf_codec, nests_any_deep, non_finite_text, schema_nests, schema_of, analysis_with_nested_arrays, NON_FINITE_TEXT,
 };
 use regex::Regex;
 use reylo_engine_core::api::utf16_offset;
@@ -444,20 +444,53 @@ fn by_key(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root
 }
 
 /// What the values objects hold under one key read as (src/render.ts, `held`): key by key again
-/// where they are objects, else as their plans agree (`agreement`), where no value without a plan
-/// beside the reading holds an object or an array it could reach into, or, beside a decimal a codec
-/// reads, text the codec would take as NaN's or an infinity's; `None` where none does.
+/// where they are objects, else as their plans agree (`agreement`), where every union inside them is
+/// one value beside null (`settled`) and the reading reaches no value without a plan (`reaches`);
+/// `None` where none does.
 fn held(values: &[&Value], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
     if let Some(at) = by_key(values, dialect, decimal, false) {
         return Some(at);
     }
-    let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, false)).collect();
-    let Some(at) = agreement(values, &plans, dialect)? else { return Some(None) };
-    let codec = at.as_str().is_some_and(|leaf| is_decimal_leaf(leaf) && leaf != "decimal");
-    if values.iter().zip(&plans).any(|(s, plan)| plan.is_none() && (holds_composite(s) || (codec && holds_text(s)))) {
+    if !values.iter().all(|s| settled(s)) {
         return None;
     }
-    Some(Some(at))
+    let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, false)).collect();
+    let at = agreement(values, &plans, dialect)?;
+    if at.as_ref().is_some_and(|at| reaches(values, &plans, at)) {
+        return None;
+    }
+    Some(at)
+}
+
+/// Whether a reading reaches a value with no plan of its own: an object or an array it walks into,
+/// or text a decimal codec takes as NaN's or an infinity's (src/render.ts, `reaches`).
+fn reaches(values: &[&Value], plans: &[Option<Value>], at: &Value) -> bool {
+    let walks = at.is_object();
+    let codec = at.as_str().is_some_and(|leaf| is_decimal_leaf(leaf) && leaf != "decimal");
+    values.iter().zip(plans).any(|(s, plan)| plan.is_none() && ((walks && holds_composite(s)) || (codec && holds_text(s))))
+}
+
+/// Whether every union in a schema is one value beside null, or a decimal beside the text it writes
+/// for NaN and the infinities, which reads as that value does (src/render.ts, `settled`).
+fn settled(schema: &Value) -> bool {
+    let Some(m) = schema.as_object() else { return true };
+    if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
+        let values: Vec<&Value> = any_of.iter().filter(|s| !is_null_schema(s) && !non_finite_text(s)).collect();
+        return values.len() <= 1 && values.into_iter().all(settled);
+    }
+    let prefix = m.get("prefixItems").and_then(Value::as_array).into_iter().flatten();
+    let properties = m.get("properties").and_then(Value::as_object).into_iter().flat_map(Map::values);
+    [m.get("items"), m.get("additionalProperties")].into_iter().flatten().chain(prefix).chain(properties).all(settled)
+}
+
+/// Whether a schema admits null alone, or nothing (src/render.ts, `isNullSchema`).
+fn is_null_schema(schema: &Value) -> bool {
+    if is_false_schema(schema) {
+        return true;
+    }
+    let Some(m) = schema.as_object() else { return false };
+    let kinds = kinds_of(m);
+    !kinds.is_empty() && kinds.iter().all(|k| k == "null")
 }
 
 /// A union's alternatives, each union among them as its own (src/render.ts, `flattened`).

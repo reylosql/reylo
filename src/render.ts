@@ -319,18 +319,48 @@ function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal |
 
 /**
  * What the values objects hold under one key read as (`byKey`): key by key again where they are
- * objects, else as their plans agree (`agreement`), where no value without a plan beside the
- * reading holds an object or an array it could reach into, or, beside a decimal a codec reads, text
- * the codec would take as NaN's or an infinity's; null where none does.
+ * objects, else as their plans agree (`agreement`), where every union inside them is one value
+ * beside null (`settled`) and the reading reaches no value without a plan (`reaches`); null where
+ * none does.
  */
 function held(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
   const keyed = byKey(values, dialect, decimal, false);
   if (keyed !== false) return keyed;
+  if (!values.every(settled)) return null;
   const plans = values.map((s) => schemaNumbers(s, dialect, decimal));
   const at = agreement(values, plans, dialect);
-  if (at == null) return at;
+  return at != null && reaches(values, plans, at) ? null : at;
+}
+
+/** Whether a reading reaches a value with no plan of its own: an object or an array it walks into, or text a decimal codec takes as NaN's or an infinity's. */
+function reaches(values: unknown[], plans: (JsonNumbers | undefined)[], at: JsonNumbers): boolean {
+  const walks = typeof at === "object";
   const codec = isDecimal(at) && at !== "decimal";
-  return values.some((s, i) => plans[i] === undefined && (holdsComposite(s) || (codec && holdsText(s)))) ? null : at;
+  return values.some((s, i) => plans[i] === undefined && ((walks && holdsComposite(s)) || (codec && holdsText(s))));
+}
+
+/**
+ * Whether every union in a schema is one value beside null, or a decimal beside the text it writes
+ * for NaN and the infinities, which reads as that value does. Another union reads as its
+ * alternatives agree, which may reach what one of them holds unread.
+ */
+function settled(schema: unknown): boolean {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
+  const m = schema as Record<string, unknown>;
+  if (Array.isArray(m.anyOf)) {
+    const values = m.anyOf.filter((s) => !isNullSchema(s) && !nonFiniteText(s));
+    return values.length <= 1 && values.every(settled);
+  }
+  const properties = m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties) ? Object.values(m.properties) : [];
+  return [m.items, m.additionalProperties, ...(Array.isArray(m.prefixItems) ? m.prefixItems : []), ...properties].every(settled);
+}
+
+/** Whether a schema admits null alone, or nothing. */
+function isNullSchema(schema: unknown): boolean {
+  if (isFalseSchema(schema)) return true;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
+  const kinds = kindsOf(schema as Record<string, unknown>);
+  return kinds.length > 0 && kinds.every((k) => k === "null");
 }
 
 /** A union's alternatives, each union among them as its own. */

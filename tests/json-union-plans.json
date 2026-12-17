@@ -1940,6 +1940,382 @@
     "ts": "({ k: { v: number }; a: number } | { k: { [key: string]: number }; b: number })[]"
   },
   {
+    "name": "a union of a decimal and text under a key, through a codec",
+    "dialect": "postgres",
+    "codecs": {
+      "decimal": "number"
+    },
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "p": {
+                  "anyOf": [
+                    {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "format": "decimal"
+                        },
+                        {
+                          "enum": [
+                            "NaN",
+                            "Infinity",
+                            "-Infinity"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "p"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "x"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": {
+        "keys": [
+          [
+            "x",
+            "integer"
+          ]
+        ]
+      },
+      "flat": true
+    },
+    "ts": "({ p: number | \"NaN\" | \"Infinity\" | \"-Infinity\" | string } | { x: number })[]"
+  },
+  {
+    "name": "a union of objects holding a decimal and text under a key, through a codec",
+    "dialect": "postgres",
+    "codecs": {
+      "decimal": "number"
+    },
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "p": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "p": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "format": "decimal"
+                            },
+                            {
+                              "enum": [
+                                "NaN",
+                                "Infinity",
+                                "-Infinity"
+                              ]
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "p"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "p": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "p"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "p"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "x"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": {
+        "keys": [
+          [
+            "x",
+            "integer"
+          ]
+        ]
+      },
+      "flat": true
+    },
+    "ts": "({ p: { p: number | \"NaN\" | \"Infinity\" | \"-Infinity\" } | { p: string } } | { x: number })[]"
+  },
+  {
+    "name": "a union of a Postgres array and an array of any depth under a key",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    {
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "k"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "b": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "b"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ k: number[] | Json[] } | { b: number })[]"
+  },
+  {
+    "name": "a union of an object and an open one under a key",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "v": {
+                          "type": "integer",
+                          "format": "int64"
+                        }
+                      },
+                      "required": [
+                        "v"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "number"
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "k"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "b": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "b"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ k: { v: number } | { [key: string]: number } } | { b: number })[]"
+  },
+  {
+    "name": "a union of objects inside an array under a key",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "due": {
+                            "anyOf": [
+                              {
+                                "type": "number",
+                                "format": "decimal"
+                              },
+                              {
+                                "enum": [
+                                  "NaN",
+                                  "Infinity",
+                                  "-Infinity"
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "due"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "format": "int64"
+                          }
+                        },
+                        "required": [
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "rows"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "other": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "other"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ rows: ({ due: number | \"NaN\" | \"Infinity\" | \"-Infinity\" } | { id: number })[] } | { other: number })[]"
+  },
+  {
     "name": "an object that may hold other keys",
     "dialect": "postgres",
     "codecs": {},

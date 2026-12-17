@@ -864,7 +864,7 @@ pub(crate) fn is_decimal_schema(schema: &Value) -> bool {
 pub(crate) const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
 
 /// Whether a schema is that text, which the run time reads with the decimal beside it.
-fn non_finite_text(schema: &Value) -> bool {
+pub(crate) fn non_finite_text(schema: &Value) -> bool {
     schema.get("enum").and_then(Value::as_array).is_some_and(|values| values.iter().all(|v| v.as_str().is_some_and(|s| NON_FINITE_TEXT.contains(&s))))
 }
 
