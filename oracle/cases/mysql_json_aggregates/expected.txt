@@ -1,5 +1,6 @@
 arrayagg_over_groups.sql: many () -> { o: json number(decimal)[] }
 beside_columns.sql: many () -> { store: int, total: decimal, o: json { total: number(decimal), ids: int32[] } }
+beside_wildcard.sql: many () -> { id: int, name: varchar(≤20), o: json { total: number(decimal), paid: number(decimal)? } }
 bits.sql: many () -> { o: json { b: string(/^base64:type[0-9]+:/), any: uint64 } }
 derived.sql: many () -> { o: json? }
 distinct_argument.sql: many () -> { o: json { kinds: number(decimal), paid: number(decimal)? } }
