@@ -396,9 +396,9 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         if let Some(c) = parts(e).filter(|c| mine(c)) {
             return tracks(&c, &s.from, &scope, cx, reading.extended, reading.outer, depth);
         }
-        // A call the engine cannot vouch gives one value ([`crate::mysql_keys::calls_unvouched`])
-        // is called again where the column is read, after the test, and may give NULL there.
-        let Some(mut names) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e) && !floating_cast(e)) else { return false };
+        // What it reads, where the walk reads all of it and it calls nothing that may give another
+        // value at the read after the test ([`walk`]).
+        let Some(mut names) = read(e).filter(|_| !floating_cast(e)) else { return false };
         for columns in [&mut names.own, &mut names.nested] {
             columns.sort_unstable();
             columns.dedup();
@@ -412,7 +412,7 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         let aliased = |c: &[String]| match c {
             [name] => s.projection[..i].iter().all(|item| match item {
                 SelectItem::ExprWithAlias { expr, alias } if [name.as_str(), name.trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_graphic())].into_iter().any(|name| reads(&alias.value, true, name) != Some(false)) => {
-                    !crate::mysql_keys::calls_unvouched(expr) && read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
+                    read(expr).is_some_and(|names| names.tables.is_empty() && names.nested.is_empty() && names.own.iter().all(|c| mine(c) && holds(c)))
                 }
                 // An expression the query names by its text may be of any name.
                 SelectItem::UnnamedExpr(expr) => parts(expr).is_some(),
@@ -561,7 +561,7 @@ fn read(e: &Expr) -> Option<Names> {
 /// or one that may give another value each time MySQL runs it.
 fn read_query(q: &Query, out: &mut Names) -> bool {
     fn expr(e: &Expr, out: &mut Names) -> bool {
-        let Some(names) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e)) else { return false };
+        let Some(names) = read(e) else { return false };
         out.nested.extend(names.own.into_iter().chain(names.nested));
         out.tables.extend(names.tables);
         true
@@ -663,6 +663,9 @@ fn walk(e: &Expr, out: &mut Names) -> bool {
             all(&parts, out)
         }
         Expr::Tuple(items) => all(&items.iter().collect::<Vec<_>>(), out),
+        // A call the engine cannot vouch gives one value ([`crate::mysql_keys::vouched`]) is called
+        // again where its column is read, after the test, and may give NULL there.
+        Expr::Function(f) if !crate::mysql_keys::vouched(f) || matches!(f.args, ast::FunctionArguments::Subquery(_)) => false,
         // A window's call reads its partition's rows, a subquery's own, in the order it gives them.
         Expr::Function(f) if f.over.is_some() => match &f.over {
             Some(ast::WindowType::WindowSpec(spec)) => {
@@ -674,8 +677,7 @@ fn walk(e: &Expr, out: &mut Names) -> bool {
         },
         Expr::Function(f) => {
             let (mut read, whole) = crate::mysql::call_args(f);
-            // A clause's calls are no argument, so [`crate::mysql_keys::calls_unvouched`] reads none.
-            let Some(clauses) = crate::mysql::clause_exprs(f).filter(|exprs| !exprs.iter().any(|e| crate::mysql_keys::calls_unvouched(e))) else { return false };
+            let Some(clauses) = crate::mysql::clause_exprs(f) else { return false };
             read.extend(clauses);
             // `count(*)` names no column.
             all(&read, out) && (whole || crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str()))
@@ -927,9 +929,11 @@ pub(crate) fn rolls_up(group_by: &GroupByExpr) -> bool {
     !modifiers.is_empty() || exprs.iter().any(|e| matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))
 }
 
-/// A bare column reference, as its parts in lower case.
+/// A bare column reference, as its parts in lower case; not a variable, which the statement may
+/// assign between a test and the read.
 fn column(e: &Expr) -> Option<Vec<String>> {
     match e {
+        _ if crate::mysql::is_variable(e) => None,
         Expr::Nested(inner) => column(inner),
         Expr::Identifier(i) => Some(vec![i.value.to_ascii_lowercase()]),
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some(parts.iter().map(|p| p.value.to_ascii_lowercase()).collect()),
@@ -1705,6 +1709,8 @@ mod tests {
             "(select 1 from posts where rand() < 0.5 union select 1 from posts where rand() < 0.5)",
             "(select j.v from json_table(if(rand() < 0.5, '[1]', '[]'), '$[*]' columns (v int path '$')) j)",
             "(select nullif(group_concat(id order by rand()), '1,2') from posts)",
+            "(select nullif(p.id, 1) from posts p order by row_number() over (order by rand()) limit 1)",
+            "(select max(w) from (select nullif(row_number() over (partition by rand() < 0.5), 1) as w from posts) q)",
             "(select r from posts where id = 1)",
             "(select w.v from w where w.id = 1)",
             "(select max(x.v) from (select w.v from w) x where x.v > 0)",
@@ -1794,6 +1800,13 @@ mod tests {
         let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
+    }
+
+    #[test]
+    fn a_variable_is_no_column_a_test_proves() {
+        // The statement may assign it between the test and the read, as a stored function does.
+        assert_eq!(tested(&query("select clr() as c, @x as v from users where @x is not null"), &none()), Vec::<usize>::new());
+        assert_eq!(strict("@x is not null and p.id > 0"), ["p.id"]);
     }
 
     #[test]
