@@ -446,9 +446,9 @@ GET  /api/schema                        the tables, their columns, functions and
 
 ## `reylo agent`
 
-Reads bundled docs and agent skills offline, pinned to the installed `reylo` version. No network request is made.
+Reads bundled docs and agent skills offline for the installed `reylo` version.
 
-List the bundled docs, or pass `--list` or `--toc` for the table of contents alone:
+No network request is made. List the bundled docs, or pass `--list` or `--toc` for the table of contents alone:
 
 ```sh
 reylo agent docs
@@ -466,9 +466,37 @@ The `--page` flag also accepts `.md` paths and full `reylo.dev` URLs like `https
 
 List the bundled skills and reference files, or pass `--list` or `--toc` for the list alone:
 
-```sh
-reylo agent skill
-reylo agent skill --list
+**default**:
+
+```terminal
+$ reylo agent skill
+Usage: reylo agent skill [<name> | --list | --toc]
+
+Print bundled agent skills and references offline (e.g. reylo, reylo-migrate,
+or reylo/references/running.md).
+
+Flags:
+  --list, --toc  Print only the available skills and references
+  -h, --help     Print this help
+
+Skills:
+  reylo
+    reylo/references/prisma.md
+    reylo/references/running.md
+    reylo/references/writing.md
+  reylo-migrate
+```
+
+**--list**:
+
+```terminal
+$ reylo agent skill --list
+Skills:
+  reylo
+    reylo/references/prisma.md
+    reylo/references/running.md
+    reylo/references/writing.md
+  reylo-migrate
 ```
 
 Pass a skill or reference path to print its full Markdown:
@@ -479,8 +507,4 @@ reylo agent skill reylo-migrate
 reylo agent skill reylo/references/running.md
 ```
 
-The bundled skills are `reylo` and `reylo-migrate`. The `reylo/` prefix is optional for references (`reylo agent skill references/running.md`):
-
-- `reylo/references/prisma.md`
-- `reylo/references/running.md`
-- `reylo/references/writing.md`
+The `reylo/` prefix is optional for references (`reylo agent skill references/running.md`).

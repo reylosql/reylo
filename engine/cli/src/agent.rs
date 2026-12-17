@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("docs") => run_docs(&args[1..]),
         Some("skill") => run_skill(&args[1..]),
         Some(other) => {
-            eprintln!("reylo agent: unknown command {other} (expected docs or skill)\n\n{USAGE}");
+            eprintln!("reylo agent: unknown command {other} (reylo agent --help)");
             2
         }
     }
@@ -89,33 +89,33 @@ fn run_docs(args: &[String]) -> i32 {
                 continue;
             }
             "--page" => match iter.next().map(String::as_str) {
-                Some(v) => v,
-                None => {
-                    eprintln!("reylo agent docs: --page takes a path, e.g. --page /docs/postgres\n\n{DOCS_USAGE}");
+                Some(v) if !v.is_empty() && !v.starts_with('-') => v,
+                _ => {
+                    eprintln!("reylo agent docs: --page takes a path, e.g. --page /docs/postgres (reylo agent docs --help)");
                     return 2;
                 }
             },
             other => match other.strip_prefix("--page=") {
-                Some(v) => v,
+                Some(v) if !v.is_empty() && !v.starts_with('-') => v,
+                Some(_) => {
+                    eprintln!("reylo agent docs: --page takes a path, e.g. --page /docs/postgres (reylo agent docs --help)");
+                    return 2;
+                }
                 None => {
-                    eprintln!("reylo agent docs: unexpected argument {other}\n\n{DOCS_USAGE}");
+                    eprintln!("reylo agent docs: unexpected argument {other} (reylo agent docs --help)");
                     return 2;
                 }
             },
         };
-        if slug.is_empty() {
-            eprintln!("reylo agent docs: --page takes a path, e.g. --page /docs/postgres\n\n{DOCS_USAGE}");
-            return 2;
-        }
         if page.is_some() {
-            eprintln!("reylo agent docs: pass --page at most once\n\n{DOCS_USAGE}");
+            eprintln!("reylo agent docs: pass --page at most once (reylo agent docs --help)");
             return 2;
         }
         page = Some(slug);
     }
 
     if list_only && page.is_some() {
-        eprintln!("reylo agent docs: pass either --page or --list, not both\n\n{DOCS_USAGE}");
+        eprintln!("reylo agent docs: pass either --page or --list, not both (reylo agent docs --help)");
         return 2;
     }
 
@@ -153,12 +153,12 @@ fn run_skill(args: &[String]) -> i32 {
             }
             "--list" | "--toc" => list_only = true,
             other if other.starts_with('-') => {
-                eprintln!("reylo agent skill: unknown option {other}\n\n{SKILL_USAGE}");
+                eprintln!("reylo agent skill: unknown option {other} (reylo agent skill --help)");
                 return 2;
             }
             other => {
                 if target.is_some() {
-                    eprintln!("reylo agent skill: pass one skill or reference name\n\n{SKILL_USAGE}");
+                    eprintln!("reylo agent skill: pass one skill or reference name (reylo agent skill --help)");
                     return 2;
                 }
                 target = Some(other);
@@ -167,7 +167,7 @@ fn run_skill(args: &[String]) -> i32 {
     }
 
     if list_only && target.is_some() {
-        eprintln!("reylo agent skill: pass either a name or --list, not both\n\n{SKILL_USAGE}");
+        eprintln!("reylo agent skill: pass either a name or --list, not both (reylo agent skill --help)");
         return 2;
     }
 

@@ -10,6 +10,7 @@ import { expandInferenceCards } from './inference-card-markdown.ts';
 import { PAGE_SECTIONS } from './page-sections.ts';
 import { previewInMarkdown } from './preview-headings.ts';
 import { expandErrors } from './sql-errors.ts';
+import { REYLO_TWOSLASH_ENTRIES } from './twoslash.ts';
 import { DATABASE_NAMES, DATABASES } from './typedefs.ts';
 
 /** Each `<LinkCard>` inside `<LinkCards>` as a Markdown bullet link so `.md` and `/llms.txt` keep card links. */
@@ -142,18 +143,41 @@ export function docsSourceFiles(contentSlug: string): string[] {
   return [path.join(SITE_DIR, 'content', 'docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.join(SITE_DIR, 'content', 'sections', name))];
 }
 
+/** Walk relative `.ts` imports of `entries` under `root`, matching Darjeeling's `mountPackage`. */
+function mountedPackageFiles(root: string, entries: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out = [path.join(root, 'package.json')];
+  const pending = [...entries];
+  for (let rel = pending.pop(); rel; rel = pending.pop()) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const full = path.join(root, rel);
+    if (!existsSync(full)) continue;
+    out.push(full);
+    const text = readFileSync(full, 'utf8');
+    for (const [, spec] of text.matchAll(/^(?:import|export)\b[^;]*?\sfrom\s+["'](\.{1,2}\/[^"']+\.ts)["']/gm)) {
+      pending.push(path.posix.join(path.posix.dirname(rel), spec));
+    }
+  }
+  return out;
+}
+
 /**
  * Inspect every `ts`/`tsx twoslash` block with visible `// ^?` queries across `hrefs` (`/docs...`):
  * returns expected answered-query counts per href and any cache entries missing or older than the
- * captured type tables (`lib/sql-modules.json`, `lib/sql-errors.json`).
+ * Twoslash inputs (captured type tables, mounted `reylo` package sources, and site config).
  */
 export function inspectTwoslashCache(hrefs: readonly string[]): { missing: string[]; expectedByHref: Map<string, number> } {
-  const captureMtime = Math.max(
-    ...[path.join(SITE_DIR, 'lib', 'sql-modules.json'), path.join(SITE_DIR, 'lib', 'sql-errors.json')]
-      .filter((f) => existsSync(f))
-      .map((f) => statSync(f).mtimeMs),
-    0,
-  );
+  const inputs = [
+    path.join(SITE_DIR, 'lib', 'sql-modules.json'),
+    path.join(SITE_DIR, 'lib', 'sql-errors.json'),
+    path.join(SITE_DIR, 'lib', 'twoslash.ts'),
+    path.join(SITE_DIR, 'lib', 'remark-mapper.ts'),
+    path.join(SITE_DIR, 'package.json'),
+    path.join(SITE_DIR, 'bun.lock'),
+    ...mountedPackageFiles(path.resolve(SITE_DIR, '..'), REYLO_TWOSLASH_ENTRIES),
+  ];
+  const inputMtime = Math.max(...inputs.filter((f) => existsSync(f)).map((f) => statSync(f).mtimeMs), 0);
   const missing: string[] = [];
   const expectedByHref = new Map<string, number>();
 
@@ -166,7 +190,7 @@ export function inspectTwoslashCache(hrefs: readonly string[]): { missing: strin
         if (!parsed) continue;
         expected += parsed.queryCount;
         const cacheFile = path.join(QUERY_CACHE_DIR, `${parsed.id}.json`);
-        if (!existsSync(cacheFile) || statSync(cacheFile).mtimeMs < captureMtime) {
+        if (!existsSync(cacheFile) || statSync(cacheFile).mtimeMs < inputMtime) {
           missing.push(`${href} (${path.relative(SITE_DIR, file)} -> ${parsed.id})`);
         }
       }

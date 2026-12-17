@@ -49,7 +49,9 @@ fn agent_help_and_unknown_verb() {
     let bad = run(&["agent", "bogus"]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown command bogus"));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(stderr.lines().count(), 1, "usage error must be one line: {stderr}");
+    assert!(stderr.contains("unknown command bogus"));
 }
 
 #[test]
@@ -113,6 +115,8 @@ fn agent_docs_help_and_errors() {
         (vec!["agent", "docs", "--page"], 2),
         (vec!["agent", "docs", "--page", ""], 2),
         (vec!["agent", "docs", "--page="], 2),
+        (vec!["agent", "docs", "--page", "--list"], 2),
+        (vec!["agent", "docs", "--page=--list"], 2),
         (vec!["agent", "docs", "--bogus"], 2),
         (vec!["agent", "docs", "--list", "--page", "/docs"], 2),
         (vec!["agent", "docs", "--page", "/docs", "--page", "/docs/postgres"], 2),
@@ -124,7 +128,11 @@ fn agent_docs_help_and_errors() {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
-        assert!(!out.stderr.is_empty(), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.is_empty(), "{args:?}: {out:?}");
+        if code == 2 {
+            assert_eq!(stderr.lines().count(), 1, "usage error for {args:?} must be one line: {stderr}");
+        }
     }
 }
 
@@ -166,7 +174,11 @@ fn agent_skill_lists_and_prints_skills_and_references() {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
-        assert!(!out.stderr.is_empty(), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.is_empty(), "{args:?}: {out:?}");
+        if code == 2 {
+            assert_eq!(stderr.lines().count(), 1, "usage error for {args:?} must be one line: {stderr}");
+        }
     }
 }
 

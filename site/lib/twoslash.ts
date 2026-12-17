@@ -9,13 +9,16 @@ import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 // hovers show the real `Query` type and its docs. Darjeeling's Twoslash (`darjeeling/mdx`) adds
 // the cache on disk, the `// @hover:` directive and the trimmed documentation.
 
+/** Entry points mounted from the repository's `reylo` package into Twoslash. */
+export const REYLO_TWOSLASH_ENTRIES = ['src/index.ts', 'src/clauses.ts', 'src/effect.ts'] as const;
+
 /** Twoslash's options for Reylo's page; scripts and tests reach Twoslash through these too. */
 export function reyloTwoslash(): DocsTwoslashOptions {
   // The build runs in site/; the reylo package is the repository root above it.
   const repo = path.resolve(process.cwd(), '..');
   return {
     // `reylo/effect` and `reylo/clauses` too, which the docs tabs import.
-    packages: [{ name: 'reylo', root: repo, entries: ['src/index.ts', 'src/clauses.ts', 'src/effect.ts'] }],
+    packages: [{ name: 'reylo', root: repo, entries: [...REYLO_TWOSLASH_ENTRIES] }],
     compilerOptions: {
       // `process.env` and node:sqlite in the examples; @types/node is a dev dependency of the
       // site. A block that uses Bun or Cloudflare D1 references their types itself
