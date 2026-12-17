@@ -41,6 +41,7 @@ subquery_of_random_row.sql: many () -> { m: int | bigint? }
 subquery_of_with_query.sql: many () -> { m: int | bigint? }
 subquery_ordered_concat.sql: many () -> { m: text? }
 subquery_own_name.sql: many () -> { id: int, title: text }
+subquery_window_random.sql: many () -> { m: int | bigint? }
 unnamed_column.sql: many () -> { id: int, m: bigint | int? }
 value_for_null_row.sql: many () -> { id: int, user_id: int?, day: text? }
 view.sql: many () -> { id: int, user_id: int | bigint?, label: varchar? }
