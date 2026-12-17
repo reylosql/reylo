@@ -346,7 +346,7 @@ fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
             .into(),
         )),
         Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus, expr } => match value_type(expr, names)? {
-            ValueType::Named(t) if matches!(t.as_str(), "int" | "numeric" | "float") => Some(ValueType::Named(t)),
+            ValueType::Named(t) if matches!(t.as_str(), "int" | "numeric" | "float" | "real") => Some(ValueType::Named(t)),
             _ => None,
         },
         Expr::Cast { data_type, expr, .. } if value_type(expr, names).is_some() => Some(ValueType::Named(system_type(data_type))),
@@ -561,7 +561,12 @@ mod tests {
         }
         for column in ["smallint", "tinyint"] {
             assert_eq!(typed("select a from t where id = cast(@p_1 as real)", &[&[("id", column)]], None), Cardinality::AtMostOne, "{column}");
+            assert_eq!(typed("select a from t where id = -cast(@p_1 as float(24))", &[&[("id", column)]], None), Cardinality::AtMostOne, "{column}");
+            assert_eq!(declared_as("select a from t where id = +@n", &[&[("id", column)]], None, &[("@n", "real")]), Cardinality::AtMostOne, "{column}");
         }
+        // A sign keeps the value's type.
+        assert_eq!(typed("select a from t where id = -cast(@p_1 as float(24))", &[&id], None), Cardinality::Many);
+        assert_eq!(declared_as("select a from t where id = -@n", &[&id], None, &[("@n", "real")]), Cardinality::Many);
         // A type the engine doesn't know, and a precision SQL Server refuses, bound nothing.
         for ty in ["dbo.real", "float(54)", "[float](x)", "double", "float(10, 2)"] {
             assert_eq!(typed(&format!("select a from t where id = cast(@p_1 as {ty})"), &[&id], None), Cardinality::Many, "{ty}");
