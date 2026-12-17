@@ -374,7 +374,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
 const UNIONS: { name: string; dialect: Dialect; codecs: Codecs; type: EngineType; plan: JsonNumbers | null; ts: string }[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
 
 test("JSON alternatives are read key by key where their objects name different keys, and by their whole plans where objects hold one key apart, in the type and the plan alike", () => {
-  assert.equal(UNIONS.length, 37);
+  assert.equal(UNIONS.length, 39);
   for (const { name, dialect, codecs, type, plan, ts } of UNIONS) {
     assert.deepEqual(jsonNumbers(type, dialect, codecs) ?? null, plan, name);
     assert.equal(renderType(type, dialect, codecs), ts, name);

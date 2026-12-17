@@ -15,7 +15,8 @@ use regex::Regex;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 /// The define function from `"reylo/module"` a module of each dialect calls.
@@ -259,11 +260,6 @@ fn admits_text(schema: &Value) -> bool {
     admits(schema, &["string"], &|v| v.as_str().is_some_and(|s| NON_FINITE_TEXT.contains(&s)))
 }
 
-/// Whether a schema admits a value other than null (src/render.ts, `admitsValue`).
-fn admits_value(schema: &Value) -> bool {
-    admits(schema, &["string", "number", "integer", "boolean", "object", "array"], &|v| !v.is_null())
-}
-
 fn integer_only(schema: &Value) -> bool {
     let Some(m) = schema.as_object() else { return false };
     let kinds = kinds_of(m);
@@ -287,10 +283,10 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
 /// an integer that may pass 2^53 - 1, a decimal, read as `decimal` says (`json_decimal`) where it
 /// stands inside an array or an object (not at the `root`, a lone number), and on Postgres an array
 /// whose items hold no array.
-fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
+fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool, strays: Option<&Cell<bool>>) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
-        return union_plan(any_of, dialect, decimal, root).0;
+        return union_plan(any_of, dialect, decimal, root, strays).0;
     }
     if let Some(decimal) = decimal.filter(|_| !root && is_decimal_schema(schema)) {
         return Some(Value::String(decimal.into()));
@@ -315,9 +311,9 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
         let elements: Vec<Value> = m
             .get("prefixItems")
             .and_then(Value::as_array)
-            .map(|p| p.iter().map(|s| schema_numbers(s, dialect, decimal, false).unwrap_or(Value::Null)).collect())
+            .map(|p| p.iter().map(|s| schema_numbers(s, dialect, decimal, false, strays).unwrap_or(Value::Null)).collect())
             .unwrap_or_default();
-        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false));
+        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false, strays));
         let nests = schema_nests(m);
         let flat = dialect == Dialect::Postgres && !nests && !m.contains_key("prefixItems") && m.get("items").is_some_and(|it| !admits_array(it));
         let has_elements = elements.iter().any(|at| !at.is_null());
@@ -341,12 +337,12 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
         let mut keys: Vec<Value> = Vec::new();
         if let Some(props) = m.get("properties").and_then(Value::as_object) {
             for (k, s) in js_entries(props) {
-                if let Some(at) = schema_numbers(s, dialect, decimal, false) {
+                if let Some(at) = schema_numbers(s, dialect, decimal, false, strays) {
                     keys.push(json!([k, at]));
                 }
             }
         }
-        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false));
+        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false, strays));
         if keys.is_empty() && others.is_none() {
             return None;
         }
@@ -363,24 +359,41 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
 /// What a union's alternatives are read by (src/render.ts, `unionPlan`), and whether its decimals
 /// are read as their digits beneath it: where the alternatives agree on no plan that reads them, the
 /// union is read as it would be with no decimal read, each decimal beneath it the number JSON gives.
-pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> (Option<Value>, bool) {
+pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool, strays: Option<&Cell<bool>>) -> (Option<Value>, bool) {
     let alternatives: Vec<&Value> = alternatives.iter().collect();
-    match reading(&alternatives, dialect, decimal, root) {
+    let read = |digits: Option<&str>| {
+        let beyond = Cell::new(false);
+        let at = reading(&alternatives, dialect, digits, root, &beyond);
+        if let (Some(strays), Some(Some(_))) = (strays, &at) {
+            if beyond.get() {
+                strays.set(true);
+            }
+        }
+        at
+    };
+    match read(decimal) {
         Some(at) => (at, true),
         None if decimal.is_none() => (None, true),
-        None => (reading(&alternatives, dialect, None, root).flatten(), false),
+        None => (read(None).flatten(), false),
     }
 }
 
 /// The plan a union's alternatives are read by (src/render.ts, `reading`), `None` where they agree
 /// on none: key by key where they are objects whose keys are known (`by_key`), else as their own
-/// plans agree (`agreement`). `Some(None)` where it holds nothing to read.
-fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+/// plans agree (`agreement`), which may reach an alternative beyond its own plan, as `strays`
+/// records. `Some(None)` where it holds nothing to read.
+fn reading(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root: bool, strays: &Cell<bool>) -> Option<Option<Value>> {
     if let Some(at) = by_key(alternatives, dialect, decimal, root) {
         return Some(at);
     }
-    let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
-    agreement(alternatives, &plans, dialect)
+    let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root, Some(strays))).collect();
+    let at = agreement(alternatives, &plans, dialect);
+    if let Some(Some(at)) = &at {
+        if reaches(alternatives, &plans, at) {
+            strays.set(true);
+        }
+    }
+    at
 }
 
 /// The plan alternatives' own `plans` agree on (src/render.ts, `agreement`), `None` where they
@@ -431,66 +444,60 @@ fn by_key(alternatives: &[&Value], dialect: Dialect, decimal: Option<&str>, root
     for s in flattened(alternatives) {
         if let Some(properties) = closed_properties(s) {
             objects.push(properties);
-        } else if admits_composite(s) || schema_numbers(s, dialect, decimal, root).is_some() {
+        } else if admits_composite(s) || schema_numbers(s, dialect, decimal, root, None).is_some() {
             return None;
         }
     }
     if objects.is_empty() {
         return None;
     }
-    let mut keys: Vec<Value> = Vec::new();
-    let mut done: BTreeSet<&str> = BTreeSet::new();
+    let mut groups: Vec<(&String, Vec<&Value>)> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
     for properties in &objects {
-        for (key, _) in js_entries(properties) {
-            if !done.insert(key.as_str()) {
-                continue;
+        for (key, s) in js_entries(properties) {
+            match index.get(key.as_str()) {
+                Some(&i) => groups[i].1.push(s),
+                None => {
+                    index.insert(key, groups.len());
+                    groups.push((key, vec![s]));
+                }
             }
-            let values: Vec<&Value> = objects.iter().filter_map(|p| p.get(key)).collect();
-            if let Some(at) = held(&values, dialect, decimal)? {
-                keys.push(json!([key, at]));
-            }
+        }
+    }
+    let mut keys: Vec<Value> = Vec::new();
+    for (key, values) in &groups {
+        if let Some(at) = held(values, dialect, decimal)? {
+            keys.push(json!([key, at]));
         }
     }
     Some((!keys.is_empty()).then(|| json!({ "keys": keys })))
 }
 
 /// What the values objects hold under one key read as (src/render.ts, `held`): key by key again
-/// where they are objects (`by_key`), else as their plans agree (`agreement`), where every union
-/// inside them reads as one value does (`settled`) and the reading reaches no value without a plan
-/// (`reaches`); `None` where none does.
+/// where they hold objects (`by_key`), or not at all; else as their plans agree (`agreement`), where
+/// the reading reaches no value beyond its own plan (`reaches`), and no union inside a value is read
+/// beyond its alternatives' own; `None` where none does.
 fn held(values: &[&Value], dialect: Dialect, decimal: Option<&str>) -> Option<Option<Value>> {
-    if let Some(at) = by_key(values, dialect, decimal, false) {
-        return Some(at);
+    let keyed = by_key(values, dialect, decimal, false);
+    if keyed.is_some() || flattened(values).into_iter().any(|s| closed_properties(s).is_some()) {
+        return keyed;
     }
-    if !values.iter().all(|s| settled(s)) {
-        return None;
-    }
-    let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, false)).collect();
+    let strays = Cell::new(false);
+    let plans: Vec<Option<Value>> = values.iter().map(|s| schema_numbers(s, dialect, decimal, false, Some(&strays))).collect();
     let at = agreement(values, &plans, dialect)?;
-    if at.as_ref().is_some_and(|at| reaches(values, &plans, at)) {
+    if at.as_ref().is_some_and(|at| strays.get() || reaches(values, &plans, at)) {
         return None;
     }
     Some(at)
 }
 
 /// Whether a reading reaches a value with no plan of its own: an object or an array it walks into,
-/// or text a decimal codec takes as NaN's or an infinity's (src/render.ts, `reaches`).
+/// or, under a decimal codec, text it takes as NaN's or an infinity's, but for that text standing
+/// alone, which is a decimal's beside it (src/render.ts, `reaches`).
 fn reaches(values: &[&Value], plans: &[Option<Value>], at: &Value) -> bool {
     let walks = at.is_object();
     let codec = at.as_str().is_some_and(|leaf| is_decimal_leaf(leaf) && leaf != "decimal");
-    values.iter().zip(plans).any(|(s, plan)| plan.is_none() && ((walks && admits_composite(s)) || (codec && admits_text(s))))
-}
-
-/// Whether every union in a schema reads as one value does: one value beside null, or a decimal
-/// beside the text it writes for NaN and the infinities (src/render.ts, `settled`).
-fn settled(schema: &Value) -> bool {
-    let Some(m) = schema.as_object() else { return true };
-    if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
-        let values: Vec<&Value> = any_of.iter().filter(|s| admits_value(s) && !non_finite_text(s)).collect();
-        return values.len() <= 1 && values.into_iter().all(settled);
-    }
-    let prefix = m.get("prefixItems").and_then(Value::as_array).into_iter().flatten();
-    [m.get("items"), m.get("additionalProperties")].into_iter().flatten().chain(prefix).chain(properties_of(m).values()).all(settled)
+    values.iter().zip(plans).any(|(s, plan)| plan.is_none() && ((walks && admits_composite(s)) || (codec && admits_text(s) && !non_finite_text(s))))
 }
 
 /// A union's alternatives, each union among them as its own (src/render.ts, `flattened`).
@@ -589,7 +596,7 @@ fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Va
             if dialect == Dialect::Clickhouse || t.get("schema").is_none() {
                 None
             } else {
-                schema_numbers(&schema_of(t), dialect, decimal, true)
+                schema_numbers(&schema_of(t), dialect, decimal, true, None)
             }
         }
         _ => None,

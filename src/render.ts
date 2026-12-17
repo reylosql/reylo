@@ -178,9 +178,6 @@ const admitsComposite = (schema: unknown) => admits(schema, ["object", "array"],
 /** Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
 const admitsText = (schema: unknown) => admits(schema, ["string"], (v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
 
-/** Whether a schema admits a value other than null. */
-const admitsValue = (schema: unknown) => admits(schema, ["string", "number", "integer", "boolean", "object", "array"], (v) => v !== null);
-
 /** Whether a schema admits no number but an integer: its numbers past 2^53, where a 64-bit integer stands beside it, are that integer's. */
 function integerOnly(schema: unknown): boolean {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
@@ -207,10 +204,10 @@ const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX
  * where a document is a lone number, whose text no reader keeps), and on Postgres an array whose
  * items hold no array.
  */
-function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined, root = false): JsonNumbers | undefined {
+function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined, root = false, strays?: Strays): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
-  if (Array.isArray(m.anyOf)) return unionPlan(m.anyOf, dialect, decimal, root).at;
+  if (Array.isArray(m.anyOf)) return unionPlan(m.anyOf, dialect, decimal, root, strays).at;
   const kinds = kindsOf(m);
   if (decimal !== undefined && !root && isDecimalSchema(m)) return decimal;
   if (kinds.includes("integer") && kinds.every((k) => k === "integer" || k === "null")) {
@@ -219,8 +216,8 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
     return bounded && (unsafe(m.minimum) || unsafe(m.maximum)) ? ((m.minimum as number) >= 0 ? "unsigned" : "integer") : undefined;
   }
   if (kinds.includes("array")) {
-    const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect, decimal) ?? null) : [];
-    const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect, decimal) : undefined;
+    const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect, decimal, false, strays) ?? null) : [];
+    const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect, decimal, false, strays) : undefined;
     // An array a statement built holds no deeper array than its items, but one Postgres wrote from
     // a Postgres array may: Postgres holds no array to the dimensions its type has. Where the
     // project lets such an array nest, its items are read at any depth.
@@ -231,10 +228,10 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
   }
   if (kinds.includes("object")) {
     const keys = Object.entries(propertiesOf(m)).flatMap(([key, s]): [string, JsonNumbers][] => {
-      const at = schemaNumbers(s, dialect, decimal);
+      const at = schemaNumbers(s, dialect, decimal, false, strays);
       return at === undefined ? [] : [[key, at]];
     });
-    const others = typeof m.additionalProperties === "object" ? schemaNumbers(m.additionalProperties, dialect, decimal) : undefined;
+    const others = typeof m.additionalProperties === "object" ? schemaNumbers(m.additionalProperties, dialect, decimal, false, strays) : undefined;
     return keys.length || others !== undefined ? { keys, ...(others === undefined ? {} : { others }) } : undefined;
   }
   return undefined;
@@ -248,20 +245,34 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
  * With no decimal read, alternatives that don't agree are read as nothing, each number the one JSON
  * gives.
  */
-function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): { at: JsonNumbers | undefined; decimals: boolean } {
-  const at = reading(alternatives, dialect, decimal, root);
+function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, strays?: Strays): { at: JsonNumbers | undefined; decimals: boolean } {
+  const read = (digits: JsonDecimal | undefined) => {
+    const beyond: Strays = { found: false };
+    const at = reading(alternatives, dialect, digits, root, beyond);
+    if (strays !== undefined && at != null && beyond.found) strays.found = true;
+    return at;
+  };
+  const at = read(decimal);
   if (at !== null) return { at, decimals: true };
   if (decimal === undefined) return { at: undefined, decimals: true };
-  return { at: reading(alternatives, dialect, undefined, root) ?? undefined, decimals: false };
+  return { at: read(undefined) ?? undefined, decimals: false };
 }
+
+/** Whether a plan reads one of a union's alternatives beyond its own plan, somewhere inside a value (`reaches`). */
+type Strays = { found: boolean };
 
 /**
  * The plan a union's alternatives are read by, null where they agree on none: key by key where
- * they are objects whose keys are known (`byKey`), else as their own plans agree (`agreement`).
+ * they are objects whose keys are known (`byKey`), else as their own plans agree (`agreement`),
+ * which may reach an alternative beyond its own plan, as `strays` records.
  */
-function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null {
+function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, strays: Strays): JsonNumbers | undefined | null {
   const keyed = byKey(alternatives, dialect, decimal, root);
-  return keyed !== null ? keyed : agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), dialect);
+  if (keyed !== null) return keyed;
+  const plans = alternatives.map((s) => schemaNumbers(s, dialect, decimal, root, strays));
+  const at = agreement(alternatives, plans, dialect);
+  if (at != null && reaches(alternatives, plans, at)) strays.found = true;
+  return at;
 }
 
 /**
@@ -305,9 +316,11 @@ function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal |
     else if (admitsComposite(s) || schemaNumbers(s, dialect, decimal, root) !== undefined) return null;
   }
   if (!objects.length) return null;
+  const groups = new Map<string, unknown[]>();
+  for (const properties of objects) for (const [key, s] of Object.entries(properties)) groups.get(key)?.push(s) ?? groups.set(key, [s]);
   const keys: [string, JsonNumbers][] = [];
-  for (const key of new Set(objects.flatMap((p) => Object.keys(p)))) {
-    const at = held(objects.flatMap((p) => (Object.hasOwn(p, key) ? [p[key]] : [])), dialect, decimal);
+  for (const [key, values] of groups) {
+    const at = held(values, dialect, decimal);
     if (at === null) return null;
     if (at !== undefined) keys.push([key, at]);
   }
@@ -315,40 +328,29 @@ function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal |
 }
 
 /**
- * What the values objects hold under one key read as: key by key again where they are objects
- * (`byKey`), else as their plans agree (`agreement`), where every union inside them reads as one
- * value does (`settled`) and the reading reaches no value without a plan (`reaches`); null where
- * none does.
+ * What the values objects hold under one key read as: key by key again where they hold objects
+ * (`byKey`), or not at all; else as their plans agree (`agreement`), where the reading reaches no
+ * value beyond its own plan (`reaches`), and no union inside a value is read beyond its
+ * alternatives' own; null where none does.
  */
 function held(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
   const keyed = byKey(values, dialect, decimal, false);
-  if (keyed !== null) return keyed;
-  if (!values.every(settled)) return null;
-  const plans = values.map((s) => schemaNumbers(s, dialect, decimal));
+  if (keyed !== null || flattened(values).some((s) => closedProperties(s) !== undefined)) return keyed;
+  const strays: Strays = { found: false };
+  const plans = values.map((s) => schemaNumbers(s, dialect, decimal, false, strays));
   const at = agreement(values, plans, dialect);
-  return at != null && reaches(values, plans, at) ? null : at;
-}
-
-/** Whether a reading reaches a value with no plan of its own: an object or an array it walks into, or text a decimal codec takes as NaN's or an infinity's. */
-function reaches(values: unknown[], plans: (JsonNumbers | undefined)[], at: JsonNumbers): boolean {
-  const walks = typeof at === "object";
-  const codec = isDecimal(at) && at !== "decimal";
-  return values.some((s, i) => plans[i] === undefined && ((walks && admitsComposite(s)) || (codec && admitsText(s))));
+  return at != null && (strays.found || reaches(values, plans, at)) ? null : at;
 }
 
 /**
- * Whether every union in a schema reads as one value does: one value beside null, or a decimal
- * beside the text it writes for NaN and the infinities. Another union reads as its alternatives
- * agree, which may reach what one of them holds unread.
+ * Whether a reading reaches a value with no plan of its own: an object or an array it walks into,
+ * or, under a decimal codec, text it takes as NaN's or an infinity's, but for that text standing
+ * alone, which is a decimal's beside it (`nonFiniteText`).
  */
-function settled(schema: unknown): boolean {
-  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
-  const m = schema as Record<string, unknown>;
-  if (Array.isArray(m.anyOf)) {
-    const values = m.anyOf.filter((s) => admitsValue(s) && !nonFiniteText(s));
-    return values.length <= 1 && values.every(settled);
-  }
-  return [m.items, m.additionalProperties, ...(Array.isArray(m.prefixItems) ? m.prefixItems : []), ...Object.values(propertiesOf(m))].every(settled);
+function reaches(values: unknown[], plans: (JsonNumbers | undefined)[], at: JsonNumbers): boolean {
+  const walks = typeof at === "object";
+  const codec = isDecimal(at) && at !== "decimal";
+  return values.some((s, i) => plans[i] === undefined && ((walks && admitsComposite(s)) || (codec && admitsText(s) && !nonFiniteText(s))));
 }
 
 /** A union's alternatives, each union among them as its own. */
