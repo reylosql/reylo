@@ -1101,10 +1101,8 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
-        if let Some(apart) = crate::mysql_shape::plan_apart(q, &columns) {
-            plan = apart;
-            (probed, waits) = probe(&plan.probes, host, dialect);
-        }
+        plan = crate::mysql_shape::plan_apart(q, &columns);
+        (probed, waits) = probe(&plan.probes, host, dialect);
     }
     pending |= waits;
     let Probed { outcomes, documents, texts } = probed;

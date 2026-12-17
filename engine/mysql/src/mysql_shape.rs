@@ -87,17 +87,21 @@ impl Plan {
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
 pub fn plan(q: &Query, columns: &Columns) -> Plan {
-    planned(q, columns, false).unwrap_or_default()
+    planned(q, columns, false, true).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
 }
 
 /// [`plan`] with no probe shared by two select items, for a statement the server refused such a
 /// probe of: a value it doesn't prepare outside the statement then costs no other column its type.
-/// `None` where that takes more than [`MAX_PROBES`].
-pub fn plan_apart(q: &Query, columns: &Columns) -> Option<Plan> {
-    planned(q, columns, true)
+/// The probes shared again where that takes more than [`MAX_PROBES`].
+pub fn plan_apart(q: &Query, columns: &Columns) -> Plan {
+    planned(q, columns, true, true).or_else(|| planned(q, columns, true, false)).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
 }
 
-fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
+/// One way to plan a statement: its select items `apart` or not, and where no probe can carry its
+/// GROUP BY, its aggregates `split` into a probe of their own or beside the rest. `None` where the
+/// plan takes more than [`MAX_PROBES`] and another is left to try, so that no aggregate asked for
+/// apart takes a probe a value after it needs.
+fn planned(q: &Query, columns: &Columns, apart: bool, split: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
@@ -107,7 +111,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), position: Position::Column, apart, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), position: Position::Column, apart, split, place: 0 };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -124,7 +128,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         let before = b.drafts.len();
         let shape = b.walk(expr);
         if b.overflowed {
-            if apart {
+            if apart || split {
                 return None;
             }
             b.drafts.truncate(before);
@@ -558,6 +562,8 @@ struct Builder<'a> {
     /// walked.
     apart: bool,
     place: usize,
+    /// Whether aggregates go in a probe of their own where no probe carries the GROUP BY ([`planned`]).
+    split: bool,
 }
 
 /// What reads a value the walk reaches, which decides how a guard around a constructor is read.
@@ -993,7 +999,11 @@ impl Builder<'_> {
         let empty = Expr::Function(ast::Function { name, args: call(Vec::new()), ..f.clone() });
         let args = std::iter::once(&empty).chain(fallbacks.iter().copied()).map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a.clone()))).collect();
         let guard = Expr::Function(ast::Function { args: call(args), ..f.clone() });
-        let grouped = self.in_aggregate == 0 && crate::mysql::calls_aggregate(&guard);
+        let grouped = self.in_aggregate == 0
+            && match self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx) {
+                true => crate::mysql::has_aggregate(&guard),
+                false => self.split && crate::mysql::calls_aggregate(&guard),
+            };
         match self.item(guard, grouped) {
             Some((probe, index)) => Shape::Guarded { shape: Box::new(shape), probe, index, parsed: self.position == Position::Cast },
             None => Shape::Unknown,
@@ -1018,7 +1028,7 @@ impl Builder<'_> {
         // column beside an aggregate, so the aggregates go in that probe alone.
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-        let grouped = self.in_aggregate == 0 && self.groups.get(&ctx).map_or_else(|| crate::mysql::calls_aggregate(e), |group| group.is_empty() || !bare);
+        let grouped = self.in_aggregate == 0 && self.groups.get(&ctx).map_or_else(|| self.split && crate::mysql::calls_aggregate(e), |group| group.is_empty() || !bare);
         let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
         // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
         // (a subquery it folds in among them), through a function of its own, which a document
@@ -1537,14 +1547,19 @@ mod tests {
         let sql = |plan: Plan| (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.shared);
         let q = query("select u.id as k, json_object('n', rank() over w) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u group by k window w as (order by count(*))");
         assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT rank() OVER w, u.id, u.name FROM users u WINDOW w AS (ORDER BY count(*))".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
-        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT rank() OVER w FROM users u WINDOW w AS (ORDER BY count(*))".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
+        assert_eq!(sql(plan_apart(&q, &Columns::new())), (vec!["SELECT rank() OVER w FROM users u WINDOW w AS (ORDER BY count(*))".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
         // A column's values under the GROUP BY and without it are two probes, shared or its own.
         let q = query("select json_object('k', u.n, 'c', count(*)) as a, json_object('id', u.id, 'm', max(u.n)) as b from users u group by u.id, u.n");
         assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT u.n, u.id FROM users u".to_string(), "SELECT count(*), max(u.n) FROM users u GROUP BY u.id, u.n".to_string()], vec![0, 1]));
-        assert_eq!(plan_apart(&q, &Columns::new()).unwrap().probes.len(), 4);
+        assert_eq!(plan_apart(&q, &Columns::new()).probes.len(), 4);
         // Past the limit, the statement keeps the plan whose probes are shared.
         let wide = |n: usize| query(&format!("select {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
-        assert!(plan_apart(&wide(MAX_PROBES), &Columns::new()).is_some() && plan_apart(&wide(MAX_PROBES + 1), &Columns::new()).is_none());
+        assert_eq!([MAX_PROBES, MAX_PROBES + 1].map(|n| plan_apart(&wide(n), &Columns::new()).probes.len()), [MAX_PROBES, 1]);
+        // Nor where asking for the aggregates apart would pass it: then the statement is planned as before.
+        let nested = |n: usize| (0..n).map(|i| format!("(select json_object('t', p.title) from posts p where p.id = {i}) as c{i}")).collect::<Vec<_>>().join(", ");
+        let grouped = |n: usize| query(&format!("select u.id as k, json_object('one', 1, 'count', count(*)) as a, {} from users u group by k", nested(n)));
+        assert_eq!([6, 7].map(|n| plan(&grouped(n), &Columns::new()).probes.len()), [8, 8]);
+        assert_eq!(plan(&grouped(7), &Columns::new()).columns.len(), 8);
     }
 
     #[test]
