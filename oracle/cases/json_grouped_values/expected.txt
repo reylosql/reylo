@@ -20,3 +20,14 @@ subquery_outer_aggregate.sql: many () -> { j: jsonb { title: string, name: strin
 subquery_ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }
 sum_beside_column.sql: many () -> { j: jsonb { name: string, total: int64? } }
 ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }
+window_in_subquery.sql: many () -> { id: int8, o: jsonb { n: int64, score: int32?, titles: any[]?, ids: any[]? }? } key (id)
+window_over_groups.sql: many () -> { titles: jsonb string[], counts: jsonb int64[], o: jsonb { titles: string[], n: int64, score: int32? } }
+window_over_groups_defaulted.sql: many () -> { scores: jsonb int64[], o: jsonb { id: int64, title: string } }
+window_over_groups_filtered.sql: many () -> { titles: jsonb string?[]?, counts: jsonb int64[] }
+window_over_groups_filtered_mixed.sql: many () -> { counts: jsonb int64[]?, titles: jsonb string?[]? }
+window_over_groups_partitioned.sql: many () -> { user_id: int8, totals: jsonb int64?[], rows_seen: jsonb ({ title: string, n: int64, first: string })[] }
+window_over_groups_placeholder.sql: many (title: text(¬NUL)) -> { scores: jsonb int32?[], o: jsonb { title: any, n: any } }
+window_over_listed_alias.sql: many () -> { i: int8, titles: jsonb string[], o: jsonb { n: any } }
+window_over_named.sql: many () -> { o: jsonb { running: any }, titles: jsonb string[] }
+window_over_one_group.sql: one () -> { titles: jsonb string?[], counts: jsonb int64[] }
+window_over_rollup.sql: many () -> { titles: jsonb string?[]?, counts: jsonb int64?[]? }
