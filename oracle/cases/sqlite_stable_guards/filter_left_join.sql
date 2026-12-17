@@ -1,0 +1,1 @@
+select json_group_array(b.v) filter (where b.v is not null) as some, json_group_array(b.id) filter (where b.v is not null) as ids, json_group_array(b.id) as every from aa a left join bb b on b.g = a.g group by a.id

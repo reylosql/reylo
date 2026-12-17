@@ -18,7 +18,9 @@ use crate::types::{self, Cardinality, DialectVersion, ResultRows, StatementDescr
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", bound(deserialize = "D: DeserializeOwned"))]
@@ -50,12 +52,66 @@ pub enum Answer<D> {
         #[serde(alias = "mysql")]
         describe: D,
     },
-    Rows { rows: Vec<Vec<Value>> },
+    Rows { rows: Rows },
     Error { error: DbError },
 }
 
 /// The answers of a request, by need id.
 pub type Answers<D> = HashMap<String, Answer<D>>;
+
+/// A catalog query's rows, each an array of its values in column order. They never change once
+/// answered, so the cache and each statement's answers hold one copy between them, which a reader
+/// that takes them with [`Host::rows`] shares too, and what an engine reads from them ([`Reading`])
+/// is read once for all of those ([`Host::read`]).
+#[derive(Clone, Default, Deserialize)]
+#[serde(from = "Vec<Vec<Value>>")]
+pub struct Rows(Arc<Answered>);
+
+#[derive(Default)]
+struct Answered {
+    rows: Vec<Vec<Value>>,
+    /// The first reading made of them ([`Rows::reading`]).
+    reading: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+/// What an engine makes of a catalog query's rows, made once for every holder of the same rows
+/// ([`Host::read`]). The type says how it is read, so whichever round or statement reads an answer
+/// first, the reading is the same; it reads the rows alone. The rows keep one reading, the first
+/// made, for as long as they live, and a cache that keeps them weighs the rows alone
+/// ([`crate::replay::AnswerCache`]).
+pub trait Reading: Send + Sync + 'static {
+    /// The reading of `rows`, or of the database's refusal of the query.
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Self;
+}
+
+impl Rows {
+    /// The rows' reading as `T`: the one they keep, made now if none is, else made again for a
+    /// reading of another type than the one they keep.
+    pub(crate) fn reading<T: Reading>(&self) -> Arc<T> {
+        let kept = self.0.reading.get_or_init(|| -> Arc<dyn Any + Send + Sync> { Arc::new(T::read(Ok(&self.0.rows))) });
+        Arc::clone(kept).downcast().unwrap_or_else(|_| Arc::new(T::read(Ok(&self.0.rows))))
+    }
+}
+
+impl From<Vec<Vec<Value>>> for Rows {
+    fn from(rows: Vec<Vec<Value>>) -> Rows {
+        Rows(Arc::new(Answered { rows, reading: OnceLock::new() }))
+    }
+}
+
+impl std::ops::Deref for Rows {
+    type Target = [Vec<Value>];
+
+    fn deref(&self) -> &[Vec<Value>] {
+        &self.0.rows
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.rows.fmt(f)
+    }
+}
 
 /// The payload of a database that never asks for a describe: SQLite prepares inside the engine.
 /// No describe answer reads as one.
