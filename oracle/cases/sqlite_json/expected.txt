@@ -1,4 +1,4 @@
-aggregates.sql: many () -> { id: INTEGER, posts: json ({ id: int64?, title: string? })[], titles: json string?[], ids: json { *: int64? } }
+aggregates.sql: many () -> { id: INTEGER, posts: json ({ id: int64, title: string })[], titles: json string?[], ids: json { *: int64? } }
 arrays.sql: many () -> { a: json [int64, string, string?, number?, never[], {}], keyed: json { *: int64 }, twice: json { k: string }, bodies: json string?[], by_title: json { *: int64 }, pairs: json ([int64, string])[] } !! reylo14: Column 3 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
 blob_as_hex.sql: many () -> { doc: json { id: int64, cover: string, meta: { n: int64 } } }
 blob_cast_value.sql: many () -> { doc: json { k: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB

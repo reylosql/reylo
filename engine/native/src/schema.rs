@@ -4,7 +4,8 @@
 //!
 //! Column types come from each dialect's analysis engine (`SELECT * FROM <table>`), so enums,
 //! domains, validated CHECK bounds, JSON Schema CHECKs, arrays and SQLite non-STRICT affinity
-//! unions match `reylo analyze` exactly without duplicating type-inference logic.
+//! unions match `reylo analyze` exactly without duplicating type-inference logic. ClickHouse's
+//! come from its catalog, the declared types its describe of such a SELECT answers with.
 
 use reylo_engine_core::types::{DialectVersion, Type};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
@@ -354,7 +355,7 @@ fn quote_double(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-#[cfg(any(feature = "mysql", feature = "clickhouse"))]
+#[cfg(feature = "mysql")]
 fn quote_backtick(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
@@ -364,7 +365,7 @@ fn quote_bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn is_connection_failure(err: &crate::Failure) -> bool {
     matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
 }
@@ -381,7 +382,7 @@ fn optional_rows(label: &str, res: Result<Vec<Vec<Value>>, crate::Failure>) -> R
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn analyzed_columns(res: Result<crate::Analysis, crate::Failure>) -> Result<HashMap<String, (Type, bool, Option<String>)>, crate::Failure> {
     match res {
         Ok(a) if a.diagnostics.is_empty() => Ok(a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect()),
@@ -2022,30 +2023,18 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
             _ => TableKind::Table,
         };
         let comment = text_nonempty(&r, 2);
-        let table_cols = cols_by_table.remove(&name).unwrap_or_default();
-        // List non-EPHEMERAL columns explicitly so MATERIALIZED and ALIAS columns (omitted by
-        // `SELECT *` in ClickHouse) get analyzed for their real RTD types, while EPHEMERAL
-        // input-only columns don't break the query.
-        let select_list: Vec<String> = table_cols.iter().filter(|c| c.default_kind != "EPHEMERAL").map(|c| quote_backtick(&c.name)).collect();
-        let analyzed = if select_list.is_empty() {
-            HashMap::new()
-        } else {
-            let select_sql = format!("select {} from {}", select_list.join(", "), quote_backtick(&name));
-            analyzed_columns(session.analyze(&select_sql))?
-        };
         let mut columns = Vec::new();
-        for c in table_cols {
-            let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| {
-                let parsed = c.declared_type.as_deref().and_then(crate::engines::clickhouse::types::parse);
-                let (ty, nullable) = match parsed.as_ref() {
-                    Some(named) => match crate::engines::clickhouse::types::slot(named) {
-                        Ok(s) => (s.ty, s.nullable),
-                        Err(_) => (unknown_type(), crate::engines::clickhouse::types::takes_null(named)),
-                    },
-                    None => (unknown_type(), false),
-                };
-                (ty, nullable, c.comment.clone())
-            });
+        for c in cols_by_table.remove(&name).unwrap_or_default() {
+            // A column's type is the one the catalog declares, which is the type ClickHouse
+            // describes a SELECT of the column with: it casts an ALIAS's expression to it, and a
+            // view's query to the view's stored columns.
+            let (ty, nullable) = match c.declared_type.as_deref().and_then(crate::engines::clickhouse::types::parse) {
+                Some(named) => match crate::engines::clickhouse::types::slot(&named) {
+                    Ok(s) => (s.ty, s.nullable),
+                    Err(_) => (unknown_type(), crate::engines::clickhouse::types::takes_null(&named)),
+                },
+                None => (unknown_type(), false),
+            };
             let generated = match c.default_kind.as_str() {
                 "MATERIALIZED" => Some(GeneratedKind::Stored),
                 "ALIAS" => Some(GeneratedKind::Virtual),
@@ -2069,7 +2058,7 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
                 readonly,
                 collation: None,
                 ephemeral,
-                comment: comment.or(c.comment),
+                comment: c.comment,
             });
         }
         tables.push(SchemaTable {

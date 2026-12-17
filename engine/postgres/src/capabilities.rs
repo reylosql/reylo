@@ -469,7 +469,7 @@ pub fn prefetch(sql: &str, host: &Host) {
     let [stmt] = tree.protobuf.stmts.as_slice() else { return };
     let Some(node @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))) = stmt.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return };
     let Ok(parsed) = analyze::analyze(sql) else { return };
-    let _ = host.query(TABLES_QUERY, tables_params(sql, node, &parsed).0, Scope::Statement);
+    let _ = host.rows(TABLES_QUERY, tables_params(sql, node, &parsed).0, Scope::Statement);
 }
 
 /// What a statement that reads or writes rows reaches: its relations as the catalog expands them,
