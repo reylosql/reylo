@@ -30,6 +30,17 @@ test("formatType reads Json, the named type of any JSON value, wherever src/rend
   assert.equal(formatType(row, 40), "{\n  doc: Json;\n  tags: Json[];\n  meta: Record<string, Json>;\n  g: {\n    type: string;\n    [key: string]: Json | undefined;\n  };\n}");
 });
 
+test("formatType counts generic brackets outside quoted literals", () => {
+  const id = 'Id<"<" | ">", "public.a\\">b.id">';
+  const row = `{ op: ${id}; flags: Set<"a>b" | "<"> }`;
+  assert.equal(formatType(row, Infinity), row);
+  assert.equal(formatType(`{ op: ${id} }[]`, 24), `{\n  op: ${id};\n}[]`);
+  for (const nested of ['Exclude<NestedArray<"<" | ">">, readonly unknown[]>', "NestedArray<{ /** x > y */ n: number }>"]) {
+    assert.equal(formatType(nested, Infinity), nested);
+  }
+  assert.throws(() => formatType('Set<">"', Infinity), /type-format/);
+});
+
 test("formatType keeps number literals, as a JSON Schema's enum or const writes them", () => {
   const row = '{ columns: "auto" | 1 | 2 | -0.5 | 1e+21; version: 2 }';
   assert.equal(formatType(row, Infinity), row);

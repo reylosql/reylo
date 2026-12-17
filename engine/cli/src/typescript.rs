@@ -1992,7 +1992,33 @@ struct Item {
     rest: bool,
 }
 
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_$][A-Za-z0-9_$]*(?:<[^<>]*>)?|\.\.\.|\[\]|[{}()\[\]|;:?,]"#).unwrap());
+/// As in src/type-format.ts, a generic is one name. Brackets in a literal or doc comment are text.
+fn tokenize(text: &str) -> Option<Vec<&str>> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_$][A-Za-z0-9_$]*(<)?|\.\.\.|\[\]|[{}()\[\]|;:?,]|(\S)"#).unwrap());
+    let mut tokens = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for m in TOKEN.captures_iter(text) {
+        let token = m.get(0)?;
+        if m.get(1).is_some() {
+            if depth == 0 {
+                start = token.start();
+            }
+            depth += 1;
+        } else if depth == 0 {
+            if m.get(2).is_some() {
+                return None;
+            }
+            tokens.push(token.as_str());
+        } else if token.as_str() == ">" {
+            depth -= 1;
+            if depth == 0 {
+                tokens.push(&text[start..token.end()]);
+            }
+        }
+    }
+    (depth == 0).then_some(tokens)
+}
 
 /// The length JavaScript gives a string, in UTF-16 units, which the layout counts columns in.
 fn width(s: &str) -> usize {
@@ -2117,10 +2143,7 @@ impl<'a> Parser<'a> {
 
 /// The type's text as a tree; `None` on text outside the forms the renderer writes.
 fn parse_type(text: &str) -> Option<Node> {
-    if !TOKEN.replace_all(text, "").trim().is_empty() {
-        return None;
-    }
-    let mut parser = Parser { tokens: TOKEN.find_iter(text).map(|m| m.as_str()).collect(), at: 0 };
+    let mut parser = Parser { tokens: tokenize(text)?, at: 0 };
     let node = parser.union().ok()?;
     (parser.at == parser.tokens.len()).then_some(node)
 }
@@ -2310,6 +2333,17 @@ mod tests {
 
     fn analysis(columns: Value, params: Value, cardinality: &str) -> Value {
         json!({ "kind": "select", "params": params, "columns": columns, "cardinality": cardinality, "diagnostics": [] })
+    }
+
+    #[test]
+    fn generic_brackets_outside_literals_determine_the_layout() {
+        let row = r#"{ op: Id<"<" | ">", "public.a\">b.id">; flags: NestedArray<Set<"<" | ">">> }"#;
+        let expected = r#"{
+  op: Id<"<" | ">", "public.a\">b.id">;
+  flags: NestedArray<Set<"<" | ">">>;
+}"#;
+        assert_eq!(format_type(row, 24), expected);
+        assert!(parse_type(r#"Set<">""#).is_none());
     }
 
     #[test]
