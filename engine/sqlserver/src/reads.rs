@@ -39,9 +39,9 @@ pub(crate) const HELD: &[&str] = &["holdlock", "serializable", "repeatableread",
 /// The table functions that read another server's data or a file.
 pub(crate) const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
 
-/// What a batch does, as its tree says.
+/// What a batch does, as its tree says, for the tree it read: its bindings are that tree's factors.
 #[derive(Debug, Default)]
-pub struct Reading {
+pub struct Reading<'a> {
     /// Each name the batch uses in a table's place, as it writes it, with the most it does to the
     /// rows: a table, a view or a synonym, which the catalog tells apart.
     pub named: Vec<(String, Access)>,
@@ -72,6 +72,7 @@ pub struct Reading {
     pub writes: bool,
     /// What each table factor that names something binds to.
     bindings: Vec<(*const TableFactor, Binding)>,
+    tree: std::marker::PhantomData<&'a [Statement]>,
 }
 
 /// What a table factor's name binds to.
@@ -85,7 +86,7 @@ pub enum Binding {
     Unknown,
 }
 
-impl Reading {
+impl Reading<'_> {
     /// Whether, as far as its tree says, it only reads.
     pub fn only_reads(&self) -> bool {
         !self.writes && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
@@ -117,7 +118,7 @@ impl Reading {
 }
 
 /// What the batch does, with its names compared as `identifiers` compares them.
-pub fn read(statements: &[Statement], identifiers: &Identifiers) -> Reading {
+pub fn read<'a>(statements: &'a [Statement], identifiers: &Identifiers) -> Reading<'a> {
     let mut walk = Walk::new(identifiers);
     for statement in statements {
         let _ = statement.visit(&mut walk);
@@ -197,10 +198,11 @@ enum Target {
     Unknown,
 }
 
-/// A name's one part inside its quotes, where it has one.
+/// A name's one part inside its quotes, where it has one and is no variable of the batch's (`@t`),
+/// which no WITH query or alias shadows.
 fn one_part(name: &ObjectName) -> Option<&str> {
     match name.0.as_slice() {
-        [part] => part.as_ident().map(|i| i.value.as_str()),
+        [part] => part.as_ident().filter(|i| !variable(i)).map(|i| i.value.as_str()),
         _ => None,
     }
 }
@@ -444,7 +446,7 @@ impl<'a> Walk<'a> {
         self.touch(target.to_string(), Access::Write);
     }
 
-    fn into_reading(self) -> Reading {
+    fn into_reading<'t>(self) -> Reading<'t> {
         let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
         let hold = |access: Access| if self.holds_reads { access.max(Access::Readlock) } else { access };
         let mut reading = Reading { made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, writes: self.writes, ..Reading::default() };
@@ -498,9 +500,24 @@ fn filled_name(target: &Expr) -> Option<ObjectName> {
     crate::sqlserver::filled(target).map(|_| name)
 }
 
-/// The table factors of a FROM: each relation and what it joins.
+/// The table factors of a FROM: each relation and what it joins, and those inside a parenthesized
+/// join, whose aliases the statement sees as it sees the others.
 fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
-    from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).collect()
+    let mut out = Vec::new();
+    for t in from {
+        within(t, &mut out);
+    }
+    out
+}
+
+/// The factors of `t`, into `out`, its parenthesized joins' included.
+fn within<'a>(t: &'a TableWithJoins, out: &mut Vec<&'a TableFactor>) {
+    for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+        out.push(f);
+        if let TableFactor::NestedJoin { table_with_joins, .. } = f {
+            within(table_with_joins, out);
+        }
+    }
 }
 
 /// The names in a table's place inside a query, WITH queries' names included.
@@ -788,9 +805,9 @@ mod tests {
     use super::*;
 
     /// What a batch does, its names compared as a case-insensitive collation compares them.
-    fn reading(sql: &str) -> Reading {
-        let statements = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it"));
-        read(&statements, &crate::identifiers::compared_by(&statements, crate::identifiers::insensitive))
+    fn reading(sql: &str) -> Reading<'static> {
+        let statements: &'static [Statement] = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it")).leak();
+        read(statements, &crate::identifiers::compared_by(statements, crate::identifiers::insensitive))
     }
 
     fn reads(sql: &str) -> bool {
@@ -958,6 +975,14 @@ mod tests {
             ("with q as (select id from dbo.jobs) select id from q with (updlock)", &[("dbo.jobs", Readlock)]),
             ("with q as (select id from dbo.jobs) select id from q", &[("dbo.jobs", Read)]),
             ("with p as (select id from dbo.jobs), q as (select id from p) select id from q with (xlock)", &[("dbo.jobs", Readlock)]),
+            // An alias inside a parenthesized join is one a write's target names, as the catalog
+            // compares names.
+            ("delete users from (dbo.audit_users as users join dbo.flags f on f.id = users.id) where users.id = 1", &[("dbo.audit_users", Write), ("dbo.flags", Read)]),
+            ("update x set n = 1 from (dbo.bill as [X ] join dbo.users u on u.id = [X ].id)", &[("dbo.bill", Write), ("dbo.users", Read)]),
+            // A later WITH query is not seen from an earlier one, and a WITH query sees itself only
+            // where it may be recursive.
+            ("with a as (select id from b), b as (select id from dbo.t) delete from a", &[("b", Write), ("dbo.t", Read)]),
+            ("with [r ] (n) as (select id from dbo.t union all select n + 1 from R where n < 3) delete from dbo.u where id in (select n from r)", &[("dbo.t", Read), ("dbo.u", Write)]),
         ];
         for (sql, expected) in cases {
             let r = reading(sql);

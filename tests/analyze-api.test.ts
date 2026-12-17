@@ -306,6 +306,67 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
   }
 });
 
+test("analyze says what a SQL Server write writes where its target binds to a WITH query or an alias, as the catalog's collation compares names", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_analyze_api_bindings", `
+    create table users (id int primary key, email nvarchar(100) not null);
+    create table posts (id int primary key, author_id int not null references users (id) on delete cascade, title nvarchar(100));
+    create table docs (id int primary key, doc xml);
+    insert into users values (1, 'a');
+    insert into posts values (1, 1, 'a'), (2, 1, 'b');
+    insert into docs values (1, null);
+    go
+    create view counted with schemabinding as select author_id, count_big(*) as n from dbo.posts group by author_id;
+    go
+    create unique clustered index ix_counted on counted (author_id);
+  `);
+  const counts = "select (select count(*) from users) as users, (select count(*) from docs) as docs, (select count(*) from posts) as posts, (select count(*) from counted with (noexpand)) as counted";
+  // Each table whose rows the statement changes, run in a transaction that is rolled back.
+  const changed = async (sql: string) => {
+    const before = (await db.pool.request().query(counts)).recordset[0];
+    const tx = new db.mssql.Transaction(db.pool);
+    await tx.begin();
+    let after;
+    try {
+      await tx.request().input("id", db.mssql.Int, 1).query(sql.replace(":id", "@id"));
+      after = (await tx.request().query(counts)).recordset[0];
+    } finally {
+      await tx.rollback();
+    }
+    assert.deepEqual((await db.pool.request().query(counts)).recordset[0], before, `${sql}: rolled back`);
+    return Object.keys(before).filter((t) => before[t] !== after[t]).sort();
+  };
+  const tables = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).map(([n, a]) => [`dbo.${n}`, a]));
+  const cascade = { tables: tables({ counted: "write", posts: "write", users: "write" }) };
+  // `docs` is a table, and a WITH query or an alias of its name over `users` deletes users' rows,
+  // and the posts and the indexed view their foreign key's action reaches.
+  const cases: [string, object, string[]][] = [
+    ["delete from users where id = :id", cascade, ["counted", "posts", "users"]],
+    ["with docs as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    [`with "docs" as (select id from dbo.users) delete from "docs" where id = :id`, cascade, ["counted", "posts", "users"]],
+    ["with [docs ] as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    ["with [DOCS] as (select id from dbo.users) delete from docs where id = :id", cascade, ["counted", "posts", "users"]],
+    ["delete docs from dbo.users as [docs ] where id = :id", cascade, ["counted", "posts", "users"]],
+    ["delete docs from (dbo.users as [docs ] cross join (values (1)) as v (x)) where id = :id", cascade, ["counted", "posts", "users"]],
+    // An alias comes before a WITH query of its name.
+    ["with docs as (select id from dbo.posts) delete docs from dbo.users as [DOCS ] where id = :id", cascade, ["counted", "posts", "users"]],
+    // A name with a schema is the table's, whatever the WITH queries.
+    ["with [docs ] as (select id from dbo.users) delete from dbo.docs where id = :id", { tables: tables({ docs: "write", users: "read" }) }, ["docs"]],
+  ];
+  // More names than the server is asked to compare at once: a target the engine cannot bind
+  // writes a table it cannot name.
+  const joins = Array.from({ length: 260 }, (_, i) => `cross join (values (1)) as a${i} (x${i})`).join(" ");
+  cases.push([`delete docs from dbo.users as [docs ] ${joins} where id = :id`, { tables: "unknown", ddl: true, transaction: true, session: true, external: true }, ["counted", "posts", "users"]]);
+  try {
+    const found = await same(db.url, cases.map(([sql]) => sql));
+    for (const [i, [sql, capabilities, rows]] of cases.entries()) {
+      assert.deepEqual(found[i]!.capabilities, capabilities, sql);
+      assert.deepEqual(await changed(sql), rows, sql);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
   const url = `file:${sqliteFile(`
     create table t (id integer primary key, name text, data text);
