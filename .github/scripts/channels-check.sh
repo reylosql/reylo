@@ -95,6 +95,15 @@ homebrew() {
   done_
 }
 
+# The Scoop step installs a Scoop of its own and removes it when it fails, so it starts only where
+# there is none to lose: on a runner, never on a machine that has one.
+scoop_absent() {
+  if [ -e "${HOME:?}/scoop" ] || [ -n "${SCOOP:-}" ] || command -v scoop > /dev/null; then
+    echo "::error::Scoop is already installed here; this check installs and removes one of its own, so it runs only where there is none"
+    exit 1
+  fi
+}
+
 # Scoop's own installer, and an app by its name and its manifest or bucket name. Each says whether
 # it installed by the shim it leaves, since Scoop's commands exit 0 where one failed; an app that
 # failed is removed, with the 7-Zip it unpacks with, before a retry installs them again.
@@ -226,6 +235,7 @@ case "$platform" in
       done_
     done
     step "Scoop"
+    scoop_absent
     retry scoop_setup
     retry scoop_install reylo "$(cygpath -w "$assets/bucket/reylo.json")"
     sh "$smoke" "$HOME/scoop/shims/reylo.exe" "$version"
