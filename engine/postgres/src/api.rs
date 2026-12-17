@@ -140,14 +140,14 @@ mod tests {
         // The first round of a session is the probe alone.
         assert_eq!(need_ids(&analyze(&answers)), vec![format!("query:{PROBE_QUERY}|[]")]);
         // Without the extension, the statement's own needs follow, unbundled.
-        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![] });
+        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![].into() });
         let ids = need_ids(&analyze(&answers));
         assert!(ids.iter().any(|id| id == &format!("describe:{sql}")), "{ids:?}");
         assert!(ids.iter().all(|id| !id.contains("reylo.")), "{ids:?}");
         // With the same build inside the server, the statement is one query.
-        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!("0.1.0")]] });
+        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!("0.1.0")]].into() });
         assert_eq!(need_ids(&analyze(&answers)), vec![format!("query:{VERSION_QUERY}|[]")]);
-        answers.insert(format!("query:{VERSION_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!({ "fingerprint": crate::FINGERPRINT })]] });
+        answers.insert(format!("query:{VERSION_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!({ "fingerprint": crate::FINGERPRINT })]].into() });
         let ids = need_ids(&analyze(&answers));
         assert_eq!(ids.len(), 1);
         assert!(ids[0].starts_with(&format!("query:{ANALYZE_QUERY}|")), "{ids:?}");
@@ -156,8 +156,8 @@ mod tests {
     #[test]
     fn a_statement_the_engine_rewrites_is_analyzed_here_and_never_by_the_server() {
         let mut answers = Answers::new();
-        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!("0.1.0")]] });
-        answers.insert(format!("query:{VERSION_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!({ "fingerprint": crate::FINGERPRINT })]] });
+        answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!("0.1.0")]].into() });
+        answers.insert(format!("query:{VERSION_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!({ "fingerprint": crate::FINGERPRINT })]].into() });
         let asks_the_server = |sql: &str| need_ids(&Postgres::round(sql, &Host::new(&answers))).iter().any(|id| id.starts_with(&format!("query:{ANALYZE_QUERY}|")));
         // The server's answer carries the statement as the lexer writes it, so a cast the engine
         // writes otherwise is expanded here.
