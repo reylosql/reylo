@@ -164,9 +164,10 @@ struct File {
     /// Where the copies of a held file are made, from the first time it is held to the connection's close.
     #[cfg(not(target_family = "wasm"))]
     copies: std::cell::RefCell<Option<Copies>>,
-    /// Where the path led, its links resolved, as the last connection to the file itself opened it.
+    /// Where the path led, its links resolved, and how the file there stood ([`stood`]), as the last
+    /// connection to the file itself opened it.
     #[cfg(not(target_family = "wasm"))]
-    led: std::cell::RefCell<Option<std::path::PathBuf>>,
+    led: std::cell::RefCell<Option<(std::path::PathBuf, Stood)>>,
 }
 
 /// The statements of one command line's run against a database file, opened as the program's are
@@ -504,8 +505,8 @@ impl File {
     /// again after the checks it makes of a new one: so the next statement of a window
     /// ([`Connection::run`]) meets a schema changed, a lock taken or Turso's rows written since as a
     /// request alone would, and the schema is parsed again only where it changed. A connection to a
-    /// file opened `immutable`, which reads no change, to one since renamed, deleted or replaced
-    /// ([`File::unmoved`]), or to a held file's copy made again since, gives way to a new one; and so
+    /// file opened `immutable`, which reads no change, to one since renamed, deleted, replaced or
+    /// written ([`File::unchanged`]), or to a held file's copy made again since, gives way to a new one; and so
     /// does any on WebAssembly, where a connection lives for one request (below).
     fn reopen(&self, kept: Option<Db>) -> rusqlite::Result<Db> {
         if self.path == ":memory:" {
@@ -518,13 +519,16 @@ impl File {
         };
         // A held file's connection reads its copy, which `open_copy` keeps while it stands.
         #[cfg(not(target_family = "wasm"))]
-        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| !self.immutable && self.unmoved(db)), None) };
+        let (kept, copy) = if self.held.get() { (None, kept) } else { (kept.filter(|db| !self.immutable && self.unchanged(db)), None) };
         let db = match kept {
             Some(db) => db,
             None => {
                 // Read before the open, so that a link pointed elsewhere meanwhile costs an open and no more.
                 #[cfg(not(target_family = "wasm"))]
-                self.led.replace(std::fs::canonicalize(&self.path).ok());
+                self.led.replace(std::fs::canonicalize(&self.path).ok().map(|led| {
+                    let stood = stood(&led);
+                    (led, stood)
+                }));
                 Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?
             }
         };
@@ -592,7 +596,7 @@ impl File {
         let logs: Vec<(std::path::PathBuf, std::path::PathBuf)> = ["-wal", "-journal"].iter().map(|suffix| (format!("{}{suffix}", self.path).into(), copies.dir.join(format!("db{suffix}")))).collect();
         // The file and its logs as they stand: their sizes and times, which a write changes.
         let now = std::time::SystemTime::now();
-        let stamp: Stamp = std::iter::once(std::path::Path::new(&self.path)).chain(logs.iter().map(|(from, _)| from.as_path())).map(|path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))).collect();
+        let stamp: Stamp = std::iter::once(std::path::Path::new(&self.path)).chain(logs.iter().map(|(from, _)| from.as_path())).map(stood).collect();
         if copies.made.as_ref() == Some(&stamp) {
             return kept.map_or_else(|| open(&copy), Ok);
         }
@@ -618,7 +622,7 @@ impl File {
                 // with the same size, which the stamp would not tell from this copy, so the copy is
                 // kept for the next request only once every time is older than that: git's rule for
                 // a racy index entry.
-                let settled = stamp.iter().flatten().all(|(_, modified)| modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= std::time::Duration::from_secs(1))));
+                let settled = stamp.iter().flatten().all(|(_, modified, _)| modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= std::time::Duration::from_secs(1))));
                 copies.made = settled.then_some(stamp);
                 return open(&copy);
             }
@@ -628,12 +632,17 @@ impl File {
 
     /// Whether the path still leads to the file `db`, its last connection to the file itself, reads,
     /// as a new connection would read it: where it led as `db` opened it, its links resolved (a link
-    /// pointed at another file since leads elsewhere), and there to the same file, by its inode (one
+    /// pointed at another file since leads elsewhere); there to the same file, by its inode (one
     /// renamed or deleted since, or put in its place, is another; Windows refuses to move a file a
-    /// connection holds open).
+    /// connection holds open); and that file unwritten since, by its size and times ([`stood`]), where
+    /// they were known. SQLite tells a change by the count of changes in the file's header, which a
+    /// file copied over it in place can keep as it was, so a connection to a file written since
+    /// gives way to a new one: a write SQLite does see costs a new connection and no more. A file
+    /// system that keeps times to the second can't tell a copy made in the second the connection
+    /// opened, nor can Windows, which keeps no change time, one whose modification time is set back.
     #[cfg(not(target_family = "wasm"))]
-    fn unmoved(&self, db: &Db) -> bool {
-        let led = std::fs::canonicalize(&self.path).is_ok_and(|now| self.led.borrow().as_ref() == Some(&now));
+    fn unchanged(&self, db: &Db) -> bool {
+        let led = std::fs::canonicalize(&self.path).is_ok_and(|now| self.led.borrow().as_ref().is_some_and(|(led, then)| *led == now && then.is_some_and(|(_, modified, _)| modified.is_some()) && *then == stood(&now)));
         #[cfg(unix)]
         {
             let mut moved = 0;
@@ -704,9 +713,26 @@ fn tolerate_turso(db: &Db) -> rusqlite::Result<()> {
     }
 }
 
-/// A database file and its logs as they stood: each one's size and time, where it exists.
+/// A database file and its logs as they stood ([`stood`]).
 #[cfg(not(target_family = "wasm"))]
-type Stamp = Vec<Option<(u64, Option<std::time::SystemTime>)>>;
+type Stamp = Vec<Stood>;
+
+/// A file as it stood, where it exists: its size, its modification time, and on Unix its change
+/// time, which a write moves too and nothing but the system clock sets back.
+#[cfg(not(target_family = "wasm"))]
+type Stood = Option<(u64, Option<std::time::SystemTime>, Option<(i64, i64)>)>;
+
+/// How the file at `path` stands now.
+#[cfg(not(target_family = "wasm"))]
+fn stood(path: &std::path::Path) -> Stood {
+    std::fs::metadata(path).ok().map(|m| {
+        #[cfg(unix)]
+        let changed = Some((std::os::unix::fs::MetadataExt::ctime(&m), std::os::unix::fs::MetadataExt::ctime_nsec(&m)));
+        #[cfg(not(unix))]
+        let changed = None;
+        (m.len(), m.modified().ok(), changed)
+    })
+}
 
 /// The first 32 bytes of a log, its header: a restarted write-ahead log has another checkpoint
 /// sequence number and salts, and a rollback journal another nonce. None where there is no log, or
@@ -990,6 +1016,9 @@ mod tests {
         let path = dir.join("app.db");
         const SCHEMA: &str = "create table users (id integer primary key, email text not null) strict;";
         Db::open(&path).unwrap().execute_batch(SCHEMA).unwrap();
+        // A file written well before it is opened, so that a write since moves its time on any clock.
+        let written_before = |path: &std::path::Path| std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+        written_before(&path);
         let file = File::new(path.to_str().unwrap());
         // A connection is told by a setting of its own, which a new one doesn't have.
         let marked = |db: Db| {
@@ -1000,11 +1029,33 @@ mod tests {
         let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1").unwrap().len();
         let db = marked(file.open().unwrap());
         assert_eq!(scans(&db), 1);
-        // The schema changed since is read again on the same connection.
-        Db::open(&path).unwrap().execute_batch("create index users_email on users (email)").unwrap();
+        // One unwritten since is given again.
         let db = file.reopen(Some(db)).unwrap();
         assert!(kept(&db));
+        // A file written since, its schema changed, is read by a new connection.
+        Db::open(&path).unwrap().execute_batch("create index users_email on users (email)").unwrap();
+        let db = file.reopen(Some(db)).unwrap();
+        assert!(!kept(&db));
         assert_eq!(scans(&db), 0);
+        // So is one copied over the database in place, its size and its header's count of changes
+        // as they were, which SQLite reads no change in.
+        #[cfg(unix)]
+        {
+            let (old, new) = (dir.join("old.db"), dir.join("new.db"));
+            for (file, column) in [(&old, "old_column"), (&new, "new_column")] {
+                Db::open(file).unwrap().execute_batch(&format!("create table t ({column} integer)")).unwrap();
+            }
+            written_before(&old);
+            let copied = File::new(old.to_str().unwrap());
+            let columns = |db: &Db| db.query_row("select group_concat(name) from pragma_table_info('t')", [], |r| r.get::<_, String>(0)).unwrap();
+            let db = marked(copied.open().unwrap());
+            assert_eq!(columns(&db), "old_column");
+            std::fs::copy(&new, &old).unwrap();
+            assert_eq!(columns(&db), "old_column", "SQLite reads no change");
+            let db = copied.reopen(Some(db)).unwrap();
+            assert!(!kept(&db));
+            assert_eq!(columns(&db), "new_column");
+        }
         // A file put in the path's place is read by a new connection, and so is the file a link
         // to the database is pointed at since.
         #[cfg(unix)]
@@ -1268,13 +1319,14 @@ mod tests {
                     assert_eq!(both.kept(), before && !new, "{at}: {sql}");
                 }
                 match at {
-                    // An index made between a statement's analysis and its plan serves the plan,
-                    // on the same connection.
+                    // An index made between a statement's analysis and its plan serves the plan, on
+                    // the same connection in WAL mode, where it is written to the log, and on a new
+                    // one where it is written to the file.
                     0 => {
                         app.as_ref().unwrap().execute_batch("create index users_email on users (email)").unwrap();
                         both.mark();
                         assert_eq!(scans(&both.scans(&analysis)), Vec::<String>::new());
-                        assert!(both.kept());
+                        assert_eq!(both.kept(), wal);
                     }
                     // A command's plan gives its connection to none, and the delete after it still
                     // reaches the users its action deletes.
