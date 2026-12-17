@@ -1552,13 +1552,14 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
     // What checking the write would set running past the server, refused before anything is
     // described or built: the SELECT it is checked as, which the check asks of as it is; the rows
-    // of VALUES that read as one, as one SELECT of them all, which it does not; and the defaults of
-    // the table the parse says it writes.
+    // of VALUES, as one SELECT of them all, which it does not, and of which it asks each row, or
+    // the values in one that compute with a parameter; and the defaults of the table the parse
+    // says it writes.
     let checks: Vec<(String, bool)> = match (&written, &select) {
         (Some(w), _) => match (&w.rows, w.select) {
             (_, Some(start)) => vec![(checked.sql[moved(&checked, start)..].to_string(), true)],
             (Some((_, rows)), None) => {
-                let values: Vec<String> = rows.iter().filter(|&&(start, end)| reads_as_select(body, lexed, &code, start, end)).map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
+                let values: Vec<String> = rows.iter().map(|&(start, end)| format!("(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect();
                 if values.is_empty() { Vec::new() } else { vec![(format!("SELECT\n{}", values.join(",\n")), false)] }
             }
             _ => Vec::new(),

@@ -1094,10 +1094,10 @@ pub fn parse(lines: &[&str]) -> Option<Parse> {
         }
     }
     // Whether the name at `j` reads a WITH query a query it stands in gives that name, which
-    // shadows any table of the catalog's.
+    // shadows any table of the catalog's; a name in the WITH query itself reads the table.
     let with = |j: usize, name: &str| {
         std::iter::successors(tree.parent(j), |&k| tree.parent(k)).filter(|&k| tree.kind(k) == "QUERY").any(|q| {
-            let given = |w: usize| text(w).split_once(", ").and_then(|(_, rest)| rest.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")) == Some(name);
+            let given = |w: usize| !(w <= j && j < tree.end(w)) && text(w).split_once(", ").and_then(|(_, rest)| rest.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")) == Some(name);
             tree.listed(q, "WITH").is_some_and(|items| items.iter().any(|&w| given(w)))
         })
     };
@@ -2356,8 +2356,23 @@ mod tests {
         // subquery a WITH clause names.
         assert_eq!(side(1), [(true, value)]);
         assert_eq!(side(2), [(true, top)]);
-        // A name that reads a WITH query is no table of the catalog's.
+        // A name that reads a WITH query is no table of the catalog's, but in the WITH query itself.
         assert!(parse(2).tables.is_empty());
+        let shadow = super::parse(&r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      QUERY id: 2, is_subquery: 1, is_cte: 1, cte_name: ex
+        PROJECTION
+          LIST id: 3, nodes: 1
+            MATCHER id: 4, matcher_type: ASTERISK
+        JOIN TREE
+          IDENTIFIER id: 5, identifier: ex
+  PROJECTION
+    LIST id: 6, nodes: 1
+      MATCHER id: 7, matcher_type: ASTERISK
+  JOIN TREE
+    IDENTIFIER id: 8, identifier: ex"#.lines().collect::<Vec<_>>()).unwrap();
+        assert_eq!(shadow.tables, [("ex".to_string(), top)]);
         assert_eq!(side(3), [(true, value)]);
         assert_eq!(side(4), [(true, value)]);
         // An IN's set, which the server reads as the statement runs, and the query of EXISTS,

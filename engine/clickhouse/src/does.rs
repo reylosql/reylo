@@ -501,9 +501,9 @@ const RUNS: &str = "(origin NOT IN ('System', 'SQLUserDefined') OR categories = 
 
 /// The names, lowercase, a text the column `of` holds writes: each run of a name's characters (any
 /// but ASCII's spaces and punctuation, `_` and `$` aside), and each name in backquotes or double
-/// quotes. A text names what it calls and reads among them, and holds more.
+/// quotes, its escapes read. A text names what it calls and reads among them, and holds more.
 fn written(of: &str) -> String {
-    format!(r#"arrayDistinct(arrayMap(w -> lower(w), arrayConcat(extractAll({of}, '[^\\s\\x21-\\x23\\x25-\\x2f\\x3a-\\x40\\x5b-\\x5e\\x60\\x7b-\\x7e]+'), extractAll({of}, '`([^`]*)`'), extractAll({of}, '"([^"]*)"'))))"#)
+    format!(r#"arrayDistinct(arrayMap(w -> lowerUTF8(replaceRegexpAll(w, '\\\\(.)', '\\1')), arrayConcat(extractAll({of}, '[^\\s\\x21-\\x23\\x25-\\x2f\\x3a-\\x40\\x5b-\\x5e\\x60\\x7b-\\x7e]+'), extractAll({of}, '`((?:[^`\\\\]|\\\\.)*)`'), extractAll({of}, '"((?:[^"\\\\]|\\\\.)*)"'))))"#)
 }
 
 /// The question of the catalog about everything on the server that may run past it as a
@@ -522,17 +522,18 @@ fn written(of: &str) -> String {
 /// among what it matches: which views may run, through what they name, is read off these rows
 /// ([`runs_while_checked`]).
 fn risks() -> String {
-    let called = format!("(SELECT groupArray(lower(name)) FROM system.functions WHERE {RUNS} OR origin = 'SQLUserDefined')");
-    let named = format!("arrayConcat({called}, (SELECT groupArray(lower(name)) FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')), ['executable'], (SELECT groupArray(lower(table)) FROM system.columns WHERE default_kind = 'ALIAS' AND hasAny({}, {called})))", written("default_expression"));
+    let called = format!("(SELECT groupArray(lowerUTF8(name)) FROM system.functions WHERE {RUNS} OR origin = 'SQLUserDefined')");
+    let named = format!("arrayConcat({called}, (SELECT groupArray(lowerUTF8(name)) FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool', 'View')), ['executable', 'eval'], (SELECT groupArray(lowerUTF8(table)) FROM system.columns WHERE default_kind = 'ALIAS' AND hasAny({}, {called})))", written("default_expression"));
     let names = |of: &str| format!("arrayIntersect({}, {named})", written(of));
-    let what = format!("multiIf(name = 'generateSerialID', 'serial', origin = 'SQLUserDefined' AND notEmpty(arrayFilter(w -> w <> lower(name), {})), 'sql', origin = 'SQLUserDefined', 'pure', origin = 'System', 'provider', 'command')", names("create_query"));
-    [
+    let what = format!("multiIf(name = 'generateSerialID', 'serial', origin = 'SQLUserDefined' AND notEmpty(arrayFilter(w -> w <> lowerUTF8(name), {})), 'sql', origin = 'SQLUserDefined', 'pure', origin = 'System', 'provider', 'command')", names("create_query"));
+    let parts = [
         format!("SELECT 'function', name, toString(case_insensitive), {what}, if(origin = 'SQLUserDefined', create_query, ''), '' FROM system.functions WHERE {RUNS} OR origin = 'SQLUserDefined'"),
-        format!("SELECT 'table', database, name, engine, if(engine = 'View', as_select, ''), arrayStringConcat({}, ' ') FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool') OR (engine = 'View' AND notEmpty({}))", names("as_select"), names("as_select")),
+        format!("SELECT 'table', database, name, engine, if(engine = 'View', as_select, ''), arrayStringConcat({}, '\n') FROM system.tables WHERE engine IN ('Executable', 'ExecutablePool') OR (engine = 'View' AND notEmpty({}))", names("as_select"), names("as_select")),
         format!("SELECT 'column', database, table, name, default_kind, default_expression FROM system.columns WHERE default_kind IN ('ALIAS', 'DEFAULT', 'MATERIALIZED', 'EPHEMERAL') AND hasAny({}, {called})", written("default_expression")),
         "SELECT 'database', currentDatabase(), '', '', '', ''".to_string(),
-    ]
-    .join("\nUNION ALL ")
+    ];
+    // A filter the session gives every result would be given this one's too.
+    format!("SELECT * FROM (\n{}\n) SETTINGS additional_result_filter = ''", parts.join("\nUNION ALL "))
 }
 
 /// The names, lowercase, a statement's text writes, as [`written`] reads them: where the server
@@ -685,10 +686,9 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
     let target = target?;
     let rows = match rows {
         Ok(rows) => rows,
-        // A session the server does not show its catalog is checked as it was: what its calls
-        // are, Reylo cannot tell.
-        Err(e) if e.code.as_deref() == Some("497") => return Some(None),
-        Err(e) => return Some(Some(format!("Reylo reads the server's catalog to tell whether checking the statement would run code past the server, and the server refused that: {}", e.message.trim_end_matches('.')))),
+        // A session the server does not answer it, as one it does not show its catalog, is checked
+        // as it was, as the schema's fingerprint does: what its calls are, Reylo cannot tell.
+        Err(_) => return Some(None),
     };
     let rows: Vec<Vec<&str>> = rows.iter().map(|row| texts(row)).filter(|row| row.len() == 6).collect();
     let current = rows.iter().find(|row| row[0] == "database").map_or("", |row| row[1]);
@@ -704,10 +704,10 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
     let mut running: BTreeSet<String> = row("function").into_iter().filter(|r| r[3] != "pure").map(|r| r[1].to_lowercase()).collect();
     running.extend(row("table").into_iter().filter(|r| matches!(r[3], "Executable" | "ExecutablePool")).map(|r| r[2].to_lowercase()));
     running.extend(row("column").into_iter().filter(|r| r[4] == "ALIAS").map(|r| r[2].to_lowercase()));
-    running.insert("executable".to_string());
+    running.extend(["executable".to_string(), "eval".to_string()]);
     let mut views: BTreeSet<(&str, &str)> = BTreeSet::new();
     loop {
-        let more: Vec<&Vec<&str>> = row("table").into_iter().filter(|r| r[3] == "View" && !views.contains(&(r[1], r[2])) && r[5].split(' ').any(|name| running.contains(name))).collect();
+        let more: Vec<&Vec<&str>> = row("table").into_iter().filter(|r| r[3] == "View" && !views.contains(&(r[1], r[2])) && r[5].split('\n').any(|name| running.contains(name))).collect();
         if more.is_empty() {
             break;
         }
@@ -818,9 +818,10 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
                         _ => {}
                     }
                 }
-                // The ALIAS columns of the table, which the server computes as it reads it, by
-                // either reading of its name.
-                for (database, table) in [Some((current, name)), name.split_once('.')].into_iter().flatten() {
+                // The ALIAS columns of the table, which the server computes as it reads it, by each
+                // reading of its name: the current database's, or a database's whose name ends at
+                // any of its dots.
+                for (database, table) in std::iter::once((current, name)).chain(name.match_indices('.').map(|(at, _)| (&name[..at], &name[at + 1..]))) {
                     let computed = columns(database, table, &["ALIAS"]);
                     if !computed.is_empty() {
                         let name = table_name(database, table);
@@ -833,6 +834,10 @@ pub fn runs_while_checked(selects: &[(String, bool)], written: impl FnOnce() -> 
                 if name == "executable" {
                     let (at, _) = reading.of.place();
                     return Some(Some(format!("ClickHouse runs the command of executable(…){at} as it checks a statement that reads it, and the type check checks a statement several times, so Reylo types no statement that reads executable(…).")));
+                }
+                if name == "eval" {
+                    let (at, _) = reading.of.place();
+                    return Some(Some(format!("ClickHouse runs the query eval(…) holds{at} as it checks a statement that reads it, which may call anything, so Reylo types no statement that reads eval(…).")));
                 }
                 // A parameterized view, called as a table function.
                 for r in tables(name).into_iter().filter(|r| r[3] == "View" && views.contains(&(r[1], r[2]))) {
@@ -1449,6 +1454,7 @@ mod tests {
             ("SELECT r FROM ex".into(), reading(name("ex"))),
             ("SELECT r FROM app.ex".into(), reading(name("app.ex"))),
             ("SELECT r FROM executable('side.sh', TabSeparated, 'r String')".into(), reading(function("executable", &[constant("side.sh"), name("TabSeparated"), constant("r String")]))),
+            ("SELECT r FROM eval('SELECT 1 AS r')".into(), reading(function("eval", &[constant("SELECT 1 AS r")]))),
             ("SELECT r FROM v".into(), reading(name("v"))),
             ("SELECT side_effect('in_view') AS r".into(), statement(call("side_effect", &[constant("in_view")]))),
             ("SELECT r FROM vm".into(), reading(name("vm"))),
@@ -1502,6 +1508,7 @@ mod tests {
             assert!(refused(text).contains("Executable table app.ex"), "{text}");
         }
         assert!(refused("SELECT r FROM executable('side.sh', TabSeparated, 'r String')").contains("executable(…)"));
+        assert!(refused("SELECT r FROM eval('SELECT 1 AS r')").contains("eval(…)"));
         // A view's query, where the view stands, a parameterized view's with its parameters constants.
         assert!(refused("SELECT r FROM v").contains("in the query of the view app.v"));
         assert_eq!(checked(&server, "SELECT r FROM vm"), None);
