@@ -8,9 +8,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
-import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
+import { packageDir, resolveProject, sqliteName, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import type { BuildInputs } from "./build-inputs.ts";
-import { canonical } from "./file-stamp.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
 import { NotPrepared, openProjectDrivers, placeRefusal, projectDriverVersions, type SqliteDriver } from "./sqlite-drivers.ts";
@@ -638,15 +637,12 @@ export class Session {
   /**
    * The server, without credentials, that names this session's entries: none with no URL, which
    * writes none. The URL's parameters that choose the server or the database follow it, so that
-   * two databases they tell apart keep an entry each. A SQLite file is named from the project's real
-   * directory (`sqlite_name` in engine/core/src/url.rs, held to the same cases), since the type check
-   * and a bundler may spell that directory two ways (through a link, by a Windows short name, in
-   * another drive-letter case), and a bundler watches the entry of the name it reads.
+   * two databases they tell apart keep an entry each.
    */
   #server(): string {
     const { dialect, url, root } = this.project;
     if (!url) return "";
-    if (dialect === "sqlite") return sqlitePath(url, canonical(root));
+    if (dialect === "sqlite") return sqliteName(url, root);
     return serverName(url, dialect);
   }
 

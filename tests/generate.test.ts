@@ -491,6 +491,28 @@ test("the type check and the generators open the SQLite file the app opens, wher
       }
     }
   }
+  // One cache through both roots, with the same URL and statement: one entry for each database opened,
+  // whoever writes it, and each root goes on reading its own. Two here on Windows, and one elsewhere.
+  rmSync(join(real, "reylo"), { recursive: true, force: true });
+  writeFileSync(join(real, ".env"), "DATABASE_URL=file:../shared.db\n");
+  const opened = new Map<string, string>();
+  for (const root of [link, real, link]) {
+    const session = await Session.open(root, {});
+    const checked = await session.analyze("select * from places\n");
+    await session.close();
+    assert.ok(checked.ok);
+    const column = checked.analysis.columns[0]!.name;
+    assert.equal(column, root === link ? climbed : "beside_project", `the type check from ${root}`);
+    assert.equal(opened.get(column) ?? basename(checked.entry), basename(checked.entry), `one entry for the database ${column}`);
+    opened.set(column, basename(checked.entry));
+    for (const [command, out] of GENERATORS) {
+      const run = reylo(root, [command, "src", "--out", out]);
+      assert.equal(run.status, 0, run.err);
+      assert.match(readFileSync(join(real, out), "utf8"), new RegExp(`\\b${column}\\b`), `${command} from ${root}`);
+    }
+    assert.deepEqual(readdirSync(join(real, "reylo", ".cache", "queries")).sort(), [...opened.values()].sort(), `the entries after ${root}`);
+  }
+  assert.equal(new Set(opened.values()).size, process.platform === "win32" ? 2 : 1);
   // Two absolute URLs that can open two databases keep an entry each, whoever writes it.
   rmSync(join(real, "reylo"), { recursive: true, force: true });
   const entries = new Set<string>();

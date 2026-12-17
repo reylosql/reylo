@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqliteName, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { projectFileReader } from "../src/migrate-host.ts";
 import { Session } from "../src/analyze.ts";
 
@@ -516,7 +516,8 @@ test("reylo/.cache/ names an entry by its statement, then its server: never by u
 test("reylo/.cache/ names a SQLite database's entry from the project's real directory, as the binary names it", async () => {
   // The binary is held to the same cases (engine/core/src/url.rs). `<link>` is a link to the project,
   // `<real>`; of what is below it, `current` and `linked.db` are links, and `dangling` one to nothing.
-  const cases: { root: string; url: string; name: string }[] = JSON.parse(readFileSync(new URL("../engine/core/src/sqlite-name-cases.json", import.meta.url), "utf8"));
+  // `windows` is the name Windows gives where it is another: it takes a `..` before it follows a link.
+  const cases: { root: string; url: string; name: string; windows?: string }[] = JSON.parse(readFileSync(new URL("../engine/core/src/sqlite-name-cases.json", import.meta.url), "utf8"));
   const base = realpathSync.native(tree({ "b/proj/package.json": "{}", "a/shared.db": "", "elsewhere/v1/app.db": "" }));
   const real = join(base, "b", "proj");
   const link = join(base, "a", "link");
@@ -530,13 +531,23 @@ test("reylo/.cache/ names a SQLite database's entry from the project's real dire
     return basename(session.entryFile("select 1"));
   };
   const suffix = (name: string) => `-${createHash("sha256").update(name).digest("hex").slice(0, 16)}.json`;
+  const windows = process.platform === "win32";
   for (const c of cases) {
+    const at = { "<real>": real, "<link>": link }[c.root]!;
+    const url = c.url.replace("<base>", base);
     // A path from the project takes the system's separator, and an absolute one is as the URL writes it.
-    const name = c.name.startsWith("<real>") ? c.name.replaceAll("/", sep).replace("<real>", real) : c.name.replace("<base>", base);
-    assert.ok((await named(c.root === "<real>" ? real : link, c.url.replace("<base>", base))).endsWith(suffix(name)), `${c.url} from ${c.root}`);
+    const path = (name: string) => (c.url.includes("<base>") ? name : name.replaceAll("/", sep)).replace("<real>", real).replace("<base>", base);
+    assert.ok((await named(at, url)).endsWith(suffix(path((windows ? c.windows : undefined) ?? c.name))), `${c.url} from ${c.root}`);
+    // Windows' names by the rule itself on every system.
+    assert.equal(sqliteName(url, at, true), path(c.windows ?? c.name), `${c.url} from ${c.root}, as Windows names it`);
   }
   // Windows spells one directory more ways yet: in any case, and by its short name, as the system's temporary directory may be.
-  if (process.platform === "win32") for (const at of [real[0]!.toLowerCase() + real.slice(1), real.toUpperCase(), join(tmpdir(), relative(realpathSync.native(tmpdir()), real))]) assert.ok((await named(at, "file:./app.db")).endsWith(suffix(join(real, "app.db"))), at);
+  if (windows) {
+    for (const at of [real[0]!.toLowerCase() + real.slice(1), real.toUpperCase(), join(tmpdir(), relative(realpathSync.native(tmpdir()), real))]) {
+      assert.ok((await named(at, "file:./app.db")).endsWith(suffix(join(real, "app.db"))), at);
+      assert.ok((await named(at, "file:../shared.db")).endsWith(suffix(join(base, "b", "shared.db"))), `beside ${at}`);
+    }
+  }
 });
 
 test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {

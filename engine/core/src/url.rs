@@ -19,16 +19,34 @@ pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
 /// src/analyze.ts; both are held to sqlite-name-cases.json): `root`'s real directory, since the
 /// processes that share an entry may spell it two ways (through a link, by a Windows short name, in
 /// another drive-letter case), and the URL's path from there without its `.` segments and repeated
-/// separators. A link below the root, and a `..`, stay as written, so that a database keeps its name
-/// where a link is pointed elsewhere or leads nowhere, and two URLs that can open different files
-/// never share one. An absolute path is as the URL writes it.
+/// separators. A link below the root stays as written, so that a database keeps its name where the
+/// link is pointed elsewhere or leads nowhere. An absolute path is as the URL writes it.
+///
+/// A `..` is taken in the order the system takes it, so that two files opened never share a name.
+/// Where a link is followed first, it stays as written after the real directory. Windows takes it
+/// from the path's text first, so that one out of a linked root leads beside the link: it is taken
+/// from the text here too, and the directory it leads to is the one named by its real path.
 pub fn sqlite_name(url: &str, root: &Path) -> Result<String, String> {
+    name_in(url, root, cfg!(windows))
+}
+
+/// [`sqlite_name`] where a `..` is taken from the text first (`textual`), as on Windows, or not.
+fn name_in(url: &str, root: &Path, textual: bool) -> Result<String, String> {
     let raw = written_path(url)?;
     if raw == ":memory:" || Path::new(&raw).has_root() {
         return Ok(raw);
     }
-    let mut name = real_dir(root);
-    name.extend(raw.split(std::path::is_separator).filter(|part| !part.is_empty() && *part != "."));
+    let mut dir = root.to_path_buf();
+    let mut below: Vec<&str> = Vec::new();
+    for part in raw.split(std::path::is_separator).filter(|part| !part.is_empty() && *part != ".") {
+        if part != ".." || !textual {
+            below.push(part);
+        } else if below.pop().is_none() {
+            dir.pop();
+        }
+    }
+    let mut name = real_dir(&dir);
+    name.extend(below);
     Ok(name.to_string_lossy().into_owned())
 }
 
@@ -186,8 +204,8 @@ mod tests {
     }
 
     /// Each case is a URL read from a project's real directory or through a link to it, and the name
-    /// its entries are kept by; the type check is held to the same cases (tests/project.test.ts),
-    /// which says what the directories hold.
+    /// its entries are kept by, `windows` being Windows' where it is another; the type check is held
+    /// to the same cases (tests/project.test.ts), which says what the directories hold.
     #[cfg(unix)]
     #[test]
     fn a_sqlite_database_is_named_from_its_projects_real_directory() {
@@ -203,7 +221,9 @@ mod tests {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("sqlite-name-cases.json")).unwrap();
         for case in &cases {
             let [root, url, name] = ["root", "url", "name"].map(|key| case[key].as_str().unwrap());
-            assert_eq!(sqlite_name(&path(url), Path::new(&path(root))).unwrap(), path(name), "{url} from {root}");
+            assert_eq!(name_in(&path(url), Path::new(&path(root)), false).unwrap(), path(name), "{url} from {root}");
+            let windows = case["windows"].as_str().unwrap_or(name);
+            assert_eq!(name_in(&path(url), Path::new(&path(root)), true).unwrap(), path(windows), "{url} from {root}, as Windows names it");
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
