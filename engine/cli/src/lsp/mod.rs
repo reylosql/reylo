@@ -413,6 +413,12 @@ struct Group {
 }
 
 impl Group {
+    /// The group of the statement taken at `turn`, whose session's witness read `witness` before it
+    /// read anything.
+    fn new(turn: Turn, witness: String) -> Group {
+        Group { closed: turn.newest, witness }
+    }
+
     /// Whether a statement taken at `turn` joins `group`; if not, the group ends.
     fn join(group: &mut Option<Group>, turn: Turn) -> bool {
         if group.as_ref().is_some_and(|g| turn.sent <= g.closed) {
@@ -507,7 +513,7 @@ impl Analyzer {
                     return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
                 };
                 match witness {
-                    Some(witness) => opened.group = Some(Group { closed: turn.newest, witness }),
+                    Some(witness) => opened.group = Some(Group::new(turn, witness)),
                     None => opened.moved = turn.newest,
                 }
             }
@@ -1900,7 +1906,7 @@ mod tests {
 
     #[test]
     fn a_group_takes_only_statements_sent_before_its_first_was_taken() {
-        let mut group = Some(Group { closed: 9, witness: String::new() });
+        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new()));
         for sent in 2..=9 {
             assert!(Group::join(&mut group, Turn { sent, newest: 12 }));
         }
