@@ -1,0 +1,1 @@
+select array_to_json(array(select r.* from jsonb_to_recordset('[{"v": 1.5}, {"v": null}]') r(v numeric))) as vs, jsonb_build_object('v', (select r.* from jsonb_populate_record(null::solo, '{"v": 2.5}') r)) as doc
