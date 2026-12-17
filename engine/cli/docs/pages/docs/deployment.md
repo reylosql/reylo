@@ -35,6 +35,7 @@ Reylo's type check runs in CI as it does on your machine, against a database the
 | Connection | `DATABASE_URL` in the job's environment, or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
 | Commands | The type check, then your build and your tests |
 | Build-before-migrate hosts | A shadow of the schema the deploy leaves ([below](https://reylo.dev/docs/deployment#build-before-migrate)) |
+| Cache | Keep `reylo/.cache/` in your CI cache to skip re-analyzing unchanged queries |
 
 ## GitHub Actions
 
@@ -227,6 +228,21 @@ With another migration tool, build against a database of your own:
 [Vercel](https://reylo.dev/docs/vercel), [Render](https://reylo.dev/docs/render), [Railway](https://reylo.dev/docs/railway) and [Fly.io](https://reylo.dev/docs/fly) all build first.
 
 Pages the build prerenders still query production, before it's migrated. Render a page that reads a new column on each request.
+
+## Offline builds and cache
+
+A type check or build that cannot reach the database falls back to cached analyses in `reylo/.cache/`. It prints a warning in the build output and notes it in each query's hover:
+
+```text
+reylo: cannot connect to the database at localhost:5432/app (DATABASE_URL in .env): connection refused; building from reylo/.cache/, analyzed 2026-11-07
+```
+
+Cached types match the schema from that run, so later migrations will not appear until the database is reachable again:
+
+- **Matched database:** With a server URL set, a build reads only entries analyzed on that database.
+- **No server URL:** With no URL set, or on SQLite, a build reads the newest analysis available.
+- **Missing queries:** Any query absent from `reylo/.cache/` fails the build.
+- **Fresh hosts:** Hosts that build before migrating have no cache. [Run the build on a deploy dry run](https://reylo.dev/docs/deployment#build-before-migrate) instead.
 
 ## Errors
 

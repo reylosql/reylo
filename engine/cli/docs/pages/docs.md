@@ -4,7 +4,7 @@
 
 An engine that infers the types of your SQL queries
 
-Reylo is a type inference engine for SQL. It lets you import SQL queries into your TypeScript files with full type information.
+Reylo is a direct alternative to ORMs and query builders. Instead of re-declaring your schema in TypeScript, you write plain SQL and let your database infer every type.
 
 **Postgres**:
 
@@ -175,6 +175,18 @@ create table events (
 );
 ```
 
+```sql
+SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
+```
+
+```sql
+select id, name, email from users where id = :id::int
+```
+
+```sql
+select id, name, email from users where id = @id
+```
+
 If you have a query like this:
 
 `get_author.sql`:
@@ -202,37 +214,7 @@ const author = await getAuthor.run(db, { id: 1 });
 
 > **Content mappers.** Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you directly import `.sql` files into TypeScript.
 
-Reylo infers type information about both the parameters and the return types, including [nullable and optional parameters](https://reylo.dev/docs/inference#nullable-parameters). Throughout the docs, you will see "inference cards" like this where you can quickly see both a query and its inferred type information.
-
-Postgres, MySQL and SQLite:
-
-```sql
-select id, name, email from users where id = :id::int
-```
-
-```ts
-// Params
-{ id: number }
-// Returns
-{ id: number; name: string; email: string | null } | null
-```
-
-ClickHouse:
-
-```sql
-SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
-```
-
-```ts
-// Params
-{ id: number }
-// Returns
-{ id: number; name: string; email: string | null } | null
-```
-
-Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types.
-
-Reylo is the perfect option for the agent era:
+With no duplicate schema and no query-builder API to learn, your database stays the source of truth. Reylo is the perfect option for the agent era:
 
 - 💪 **The full power of SQL** — any syntax, function or operator your database supports
 - 🌵 **DRY** — no redundant hand-written types
@@ -241,8 +223,25 @@ Reylo is the perfect option for the agent era:
 - 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
 - 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript#run) in TypeScript
 
+## Inference
+
+Reylo infers types, nullability, and cardinality directly from your SQL. Pick an example below to inspect its inferred types across dialects:
+
+- **Nullability & joins:** Tracks `NOT NULL` columns, nullable `LEFT JOIN` outputs, `WHERE` narrowing (`IS NOT NULL`), and expression nullability.
+- **Cardinality:** Infers single rows (`Row`), optional rows (`Row | null`), or arrays (`Row[]`) from primary keys, unique constraints, aggregates, `LIMIT 1`, and `RETURNING` / upserts.
+- **Aggregates, windows & subqueries:** Types `GROUP BY` / `ROLLUP` nullability, window functions (`row_number`, `lag`), CTEs, lateral joins, and scalar subqueries.
+- **Enums & literal unions:** Infers database enums, `CHECK (col IN (…))` constraints, and `CASE` literal unions.
+- **JSON & JSON Schema:** Structurally types `json_agg` / `json_build_object` trees, nested fetching, JSON Schema `CHECK` columns, and validated JSON parameters (including discriminated `oneOf` unions).
+- **Lists & bulk operations:** Types list filters (`ANY(:ids)`, `json_table`, `json_each`), bulk inserts, and nested multi-table inserts.
+
+See [Usage](https://reylo.dev/docs/typescript#primitives) for the full SQL-to-TypeScript type table and [parameter casts](https://reylo.dev/docs/typescript#casts).
+
+## How it works
+
+Reylo prepares each query against your *live dev database* without running it and reads back the server's type metadata. On SQLite, it prepares the statement against your schema in its own copy of SQLite.
+
 ---
 
-> **Looking for a schema migration tool?.** Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own.
+> **Looking for a schema migration tool?.** Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own. Reylo also works alongside Prisma Migrate, Drizzle Kit, or plain SQL files.
 > 
 > [Read the Reylo Migrate docs](https://reylo.dev/docs/migrate)

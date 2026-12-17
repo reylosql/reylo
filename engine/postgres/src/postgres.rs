@@ -1220,6 +1220,8 @@ struct Engine<'a> {
     /// The rows the statement writes that need not be as its targets hold them, which every other
     /// statement the analysis reads of it reads as its RETURNING does ([`Engine::written_through`]).
     written_rows: RefCell<Option<WrittenRows>>,
+    /// Whether the JSON shapes are read with jsonb's edits of objects ([`jsonshape::plan`]).
+    edited: Cell<bool>,
 }
 
 struct WrittenColumn {
@@ -1278,7 +1280,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
-        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -2128,8 +2130,31 @@ impl<'a> Engine<'a> {
     /// settles it ([`Shaped`]): the JSON its own constructors build, the fields of a whole row of no
     /// type the catalog has or of an array of rows, the JSON or the rows it reads straight from a
     /// WITH query or a derived table, and a WITH query's SEARCH or CYCLE column of rows. `None`
-    /// where the describe's type stands.
+    /// where the describe's type stands. A column is read with the edits of objects the statement
+    /// holds where it then keeps every type it has without them ([`jsonshape::holds_edit`]).
     fn shaped_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
+        let first = self.read_columns(sql, described, trust, columns, params);
+        if !jsonshape::holds_edit(sql) {
+            return first;
+        }
+        self.edited.set(true);
+        let edited = self.read_columns(sql, described, trust, columns, params);
+        self.edited.set(false);
+        let ((first, places), (edited, _)) = (first?, edited?);
+        // The second reading where it says more and keeps all the first says: elsewhere the column is
+        // exactly what it is without the edits.
+        let gains = |was: &Type, now: &Type| jsonshape::keeps(was, now) && !jsonshape::keeps(now, was);
+        let shaped = described.iter().zip(first).zip(edited).map(|((col, was), now)| match (was, now) {
+            (Some(was), Some(now)) if gains(&was.ty, &now.ty) => Some(Shaped { nullable: was.nullable && now.nullable, ..now }),
+            (None, Some(now)) if gains(&Type::json(), &now.ty) => Some(Shaped { nullable: col.nullable && now.nullable, ..now }),
+            (was, _) => was,
+        });
+        // The places are the first reading's, which the edits do not move.
+        Some((shaped.collect(), places))
+    }
+
+    /// [`Engine::shaped_columns`] in one reading of `sql` ([`jsonshape::plan`]).
+    fn read_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
         let (plan, outcomes) = self.shapes(sql, trust, columns, params, MAX_ITEM_DEPTH)?;
         // Each target's shape, in the column the target is.
         let places = self.places(sql, described.len(), trust)?;
@@ -2207,8 +2232,10 @@ impl<'a> Engine<'a> {
         }
         if let (true, Some(trust), Some(columns)) = (self.pinned.get(), trust, columns) {
             self.prewarmed.borrow_mut().insert(sql.to_string());
-            for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns).statements() {
-                self.prewarm_probe(&probe.sql, trust);
+            for edited in [false, true].into_iter().filter(|edited| !edited || jsonshape::holds_edit(sql)) {
+                for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns, edited).statements() {
+                    self.prewarm_probe(&probe.sql, trust);
+                }
             }
         }
     }
@@ -2216,7 +2243,7 @@ impl<'a> Engine<'a> {
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
     /// and the JSON each probe column reads from a WITH query or a derived table ([`Engine::built`]).
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
-        let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns);
+        let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get());
         let mut pending = false;
         // Every probe is described before the items any of them reads are followed, so those
         // take what the probe budget leaves and never a probe the statement's own JSON needs.
@@ -2329,7 +2356,7 @@ impl<'a> Engine<'a> {
                 Some(None) if queries[item].lateral && star.is_some() => {
                     let Some(probe) = star.and_then(|name| jsonshape::column_probe(sql, name, column)) else { continue };
                     match self.probe(&probe, trust) {
-                        Some(Some(found)) if found.columns.len() == 1 => match self.shaped_columns(&probe, &found.columns, trust, columns, params) {
+                        Some(Some(found)) if found.columns.len() == 1 => match self.read_columns(&probe, &found.columns, trust, columns, params) {
                             Some((mut shaped, _)) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
                             None => pending = true,
                         },

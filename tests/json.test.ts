@@ -250,6 +250,69 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
   }
 });
 
+test("Postgres: jsonb's || and - on objects its constructors build are the object they leave, a numeric in it its exact digits and an integer JSON.parse would round refused, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table amounts (id int primary key, tag text not null, cost numeric(30,12) not null, qty bigint, ok boolean);
+    insert into amounts values (1, 'alpha', 1234567890123456.123456789012, 2, true), (2, 'beta', 0.1, 9007199254740993, null)`;
+  const own = await postgresDatabase("reylo_json_edits", setup);
+  const root = project(own.url, "pg");
+  const edited = `select (to_jsonb(a) - 'qty') || jsonb_build_object('tag', a.id, '__proto__', a.tag) as doc from amounts a order by a.id\n`;
+  const kept = `select to_jsonb(a) - 'cost' as doc from amounts a where a.id <= :upto::int order by a.id\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "edited.sql": edited, "kept.sql": kept });
+    assert.deepEqual(types(declared["edited.sql"]!).slice(-1), ["export type Row = { doc: { id: number; cost: string; ok: boolean | null; tag: number; __proto__: string } };"]);
+    assert.deepEqual(types(declared["kept.sql"]!).slice(-1), ["export type Row = { doc: { id: number; tag: string; qty: number | null; ok: boolean | null } };"]);
+    await closeSessions();
+    const read = await built(root, "edited", edited);
+    const within = await built(root, "kept", kept);
+    // `__proto__` is a key of the object like any other, which an object literal cannot write.
+    const expected = [
+      JSON.parse(`{ "doc": { "id": 1, "cost": "1234567890123456.123456789012", "ok": true, "tag": 1, "__proto__": "alpha" } }`),
+      JSON.parse(`{ "doc": { "id": 2, "cost": "0.100000000000", "ok": null, "tag": 2, "__proto__": "beta" } }`),
+    ];
+    for (const db of [own.sql, client]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await within.run(db, { upto: 1 })) as object[]).map((row) => ({ ...row })), [{ doc: { id: 1, tag: "alpha", qty: 2, ok: true } }]);
+      await assert.rejects(within.run(db, { upto: 2 }), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: JSON a statement builds keeps its types and its numbers' digits beside jsonb edits, however many and whatever they read, on every driver", { skip: pgLive }, async () => {
+  const setup = "create table amounts (id int primary key, cost numeric(30,12) not null); insert into amounts values (1, 1234567890123456.123456789012)";
+  const own = await postgresDatabase("reylo_json_beside_edits", setup);
+  const root = project(own.url, "pg");
+  // More edited rows than the probes a statement may take: the last of them, and the edit after
+  // them, stay any JSON.
+  const rows = Array.from({ length: 12 }, (_, i) => `a${i}`);
+  const edits = [...rows.map((a) => `to_jsonb(${a}) - 'cost' as ${a}`), `jsonb_build_object('rank', row_number() over w) - 'none' as ranked`];
+  const beside = `select ${edits.join(", ")}, jsonb_build_object('a\\b', 1, 'price', a0.cost) as plain from ${rows.map((a) => `amounts ${a}`).join(", ")} window w as (order by a0.id)\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const row = types((await declarations(root, { "beside.sql": beside }))["beside.sql"]!).at(-1)!;
+    assert.match(row, /; plain: \{ "a\\\\b": number; price: string \} \};$/);
+    assert.match(row, /\{ a0: \{ id: number \}; .*; a11: Json; ranked: Json; /);
+    await closeSessions();
+    const read = await built(root, "beside", beside);
+    for (const db of [own.sql, client]) {
+      const [found] = (await read.run(db)) as { a11: unknown; ranked: unknown; plain: unknown }[];
+      assert.deepEqual([found!.a11, found!.ranked, found!.plain], [{ id: 1 }, { rank: 1 }, { "a\\b": 1, price: "1234567890123456.123456789012" }]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: JSON beside or around a window function reads by its types, a numeric its exact digits and an integer JSON.parse would round refused, whether the window is named or written inline, on every driver", { skip: pgLive }, async () => {
   const setup = `create table sales (id int primary key, region text not null, price numeric(30,12) not null, qty bigint not null);
     insert into sales values (1, 'east', 1234567890123456.123456789012, 2), (2, 'east', 0.1, 9007199254740993)`;

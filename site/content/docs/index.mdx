@@ -7,7 +7,7 @@ description: Reylo is an engine that infers type information from SQL queries, r
 
 <HeroActions />
 
-Reylo is a type inference engine for SQL. It lets you import SQL queries into your TypeScript files with full type information.
+Reylo is a direct alternative to ORMs and query builders. Instead of re-declaring your schema in TypeScript, you write plain SQL and let your database infer every type.
 
 <PageSchema>
 
@@ -170,6 +170,18 @@ create table events (
 );
 ```
 
+```sql file="get_user.sql" dialect="clickhouse"
+SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
+```
+
+```sql file="get_user.sql" dialect="postgres,mysql,sqlite"
+select id, name, email from users where id = :id::int
+```
+
+```sql file="get_user.sql" dialect="sqlserver"
+select id, name, email from users where id = @id
+```
+
 </PageSchema>
 
 If you have a query like this:
@@ -200,29 +212,7 @@ Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you
 
 </Callout>
 
-Reylo infers type information about both the parameters and the return types, including [nullable and optional parameters](/docs/inference#nullable-parameters). Throughout the docs, you will see "inference cards" like this where you can quickly see both a query and its inferred type information.
-
-<InferenceCard>
-
-```sql file="get_user.sql" dialect="clickhouse"
-SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
-```
-
-```sql file="get_user.sql" dialect="postgres,mysql,sqlite"
-select id, name, email from users where id = :id::int
-```
-
-```sql file="get_user.sql" dialect="sqlserver"
-select id, name, email from users where id = @id
-```
-
-</InferenceCard>
-
-Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types.
-
-<HowItWorksDiagram />
-
-Reylo is the perfect option for the agent era:
+With no duplicate schema and no query-builder API to learn, your database stays the source of truth. Reylo is the perfect option for the agent era:
 
 <div className="dk-features">
 
@@ -235,8 +225,22 @@ Reylo is the perfect option for the agent era:
 
 </div>
 
+## Inference [#inference]
+
+Reylo infers types, nullability, and cardinality directly from your SQL. Pick an example below to inspect its inferred types across dialects:
+
+<InferenceExplorer />
+
+See [Usage](/docs/typescript#primitives) for the full SQL-to-TypeScript type table and [parameter casts](/docs/typescript#casts).
+
+## How it works [#how-it-works]
+
+Reylo prepares each query against your *live dev database* without running it and reads back the server's type metadata. On SQLite, it prepares the statement against your schema in its own copy of SQLite.
+
+<HowItWorksDiagram />
+
 <Rust>
-### Rust
+## Rust
 
 An attribute macro types each statement as your crate compiles, and runs it on sqlx:
 
@@ -264,7 +268,7 @@ author.
 
 <Callout title="Looking for a schema migration tool?">
 
-Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own.
+Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own. Reylo also works alongside Prisma Migrate, Drizzle Kit, or plain SQL files.
 
 <a className="callout-cta" href="/docs/migrate">Read the Reylo Migrate docs <span aria-hidden="true">→</span></a>
 

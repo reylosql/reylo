@@ -1,0 +1,5 @@
+qualified_builtins.sql: many () -> { doc: jsonb? }
+users_concat.sql: many () -> { doc: jsonb? }
+users_object_function.sql: many () -> { doc: jsonb? }
+users_remove.sql: many () -> { doc: jsonb? }
+users_row_function.sql: many () -> { doc: jsonb? }

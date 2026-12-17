@@ -7,24 +7,39 @@ Configure Reylo in `.reylo.yaml` or `.reylo.yml` beside `package.json`, `Cargo.t
 ```yaml title=".reylo.yaml"
 # the dev database Reylo reads your schema from (the default)
 direct_url: ${DATABASE_URL}
+
 # the .env files Reylo reads (the default)
 env: [.env.local, .env]
+
 # a parameter whose type cannot be inferred is an error (the default)
 allow_untyped_params: false
+
 # a Postgres array holds one dimension (the default)
 allow_nested_arrays: false
+
 # a comment naming each query's file, for your database's monitoring (the default)
 sqlcommenter: true
+
 # the directory of Reylo's files: schema.sql, the migrations and its cache (the default)
 dir: reylo
 ```
 
-When `REYLO_CONFIG` is set, Reylo uses that project file. Otherwise it checks each `package.json`, `Cargo.toml`, or `go.mod` at or above the `.sql` file. It picks the nearest package holding `.reylo.yaml`, `.reylo.yml`, or existing migration files (`reylo/schema.sql`, `reylo/migrations/`, or `reylo/reylo.lock`). If none does, it uses the nearest package. Environment files don't establish project ownership. After choosing the root, Reylo reads its `env` files, defaulting to `.env.local` and `.env`; process environment variables win. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
+Reylo locates your project root automatically from each `.sql` file:
 
-Upgrading a monorepo from env-based ownership:
+- **Explicit config.** Set `REYLO_CONFIG` to point directly at a config file.
+- **Configured package.** Otherwise, Reylo walks up parent manifests and picks the nearest one with a config file or existing `reylo/` folder.
+- **Fallback root.** Otherwise, Reylo uses the nearest package manifest outside your home directory.
+- **Environment loading.** Reylo loads `.env.local` and `.env` from that root; process environment variables always win.
+- **Inline SQL.** Queries passed via `--sql` or stdin resolve from the current working directory.
 
-- **Root env files only:** Nested packages without their own project or migration files now use their nearest manifest's env files, cache, and migrations. Add a root `.reylo.yaml` to share the root project.
-- **Nested env files under a configured ancestor:** A nested package with only `.env` or `.env.local` now inherits the ancestor's Reylo config or migration files. CLI commands can then target the ancestor's database and migrations instead, along with its schema and cache. Add an empty `.reylo.yaml` beside each affected nested manifest before upgrading to keep it separate.
+<Details summary="Upgrading a monorepo from env-based ownership" id="monorepo-ownership">
+
+Environment files no longer establish project ownership on their own:
+
+- **Root env files only:** Nested packages without a config or `reylo/` folder now use their nearest manifest. Add a root `.reylo.yaml` to share one project.
+- **Nested env files under a configured ancestor:** A nested package with only `.env` files now inherits the ancestor's config and migrations. Add an empty `.reylo.yaml` beside that manifest to keep it separate.
+
+</Details>
 
 Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files after YAML parsing. Each expanded value takes its key's type (text, boolean, list, or codec name), with empty leaving a non-text key unset:
 
@@ -94,7 +109,7 @@ To keep a password out of every file, use `$(…)`. It runs a command, such as a
 direct_url: postgres://app:$(op read op://dev/db/password)@db:5432/app
 ```
 
-Every `$(…)` command runs in `sh` on macOS and Linux, and in a built-in shell with `sh` syntax on Windows. Pipes, globs and built-ins like `cat` work on Windows too, so `$(cat a.sql b.sql)` runs on every OS.
+Shell commands run in `sh` on macOS and Linux, and in a built-in shell on Windows. Pipes, globs, and built-ins like `cat` work on every OS.
 
 A type check or build reads this database, while `.run()` uses the client you pass in. Apply your migrations first in CI and on your host. To type-check a script against production directly:
 
@@ -143,9 +158,9 @@ DATABASE_URL="postgres://app:pa#ss@localhost:5432/app" # the dev database
 
 ## `allow_untyped_params`
 
-Whether a [parameter whose type cannot be inferred](/docs/inference#a-parameter-nothing-types) may stay `unknown`.
+Whether a [parameter whose type cannot be inferred](/docs/typescript#a-parameter-nothing-types) may stay `unknown`.
 
-By default it's an error that says to [cast it](/docs/inference#casts).
+By default it's an error that says to [cast it](/docs/typescript#casts).
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -156,7 +171,7 @@ allow_untyped_params: true
 
 Whether Postgres arrays may nest, in a column or a parameter.
 
-Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column, an array parameter, and an array inside a JSON column are each a `NestedArray<T>` of any depth, except an array of JSON (`json[]` or `jsonb[]`), which stays `Json[]`.
+Postgres doesn't track array dimensions, so Reylo types arrays as one-dimensional by default. Enabling `allow_nested_arrays` types arrays as `NestedArray<T>` at any depth, while JSON arrays stay `Json[]`.
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -226,7 +241,7 @@ Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps t
 
 ## `js.codecs` [preview]
 
-The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/inference#primitives):
+The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/typescript#primitives):
 
 ```yaml title=".reylo.yaml"
 js:
@@ -329,7 +344,7 @@ A 64-bit integer is always a `bigint`, its one exact type. Cast it in the query 
 
 ## `generators` [preview]
 
-Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to its command and CLI arguments:
+Third-party code generators run by [`reylo generate`](/docs/codegen). Each key names a generator and maps to its command and CLI arguments:
 
 ```yaml title=".reylo.yaml"
 generators:
@@ -341,7 +356,7 @@ How `generators` behaves:
 - **Built-in generators.** An entry calling `reylo generate:typescript`<Rust> or `reylo generate:rust-sqlx`</Rust> runs that built-in from your project root with the same `reylo` binary (such as `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`). No entry names are reserved.
 - **Command lists.** Every entry needs a non-empty command list. Reylo expands `${VAR}` and `${VAR:-fallback}` in command arguments, refusing an unset variable only when that generator runs. Each command spawns from your project root with your resolved `.env` environment.
 - **Execution order.** Running `reylo generate` runs every generator sequentially by name (or only those named with `-g`), analyzing your schema and queries once, when the first one that isn't a built-in runs.
-- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
+- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/codegen#custom-codegen) and writes its own files.
 
 ## `shadow_url`
 

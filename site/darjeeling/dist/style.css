@@ -1903,6 +1903,15 @@ html #nd-page .prose table {
   transition: color 120ms, background-color 120ms;
 }
 
+button.dk-pages-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  font-family: inherit;
+  cursor: pointer;
+}
+
 .dk-pages-item:hover,
 .dk-pages-link:hover {
   color: var(--color-fd-foreground);
@@ -3073,9 +3082,21 @@ html:has(.dk-search[open]) {
   background: color-mix(in oklab, var(--dk-accent) 3.5%, transparent);
 }
 
+/* Obsidian callout frames matching code blocks — uniform 1px hairline, no left accent stripe. */
 #nd-docs-layout[data-dk-topbar] #nd-page .dk-callout {
-  border-inline-start: 3px solid var(--dk-accent);
-  background: color-mix(in oklab, var(--dk-accent) 4.5%, var(--color-fd-card));
+  border-radius: 0.625rem;
+  border-color: var(--color-fd-border);
+  background: var(--color-fd-card);
+}
+
+.dark #nd-docs-layout[data-dk-topbar] #nd-page .dk-callout {
+  background: #0f0f12;
+  border-color: hsl(0 0% 16%);
+}
+
+.dark #nd-docs-layout[data-dk-topbar] #nd-page .dk-callout-head {
+  background: #151519;
+  border-bottom-color: hsl(0 0% 16%);
 }
 
 /* ── Option B: Single-row minimal docs footer (`MinimalFooter`) ── */
@@ -3402,4 +3423,292 @@ html:has(.dk-search[open]) {
     grid-template-columns: 1fr;
     gap: 0.375rem;
   }
+}
+
+/* ── Breadcrumb eyebrow segments (`DocsShell` `eyebrow={string[]}`) ── */
+.dk-eyebrow-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.dk-eyebrow-sep {
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.55;
+}
+
+/* ── Blueprint Rails accent hover borders on topbar/sidebar controls ── */
+.dk-shell-bp .dk-theme-btn:hover,
+.dk-shell-bp .dk-topbar-star:hover,
+.dk-shell-bp .dk-search-field:hover,
+.dk-shell-bp .dk-gh-split:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
+}
+
+/* ── Framed screenshots & media (`.dk-shot`, `.dk-shot-pair`) ── */
+#nd-page .dk-shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 1rem 0 1.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-card);
+}
+
+.dark #nd-page .dk-shot {
+  border-color: hsl(0 0% 16%);
+  background: #0f0f12;
+}
+
+#nd-page .dk-shot-pair {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
+}
+
+#nd-page .dk-shot-pair .dk-shot {
+  margin: 0;
+}
+
+/* ── Sidebar product switcher (`<ProductSwitcher>`, components/product-switcher.tsx) ── */
+.dk-switcher {
+  position: relative;
+  width: 100%;
+}
+
+.dk-switcher-trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5625rem;
+  background: var(--color-fd-card);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.dk-switcher-trigger:hover,
+.dk-switcher-trigger[aria-expanded='true'] {
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.dk-switcher-trigger:focus-visible,
+.dk-switcher-option:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.dk-switcher-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 0.4375rem;
+  border: 1px solid color-mix(in oklab, var(--dk-accent) 32%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--dk-accent) 12%, var(--color-fd-card));
+  color: var(--color-fd-primary);
+  flex: none;
+}
+
+.dark .dk-switcher-tile {
+  border-color: color-mix(in oklab, var(--dk-accent) 28%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--dk-accent) 13%, var(--color-fd-card));
+  color: var(--dk-accent);
+}
+
+.dk-switcher-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.dk-switcher-title {
+  font-size: 0.875rem;
+  line-height: 1.125rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.dk-switcher-sub {
+  font-size: 0.71875rem;
+  line-height: 1rem;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+}
+
+.dk-switcher-chevrons {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.8;
+  transition: color 120ms;
+}
+
+.dk-switcher-trigger:hover .dk-switcher-chevrons {
+  color: var(--color-fd-foreground);
+}
+
+.dk-switcher-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-width: max-content;
+  top: calc(100% + 0.3125rem);
+  z-index: 50;
+  padding: 0.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-popover);
+  color: var(--color-fd-popover-foreground);
+  box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.18), 0 2px 6px -1px rgb(0 0 0 / 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.dark .dk-switcher-menu {
+  box-shadow: 0 18px 40px -10px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.04);
+}
+
+.dk-switcher-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border-radius: 0.4375rem;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 100ms;
+}
+
+.dk-switcher-option:hover {
+  background: var(--color-fd-accent);
+}
+
+.dk-switcher-option[data-active] {
+  background: color-mix(in oklab, var(--color-fd-accent) 65%, transparent);
+}
+
+.dk-switcher-check {
+  flex: none;
+  margin-inline-start: 0.25rem;
+  color: var(--color-fd-primary);
+  visibility: hidden;
+}
+
+.dk-switcher-option[data-active] .dk-switcher-check {
+  visibility: visible;
+}
+
+/* ── Overview link cards (`<LinkCards>` / `<LinkCard>`, components/link-cards.tsx) ── */
+.dk-link-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 38rem) {
+  .dk-link-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dk-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.9375rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 120ms, background-color 120ms, box-shadow 120ms;
+}
+
+.dk-link-card:hover {
+  border-color: color-mix(in oklab, var(--color-fd-foreground) 28%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.dk-shell-bp .dk-link-card:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
+  box-shadow: 0 8px 24px -14px color-mix(in oklab, var(--dk-accent) 30%, transparent);
+}
+
+.dk-link-card:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.dk-link-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.dk-link-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+  flex: none;
+}
+
+.dk-link-card-icon svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  display: block;
+}
+
+.dk-link-card-icon svg.is-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.dk-link-card-title {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.dk-link-card-arrow {
+  margin-inline-start: auto;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0;
+  flex: none;
+  transition: opacity 120ms, transform 120ms;
+}
+
+.dk-link-card:hover .dk-link-card-arrow {
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+.dk-link-card-desc {
+  margin: 0;
+  font-size: 0.84375rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
 }

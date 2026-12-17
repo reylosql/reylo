@@ -162,20 +162,7 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
       // The tree's names are the pages' titles, plain strings, so it reaches the browser as it is
       // (Fumadocs' serializer would wrap each name in a span of its own).
       tree={tree as PageTree}
-      eyebrow={
-        !main
-          ? crumbs.map((c, i) => (
-              <span key={`${c}-${i}`} className="reylo-doc-kicker-seg">
-                {i > 0 ? (
-                  <span className="reylo-doc-kicker-sep" aria-hidden="true">
-                    /
-                  </span>
-                ) : null}
-                <span>{c}</span>
-              </span>
-            ))
-          : undefined
-      }
+      eyebrow={!main ? crumbs : undefined}
       title={
         main ? (
           <HeroTitle>{title}</HeroTitle>
@@ -187,9 +174,9 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
         )
       }
       // An h4 (Usage's database under `.run()`) stays on the page but out of the table.
-      // A page with one heading or none has no table of contents: a column listing one entry tells the
-      // reader nothing.
+      // Intro omits the right TOC via `hideToc`; any other page with fewer than two headings omits it too.
       toc={((toc) => (toc.length < 2 ? [] : toc))(files.flatMap((file) => file.toc).filter((item) => item.depth <= 3))}
+      hideToc={main}
       fold={FOLD[slug] ?? []}
       centered={CENTERED[slug]}
       pages={{ header: <ProductSwitcher active={productOf(url)} />, groups: visiblePageGroups(url), links: pageLinks, linksLabel: 'Links', current: url }}

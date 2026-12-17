@@ -1,8 +1,20 @@
-# Migrating from Prisma
+# Reylo vs. Prisma
 
-> Move a Prisma project's queries, schema, and migrations to Reylo. Covers running alongside Prisma Client, converting queries, SQL schema rules, Reylo Migrate, and deployment.
+> Compare Reylo with Prisma Client and Prisma Migrate, then adopt Reylo alongside Prisma or move your queries and migrations incrementally.
 
-Run a database driver alongside Prisma Client to adopt [Reylo](https://reylo.dev/) incrementally without a full rewrite.
+Prisma generates a client from `schema.prisma`, while [Reylo](https://reylo.dev/) skips codegen and types `.sql` files directly. See [all comparisons](https://reylo.dev/docs/compare):
+
+| Capability | Reylo | Prisma |
+| --- | --- | --- |
+| Schema & codegen | Plain SQL + zero codegen (TypeScript 7.1 content mapper) | `schema.prisma` + `prisma generate` after schema edits |
+| Query surface | Full SQL dialect (CTEs, window functions, `LATERAL`, `CHECK` enums, `RETURNING`) | Client query API; raw `$queryRaw` loses inference, TypedSQL requires separate codegen |
+| Nested relations | One SQL round trip with structurally typed `jsonb_agg` / `jsonb_build_object` | Extra round trips or `JOIN` client translation via `include` |
+| JSON Schema columns | Typed and validated directly from `CHECK` JSON Schema constraints | Untyped `JsonValue` unless cast manually |
+| Migrations | [Reylo Migrate](https://reylo.dev/docs/migrate): diffs views, functions, triggers, RLS, partial/expression indexes, and non-blocking Postgres DDL | Prisma Migrate: tables and basic indexes; manual SQL for views, triggers, RLS, and concurrent indexes |
+
+## Adopting incrementally
+
+Run a database driver alongside Prisma Client to adopt [Reylo](https://reylo.dev/) without a full rewrite.
 
 Write a query in a `.sql` file, import it, and run it against the same `DATABASE_URL`:
 
@@ -15,7 +27,7 @@ import getUser from "./get_user.sql";
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: "u_1" });
 //    ^? const user: {
-//           id: string;
+//           id: Id<string, "public.users.id">;
 //           email: string;
 //           name: string | null;
 //       } | null
@@ -78,7 +90,7 @@ Each Prisma Client call becomes a `.sql` file that runs in one round trip. Reylo
 
 ### Single rows and cardinality
 
-Reylo infers each statement's [cardinality](https://reylo.dev/docs/inference#unique-keys) from primary keys, unique constraints and `returning` clauses:
+Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference) from primary keys, unique constraints and `returning` clauses:
 
 | Prisma Client | SQL | Reylo `.run()` |
 | --- | --- | --- |
@@ -101,9 +113,9 @@ returning id
 
 ```ts
 // Params
-{ title: string; id: string }
+{ title: string; id: Id<string, "public.posts.id"> }
 // Returns
-{ id: string } | null
+{ id: Id<string, "public.posts.id"> } | null
 ```
 
 ### Nested relations
@@ -119,7 +131,7 @@ const author = await prisma.user.findUnique({
 });
 ```
 
-As a Reylo query ([Nested fetching](https://reylo.dev/docs/inference#nested-fetching)):
+As a Reylo query ([Nested fetching](https://reylo.dev/docs?example=nested-fetching#inference)):
 
 Postgres:
 
@@ -141,10 +153,10 @@ where u.id = :id
 
 ```ts
 // Params
-{ id: string }
+{ id: Id<string, "public.users.id"> }
 // Returns
 {
-  id: string;
+  id: Id<string, "public.users.id">;
   name: string | null;
   posts: { id: string; title: string }[];
 } | null
@@ -191,7 +203,7 @@ Cast `count(*)` to `::int` for a `number` instead of a `bigint`. For a display `
 
 ### Dynamic filters and text search
 
-Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/inference#dynamic-filtering)). Unlike Prisma's `startsWith`, Postgres's `starts_with()` treats `_` and `%` literally instead of as wildcards:
+Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/typescript#dynamic-queries)). Unlike Prisma's `startsWith`, Postgres's `starts_with()` treats `_` and `%` literally instead of as wildcards:
 
 **Prisma**:
 
@@ -230,7 +242,11 @@ where (input.email is null or starts_with(u.email, input.email))
 // Params
 { filters: { email?: string; name?: string } }
 // Returns
-{ id: string; email: string; name: string | null }[]
+{
+  id: Id<string, "public.users.id">;
+  email: string;
+  name: string | null;
+}[]
 ```
 
 ### Partial updates and writes
@@ -258,12 +274,19 @@ returning u.id, u.name, u.email
 
 ```ts
 // Params
-{ patch: { name?: string | null; email?: string }; id: string }
+{
+  patch: { name?: string | null; email?: string };
+  id: Id<string, "public.users.id">;
+}
 // Returns
-{ id: string; name: string | null; email: string } | null
+{
+  id: Id<string, "public.users.id">;
+  name: string | null;
+  email: string;
+} | null
 ```
 
-For one optional field, use [a nullable parameter](https://reylo.dev/docs/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](https://reylo.dev/docs/inference#bulk-inserts).
+For one optional field, use [a nullable parameter](https://reylo.dev/docs/typescript#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference).
 
 ### Quick reference
 
@@ -272,7 +295,7 @@ Other Prisma Client patterns and their SQL equivalents:
 | Prisma Client | Reylo |
 | --- | --- |
 | `mode: "insensitive"` | `lower(email) = lower(:email)` |
-| `in: ids` | `id = any(:ids::text[])` ([Filtering by a list](https://reylo.dev/docs/inference#filtering-by-a-list)) |
+| `in: ids` | `id = any(:ids::text[])` ([Filtering by a list](https://reylo.dev/docs?example=filtering-by-a-list#inference)) |
 | Follow-up `findFirst` per row | `left join lateral (… order by … limit 1)` in the same statement |
 | `upsert` | `insert … on conflict (id) do update … returning …` |
 | `updateMany` filling empty columns | `set c = coalesce(c, :new) where c is null` ([Recipes](https://reylo.dev/docs/postgres#recipes)) |

@@ -8,7 +8,7 @@ Reylo infers parameter types from your SQL and checks every value passed to `.ru
 
 ### Named parameters [#named-parameters]
 
-Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a cast such as `:q::text` ([Inference](/docs/inference#casts)).
+Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a [cast](#casts) such as `:q::text`:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 import searchUsers from "./inferred_search_users.sql";
@@ -55,7 +55,75 @@ await createUser.run(db, { name: "Grace", email: null });
 insert into users (name, email) values (:name, :email)
 ```
 
-Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`. See [Nullable parameters](/docs/inference#nullable-parameters) for casts, JSON `null`, and ClickHouse.
+Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`.
+
+### Casts [#casts]
+
+Where a query doesn't pin down a parameter's type, cast it. Reylo compiles the cast to each database's own syntax:
+
+<InferenceCard>
+
+```sql file="inferred_search_users.sql" dialect="postgres,mysql,sqlite,sqlserver"
+select id, name
+from users
+where name like concat('%', :q::text, '%')
+```
+
+</InferenceCard>
+
+Where nothing gives a parameter a type:
+
+<Details summary="When a parameter's type cannot be inferred" id="a-parameter-nothing-types">
+
+It's an error that says to [cast it](#casts), unless [`allow_untyped_params: true`](/docs/configuration#allow_untyped_params) types it `unknown`.
+
+<DialectTabs>
+<Dialect value="Postgres">
+
+Postgres types a parameter from its context. A bare `select :x` is a `string`, and `select :x is null` needs a cast.
+
+</Dialect>
+<Dialect value="MySQL">
+
+A bare `select :x` is a `string`. Beside a bare `NULL`, like `greatest(null, :x)` or `coalesce(:x, null, 1)`, MySQL types `:x` as a binary string. Inside an aggregate, a `case` without `else` like `min(case when id = 1 then :x end)` types the column as binary too. So the same query returns bytes on one driver and text on another.
+
+Reylo reports an error there, even with `allow_untyped_params: true`. Write MySQL's own `cast()` instead of `:x::text`, which compiles to a bare placeholder:
+
+```sql
+select greatest(null, cast(:x as char))
+```
+
+Use `cast(:x as binary)` or `:x::binary` when the parameter should be bytes.
+
+</Dialect>
+<Dialect value="SQLite">
+
+A bare `select :x` has no type until a cast gives it one. Neither does an argument of a table-valued function, except `json_each` and `json_tree`:
+
+```sql
+select length(:text::text) as n
+```
+
+A function your application registers fails the type check. Reylo prepares the statement in its own SQLite, which doesn't have it. Apply that function in TypeScript instead.
+
+</Dialect>
+<Dialect value="ClickHouse">
+
+ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
+
+</Dialect>
+<Dialect value="SQL Server">
+
+SQL Server types a parameter from its context, and a bare `select @x` is an error until a cast types it:
+
+```sql
+select len(@text::text) as n
+```
+
+</Dialect>
+</DialectTabs>
+
+</Details>
 
 ### Repeated parameters [#repeated-parameters]
 

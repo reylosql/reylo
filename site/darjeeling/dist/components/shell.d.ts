@@ -21,11 +21,11 @@ type Tree = Root;
 export type { PageList } from './page-list';
 /** The page tree `DocsShell` takes (`tree`), as `source.getPageTree()` gives it. */
 export type { Root as PageTree } from '../page-tree';
-export declare function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, fold, centered, pages, pageTitle, brand, github, topbar, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }: {
+export declare function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, hideToc, fold, centered, pages, pageTitle, brand, github, topbar, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }: {
     /** The page tree (`source.getPageTree()`). */
     tree: Tree;
-    /** Optional parent-section breadcrumb or eyebrow rendered above the title. */
-    eyebrow?: ReactNode;
+    /** Optional parent-section breadcrumb or eyebrow rendered above the title. Pass an array of segments for automatic `/` separators. */
+    eyebrow?: ReactNode | readonly string[];
     title: ReactNode;
     /** Optional muted lead paragraph rendered directly beneath the title. */
     description?: ReactNode;
@@ -33,6 +33,8 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     headerAfter?: ReactNode;
     /** The page's table of contents (`page.data.toc`). */
     toc: TOCItemType[];
+    /** Omit the right-hand table of contents on this page while keeping the standard reading measure. */
+    hideToc?: boolean;
     /** The h2 anchors whose h3s stay out of the table of contents. */
     fold?: readonly string[];
     /**

@@ -494,7 +494,7 @@ That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, As
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](/docs/inference#left-joins). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
+Each column can be null unless Reylo can tell it [never is](/docs?example=left-joins#inference). SQLite reports nothing about nulls, so Reylo reads the schema and its own table of functions. On SQLite:
 
 - **Division** by a column is nullable, since dividing by zero returns `NULL`. So is a remainder by a fraction under 1, such as `x % 0.5`. The one exception is arithmetic on a `REAL` with [no answer](#limits).
 - **A column beside an aggregate** with no `group by` is nullable. The query returns its one row over no rows too.
@@ -507,7 +507,7 @@ To say a value is never null, write `coalesce(x, …)`. Outside the cases above,
 
 ## Cardinality
 
-Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On SQLite:
+Reylo infers [how many rows](/docs?example=unique-keys#inference) a query returns. On SQLite:
 
 - **`integer primary key`** is a key, and so is a unique index. A partial index or one on an expression isn't.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.

@@ -86,11 +86,11 @@ let totalAnsweredQueries = 0;
 for (const group of pageGroups) {
   const label = group.label ?? 'Docs';
   const pages: ManifestPage[] = [];
-  const items = group.items.flatMap((item) => [item, ...(item.items ?? [])]);
+  const items = group.items.flatMap((item) => [...(item.href ? [{ ...item, href: item.href }] : []), ...(item.items ?? [])]);
   for (const item of items) {
     const slug = item.href;
     if (!slug.startsWith('/docs')) throw new Error(`unexpected docs href outside /docs: ${slug}`);
-    if (seenSlugs.has(slug)) throw new Error(`duplicate docs slug in pageGroups: ${slug}`);
+    if (seenSlugs.has(slug)) continue;
     seenSlugs.add(slug);
 
     const title = item.badge ? `${item.title} (${item.badge.toLowerCase()})` : item.title;

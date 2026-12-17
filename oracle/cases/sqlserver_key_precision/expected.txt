@@ -1,0 +1,29 @@
+bare_param.sql: at_most_one (k: int) -> { k: int }
+double_precision.sql: at_most_one () -> { k: int }
+float25_cast.sql: at_most_one () -> { k: int }
+float53_try_cast.sql: at_most_one () -> { k: int }
+float_cast.sql: at_most_one () -> { k: int }
+float_declare.sql: at_most_one () -> { k: int }
+float_int_max.sql: at_most_one () -> { k: int }
+float_literal.sql: at_most_one () -> { k: int }
+float_negative.sql: at_most_one () -> { k: int }
+float_update_output.sql: at_most_one () -> { k: int }
+int_literal.sql: at_most_one () -> { k: int }
+real_bracketed.sql: many () -> { k: int }
+real_cast.sql: many () -> { k: int }
+real_declare.sql: many () -> { k: int }
+real_declare_output.sql: many () -> { k: int }
+real_declare_reversed.sql: many () -> { k: int }
+real_delete_output.sql: many () -> { k: int }
+real_int_max.sql: many () -> { k: int }
+real_int_max_declare.sql: many () -> { k: int }
+real_negated.sql: many () -> { k: int }
+real_negative.sql: many () -> { k: int }
+real_param.sql: many (v: real) -> { k: int }
+real_reversed.sql: many () -> { k: int }
+real_try_cast.sql: many () -> { k: int }
+real_update_output.sql: many () -> { k: int }
+repeated_int_param.sql: at_most_one (v: int) -> { k: int }
+repeated_param.sql: many (v: unknown) -> {  } !! reylo3: The parameter :v is real here and int at its first use: cast each use to one type, as in :v::real or :v::int, or select it once in a with and read it from there.
+small_negated.sql: at_most_one () -> { k: smallint }
+small_real.sql: at_most_one () -> { k: smallint }

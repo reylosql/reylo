@@ -14,7 +14,8 @@ export type PageListEntry = {
   external?: boolean;
 };
 
-export type PageListItem = PageListEntry & {
+export type PageListItem = Omit<PageListEntry, 'href'> & {
+  href?: string;
   items?: PageListEntry[];
   expandable?: boolean;
 };
@@ -73,12 +74,38 @@ export const siteTitle = 'Reylo — Import .sql files into TypeScript, fully typ
 export const docsTitle = (title: string, brand = 'Reylo') =>
   title === brand || title.startsWith(`${brand} `) ? title : `${title} — ${brand}`;
 
+const dialectItems: PageListEntry[] = [
+  { title: 'Postgres', href: '/docs/postgres' },
+  { title: 'MySQL', href: '/docs/mysql' },
+  { title: 'SQLite', href: '/docs/sqlite' },
+  { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
+  { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
+];
+
+const engineItems: PageListEntry[] = [
+  { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
+  { title: 'Protocol', href: '/docs/protocol', badge: 'Preview' },
+];
+
+const comparisonItems: PageListEntry[] = [
+  { title: 'Drizzle', href: '/docs/drizzle' },
+  { title: 'Prisma', href: '/docs/prisma' },
+];
+
 const reyloItems: PageListItem[] = [
   { title: 'Intro', href: introUrl },
   { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
   ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
-  { title: 'Inference', href: '/docs/inference' },
+  { title: 'LSP', href: '/docs/lsp' },
+  { title: 'Linting', href: '/docs/linting' },
+  { title: 'Codegen', href: '/docs/codegen' },
   { title: 'CLI', href: '/docs/reylo/cli' },
+  { title: 'Configuration', href: '/docs/configuration', chip: '.reylo.yaml' },
+  {
+    title: 'Dialects',
+    href: '/docs/dialects',
+    items: dialectItems,
+  },
   {
     title: 'Deployment',
     href: '/docs/deployment',
@@ -95,22 +122,31 @@ const reyloItems: PageListItem[] = [
       { title: 'Aurora DSQL', href: '/docs/aurora-dsql', badge: 'Preview' },
     ],
   },
-  { title: 'LSP', href: '/docs/lsp' },
-  { title: 'Comparison', href: '/docs/compare' },
-  { title: 'FAQ', href: '/docs/faq' },
+  {
+    title: 'Engine',
+    items: engineItems,
+  },
+  {
+    title: 'Comparisons',
+    href: '/docs/compare',
+    items: comparisonItems,
+  },
 ];
 
-const migrateDeployItems = [
+const migrateDeployItems: PageListEntry[] = [
   { title: 'Vercel', href: '/docs/vercel' },
   { title: 'Render', href: '/docs/render' },
   { title: 'Kubernetes', href: '/docs/kubernetes' },
   { title: 'Railway', href: '/docs/railway' },
   { title: 'Fly.io', href: '/docs/fly' },
+  { title: 'Database per tenant', href: '/docs/database-per-tenant' },
 ];
 
 const migrateItems: PageListItem[] = [
   { title: 'Intro', href: migrateDocsUrl },
   { title: 'Usage', href: '/docs/migrate/usage' },
+  { title: 'CLI', href: '/docs/migrate/cli' },
+  { title: 'Configuration', href: '/docs/configuration', chip: '.reylo.yaml' },
   {
     title: 'Dialects',
     href: '/docs/migrate/dialects',
@@ -125,55 +161,26 @@ const migrateItems: PageListItem[] = [
     href: '/docs/migrate/deployment',
     items: migrateDeployItems,
   },
-  { title: 'CLI', href: '/docs/migrate/cli' },
-  { title: 'Comparison', href: migrateCompareUrl },
-];
-
-// Guide titles always start with a gerund.
-const guideItems: PageListItem[] = [
-  { title: 'Migrating from Drizzle', href: '/docs/drizzle' },
-  { title: 'Migrating from Prisma', href: '/docs/prisma' },
-  { title: 'Running a database per tenant', href: '/docs/database-per-tenant' },
-  { title: 'Writing custom lint rules', href: '/docs/custom-lint-rules' },
-];
-
-const referenceItems: PageListItem[] = [
-  { title: '.reylo.yaml', href: '/docs/configuration', code: true },
-  { title: 'CLI', href: '/docs/cli' },
-  { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
-  { title: 'Protocol', href: '/docs/protocol', badge: 'Preview' },
-  { title: 'Postgres', href: '/docs/postgres' },
-  { title: 'MySQL', href: '/docs/mysql' },
-  { title: 'SQLite', href: '/docs/sqlite' },
-  { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
-  { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
-];
-
-const migrateReferenceItems: PageListItem[] = [
-  { title: '.reylo.yaml', href: '/docs/configuration', code: true },
-  { title: 'CLI', href: '/docs/cli' },
+  {
+    title: 'Comparisons',
+    href: migrateCompareUrl,
+    items: comparisonItems,
+  },
 ];
 
 /**
- * Every docs page grouped by product and reference, used by `/llms.txt` and `allPageItems()`.
+ * Every docs page grouped by product, used by `/llms.txt` and `allPageItems()`.
  */
 export const pageGroups: PageListGroup[] = [
   { label: 'Reylo', items: reyloItems },
   { label: 'Reylo Migrate', items: migrateItems },
-  { label: 'Guides', items: guideItems },
-  { label: 'Reference', items: referenceItems },
 ];
 
 const MIGRATE_DEPLOY_URLS = new Set(migrateDeployItems.map((item) => item.href));
 
 /** Which product's sidebar scope a docs URL belongs to (used by the top-left ProductSwitcher). */
 export function productOf(url: string): DocsProduct {
-  if (
-    url === migrateDocsUrl ||
-    url.startsWith('/docs/migrate/') ||
-    url === '/docs/database-per-tenant' ||
-    MIGRATE_DEPLOY_URLS.has(url)
-  ) {
+  if (url === migrateDocsUrl || url.startsWith('/docs/migrate/') || MIGRATE_DEPLOY_URLS.has(url)) {
     return 'migrate';
   }
   return 'reylo';
@@ -183,30 +190,43 @@ export const pageLinks = [
   { title: 'Playground', href: '/play' },
   { title: 'Blog', href: '/blog' },
   { title: 'npm', href: 'https://www.npmjs.com/package/reylo' },
+  ...(SHOW_RUST ? [{ title: 'crates.io', href: 'https://crates.io/crates/reylo' }] : []),
 ];
 
 /**
  * The sidebar groups shown for `current`: scoped to the active product (switched via the top-left
- * ProductSwitcher), with nested subpages (`items`) expanded only when viewing their parent page or
- * one of those subpages.
+ * ProductSwitcher). Linked parents (`Deployment`, `Dialects`, `Comparisons`) expand only while
+ * viewing the parent or one of its children; pure folder nodes (`Engine`, with no `href`) carry
+ * their children through so Darjeeling toggles them inline.
  */
 export function visiblePageGroups(current: string): PageListGroup[] {
-  const scoped: PageListGroup[] =
-    productOf(current) === 'migrate'
-      ? [{ items: migrateItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: migrateReferenceItems }]
-      : [{ items: reyloItems }, { label: 'Guides', items: guideItems }, { label: 'Reference', items: referenceItems }];
+  const scoped: PageListGroup[] = productOf(current) === 'migrate' ? [{ items: migrateItems }] : [{ items: reyloItems }];
   return scoped.map((group) => ({
     ...group,
     items: group.items.map((item) => {
       if (!item.items?.length) return item;
+      if (!item.href) return item;
       const open = item.href === current || item.items.some((child) => child.href === current);
       return open ? item : { ...item, items: undefined, expandable: true };
     }),
   }));
 }
 
-/** Every sidebar entry in reading order, flattening each parent's nested subpages after it. */
-export const allPageItems = () => pageGroups.flatMap((group) => group.items.flatMap((item) => [item, ...(item.items ?? [])]));
+/** Every unique linked sidebar entry in reading order, flattening each parent's nested subpages after it. */
+export const allPageItems = (): PageListEntry[] => {
+  const seen = new Set<string>();
+  const out: PageListEntry[] = [];
+  for (const group of pageGroups) {
+    for (const item of group.items) {
+      for (const entry of [...(item.href ? [item as PageListEntry] : []), ...(item.items ?? [])]) {
+        if (seen.has(entry.href)) continue;
+        seen.add(entry.href);
+        out.push(entry);
+      }
+    }
+  }
+  return out;
+};
 
 /** Breadcrumb trail shown in the uppercase mono kicker above each docs page's `<h1>`. */
 export function breadcrumbsFor(url: string, fallbackTitle: string): readonly string[] {
@@ -216,7 +236,5 @@ export function breadcrumbsFor(url: string, fallbackTitle: string): readonly str
     if (item.href === url) return [root, item.title];
     if (item.items?.some((child) => child.href === url)) return [root, item.title];
   }
-  if (guideItems.some((item) => item.href === url)) return [root, 'Guides'];
-  if (referenceItems.some((item) => item.href === url)) return [root, 'Reference'];
   return [root, fallbackTitle];
 }

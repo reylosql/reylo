@@ -1,0 +1,1 @@
+select to_jsonb(a) - 'qty' as a, to_jsonb(b) - 'qty' as b, to_jsonb(c) - 'qty' as c, to_jsonb(d) - 'qty' as d, to_jsonb(e) - 'weight' as e, to_jsonb(f) - 'weight' as f, to_jsonb(g) - 'weight' as g, to_jsonb(h) - 'weight' as h, jsonb_build_object('cost', a.cost) as i from amounts a, amounts b, amounts c, amounts d, extras e, extras f, extras g, extras h limit 5

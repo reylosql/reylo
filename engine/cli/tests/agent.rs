@@ -67,10 +67,12 @@ fn agent_docs_default_is_help_and_grouped_toc_without_page_content() {
     assert_eq!(format!("Table of contents:{toc}"), list);
     assert!(help.lines().count() <= 14, "help should remain concise:\n{help}");
     assert!(!output.contains("```"), "default output must not dump page bodies");
-    for group in ["  Reylo:", "  Reylo Migrate:", "  Guides:", "  Reference:"] {
+    for group in ["  Reylo:", "  Reylo Migrate:"] {
         assert!(list.contains(group), "missing group {group}:\n{list}");
     }
     assert!(list.contains("    /docs — Intro"));
+    assert!(list.contains("    /docs/linting — Linting"));
+    assert!(list.contains("    /docs/codegen — Codegen"));
     assert!(list.contains("    /docs/postgres — Postgres"));
     assert!(list.contains("    /docs/migrate/cli — CLI"));
 }
@@ -92,9 +94,13 @@ fn agent_docs_page_prints_rendered_markdown_and_accepts_link_targets() {
     let postgres = stdout(&["agent", "docs", "--page", "/docs/postgres"]);
     assert!(postgres.contains("^? "), "Twoslash ^? query types must be preserved in /docs/postgres");
 
-    let inference = stdout(&["agent", "docs", "--page", "/docs/inference"]);
-    assert!(inference.contains("// Params") && inference.contains("// Returns"), "InferenceCards must carry expanded types");
-    assert!(inference.contains("^? "), "Twoslash ^? query types must be preserved in /docs/inference");
+    assert!(intro.contains("Nullability & joins"), "Intro must carry expanded InferenceExplorer summary");
+
+    let linting = stdout(&["agent", "docs", "--page", "/docs/linting"]);
+    assert!(linting.contains("reylo lint") && linting.contains("Custom lint rules"));
+
+    let codegen = stdout(&["agent", "docs", "--page", "/docs/codegen"]);
+    assert!(codegen.contains("reylo generate:typescript"));
 
     let compare = stdout(&["agent", "docs", "--page", "/docs/compare"]);
     assert!(compare.contains("| Live database | yes |"), "CompareTable must be expanded to Markdown");
