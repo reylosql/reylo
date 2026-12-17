@@ -1,0 +1,1 @@
+select o.id, jsonb_agg(jsonb_build_object('pid', p.pid)) filter (where p.display_name is not null) as j from orders o left join people as p(pid, cid, dname) on p.cid = o.customer_id and p.pid > 100 group by o.id

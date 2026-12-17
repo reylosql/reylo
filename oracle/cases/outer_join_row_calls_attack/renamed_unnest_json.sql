@@ -1,0 +1,1 @@
+select o.id, (select json_agg(json_build_object('pid', p.pid)) from orders o2 left join people as p(pid, cid, dname) on p.cid = o2.customer_id and p.pid > 100 where p.display_name is not null and o2.id = o.id) as j from orders o
