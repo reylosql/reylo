@@ -431,29 +431,33 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
 
 /// Whether the tables a subquery reads give each read the same rows: a table's are stored, and a WITH
 /// query's or a view's are its query's, which hold where that query reads all it names and calls
-/// nothing that may give another value ([`read_query`]), and so do the tables it reads in turn. A
-/// view whose query the engine does not hold, and a name of a WITH query the server's case rules
-/// leave open, hold nothing.
-fn steady(mut tables: Vec<ast::ObjectName>, ctes: &[With], cx: &Cx) -> bool {
+/// nothing that may give another value ([`read_query`]), and so do the tables it reads in turn,
+/// each name read in the scope MySQL reads it in: inside a WITH query, the ones before it (and
+/// itself in a WITH RECURSIVE); inside a view, none. A view whose query the engine does not hold, a
+/// name of a WITH query the server's case rules leave open, and one MySQL may read otherwise where
+/// it is read ([`crate::mysql_derived::rebound`]) hold nothing.
+fn steady(tables: Vec<ast::ObjectName>, ctes: &[With], cx: &Cx) -> bool {
+    let mut tables: Vec<(ast::ObjectName, usize)> = tables.into_iter().map(|t| (t, ctes.len())).collect();
     let mut seen = Vec::new();
-    while let Some(table) = tables.pop() {
-        if seen.contains(&table) {
+    while let Some((table, sees)) = tables.pop() {
+        if seen.contains(&(table.clone(), sees)) {
             continue;
         }
-        let query = match table.0.as_slice() {
-            [ast::ObjectNamePart::Identifier(one)] => match crate::mysql_names::with_query(ctes.iter().map(|(c, _)| c.alias.name.value.as_str()), &one.value) {
-                crate::mysql_names::Reads::With(i) => Some(ctes[i].0.query.as_ref()),
+        seen.push((table.clone(), sees));
+        let scope = &ctes[..sees];
+        let (query, inner) = match table.0.as_slice() {
+            [ast::ObjectNamePart::Identifier(one)] => match crate::mysql_names::with_query(scope.iter().map(|(c, _)| c.alias.name.value.as_str()), &one.value) {
+                // A WITH query MySQL may read otherwise where it is read holds nothing.
+                crate::mysql_names::Reads::With(i) if cx.rebound.get_or_init(|| crate::mysql_derived::rebound(cx.text)).has(&scope[i].0.alias.name.value) => return false,
+                crate::mysql_names::Reads::With(i) => (Some(scope[i].0.query.as_ref()), if scope[i].1 { i + 1 } else { i }),
                 crate::mysql_names::Reads::Unknown => return false,
-                crate::mysql_names::Reads::Table => None,
+                crate::mysql_names::Reads::Table => (None, 0),
             },
-            _ => None,
+            _ => (None, 0),
         };
         let query = match query {
             Some(query) => query,
-            None if !cx.views.viewed.names(&table) => {
-                seen.push(table);
-                continue;
-            }
+            None if !cx.views.viewed.names(&table) => continue,
             None => match cx.views.held(&table) {
                 Some((view, _)) => view,
                 None => return false,
@@ -463,8 +467,7 @@ fn steady(mut tables: Vec<ast::ObjectName>, ctes: &[With], cx: &Cx) -> bool {
         if !read_query(query, &mut read) {
             return false;
         }
-        tables.extend(read.tables);
-        seen.push(table);
+        tables.extend(read.tables.into_iter().map(|t| (t, inner)));
     }
     true
 }
@@ -1706,11 +1709,12 @@ mod tests {
             "(select w.v from w where w.id = 1)",
             "(select max(x.v) from (select w.v from w) x where x.v > 0)",
             "(with k as (select id, if(rand() < 0.5, id, null) as v from posts) select max(k.v) from k)",
+            "(select c.v from c where c.id = 1)",
             "(select @x := if(@x is null, 1, null) from posts where id = 1)",
             "@x",
             "@x + 1",
         ] {
-            let sql = format!("with w as (select id, if(rand() < 0.5, id, null) as v from users) select d.m from (select id, if(rand() < 0.5, id, null) as r, {subquery} as m from users) d where d.m is not null");
+            let sql = format!("with w as (select id, if(rand() < 0.5, id, null) as v from users), c as (select * from w), w2 as (select * from c) select d.m from (select id, if(rand() < 0.5, id, null) as r, {subquery} as m from users) d where d.m is not null");
             assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
         }
         // Nor one that reads a variable or an expression named by its text through the select list.

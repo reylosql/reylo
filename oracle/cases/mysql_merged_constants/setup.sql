@@ -18,6 +18,7 @@ create view labelled as select user_id, concat('post', '!') as label from posts;
 create view counted as select user_id, title, length(title) as size from posts;
 create view listed (user_id, m) as select user_id, 1 + 1 from posts;
 create view rebound as with z as (select user_id, id as x from posts) select z2.user_id, z2.x from (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) z2;
+create view flaky as select id, if(rand() < 0.5, id, null) as v from users;
 create algorithm = merge view rolled as select x.id, (select x.v from posts where id = 1) as m from (select id, if(rand() < 0.5, id, null) as v from users) x;
 create view dated as select user_id, ifnull(nullif(title, 'b'), '2020-01-01') as day from posts;
 
