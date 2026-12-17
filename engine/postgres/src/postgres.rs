@@ -759,7 +759,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 pub fn trust(host: &Host) -> Lazy<Trust> {
     let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
-    let rows = host.query(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
+    let rows = host.rows(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
     let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {
@@ -767,7 +767,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
             // A domain's row names by oid the type its cast converts to, and the array type where
             // that cast converts each element; those types' own rows name them.
             let cast_names: HashMap<u32, &str> = rows.iter().filter(|row| row.first().and_then(as_str) == Some("cast")).filter_map(|row| Some((row.get(3).and_then(as_u32)?, row.get(1).and_then(as_str)?))).collect();
-            for row in &rows {
+            for row in rows.iter() {
                 match row.first().and_then(as_str) {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
@@ -909,11 +909,11 @@ type Operators = (HashSet<String>, HashSet<String>, HashSet<String>);
 /// The session's [`Operators`].
 fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let names = |sql, set_returning: bool| {
-        host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
+        host.rows(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
     };
     let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY, false), names(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, true));
     // A server that refuses the question leaves every operator mutable.
-    let mutable = host.query(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
+    let mutable = host.rows(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
         Err(_) => infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(),
     });
@@ -5901,7 +5901,7 @@ mod tests {
                         answers.insert(id, Answer::Describe { describe: RawDescribe { params: vec![], columns } });
                     }
                     crate::api::Need::Query { id, .. } => {
-                        answers.insert(id, Answer::Rows { rows: vec![] });
+                        answers.insert(id, Answer::Rows { rows: vec![].into() });
                     }
                 }
             }
@@ -6470,7 +6470,7 @@ mod tests {
                             cardinality::COLUMNS_QUERY => vec![vec![json!("users"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false)]],
                             _ => vec![],
                         };
-                        answers.insert(id, Answer::Rows { rows });
+                        answers.insert(id, Answer::Rows { rows: rows.into() });
                     }
                 }
             }
@@ -6505,7 +6505,7 @@ mod tests {
                                     .collect(),
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -6563,7 +6563,7 @@ mod tests {
                                 cardinality::UNIQUE_KEYS_QUERY => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null], vec![json!("users"), json!(["email"]), json!([null]), Value::Null]],
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -6678,7 +6678,7 @@ mod tests {
             let [crate::api::Need::Query { id, sql, .. }] = needs.as_slice() else { panic!("one query, not {needs:?}") };
             assert_eq!(sql, TRUST_QUERY);
             answers.insert(id.clone(), match rows {
-                Ok(rows) => Answer::Rows { rows },
+                Ok(rows) => Answer::Rows { rows: rows.into() },
                 Err(error) => Answer::Error { error },
             });
             trust(&Host::new(&answers)).unwrap()
@@ -6800,7 +6800,7 @@ mod tests {
                             CHECKS_QUERY => vec![vec![json!(16420), json!(2), json!("kind"), json!("kind = ANY (ARRAY['click'::text, 'key'::text])"), Value::Null, Value::Null, Value::Null]],
                             _ => vec![],
                         };
-                        answers.insert(id, Answer::Rows { rows });
+                        answers.insert(id, Answer::Rows { rows: rows.into() });
                     }
                 }
             }
@@ -6845,7 +6845,7 @@ mod tests {
                         cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
                         _ => vec![],
                     };
-                    answers.insert(id, Answer::Rows { rows });
+                    answers.insert(id, Answer::Rows { rows: rows.into() });
                 }
             }
             panic!("the catalog did not settle");
@@ -7035,7 +7035,7 @@ mod tests {
                                 }
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -7153,7 +7153,7 @@ mod tests {
                                 }
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }

@@ -499,7 +499,7 @@ fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, Re
 
 fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
     Ok(match answered.map_err(ReplayError::Host)? {
-        Ok(rows) => Answer::Rows { rows },
+        Ok(rows) => Answer::Rows { rows: Arc::new(rows) },
         Err(error) => Answer::Error { error },
     })
 }
@@ -1579,5 +1579,59 @@ mod tests {
         let warm = run::<Prefetch, _>("select 1", &mut host, &mut cache).unwrap();
         assert_eq!(serde_json::to_value(&cold).unwrap(), serde_json::to_value(&warm).unwrap());
         assert_eq!((host.describes, host.queries), asked);
+    }
+
+    /// Where the rows [`Shared`] read were held, each time it read them.
+    static READ: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// A database that reads the server's version in every round, and the statement's describe once
+    /// it has the version, so that a statement not yet described reads the version from what each
+    /// round before it was given.
+    struct Shared;
+
+    impl Database for Shared {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "shared";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let version = host.rows("select version()", vec![], Scope::Session)?;
+            READ.lock().unwrap().push(version.as_ref().unwrap().as_ptr() as usize);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn every_reader_of_an_answer_reads_the_rows_the_cache_keeps() {
+        let kept = |cache: &AnswerCache<String>| {
+            cache.entries.values().flat_map(HashMap::values).find_map(|kept| match &kept.answer {
+                Answer::Rows { rows } => Some(rows.as_ptr() as usize),
+                _ => None,
+            })
+        };
+        let read = || std::mem::take(&mut *READ.lock().unwrap());
+        // Given fresh, carried from round to round, taken from the cache inside a round and at a
+        // round's end, by each replay.
+        let (mut counting, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::until_cleared());
+        run::<Shared, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Shared, _>("select 2", &mut counting, &mut cache).unwrap();
+        ready(run_async::<Shared, _>("select 3", &mut counting, &mut cache)).unwrap();
+        settled(run_concurrent::<Shared, _>("select 4", &pipelined, &mut cache)).unwrap();
+        for result in settled(run_window::<Shared, _>(&["select 5", "select 6"], &pipelined, &mut cache)) {
+            result.unwrap().unwrap();
+        }
+        assert_eq!((counting.queries, pipelined.0.lock().unwrap().queries), (1, 0));
+        let reads = read();
+        assert_eq!(reads.len(), 6 * 2);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&cache)));
+        // Given fresh to each statement of a window that asked for it.
+        let mut fresh = AnswerCache::until_cleared();
+        for result in settled(run_window::<Shared, _>(&["select 7", "select 8"], &pipelined, &mut fresh)) {
+            result.unwrap().unwrap();
+        }
+        let reads = read();
+        assert_eq!(reads.len(), 4);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&fresh)));
     }
 }

@@ -17,7 +17,7 @@ reylo-engine-build.workspace = true
 [dependencies]
 # Postgres's grammar, which says whether a colon before a name separates or opens a placeholder.
 syntax = { workspace = true, optional = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 serde_yaml = "0.9"
 

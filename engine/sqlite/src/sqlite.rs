@@ -174,8 +174,8 @@ pub struct SqliteAnalysis {
 /// The replayed entry: the host answers [`DDL_QUERY`] and [`FUNCTIONS_QUERY`] (session-scoped,
 /// asked in one round), the rest is [`run`]. `marked` names the parameters cast to `nullable(…)`.
 pub fn analyze(sql: &str, lexed: &Lexed, host: &Host, marked: &[String]) -> Lazy<Analysis> {
-    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
-    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (rows, functions) = (schema?, functions?);
     let ddl: Vec<String> = match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect(),
@@ -517,8 +517,8 @@ fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
 /// the delete or the update. The statement is prepared again on the replay the analysis made, from
 /// the same answers. True where it does not prepare, or writes no table the tree describes.
 pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
-    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
-    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(true) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
@@ -537,8 +537,8 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
 /// ([`tree::Tree::host_tables`]), by the names the replay of it gives them, from the answers the
 /// analysis read; none where the host can't say its schema, which the analysis refuses first.
 pub(crate) fn host_tables(host: &Host) -> Lazy<Vec<(String, tree::HostTable)>> {
-    let schema = host.query(DDL_QUERY, Vec::new(), Scope::Session);
-    let functions = host.query(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
+    let schema = host.rows(DDL_QUERY, Vec::new(), Scope::Session);
+    let functions = host.rows(FUNCTIONS_QUERY, Vec::new(), Scope::Session);
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(Vec::new()) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
@@ -6167,8 +6167,8 @@ mod tests {
 
     /// The whole path over a schema of the test's own.
     fn over(ddl: &[&str], sql: &str) -> Analysis {
-        let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
-        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+        let rows: Vec<_> = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows: rows.into() }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
         let host = Host::new(&answers);
         analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered")
     }
@@ -6187,7 +6187,7 @@ mod tests {
     }
 
     fn functions_answer(extra: &[(&str, i32, char)]) -> crate::api::Answer {
-        crate::api::Answer::Rows { rows: listed(extra) }
+        crate::api::Answer::Rows { rows: listed(extra).into() }
     }
 
     /// The direct entry on a host whose SQLite lists [`listed`]'s functions.
@@ -6389,7 +6389,7 @@ mod tests {
     fn the_replay_asks_the_host_for_its_functions_with_the_schema() {
         let sql = "select acos(score) as a from users";
         let lexed = lex::lex(sql, Dialect::Sqlite).unwrap();
-        let schema = crate::api::Answer::Rows { rows: ddl().iter().map(|d| vec![serde_json::Value::String(d.clone())]).collect() };
+        let schema = crate::api::Answer::Rows { rows: ddl().iter().map(|d| vec![serde_json::Value::String(d.clone())]).collect::<Vec<_>>().into() };
         let ask = |answers: &HashMap<String, crate::api::Answer>| {
             let host = Host::new(answers);
             let analysis = analyze(sql, &lexed, &host, &[]);
@@ -6420,7 +6420,7 @@ mod tests {
         // A host whose SQLite refuses the question, or answers nothing, keeps the embedded one's.
         answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Error { error: crate::api::DbError { message: "not authorized".into(), code: None, position: None } });
         assert_eq!(col(&ask(&answers).0.unwrap(), "a"), ("real".into(), true));
-        answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Rows { rows: Vec::new() });
+        answers.insert(format!("query:{FUNCTIONS_QUERY}|[]"), crate::api::Answer::Rows { rows: Vec::new().into() });
         assert_eq!(col(&ask(&answers).0.unwrap(), "a"), ("real".into(), true));
     }
 
@@ -6692,8 +6692,8 @@ mod tests {
         // Through the protocol's whole path, which compiles a `::type` cast to SQLite's own.
         let full = |sql: &str| {
             let ddl = ["create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)"];
-            let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
-            let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+            let rows: Vec<_> = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+            let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows: rows.into() }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
             let host = Host::new(&answers);
             <crate::api::Sqlite as reylo_engine_core::database::Database>::analyze(sql, &host).expect("answered")
         };

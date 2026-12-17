@@ -332,7 +332,7 @@ fn callable_fields(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>>
     if written.is_empty() {
         return Some(written);
     }
-    Some(match host.query(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
+    Some(match host.rows(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
         Ok(rows) => {
             let may_act: std::collections::HashSet<&str> = rows.iter().filter(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false)).filter_map(|row| row.first().and_then(Value::as_str)).collect();
             written.into_iter().filter(|f| may_act.contains(f.as_str())).collect()
@@ -382,7 +382,7 @@ pub fn prefetch(rewritten: &str, host: &Host) {
     called.extend(callable_fields(&parsed, host).unwrap_or_default());
     if let Some(request) = request(&parsed, &called) {
         let _ = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
-        let _ = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
+        let _ = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
         let _ = functions(&called, host);
     }
 }
@@ -396,7 +396,7 @@ fn functions(called: &[String], host: &Host) -> Lazy<Result<Vec<Vec<Value>>, rey
 /// where a query was refused.
 pub(crate) fn catalog_rows(request: Request, host: &Host) -> Lazy<Option<Vec<Vec<Value>>>> {
     let rows = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
-    let defined = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
+    let defined = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
     let (rows, defined) = (rows?, defined?);
     let (Ok(mut rows), Ok(defined)) = (rows, defined) else { return Some(None) };
     let operators: Vec<&String> = request.operators.iter().filter(|o| defined.iter().any(|row| row.first().and_then(Value::as_str) == Some(o.as_str()))).collect();

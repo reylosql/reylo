@@ -14,6 +14,7 @@
 use crate::api::{Answer, Answers, DbError, Describe, Need, Scope};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 pub struct Host<'a, D> {
     answers: &'a Answers<D>,
@@ -121,14 +122,21 @@ impl<'a, D: Describe> Host<'a, D> {
         })
     }
 
-    pub fn query(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
+    /// A catalog query's rows, as the answer holds them: shared, not copied, for a caller that only
+    /// reads them, as one that reads a whole session answer in every round does.
+    pub fn rows(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Arc<Vec<Vec<Value>>>, DbError>> {
         let (rows, first) = self.ask(sql, params, scope);
         self.took(first);
         rows
     }
 
-    /// [`Host::query`], leaving it to the caller to count a held answer taken first.
-    fn ask(&self, sql: &str, params: Vec<Value>, scope: Scope) -> (Lazy<Result<Vec<Vec<Value>>, DbError>>, bool) {
+    /// [`Host::rows`], copied for a caller that keeps or changes them.
+    pub fn query(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
+        self.rows(sql, params, scope).map(|rows| rows.map(Arc::unwrap_or_clone))
+    }
+
+    /// [`Host::rows`], leaving it to the caller to count a held answer taken first.
+    fn ask(&self, sql: &str, params: Vec<Value>, scope: Scope) -> (Lazy<Result<Arc<Vec<Vec<Value>>>, DbError>>, bool) {
         let id = format!("query:{sql}|{}", serde_json::to_string(&params).unwrap_or_default());
         let (answer, first) = self.answer(id, |id| Need::Query { id, sql: sql.to_string(), params, scope });
         let rows = answer.map(|answer| match answer {
@@ -154,7 +162,7 @@ impl<'a, D: Describe> Host<'a, D> {
             let (answer, taken) = self.ask(sql, params, scope);
             first |= taken;
             match answer {
-                Some(Ok(found)) => rows.extend(found),
+                Some(Ok(found)) => rows.extend(found.iter().cloned()),
                 Some(Err(e)) => error = error.or(Some(e)),
                 None => pending = true,
             }

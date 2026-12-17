@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", bound(deserialize = "D: DeserializeOwned"))]
@@ -50,7 +51,9 @@ pub enum Answer<D> {
         #[serde(alias = "mysql")]
         describe: D,
     },
-    Rows { rows: Vec<Vec<Value>> },
+    /// A catalog query's rows, each an array of its values in column order. They never change once
+    /// answered, so the cache, each statement's answers and each lookup share them ([`Host::rows`]).
+    Rows { rows: Arc<Vec<Vec<Value>>> },
     Error { error: DbError },
 }
 
