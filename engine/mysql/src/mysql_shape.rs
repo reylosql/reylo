@@ -22,6 +22,7 @@
 
 use crate::shape::{Probe, Shape};
 use syntax::mysql::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// The columns of the tables a statement names, by the table's name as the statement writes it,
@@ -63,11 +64,13 @@ pub struct Plan {
 
 impl Plan {
     /// The statement with the aggregates of the JSON it builds selected beside its own columns, so
-    /// that what is asked of those says the same of them.
-    pub fn asking(&self, q: &Query) -> Query {
-        let mut asking = q.clone();
-        if let SetExpr::Select(select) = asking.body.as_mut() {
-            select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
+    /// that what is asked of those says the same of them; itself where the JSON has none.
+    pub fn asking<'q>(&self, q: &'q Query) -> Cow<'q, Query> {
+        let mut asking = Cow::Borrowed(q);
+        if !self.aggregates.is_empty() {
+            if let SetExpr::Select(select) = asking.to_mut().body.as_mut() {
+                select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
+            }
         }
         asking
     }

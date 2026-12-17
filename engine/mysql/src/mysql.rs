@@ -1108,9 +1108,13 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     match grouped_flags(&plan.asking(q), &definitions, host) {
         Some(found) => {
             let own = q.body.as_select().map_or(0, |s| s.projection.len());
-            let (columns, leaves): (Vec<usize>, Vec<usize>) = found.into_iter().partition(|&i| i < own);
-            not_null.extend(columns);
-            plan.never_null = leaves.into_iter().map(|i| plan.aggregates[i - own].0).collect();
+            for i in found {
+                if i < own {
+                    not_null.push(i);
+                } else {
+                    plan.never_null.insert(plan.aggregates[i - own].0);
+                }
+            }
         }
         None => pending = true,
     }
