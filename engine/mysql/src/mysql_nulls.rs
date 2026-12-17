@@ -507,7 +507,8 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
         Expr::Value(_) | Expr::TypedString { .. } | Expr::Exists { .. } => true,
         // MySQL folds a subquery of no table into the expression (`(select x.v)` is `x.v`, `1 in
         // (select x.v)` is `1 = x.v`), whose columns are then its own. One of a table it reads
-        // apart, and a table whose select list holds one that reads its rows it materializes.
+        // apart, and a table whose select list holds one that reads its rows it materializes,
+        // unless a MERGE hint or a view's ALGORITHM = MERGE forces it not to.
         Expr::Subquery(q) => !folded(q),
         Expr::InSubquery { expr, subquery, .. } => !folded(subquery) && walk(expr, out),
         Expr::Prefixed { value, .. } => walk(value, out),
@@ -550,11 +551,13 @@ fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
     }
 }
 
-/// Whether a subquery reads no table, so that MySQL folds it into the expression around it.
+/// Whether a subquery reads no table, so that MySQL folds it into the expression around it, as it
+/// does a VALUES of one row.
 fn folded(q: &Query) -> bool {
     match q.body.as_ref() {
         SetExpr::Select(s) => s.from.is_empty() || crate::mysql::is_dual(s),
         SetExpr::Query(inner) => folded(inner),
+        SetExpr::Values(_) => true,
         _ => false,
     }
 }
@@ -1521,6 +1524,7 @@ mod tests {
         let lateral = "from users u left join (select user_id, coalesce(at, '2020-01-01') as day, 1 + 1 as k, cast(n as double) as d from posts) s on s.user_id = u.id join lateral";
         for sql in [
             "select s.v from (select id, (select cast(n as double)) as v from posts) s where second(s.v) is not null".to_string(),
+            "select s.v from (select id, (values row(cast(n as double))) as v from posts) s where second(s.v) is not null".to_string(),
             "select d.m from (select (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
             "select d.m from (select 1 in (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
             format!("select x.m {lateral} (select s.day as m from users where id = 1) x on true where year(x.m) = 2020"),
