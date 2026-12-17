@@ -419,7 +419,7 @@ test("what run returns goes back in: a SQLite truth value as 1 or 0, a Postgres 
   const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :a as a, :b as b, :n as n", params: ["a", "b", "n"], inputs: { a: s("numeric"), b: { type: liteType("integer") }, n: { type: liteType("integer") } } };
   const seen: unknown[][] = [];
   await execute({ execute: async (st: { args: unknown[] }) => (seen.push(st.args), { rows: [] }), executeMultiple: async () => {} }, lq, { a: true, b: false, n: 7 });
-  assert.deepEqual([...seen], [[1, 0n, 7n]]);
+  assert.deepEqual([...seen], [[1n, 0n, 7n]]);
   // MySQL's drivers bind a boolean as 1 themselves.
   const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :f as f", params: ["f"], inputs: { f: s("int4") } };
   seen.length = 0;
@@ -2316,13 +2316,14 @@ test("sqlite: sql.js's Database answers at once, its statements read row by row 
 test("sqlite: a parameter typed as an integer, and a truth value, bind as the INTEGER the same value written in the statement is, on every driver", { skip: existsSync(join(DRIVERS, "sql.js")) ? false : "lab/drivers is not installed" }, async () => {
   const integer = liteType("integer");
   const level: EngineType = { kind: "enum", type: integer, values: [{ value: "1" }, { value: "2" }] };
-  const sql = "select typeof(:n) as t, 7 / :n as q, json_object('n', :n) as j, typeof(:b) as tb, typeof(:e) as te, typeof(:r) as tr, typeof(:u) as tu";
-  const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql, params: ["n", "b", "e", "r", "u"], inputs: { n: { type: integer }, b: { type: { kind: "boolean" } }, e: { type: level }, r: { type: liteType("real") }, u: { type: oneOf(integer, liteType("text")) } } };
-  const params = { n: 2, b: true, e: 1, r: 2, u: 2 };
+  // A parameter beside a BOOLEAN column is NUMERIC, which may be a REAL, so only a truth value there is an INTEGER.
+  const sql = "select typeof(:n) as t, 7 / :n as q, json_object('n', :n) as j, typeof(:b) as tb, typeof(:e) as te, typeof(:r) as tr, typeof(:u) as tu, typeof(:f) as tf";
+  const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql, params: ["n", "b", "e", "r", "u", "f"], inputs: { n: { type: integer }, b: { type: { kind: "boolean" } }, e: { type: level }, r: { type: liteType("real") }, u: { type: oneOf(integer, liteType("text")) }, f: { type: liteType("bool") } } };
+  const params = { n: 2, b: true, e: 1, r: 2, u: 2, f: false };
   // better-sqlite3, node:sqlite and libSQL bind a number as a REAL, which divides as one and is
   // written in JSON as 2.0; the rest bind a whole number as an INTEGER themselves.
-  const expected = { t: "integer", q: 3, j: '{"n":2}', tb: "integer", te: "integer", tu: "integer" };
-  const read = (rows: unknown) => (rows as Record<string, unknown>[]).map(({ t, q, j, tb, te, tu }) => ({ t, q: Number(q), j, tb, te, tu }));
+  const expected = { t: "integer", q: 3, j: '{"n":2}', tb: "integer", te: "integer", tu: "integer", tf: "integer" };
+  const read = (rows: unknown) => (rows as Record<string, unknown>[]).map(({ t, q, j, tb, te, tu, tf }) => ({ t, q: Number(q), j, tb, te, tu, tf }));
   const node = new DatabaseSync(":memory:");
   assert.deepEqual(read(execute(node, q, params)), [expected]);
   // A REAL's parameter goes as the driver binds the number given.

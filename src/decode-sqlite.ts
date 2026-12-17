@@ -911,16 +911,20 @@ function answersAtOnce(c: Client, query: QueryModule<"sqlite">): boolean {
  * better-sqlite3, node:sqlite and libSQL bind every number as a REAL, and SQLite computes with the
  * storage class it is given: `7 / ?` is 3.5 where `7 / 2` is 3, `json_object('d', ?)` writes
  * `2.0`, and FTS5 from 3.51.0 to 3.54.1 ignores a REAL rowid beside MATCH. So for `.run()`, a safe
- * whole number where the parameter's type holds only integers, a truth value's 1 or 0 among them,
- * goes as a BigInt, the INTEGER the same number written in the statement is. A driver that binds no
- * BigInt gets the number back (`numberOrDigits`). A Standard Query's values go as numbers, to a
- * driver Reylo doesn't know.
+ * whole number where the parameter's type holds only integers goes as a BigInt, the INTEGER the
+ * same number written in the statement is, and a truth value as the BigInt 1 or 0, as SQLite's own
+ * TRUE and FALSE are, whatever the type (beside a BOOLEAN column it is NUMERIC; better-sqlite3
+ * refuses a boolean). A JSON parameter's truth value is in its JSON text by now. A driver that binds
+ * no BigInt gets the number back (`numberOrDigits`). A Standard Query's values go as numbers, to a
+ * driver Reylo doesn't know. A query without `inputs` gets none of this.
  */
 function bindSqlite(query: QueryModule<"sqlite">, bound: Bound, run: boolean): Bound {
   bound.values.forEach((v, i) => {
     if (typeof v === "bigint" && (v >= 2n ** 63n || v < -(2n ** 63n))) throw new ParameterError(`Parameter "${bound.names[i]}" is ${v}, outside the 64-bit integers SQLite holds (-2^63 to 2^63 - 1), so no SQLite driver binds it exactly.`);
     const type = query.inputs?.[bound.names[i]!]?.type;
-    if (run && typeof v === "number" && Number.isSafeInteger(v) && type !== undefined && integersOnly(type)) bound.values[i] = BigInt(v);
+    if (type === undefined) return;
+    if (typeof v === "boolean") bound.values[i] = run ? (v ? 1n : 0n) : v ? 1 : 0;
+    else if (run && typeof v === "number" && Number.isSafeInteger(v) && integersOnly(type)) bound.values[i] = BigInt(v);
   });
   return bound;
 }
@@ -948,11 +952,9 @@ export const sqlite: Runtime<"sqlite"> = {
   readError: readSqliteError,
   readErrorSync: readSqliteError,
   decoder: sqliteDecoder,
-  // A truth value goes as 1 or 0, as SQLite's own TRUE and FALSE are: better-sqlite3 refuses a
-  // boolean ("SQLite3 can only bind numbers, strings, bigints, buffers, and null"). A JSON
-  // parameter's stays JSON's true or false, written into its text after this. A query without
-  // `inputs` gets neither.
-  encode: (type, _kind, v) => (typeof v === "boolean" && type.kind !== "json" ? (v ? 1 : 0) : v),
+  // Each value goes as it is: a JSON parameter's truth value into its JSON text, and every other
+  // truth value and integer as `bindSqlite` binds it.
+  encode: (_type, _kind, v) => v,
 };
 
 /** Every SQLite driver, in the order they are tried, which `defineQuery` passes; a module passes the ones its project installs (src/loader.ts, `moduleDrivers`). */

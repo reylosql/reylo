@@ -80,6 +80,23 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
   }
 });
 
+test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as the INTEGER a literal is, where node:sqlite binds a number as a REAL", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table posts (id integer primary key, likes integer not null, ready boolean not null)");
+  db.exec("insert into posts (likes, ready) values (7, true), (8, false)");
+  try {
+    const half = await built(root, "file:./app.db", "half", "select likes / :d as share, typeof(:d) as d from posts where id = :id");
+    assert.deepEqual({ ...(await half.query.run(db, { d: 2, id: 1 })) }, { share: 3, d: "integer" });
+    const ready = await built(root, "file:./app.db", "ready", "select id, typeof(:ready) as t from posts where ready = :ready");
+    assert.deepEqual(plain(await ready.query.run(db, { ready: true })), [{ id: 1, t: "integer" }]);
+    assert.deepEqual(plain(await ready.query.run(db, { ready: false })), [{ id: 2, t: "integer" }]);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
 test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placeholder, and a value the cast would change is refused", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_casts");
   const url = new URL(own.url);
