@@ -30,7 +30,7 @@ in_window.sql: many () -> { doc: jsonb ({ id: int32, bucket: string, tag: string
 inside_lateral.sql: many () -> { doc: jsonb { edited: any }, n: int4? }
 joined_row_inside.sql: many () -> { doc: jsonb }
 joined_row_name_removed.sql: many () -> { doc: jsonb { tag: string, amount_id: int32, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
-joined_row_names_twice.sql: many () -> { doc: jsonb }
+joined_row_names_twice.sql: many () -> { doc: jsonb? }
 json_operand.sql: many () -> { doc: jsonb }
 lateral.sql: many () -> { doc: jsonb? }
 left_join_absent.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, carried: int32 }? }

@@ -40,7 +40,7 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
         return Ok(tree);
     }
     let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf }))?;
-    let tree = Rc::new(Tree { parsed, json: OnceCell::new() });
+    let tree = Rc::new(Tree { parsed, json: OnceCell::new(), edits: OnceCell::new() });
     TREES.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.push((sql.to_string(), tree.clone()));
@@ -56,6 +56,9 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
 pub(crate) struct Tree {
     parsed: Parsed,
     json: OnceCell<serde_json::Value>,
+    /// Whether it holds an edit of an object ([`crate::jsonshape::holds_edit`]), read once, since every
+    /// round of an analysis asks.
+    pub(crate) edits: OnceCell<bool>,
 }
 
 impl std::ops::Deref for Tree {
@@ -236,7 +239,7 @@ mod tests {
                 node.insert("node".into(), json);
                 json = serde_json::Value::Array(vec![serde_json::Value::Object(node)]);
             }
-            drop(Tree { parsed: parse("SELECT 1").unwrap(), json: OnceCell::from(json) });
+            drop(Tree { parsed: parse("SELECT 1").unwrap(), json: OnceCell::from(json), edits: OnceCell::new() });
         });
     }
 

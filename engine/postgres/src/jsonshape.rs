@@ -151,16 +151,17 @@ pub fn holds_edit(sql: &str) -> bool {
     use crate::analyze::{last_sval, visit};
     let named = |node: &Value, names: &str, known: &[&str]| last_sval(node.get(names)).is_some_and(|n| known.contains(&n));
     crate::stack::run(|| {
-        let mut holds = false;
-        if let Ok(tree) = crate::stack::view(sql) {
+        let Ok(tree) = crate::stack::view(sql) else { return false };
+        *tree.edits.get_or_init(|| {
+            let mut holds = false;
             if let Ok(json) = tree.json() {
                 // An edit's innermost operator stands after a call that builds jsonb.
                 visit(json, &mut |key, node| {
                     holds |= key == "AExpr" && named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS));
                 });
             }
-        }
-        holds
+            holds
+        })
     })
 }
 
