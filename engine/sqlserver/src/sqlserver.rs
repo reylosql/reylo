@@ -167,7 +167,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     if let (Some(probe), Some(f)) = (plan.probe.as_mut(), found) {
         probe.insert_str(0, &f.prelude);
     }
-    let probe = plan.probe.as_deref().map(&mut describe);
+    // The probe is asked where its answer can narrow a column, and wherever every describe is
+    // compared under a wider declaration, which its answer takes part in.
+    let probe = plan.probe.as_deref().filter(|_| plan.decides || !wider.is_empty()).map(&mut describe);
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
     let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
@@ -861,6 +863,62 @@ mod tests {
         let go = analyzed("create table t (a int)\ngo\nselect a from t", &none);
         assert_eq!((go.diagnostics[0].start, go.diagnostics[0].message.as_str()), (23, GO));
         assert_eq!(go_line("select 'a\ngo\n' as x", &lex::lex("select 'a\ngo\n' as x", Dialect::Sqlserver).unwrap()), None);
+    }
+
+    #[test]
+    fn the_probe_of_the_columns_is_asked_only_where_its_answer_counts() {
+        // A server whose `users` holds `id` and `code` NOT NULL and `name` and `alt` nullable, and
+        // which, as SQL Server does, says a column of a table as the table holds it and calls every
+        // computed column nullable.
+        let not_null = |column: &str| matches!(column, "id" | "code");
+        let run = |sql: &str, params: &[(&str, i64)]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let a = analyzed(sql, &|query, args| {
+                if query == UNDECLARED {
+                    return Ok(params.iter().enumerate().map(|(i, (ty, length))| vec![json!(i + 1), json!(format!("@p_{}", i + 1)), json!(0), json!(ty), json!(length), json!(0), json!(0)]).collect());
+                }
+                if query != FIRST_RESULT_SET {
+                    return Ok(vec![]);
+                }
+                let text = args[0].as_str().unwrap();
+                asked.borrow_mut().push((text.to_string(), args[1].clone()));
+                let Some(Statement::Query(q)) = Parser::parse_sql(&MsSqlDialect {}, text).unwrap().pop() else { panic!("{text}") };
+                let SetExpr::Select(s) = q.body.as_ref() else { panic!("{text}") };
+                Ok(s.projection
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let nullable = match item {
+                            SelectItem::UnnamedExpr(Expr::Identifier(c)) | SelectItem::ExprWithAlias { expr: Expr::Identifier(c), .. } => !not_null(&c.value),
+                            _ => true,
+                        };
+                        column(&format!("c{i}"), nullable, "int", 4, 10, 0)
+                    })
+                    .collect())
+            });
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            (asked.into_inner(), a.columns.iter().map(|c| c.nullable).collect::<Vec<_>>())
+        };
+        // No probe where the result's describe and the WHERE say all the probe could.
+        for (sql, nullable) in [
+            ("select id, code, name as n from users where id = :id", vec![false, false, true]),
+            ("select count(*) as n, coalesce(alt, N'_') as a, alt from users", vec![false, false, true]),
+            ("select upper(name) as u, alt from users where name is not null", vec![false, true]),
+            ("select alt, count(*) as n from users group by rollup(alt)", vec![true, false]),
+        ] {
+            let (asked, got) = run(sql, &[("int", 4)]);
+            assert_eq!(asked.len(), 1, "{sql}: {asked:?}");
+            assert_eq!(got, nullable, "{sql}");
+        }
+        // The whole probe, bare columns too, where it decides a computed one.
+        let (asked, got) = run("select upper(code) as u, upper(name) as v, alt from users", &[]);
+        assert_eq!(asked.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>(), ["select upper(code) as u, upper(name) as v, alt from users", "SELECT code, name, alt FROM users"]);
+        assert_eq!(got, [false, true, true]);
+        // And under every wider declaration of a parameter, which compares each describe.
+        let (asked, got) = run("select id, :tag as tag from users", &[("varchar(10)", 10)]);
+        assert_eq!(asked.iter().filter(|(sql, _)| sql.starts_with("SELECT id, @p_1 FROM")).count(), 3, "{asked:?}");
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert_eq!(got, [false, true]);
     }
 
     #[test]
