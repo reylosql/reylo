@@ -170,10 +170,23 @@ export function visiblePageGroups(current: string): PageList['groups'] {
     items: group.items.map((item) => {
       if (!item.items?.length) return item;
       const open = item.href === current || item.items.some((child) => child.href === current);
-      return open ? item : { ...item, items: undefined };
+      return open ? item : { ...item, items: undefined, expandable: true };
     }),
   }));
 }
 
 /** Every sidebar entry in reading order, flattening each parent's nested subpages after it. */
 export const allPageItems = () => pageGroups.flatMap((group) => group.items.flatMap((item) => [item, ...(item.items ?? [])]));
+
+/** Breadcrumb trail shown in the uppercase mono kicker above each docs page's `<h1>`. */
+export function breadcrumbsFor(url: string, fallbackTitle: string): readonly string[] {
+  const root = productOf(url) === 'migrate' ? 'Migrate' : 'Docs';
+  const topItems = root === 'Migrate' ? migrateItems : reyloItems;
+  for (const item of topItems) {
+    if (item.href === url) return [root, item.title];
+    if (item.items?.some((child) => child.href === url)) return [root, item.title];
+  }
+  if (guideItems.some((item) => item.href === url)) return [root, 'Guides'];
+  if (referenceItems.some((item) => item.href === url)) return [root, 'Reference'];
+  return [root, fallbackTitle];
+}

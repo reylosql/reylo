@@ -1,0 +1,1 @@
+select s.region, jsonb_build_object('rank', rank() over w) as ranked, jsonb_build_object('total', sum(s.price), 'units', sum(s.qty)) as doc from sales s group by rollup (s.region) window w as (partition by grouping(s.region) order by sum(s.price) desc)

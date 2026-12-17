@@ -288,8 +288,8 @@ test("Postgres: JSON a statement builds keeps its types and its numbers' digits 
   const setup = "create table amounts (id int primary key, cost numeric(30,12) not null); insert into amounts values (1, 1234567890123456.123456789012)";
   const own = await postgresDatabase("reylo_json_beside_edits", setup);
   const root = project(own.url, "pg");
-  // More edited rows than the probes a statement may take, the last of which stay any JSON, and an
-  // edit whose probe does not describe, since no probe holds the statement's WINDOW clause.
+  // More edited rows than the probes a statement may take: the last of them, and the edit after
+  // them, stay any JSON.
   const rows = Array.from({ length: 12 }, (_, i) => `a${i}`);
   const edits = [...rows.map((a) => `to_jsonb(${a}) - 'cost' as ${a}`), `jsonb_build_object('rank', row_number() over w) - 'none' as ranked`];
   const beside = `select ${edits.join(", ")}, jsonb_build_object('a\\b', 1, 'price', a0.cost) as plain from ${rows.map((a) => `amounts ${a}`).join(", ")} window w as (order by a0.id)\n`;
@@ -306,6 +306,41 @@ test("Postgres: JSON a statement builds keeps its types and its numbers' digits 
       const [found] = (await read.run(db)) as { a11: unknown; ranked: unknown; plain: unknown }[];
       assert.deepEqual([found!.a11, found!.ranked, found!.plain], [{ id: 1 }, { rank: 1 }, { "a\\b": 1, price: "1234567890123456.123456789012" }]);
     }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: JSON beside or around a window function reads by its types, a numeric its exact digits and an integer JSON.parse would round refused, whether the window is named or written inline, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table sales (id int primary key, region text not null, price numeric(30,12) not null, qty bigint not null);
+    insert into sales values (1, 'east', 1234567890123456.123456789012, 2), (2, 'east', 0.1, 9007199254740993)`;
+  const own = await postgresDatabase("reylo_json_windows", setup);
+  const root = project(own.url, "pg");
+  const select = (by: string, totalled: string) => `select jsonb_build_object('rank', rank() over ${by}, 'total', sum(s.price) over ${totalled}) as doc, jsonb_build_object('price', s.price) as beside from sales s`;
+  const statements = {
+    named: `${select("w", "(v rows 1 preceding)")} window v as (partition by s.region order by s.id), w as (v) order by s.id\n`,
+    inline: `${select("(partition by s.region order by s.id)", "(partition by s.region order by s.id rows 1 preceding)")} order by s.id\n`,
+  };
+  const refused = "select jsonb_build_object('qty', max(s.qty) over w) as doc from sales s window w as (order by s.id) order by s.id\n";
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "named.sql": statements.named, "inline.sql": statements.inline });
+    for (const name of ["named.sql", "inline.sql"]) assert.deepEqual(types(declared[name]!).slice(-1), ["export type Row = { doc: { rank: number; total: string }; beside: { price: string } };"], name);
+    await closeSessions();
+    for (const [name, sql] of Object.entries(statements)) {
+      const read = await built(root, name, sql);
+      const expected = [
+        { doc: { rank: 1, total: "1234567890123456.123456789012" }, beside: { price: "1234567890123456.123456789012" } },
+        { doc: { rank: 2, total: "1234567890123456.223456789012" }, beside: { price: "0.100000000000" } },
+      ];
+      for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected, name);
+    }
+    const past = await built(root, "refused", refused);
+    for (const db of [own.sql, client]) await assert.rejects(past.run(db), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
   } finally {
     await client.end();
     await closeSessions();

@@ -1,4 +1,4 @@
-array.sql: many () -> { o: json? }
+array.sql: many () -> { o: json [int32, any] }
 arrayagg.sql: one () -> { o: json any[]? }
 arrayagg_object.sql: one () -> { o: json ({ id: int32, payload: any })[]? }
 derived.sql: many () -> { o: json { payload: any } }

@@ -1,8 +1,8 @@
 //! MySQL's JSON constructors as nested shapes, the way the Postgres engine's `jsonshape` reads Postgres's:
 //! the constructor's value expressions are selected as real columns of a synthesized statement
 //! over the constructor's own `FROM`, and the server's prepare types them, with the join's own
-//! nullability. Recognised: `json_object(k, v, …)`, `json_arrayagg(x)`, `coalesce` / `ifnull`
-//! guarding a `json_arrayagg` with an empty array (`json_array()`, `cast('[]' as json)`),
+//! nullability. Recognised: `json_object(k, v, …)`, `json_array(v, …)`, `json_arrayagg(x)`,
+//! `coalesce` / `ifnull` guarding a `json_arrayagg` with an empty array (`json_array()`, `cast('[]' as json)`),
 //! `cast(… as json)`, and a scalar subquery around any of them. A probe keeps the statement's `?`
 //! where they are: a prepare binds nothing, and the server types a `?` from its context there too.
 //!
@@ -87,17 +87,20 @@ impl Plan {
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
 pub fn plan(q: &Query, columns: &Columns) -> Plan {
-    planned(q, columns, false).unwrap_or_default()
+    planned(q, columns, false, true).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
 }
 
 /// [`plan`] with no probe shared by two select items, for a statement the server refused such a
 /// probe of: a value it doesn't prepare outside the statement then costs no other column its type.
-/// `None` where that takes more than [`MAX_PROBES`].
-pub fn plan_apart(q: &Query, columns: &Columns) -> Option<Plan> {
-    planned(q, columns, true)
+/// The probes shared again where that takes more than [`MAX_PROBES`].
+pub fn plan_apart(q: &Query, columns: &Columns) -> Plan {
+    planned(q, columns, true, true).or_else(|| planned(q, columns, true, false)).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
 }
 
-fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
+/// One way to plan a statement: its select items `apart` or not, and its `json_array`s as `tuples`
+/// or as any other value is read. `None` where the plan takes more than [`MAX_PROBES`] and another
+/// is left to try, so that no tuple takes a probe an object after it needs.
+fn planned(q: &Query, columns: &Columns, apart: bool, tuples: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
@@ -107,7 +110,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, tuples, in_tuple: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -115,14 +118,14 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         // reliably, and the result refuses a name that is no identifier: only an aliased
         // constructor has a shape.
         let SelectItem::ExprWithAlias { expr, .. } = item else { continue };
-        if !is_constructor(expr) && !matches!(expr, Expr::Subquery(_)) {
+        if !is_constructor(expr, tuples) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
         b.place = place;
         let before = b.drafts.len();
         let shape = b.walk(expr);
         if b.overflowed {
-            if apart {
+            if apart || tuples {
                 return None;
             }
             b.drafts.truncate(before);
@@ -559,6 +562,11 @@ struct Builder<'a> {
     /// walked.
     apart: bool,
     place: usize,
+    /// Whether a `json_array` is a tuple of its values ([`planned`]), and whether the walk stands in
+    /// one. Its values have probes of their own, so that what they are, or the server's refusal of
+    /// one, changes nothing it says of the others.
+    tuples: bool,
+    in_tuple: bool,
 }
 
 /// What reads a value the walk reaches, which decides how a guard around a constructor is read.
@@ -616,6 +624,8 @@ struct Draft {
     wrap: Option<Wrap>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
+    /// Whether it asks for the values of tuples ([`Builder::in_tuple`]).
+    in_tuple: bool,
     /// The place of the select item it was begun for, and whether another's values joined it.
     place: usize,
     shared: bool,
@@ -778,6 +788,14 @@ impl Builder<'_> {
                         let values = self.values(e, args.iter().skip(1).step_by(2).copied());
                         Shape::Object { fields: keys.into_iter().zip(values).collect(), non_null: true }
                     }
+                    // Exactly its arguments, in order, a NULL one written as JSON's null: MySQL's
+                    // JSON_ARRAY leaves none out.
+                    "json_array" if self.tuples => {
+                        let around = std::mem::replace(&mut self.in_tuple, true);
+                        let items = self.values(e, args.iter().copied());
+                        self.in_tuple = around;
+                        Shape::Tuple { items, non_null: true, skips_nulls: false }
+                    }
                     // An aggregate over no rows is NULL, so the array is non-null only under a
                     // guard, where every group holds a row, or over a window frame that always
                     // holds the current row, for an aggregate of the statement's own SELECT, or of
@@ -811,13 +829,22 @@ impl Builder<'_> {
                     // array alone: `json_array(null)` has an item that is null, a `?` is whatever is
                     // bound, and `cast('x' as date)` is NULL.
                     "coalesce" | "ifnull" => {
-                        let Some(first) = args.first().filter(|first| is_constructor(first)) else { return self.leaf(e) };
+                        let Some(first) = args.first().filter(|first| is_constructor(first, self.tuples)) else { return self.leaf(e) };
                         match self.walk(first) {
                             shape if args.len() == 1 => shape,
                             shape if is_array(&shape) && args[1..].iter().all(|a| is_empty_array(a)) => filled(shape),
+                            // Where the tuple may be NULL, the guard is one value of the type the server
+                            // gives it, as a guard around any other value is.
+                            shape if !never_null(&shape) && self.position == Position::Document && !is_constructor(first, false) => self.leaf(e),
                             shape if !never_null(&shape) => Shape::Unknown,
                             shape if self.position == Position::Column => shape,
-                            shape => self.guard(f, &args[1..], shape),
+                            shape => {
+                                let around = self.in_tuple;
+                                self.in_tuple |= !is_constructor(first, false);
+                                let shape = self.guard(f, &args[1..], shape);
+                                self.in_tuple = around;
+                                shape
+                            }
                         }
                     }
                     _ => self.leaf(e),
@@ -826,7 +853,7 @@ impl Builder<'_> {
             // A cast to JSON leaves a constructor's document as it is, writes a truth value it
             // reads itself as `true` or `false`, and parses a string: that one is whatever the
             // server types the cast as.
-            Expr::Cast { expr, data_type: DataType::JSON, .. } if is_constructor(expr) => {
+            Expr::Cast { expr, data_type: DataType::JSON, .. } if is_constructor(expr, self.tuples) => {
                 let position = std::mem::replace(&mut self.position, Position::Cast);
                 let shape = self.walk(expr);
                 self.position = position;
@@ -1084,7 +1111,7 @@ impl Builder<'_> {
     /// where `grouped`: its probe and its place there.
     fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && (!self.apart || d.place == self.place)) {
+        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && d.in_tuple == self.in_tuple && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
@@ -1148,7 +1175,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        self.drafts.push(Draft { ctx, with, from, windows, wider, wrap, grouped: false, place: self.place, shared: false, items: Vec::new() });
+        self.drafts.push(Draft { ctx, with, from, windows, wider, wrap, grouped: false, in_tuple: self.in_tuple, place: self.place, shared: false, items: Vec::new() });
         Some(self.drafts.len() - 1)
     }
 }
@@ -1157,6 +1184,7 @@ fn force_nullable(shape: Shape) -> Shape {
     match shape {
         Shape::Object { fields, .. } => Shape::Object { fields, non_null: false },
         Shape::Array { items, distinct, .. } => Shape::Array { items, non_null: false, distinct },
+        Shape::Tuple { items, skips_nulls, .. } => Shape::Tuple { items, non_null: false, skips_nulls },
         Shape::Guarded { shape, probe, index, parsed } => Shape::Guarded { shape: Box::new(force_nullable(*shape)), probe, index, parsed },
         other => other,
     }
@@ -1183,23 +1211,25 @@ fn filled(shape: Shape) -> Shape {
 /// Whether a shape is a constructor's that is never NULL, through a guard around it too.
 fn never_null(shape: &Shape) -> bool {
     match shape {
-        Shape::Object { non_null, .. } | Shape::Array { non_null, .. } => *non_null,
+        Shape::Object { non_null, .. } | Shape::Array { non_null, .. } | Shape::Tuple { non_null, .. } => *non_null,
         Shape::Guarded { shape, .. } => never_null(shape),
         _ => false,
     }
 }
 
-/// Whether an expression is one the shapes speak for, down to a constructor at its core.
-pub fn is_constructor(e: &Expr) -> bool {
+/// Whether an expression is one the shapes speak for, down to a constructor at its core, a
+/// `json_array` among them where `tuples`.
+pub fn is_constructor(e: &Expr, tuples: bool) -> bool {
     match e {
-        Expr::Nested(inner) => is_constructor(inner),
+        Expr::Nested(inner) => is_constructor(inner, tuples),
         Expr::Function(f) => match name(f).as_str() {
             "json_object" | "json_arrayagg" => true,
-            "coalesce" | "ifnull" => args(f).and_then(|a| a.first().copied()).is_some_and(is_constructor),
+            "json_array" => tuples,
+            "coalesce" | "ifnull" => args(f).and_then(|a| a.first().copied()).is_some_and(|first| is_constructor(first, tuples)),
             _ => false,
         },
-        Expr::Cast { expr, data_type: DataType::JSON, .. } => is_constructor(expr),
-        Expr::Subquery(q) => single_projection(q).is_some_and(is_constructor),
+        Expr::Cast { expr, data_type: DataType::JSON, .. } => is_constructor(expr, tuples),
+        Expr::Subquery(q) => single_projection(q).is_some_and(|e| is_constructor(e, tuples)),
         _ => false,
     }
 }
@@ -1474,6 +1504,64 @@ mod tests {
     }
 
     #[test]
+    fn an_array_of_values_is_a_tuple_of_them() {
+        let column = |probe, index| Shape::Column { probe, index };
+        let tuple = |items, non_null| Shape::Tuple { items, non_null, skips_nulls: false };
+        let q = query("select json_array(u.id, u.name = 'x', null, json_object('n', u.n)) as a, json_array() as none from users u");
+        let plan = plan(&q, &Columns::new());
+        assert_eq!(plan.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.name = 'x', NULL, u.n FROM users u"]);
+        assert_eq!(plan.booleans, vec![(0, 1)]);
+        let object = Shape::Object { fields: vec![("n".into(), column(0, 3))], non_null: true };
+        assert_eq!(plan.columns, vec![(0, tuple(vec![column(0, 0), column(0, 1), column(0, 2), object], true)), (1, tuple(vec![], true))]);
+        // Inside an aggregate, the array reads its own comparison.
+        let list = super::plan(&query("select json_arrayagg(json_array(u.id = 1)) as list from users u"), &Columns::new());
+        assert_eq!(list.booleans, vec![(0, 0)]);
+        assert_eq!(list.columns, vec![(0, Shape::Array { items: Box::new(tuple(vec![column(0, 0)], true)), non_null: false, distinct: false })]);
+        // Beside an aggregate, a comparison is copied, as in an object.
+        let split = super::plan(&query("select json_array(u.id = 1, max(u.n)) as a from users u group by u.id"), &Columns::new());
+        assert_eq!((split.booleans, split.either), (vec![], vec![(0, 0)]));
+    }
+
+    #[test]
+    fn no_tuple_takes_a_probe_an_object_needs() {
+        let shapes = |plan: Plan| plan.columns.into_iter().map(|(place, shape)| (place, matches!(shape, Shape::Tuple { .. }))).collect::<Vec<_>>();
+        let nested = |n: usize| (0..n).map(|i| format!("(select json_object('t', p.title) from posts p where p.id = {i}) as c{i}")).collect::<Vec<_>>().join(", ");
+        let wide = |n: usize| query(&format!("select json_array((select max(p.id) from posts p)) as t, {}, json_object('n', u.n) as o from users u", nested(n)));
+        assert_eq!(shapes(plan(&wide(6), &Columns::new())).first(), Some(&(0, true)));
+        assert_eq!(shapes(plan(&wide(7), &Columns::new())), (1..9).map(|place| (place, false)).collect::<Vec<_>>());
+        // Nor where each select item is planned apart, or their probes are shared again.
+        let objects = |n: usize| query(&format!("select json_array(u.n) as t, {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
+        assert_eq!([7, 8, 9].map(|n| { let p = plan_apart(&objects(n), &Columns::new()); (p.probes.len(), shapes(p)[0]) }), [(8, (0, true)), (8, (1, false)), (1, (1, false))]);
+        // Its values are asked for in probes of their own, beside an object and inside one.
+        for sql in ["select json_array(count(*)) as t, json_object('p', any_value(u.n)) as o, u.id as k from users u group by k", "select json_object('p', any_value(u.n), 't', json_array(count(*))) as o, u.id as k from users u group by k"] {
+            let mut probes: Vec<String> = plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect();
+            probes.sort();
+            assert_eq!(probes, ["SELECT any_value(u.n) FROM users u", "SELECT count(*) FROM users u"], "{sql}");
+        }
+        // The guard around one too.
+        let guarded = plan(&query("select json_object('n', u.n, 't', coalesce(json_array(u.id), u.name)) as o from users u"), &Columns::new());
+        assert_eq!(guarded.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.n FROM users u", "SELECT u.id, coalesce(json_object(), u.name) FROM users u"]);
+    }
+
+    #[test]
+    fn a_tuple_is_nulled_and_guarded_as_an_object_is() {
+        let shape = |sql: &str| plan(&query(sql), &Columns::new()).columns.pop().map(|(_, shape)| shape);
+        let non_null = |sql: &str| match shape(sql) {
+            Some(Shape::Tuple { non_null, .. }) => Some(non_null),
+            other => panic!("{sql}: {other:?}"),
+        };
+        // Never NULL, through a guard and a cast to JSON.
+        assert_eq!(non_null("select json_array(u.id) as o from users u"), Some(true));
+        assert_eq!(non_null("select coalesce(json_array(u.id), json_array()) as o from users u"), Some(true));
+        assert_eq!(non_null("select cast(json_array(u.id) as json) as o from users u"), Some(true));
+        // NULL where a scalar subquery finds no row, and in a super-aggregate row.
+        assert_eq!(non_null("select (select json_array(p.id) from posts p where p.user_id = u.id) as o from users u"), Some(false));
+        assert_eq!(non_null("select json_array(u.id) as o from users u group by u.id with rollup"), Some(false));
+        // A fallback to an empty array past a NULL is another array than the tuple.
+        assert_eq!(shape("select coalesce(json_array(u.id), json_array()) as o from users u group by u.id with rollup"), None);
+    }
+
+    #[test]
     fn an_aggregate_beside_a_column_is_probed_under_the_group_by() {
         let probes = |sql: &str| plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
         // The statement's own expressions under its GROUP BY, its bare columns and the arguments
@@ -1565,14 +1653,14 @@ mod tests {
         let sql = |plan: Plan| (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.shared);
         let q = query("select u.id as k, json_object('n', count(*)) as a, json_object('id', u.id, 's', u.name) as b, (select json_object('t', p.title) from posts p limit 1) as c from users u group by k");
         assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT count(*), u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![0]));
-        assert_eq!(sql(plan_apart(&q, &Columns::new()).unwrap()), (vec!["SELECT count(*) FROM users u".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
+        assert_eq!(sql(plan_apart(&q, &Columns::new())), (vec!["SELECT count(*) FROM users u".to_string(), "SELECT u.id, u.name FROM users u".to_string(), "SELECT p.title FROM posts p".to_string()], vec![]));
         // A column's values under the GROUP BY and without it are two probes, shared or its own.
         let q = query("select json_object('k', u.n, 'c', count(*)) as a, json_object('id', u.id, 'm', max(u.n)) as b from users u group by u.id, u.n");
         assert_eq!(sql(plan(&q, &Columns::new())), (vec!["SELECT u.n, u.id FROM users u".to_string(), "SELECT count(*), max(u.n) FROM users u GROUP BY u.id, u.n".to_string()], vec![0, 1]));
-        assert_eq!(plan_apart(&q, &Columns::new()).unwrap().probes.len(), 4);
+        assert_eq!(plan_apart(&q, &Columns::new()).probes.len(), 4);
         // Past the limit, the statement keeps the plan whose probes are shared.
         let wide = |n: usize| query(&format!("select {} from users u", (0..n).map(|i| format!("json_object('n', u.n) as c{i}")).collect::<Vec<_>>().join(", ")));
-        assert!(plan_apart(&wide(MAX_PROBES), &Columns::new()).is_some() && plan_apart(&wide(MAX_PROBES + 1), &Columns::new()).is_none());
+        assert_eq!([MAX_PROBES, MAX_PROBES + 1].map(|n| plan_apart(&wide(n), &Columns::new()).probes.len()), [MAX_PROBES, 1]);
     }
 
     #[test]

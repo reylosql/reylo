@@ -20,7 +20,7 @@ use crate::shape::Shape;
 use crate::dialect::Dialect;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, MysqlText, Style, Target};
-use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, Type};
+use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, TupleType, Type};
 use serde_json::{json, Value};
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -1101,10 +1101,8 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
-        if let Some(apart) = crate::mysql_shape::plan_apart(q, &columns) {
-            plan = apart;
-            (probed, waits) = probe(&plan.probes, host, dialect);
-        }
+        plan = crate::mysql_shape::plan_apart(q, &columns);
+        (probed, waits) = probe(&plan.probes, host, dialect);
     }
     pending |= waits;
     let Probed { outcomes, documents, texts } = probed;
@@ -3363,6 +3361,11 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
 fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
+    // A value inside the document, in its slot: nullable where it may be NULL.
+    let child = |s: &Shape| {
+        let (ty, non_null) = resolve(s, outcomes, plan, flows, documents, views, true);
+        Slot::new(ty, !non_null)
+    };
     // The server's flag, or what the statement's groups say of an aggregate.
     let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
     match shape {
@@ -3370,16 +3373,14 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             let fields = fields
                 .iter()
                 .map(|(k, s)| {
-                    let (ty, nn) = resolve(s, outcomes, plan, flows, documents, views, true);
-                    Field::new(k.clone(), ty, !nn)
+                    let Slot { ty, nullable } = child(s);
+                    Field::new(k.clone(), ty, nullable)
                 })
                 .collect();
             (Type::structure(fields), *non_null)
         }
-        Shape::Array { items, non_null, .. } => {
-            let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
-            (Type::array(Slot::new(ty, !nn)), *non_null)
-        }
+        Shape::Array { items, non_null, .. } => (Type::array(child(items)), *non_null),
+        Shape::Tuple { items, non_null, skips_nulls: false } => (Type::new(TyKind::Tuple(TupleType { elements: items.iter().map(child).collect(), ..TupleType::default() })), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).

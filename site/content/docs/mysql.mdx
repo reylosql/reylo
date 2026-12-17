@@ -3,8 +3,6 @@ title: MySQL
 description: How Reylo infers types from SQL queries on MySQL. Each column's type in TypeScript<Rust> and Rust</Rust>, null values, row counts, parameters, drivers and limits.
 ---
 
-<p className="dk-subheader">How Reylo types queries on MySQL</p>
-
 [Reylo](/) is an engine that infers the types of SQL queries from your live database, for TypeScript<Rust> and Rust</Rust>.
 
 | | |
@@ -86,7 +84,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TIME` | `string` | `"10:00:00"` |
 | `JSON` | `Json` | `{ a: 1 }` |
 | `JSON` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10 }` |
-| `json_object(…)`, `json_arrayagg(…)` | the object or array it builds | `{ total: 12.5 }` |
+| `json_object(…)`, `json_array(…)`, `json_arrayagg(…)` | the object, tuple, or array it builds | `{ total: 12.5 }` |
 | `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
 | `GEOMETRY` | `unknown` | its bytes, a `Uint8Array` |
 | `VECTOR` | `number[]` | `[1, 2.5, -3]` |
@@ -113,6 +111,7 @@ In Rust, `#[reylo::query]` writes these types:
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)` | sqlx's `Json` of what it builds |
+| `json_array(…)` | `serde_json::Value`, or sqlx's `Json<Vec<serde_json::Value>>` for `json_array()`; a `DECIMAL` inside [fails to compile](/docs/rust#json) |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
@@ -275,7 +274,7 @@ const rows = await events.run(db);
 select kind, payload from events
 ```
 
-JSON your query builds with `json_object` and `json_arrayagg` is typed from what you put in it:
+JSON your query builds with `json_object`, `json_array`, and `json_arrayagg` is typed from what you put in it:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./my_order_summaries.sql";
@@ -340,7 +339,7 @@ What MySQL 8.4 returns for `TIME` and `AVG()`:
 <Pairs>
 
 - `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
-- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `[1.666666666]`
+- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
 
 </Pairs>
 
@@ -356,7 +355,7 @@ MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its byt
 
 **Where a schema's type applies**
 
-A schema's type reaches the column when you select it straight from its table, and inside `json_object` or `json_arrayagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
+A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, or `json_arrayagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
 
 <InferenceCard>
 

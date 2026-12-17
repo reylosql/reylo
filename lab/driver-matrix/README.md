@@ -256,6 +256,8 @@ The `typed` row has a BIT(8) of `0xc8` and a BIT(64) of 2^53 − 1, which S10 re
 
 S11 on mariadb and PlanetScale now expects the DOUBLE's -0 to go back in as 0: both write a -0 parameter into the statement as 0, and since 2026-11-29 Reylo leaves the text a driver writes to the driver. The rows recorded before then kept their pass.
 
+S11 on mariadb 2 expects the -0 to keep its sign again: Reylo writes the values itself where the driver has no `execute()`. mariadb 3's `execute()` and PlanetScale still send 0.
+
 The MySQL jobs ran on Node 26.13.1 and Bun 1.4.3, with the containers in colima (MySQL 8.4.13 and 8.0): every S10, S11 and S11d row passes but S10 and S11 on mysql2 3.15.3 and 2.3.3, whose TIME fraction fails as recorded, and S11d on PlanetScale 2.0, unsupported as every scenario with parameters is. [compare.ts](compare.ts) against the RESULTS.md before it, after a run of every job on this Mac with a throwaway Postgres 18 standing in for the shared Postgres 14 (`DM_PG_URL`): 7134 rows over 74 jobs, and the 121 that differ are the 83 new S11d rows and 38 this Mac changed: better-sqlite3 11.10.0 unbuilt (30), Bun 1.4.3's instants before 1 AD on Bun.sql and Drizzle over it (7), and one S12 timeout on Neon 0.9.5's HTTP client. [RESULTS.md](RESULTS.md) has the S11d rows added; every other row is as recorded.
 
 ## Run (2026-12-15): integers on mysql2
