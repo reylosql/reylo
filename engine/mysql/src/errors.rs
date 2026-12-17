@@ -118,7 +118,7 @@ fn request(kind: Option<StatementKind>, tables: &Tables, cascades: bool, by_sche
 /// round of their own.
 pub fn prefetch(kind: Option<StatementKind>, tables: &Tables, others: Option<&[(String, String)]>, cascades: bool, by_schema: bool, host: &Host) {
     if let Some(query) = request(kind, tables, cascades, by_schema) {
-        let _ = host.query(&query, Vec::new(), Scope::Statement);
+        let _ = host.rows(&query, Vec::new(), Scope::Statement);
     }
     if let Some(others) = others {
         let _ = views(tables, others, host);

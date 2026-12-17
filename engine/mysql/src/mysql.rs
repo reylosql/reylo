@@ -65,7 +65,7 @@ impl Views {
     /// where the server refused the query.
     fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
         let read = read.map(crate::mysql_params::sources).unwrap_or_default();
-        Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
+        Some(host.rows(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -44,6 +44,34 @@ const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_
 /// waiter) stops no plan.
 const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
 
+/// What is asked behind a plan where the command line keeps a window's catalog
+/// ([`Connection::scan`]): the snapshot of the server's transactions, which moves as any of them
+/// ends, a schema change's included, with the backend and the server's start, so that a session
+/// opened again, or another server, is not taken for the same. A standby, whose snapshot leaves out
+/// the transactions it replays, gives none.
+const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end";
+
+/// The outputs of two futures polled together, so that the requests each sends go out together.
+async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut first, mut second) = (None, None);
+    std::future::poll_fn(|cx| {
+        if first.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(a.as_mut(), cx) {
+                first = Some(output);
+            }
+        }
+        if second.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(b.as_mut(), cx) {
+                second = Some(output);
+            }
+        }
+        if first.is_some() && second.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    (first.expect("settled"), second.expect("settled"))
+}
+
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
 /// postgres.js read; any other parameter is left out, since tokio-postgres refuses a parameter it
@@ -170,7 +198,11 @@ impl Driven {
     /// bound; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
     /// DSQL, which waits on no lock, plans without one.
-    async fn plan(&self, analysis: &Analysis, bounded: bool) -> Result<Plan, HostError> {
+    ///
+    /// With `witness`, on a server `bounded`, what shows that a catalog read before the plan still
+    /// holds ([`WITNESS`]) is asked right behind the batch, a request of its own in the same round
+    /// trip: a server that can't give one plans as ever, with none.
+    async fn plan(&self, analysis: &Analysis, bounded: bool, witness: bool) -> Result<(Plan, Option<String>), HostError> {
         let client = &self.client;
         let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
         // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
@@ -180,7 +212,10 @@ impl Driven {
         let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
         let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
-        let rows = match client.simple_query(&batch).await {
+        let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
+        let (rows, witness) = both(client.simple_query(&batch), asked).await;
+        let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
+        let rows = match rows {
             Ok(rows) => rows,
             Err(e) => {
                 let failed = self.session_error(&e);
@@ -192,7 +227,7 @@ impl Driven {
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok(Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None })),
+                    None => Ok((Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None }), None)),
                 };
             }
         };
@@ -201,7 +236,7 @@ impl Driven {
             tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
             _ => None,
         });
-        Ok(plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read))
+        Ok((plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read), witness))
     }
 
     /// The catalog's word on the relations plans read ([`scan_catalog`]), or the server's reason
@@ -246,6 +281,19 @@ struct Connection {
     prepared: Prepared,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
+}
+
+/// The catalog the command line's plans in one window read ([`Connection::scan`]), which the plans
+/// after them in the window take what they need of rather than read it again, while the witness
+/// each plan reads ([`WITNESS`]) shows that nothing has committed since it was read.
+#[derive(Default)]
+pub struct Known {
+    catalog: crate::scans::PgCatalog,
+    read: Vec<(String, String)>,
+    witness: Option<String>,
+    /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
+    /// the window asks for none.
+    unwitnessed: bool,
 }
 
 impl Connection {
@@ -331,7 +379,7 @@ impl Connection {
         let bounded = self.setup.is_some();
         let mut plans = Vec::with_capacity(statements.len());
         for (_, analysis) in statements {
-            plans.push(self.round(async |client, _, _| client.plan(analysis, bounded).await.map_err(ReplayError::Host)).await);
+            plans.push(self.round(async |client, _, _| client.plan(analysis, bounded, false).await.map(|(plan, _)| plan).map_err(ReplayError::Host)).await);
         }
         let mut relations = Vec::new();
         for plan in &plans {
@@ -361,6 +409,40 @@ impl Connection {
                 },
             })
             .collect()
+    }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`crate::reads`]): its plan ([`Driven::plan`]), then the catalog of
+    /// each relation it reads that `known` doesn't hold yet ([`Driven::plan_catalog`]), read before
+    /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
+    /// statements after it.
+    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
+        let bounded = self.setup.is_some();
+        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
+        let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
+        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
+        let plan = match plan {
+            Plan::Read(plan) => plan,
+            Plan::Unread(planned) => return Ok(planned),
+        };
+        // Something committed since the catalog was read, a schema change perhaps, or the session is
+        // another's, or the server gives no witness: the plan reads all of its own.
+        if witness.is_none() || witness != known.witness {
+            *known = Known { unwitnessed: known.unwitnessed || witness.is_none(), witness, ..Known::default() };
+        }
+        let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
+        // With no relation to read, no round.
+        if !missing.is_empty() {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
+                Ok(catalog) => {
+                    known.catalog.extend(catalog);
+                    known.read.extend(missing);
+                }
+                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+            }
+        }
+        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) })
     }
 
     /// Statements analyzed over the connection with their needs asked together
@@ -688,6 +770,13 @@ impl Session {
     /// each read its plan makes ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(&[(sql, analysis)], true).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
+    }
+
+    /// [`Session::scans`], the catalog `known` holds read only where the plan reads a relation it
+    /// lacks, and what is read kept in it ([`Connection::scan`]). Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scan(sql, analysis, known).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).

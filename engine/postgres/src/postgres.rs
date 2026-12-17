@@ -812,9 +812,26 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 /// it says of the overloads of the others: one session-scoped query. A server that refuses it
 /// leaves every name shadowed.
 pub fn trust(host: &Host) -> Lazy<Trust> {
+    shared_trust(host).map(|trust| Trust::clone(&trust))
+}
+
+/// [`trust`], read once from the session's answer for every round and statement that shares it
+/// ([`Host::read`]).
+fn shared_trust(host: &Host) -> Lazy<std::sync::Arc<Trust>> {
     let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
-    let rows = host.query(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
+    host.read(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)
+}
+
+impl reylo_engine_core::api::Reading for Trust {
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
+        trust_of(rows)
+    }
+}
+
+/// [`trust`] as `rows` say, the answer to [`TRUST_QUERY`] of the names the expression rules read.
+fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
+    let (operators, functions) = (infer::postgres_operator_names(), infer::postgres_function_names());
     let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {
@@ -822,7 +839,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
             // A domain's row names by oid the type its cast converts to, and the array type where
             // that cast converts each element; those types' own rows name them.
             let cast_names: HashMap<u32, &str> = rows.iter().filter(|row| row.first().and_then(as_str) == Some("cast")).filter_map(|row| Some((row.get(3).and_then(as_u32)?, row.get(1).and_then(as_str)?))).collect();
-            for row in &rows {
+            for row in rows {
                 match row.first().and_then(as_str) {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
@@ -860,11 +877,11 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
                     _ => {}
                 }
             }
-            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(&rows, &mut trust.shadowed))));
+            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(rows, &mut trust.shadowed))));
         }
         Err(_) => trust.shadowed.extend(operators.iter().chain(functions).map(|n| n.to_string())),
     }
-    Some(trust)
+    trust
 }
 
 /// The catalog the row-count proof reads for a statement that calls `functions` and reads
@@ -941,14 +958,14 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 /// this one.
 #[derive(Default)]
 pub(crate) struct Session {
-    trust: OnceCell<Lazy<Trust>>,
+    trust: OnceCell<Lazy<std::sync::Arc<Trust>>>,
     operators: OnceCell<Lazy<Operators>>,
 }
 
 impl Session {
     /// The session's [`trust`].
     pub(crate) fn trust(&self, host: &Host) -> Lazy<&Trust> {
-        self.trust.get_or_init(|| trust(host)).as_ref()
+        self.trust.get_or_init(|| shared_trust(host)).as_deref()
     }
 
     /// The session's [`set_returning_operators`].
@@ -964,11 +981,11 @@ type Operators = (HashSet<String>, HashSet<String>, HashSet<String>);
 /// The session's [`Operators`].
 fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let names = |sql, set_returning: bool| {
-        host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
+        host.rows(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter(|r| !set_returning || r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>())
     };
     let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY, false), names(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, true));
     // A server that refuses the question leaves every operator mutable.
-    let mutable = host.query(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
+    let mutable = host.rows(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
         Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
         Err(_) => infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(),
     });
@@ -6216,7 +6233,7 @@ mod tests {
                         answers.insert(id, Answer::Describe { describe: RawDescribe { params: vec![], columns } });
                     }
                     crate::api::Need::Query { id, .. } => {
-                        answers.insert(id, Answer::Rows { rows: vec![] });
+                        answers.insert(id, Answer::Rows { rows: vec![].into() });
                     }
                 }
             }
@@ -6785,7 +6802,7 @@ mod tests {
                             cardinality::COLUMNS_QUERY => vec![vec![json!("users"), json!(["id", "name"]), json!([23, 25]), json!([true, true]), json!(false)]],
                             _ => vec![],
                         };
-                        answers.insert(id, Answer::Rows { rows });
+                        answers.insert(id, Answer::Rows { rows: rows.into() });
                     }
                 }
             }
@@ -6820,7 +6837,7 @@ mod tests {
                                     .collect(),
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -6878,7 +6895,7 @@ mod tests {
                                 cardinality::UNIQUE_KEYS_QUERY => vec![vec![json!("users"), json!(["id"]), json!([null]), Value::Null], vec![json!("users"), json!(["email"]), json!([null]), Value::Null]],
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -6984,6 +7001,25 @@ mod tests {
     }
 
     #[test]
+    fn every_analysis_over_the_same_trust_answer_reads_one_trust() {
+        let asked: HashMap<String, Answer> = HashMap::new();
+        let host = Host::new(&asked);
+        assert!(trust(&host).is_none());
+        let needs = host.needs();
+        let [crate::api::Need::Query { id, .. }] = needs.as_slice() else { panic!("one query, not {needs:?}") };
+        let answer = || Answer::Rows { rows: vec![vec![json!("opaque f"), json!("lower"), Value::Null, json!(1), json!(8)]].into() };
+        let answers = HashMap::from([(id.clone(), answer())]);
+        // Each round's session, and a later statement's over the answers it was given, which share the rows.
+        let (round, later, copied) = (Session::default(), Session::default(), answers.clone());
+        let read = round.trust(&Host::new(&answers)).unwrap();
+        assert!(read.shadowed.contains("lower") && std::ptr::eq(read, later.trust(&Host::new(&copied)).unwrap()));
+        // The same rows answered again are read again.
+        let (again, refreshed) = (Session::default(), HashMap::from([(id.clone(), answer())]));
+        let fresh = again.trust(&Host::new(&refreshed)).unwrap();
+        assert!(!std::ptr::eq(read, fresh) && fresh.shadowed == read.shadowed);
+    }
+
+    #[test]
     fn the_trust_query_says_whether_the_server_casts_a_jsonb_null() {
         let read = |rows: Result<Vec<Vec<Value>>, DbError>| {
             let mut answers: HashMap<String, Answer> = HashMap::new();
@@ -6993,7 +7029,7 @@ mod tests {
             let [crate::api::Need::Query { id, sql, .. }] = needs.as_slice() else { panic!("one query, not {needs:?}") };
             assert_eq!(sql, TRUST_QUERY);
             answers.insert(id.clone(), match rows {
-                Ok(rows) => Answer::Rows { rows },
+                Ok(rows) => Answer::Rows { rows: rows.into() },
                 Err(error) => Answer::Error { error },
             });
             trust(&Host::new(&answers)).unwrap()
@@ -7115,7 +7151,7 @@ mod tests {
                             CHECKS_QUERY => vec![vec![json!(16420), json!(2), json!("kind"), json!("kind = ANY (ARRAY['click'::text, 'key'::text])"), Value::Null, Value::Null, Value::Null]],
                             _ => vec![],
                         };
-                        answers.insert(id, Answer::Rows { rows });
+                        answers.insert(id, Answer::Rows { rows: rows.into() });
                     }
                 }
             }
@@ -7160,7 +7196,7 @@ mod tests {
                         cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
                         _ => vec![],
                     };
-                    answers.insert(id, Answer::Rows { rows });
+                    answers.insert(id, Answer::Rows { rows: rows.into() });
                 }
             }
             panic!("the catalog did not settle");
@@ -7350,7 +7386,7 @@ mod tests {
                                 }
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
@@ -7468,7 +7504,7 @@ mod tests {
                                 }
                                 _ => vec![],
                             };
-                            answers.insert(id, Answer::Rows { rows });
+                            answers.insert(id, Answer::Rows { rows: rows.into() });
                         }
                     }
                 }
