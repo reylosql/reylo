@@ -13,4 +13,5 @@ coalesced_correlated.sql: many () -> { id: int4, doc: jsonb { n: int64, ts: ({ t
 coalesced_function.sql: one () -> { doc: jsonb { t: string, v: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' } }
 field_function.sql: one () -> { doc: jsonb { t: any, n: int32? } }
 field_table.sql: many () -> { id: int4, doc: jsonb { v: any, title: string } } key (id)
+grouping_set.sql: many () -> { doc: jsonb { v: any, w: any }? }
 row_value.sql: one () -> { doc: jsonb { p: { id: int32, title: string }? }, ps: json ({ id: int32, title: string })[] }

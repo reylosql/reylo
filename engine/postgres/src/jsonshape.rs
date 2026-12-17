@@ -1039,11 +1039,11 @@ impl Builder<'_> {
 
     /// What a query's one target reads. As a value a star (`s.*`) is its item's row
     /// ([`Builder::whole`]), but in a select list it is the item's columns: the value of the one
-    /// column it must have there, of a type the build doesn't read. A function that returns no row
-    /// has no columns to expand, and its star is the value it returns.
+    /// column it must have there, of a type the build doesn't read. Over a function that returns no
+    /// row, that column is the value it returns, which its star reads as a value too.
     fn target(&mut self, target: &Node) -> Shape {
         match (self.walk(target), star_alias(target)) {
-            (shape, None) => shape,
+            (shape, None) | (shape @ Shape::Unknown, _) => shape,
             (Shape::RowOrValue { value, .. }, _) => Shape::RowOrValue { row: None, value },
             _ => Shape::Nullable(Box::new(Shape::Unknown)),
         }
@@ -2899,7 +2899,12 @@ mod tests {
         let shape = field("SELECT jsonb_build_object('v', (SELECT g.* FROM generate_series(1, 1) g)) AS o");
         assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::RowOrValue { row: None, .. })), "{shape:?}");
         // Its row as a value is the row all the same.
-        assert!(matches!(field("SELECT jsonb_build_object('v', (SELECT to_jsonb(p.*) FROM posts p LIMIT 1)) AS o"), Shape::Nullable(_) | Shape::Row { .. }));
+        let shape = field("SELECT jsonb_build_object('v', (SELECT to_jsonb(p.*) FROM posts p LIMIT 1)) AS o");
+        assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::Row { .. })), "{shape:?}");
+        // A star left unread, as a grouping set leaves one, costs its default no probe.
+        let grouped = "SELECT jsonb_build_object('v', coalesce((SELECT s.* FROM (SELECT p.id FROM posts p) s LIMIT 1), 0)) AS o FROM posts q GROUP BY ROLLUP (q.title)";
+        assert_eq!(field(grouped), Shape::Unknown);
+        assert!(shapes(grouped).probes.is_empty());
     }
 
     #[test]
