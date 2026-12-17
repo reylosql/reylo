@@ -56,6 +56,11 @@ r_loose_bare_rollup_sub.sql: one () -> { o: json { t: string?, u: int32?, c: int
 rollup_arrayagg_outer_grouped_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int32?, p: int32? }?)[] }? }
 rollup_count.sql: many () -> { id: int | bigint?, o: json { k: int32?, n: string?, c: int64? }? }
 rollup_expr.sql: many () -> { id: int | bigint?, o: json { k: int64?, c: int64? }? }
+rollup_key_truth.sql: many () -> { o: json { k: (boolean | int64)?, l: (boolean | int64)? }?, n: bigint }
+rollup_key_truth_alias.sql: many () -> { t: boolean?, o: json { k: (boolean | int64)?, c: (boolean | int64)? }? }
+rollup_key_truth_folded.sql: many () -> { o: json { k: (boolean | int64)? }?, d: json { k: any }?, kept: json { k: boolean? }? }
+rollup_key_truth_folded_where.sql: many () -> { o: json { k: (boolean | int64)? }? }
+rollup_key_truth_window.sql: many () -> { o: json (({ k: (boolean | int64)? })?)[] }
 rollup_objectagg_gc.sql: many () -> { o: json { o: any, g: string?, t: int32? } }
 rollup_sub_loose.sql: one () -> { o: json { u: int32?, t: string? }? }
 rollup_truth.sql: many () -> { id: int | bigint?, o: json { t: (boolean | int64)?, c: int64? }? }

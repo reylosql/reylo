@@ -61,6 +61,7 @@ trailing_comment.sql: at_most_one (id: int32) -> { id: int }
 trailing_semicolon.sql: at_most_one (id: int32) -> { id: int }
 truncate.sql: none () -> {  }
 two_statements.sql: many () -> {  } !! reylo10: A typed .sql file holds one statement and this one holds several, so if it is a migration or a schema file, leave it out of the type check with "exclude" in tsconfig.json, as in "exclude": ["db/**"].
+union_into_variable.sql: none (id: int32) -> {  }
 unknown_column.sql: many () -> {  } !! reylo6: Unknown column 'nope' in 'field list' (ER_BAD_FIELD_ERROR)
 unknown_function.sql: many () -> {  } !! reylo6: FUNCTION reylo_oracle_mysql_statements.nope does not exist (ER_SP_DOES_NOT_EXIST)
 unknown_keyword.sql: many () -> {  } !! reylo6: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'selec id from users' at line 1 (ER_PARSE_ERROR)

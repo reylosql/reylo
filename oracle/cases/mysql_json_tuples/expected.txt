@@ -27,7 +27,6 @@ rollup_key.sql: many () -> { doc: json [string?, number(decimal)?]? }
 rollup_truth_aggregated.sql: many () -> { doc: json [boolean][]? }
 rollup_truth_not_key.sql: many () -> { doc: json [(boolean | int64)?]? }
 rollup_truth_strict_key.sql: many () -> { doc: json [(boolean | int64)?, (boolean | int64)?]? }
-rollup_truth_strict_key_object.sql: many () -> { doc: json { k: (boolean | int64)?, t: string? }? }
 scalar_aggregate.sql: one () -> { doc: json [int64, number(decimal)?] }
 scalar_correlated.sql: many () -> { id: int, doc: json [string, number(decimal)]? }
 scalar_items.sql: one () -> { doc: json [number(decimal)?, any, boolean?] }

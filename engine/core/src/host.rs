@@ -6,36 +6,66 @@
 //! The host is generic over what a `describe` need is answered with, which is the database's own:
 //! Postgres's Parse/Describe, MySQL's prepare metadata, nothing for SQLite, which prepares inside
 //! the engine. Each database crate names its host once (`pub type Host<'a> = …`).
+//!
+//! A native host that keeps answers across statements ([`crate::replay::AnswerCache`]) also hands
+//! the engine what it holds ([`Holding`]): a lookup the answers miss takes the held answer at once,
+//! so a round goes on past it rather than ending to be replayed with it.
 
 use crate::api::{Answer, Answers, DbError, Describe, Need, Scope};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 pub struct Host<'a, D> {
     answers: &'a Answers<D>,
+    held: Option<Holding<'a, D>>,
     needs: RefCell<Vec<Need>>,
+    /// How many lookups took an answer `held` gave for the first time, a `query_each` counting
+    /// once, since it asks all of its parameters before any is read: what bounds the rounds the
+    /// same answers would take with nothing held ([`crate::replay`]).
+    taken: Cell<usize>,
+    /// How many may, and none past the first need `held` doesn't hold: the round then ends to ask
+    /// the database whatever else it takes, and what it reads after that it reads again in the
+    /// next. A lookup past them takes only what the round took already.
+    room: Cell<usize>,
 }
+
+/// What a host holds beyond the answers it gave, read where a lookup would record its need, with
+/// whether the round may take one more: the answer, and whether this round takes it for the first
+/// time. One the round took already it gives again, room or not.
+pub(crate) type Holding<'a, D> = &'a (dyn Fn(&Need, bool) -> Option<(Answer<D>, bool)> + Sync + 'a);
 
 /// `None` is "not answered yet"; the need is recorded.
 pub type Lazy<T> = Option<T>;
 
 impl<'a, D: Describe> Host<'a, D> {
     pub fn new(answers: &'a Answers<D>) -> Host<'a, D> {
-        Host { answers, needs: RefCell::new(Vec::new()) }
+        Host::holding(answers, None)
     }
 
-    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with the needs it
-    /// records recorded here.
+    /// A host that also reads what `held` holds, for as many lookups as its room.
+    pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>) -> Host<'a, D> {
+        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)) }
+    }
+
+    /// The answers the host gave.
+    pub fn answers(&self) -> &'a Answers<D> {
+        self.answers
+    }
+
+    /// Run `f` over these answers on the engine's stack ([`crate::stack`]), with what it held,
+    /// how many lookups took what it held and the needs it records carried back here.
     pub fn on_engine_stack<T: Send>(&self, f: impl FnOnce(&Host<'_, D>) -> T + Send) -> T {
-        let answers = self.answers;
-        let (value, needs) = crate::stack::run(move || {
-            let host = Host::new(answers);
+        let (answers, held, taken, room) = (self.answers, self.held, self.taken.get(), self.room.get());
+        let (value, needs, taken, room) = crate::stack::run(move || {
+            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room) };
             let value = f(&host);
-            (value, host.needs.into_inner())
+            (value, host.needs.into_inner(), host.taken.get(), host.room.get())
         });
         for need in needs {
             self.record(need);
         }
+        self.taken.set(taken);
+        self.room.set(room);
         value
     }
 
@@ -47,6 +77,11 @@ impl<'a, D: Describe> Host<'a, D> {
         !self.needs.borrow().is_empty()
     }
 
+    /// How many lookups took a held answer first, a `query_each` counting once.
+    pub(crate) fn taken(&self) -> usize {
+        self.taken.get()
+    }
+
     fn record(&self, need: Need) {
         let mut needs = self.needs.borrow_mut();
         if !needs.contains(&need) {
@@ -54,31 +89,54 @@ impl<'a, D: Describe> Host<'a, D> {
         }
     }
 
+    /// The answer to the need `id` names, which `need` makes: the host's, else the one it holds,
+    /// else none, the need recorded; and whether the held answer is taken for the first time.
+    fn answer(&self, id: String, need: impl FnOnce(String) -> Need) -> (Option<Answer<D>>, bool) {
+        if let Some(answer) = self.answers.get(&id) {
+            return (Some(answer.clone()), false);
+        }
+        let need = need(id);
+        let more = self.taken.get() < self.room.get();
+        match self.held.and_then(|held| held(&need, more)) {
+            Some((answer, first)) => return (Some(answer), first),
+            None if more => self.room.set(self.taken.get()),
+            None => {}
+        }
+        self.record(need);
+        (None, false)
+    }
+
+    fn took(&self, first: bool) {
+        self.taken.set(self.taken.get() + usize::from(first));
+    }
+
     /// The database's describe of `sql`: its own payload, or the error the database answered with.
     pub fn describe(&self, sql: &str) -> Lazy<Result<D, DbError>> {
-        let id = format!("describe:{sql}");
-        match self.answers.get(&id) {
-            Some(Answer::Describe { describe }) => Some(Ok(describe.clone())),
-            Some(Answer::Error { error }) => Some(Err(error.clone())),
-            Some(Answer::Rows { .. }) => Some(Err(DbError { message: "the host answered a describe with something else".into(), code: None, position: None })),
-            None => {
-                self.record(Need::Describe { id, sql: sql.to_string() });
-                None
-            }
-        }
+        let (answer, first) = self.answer(format!("describe:{sql}"), |id| Need::Describe { id, sql: sql.to_string() });
+        self.took(first);
+        Some(match answer? {
+            Answer::Describe { describe } => Ok(describe),
+            Answer::Error { error } => Err(error),
+            Answer::Rows { .. } => Err(DbError { message: "the host answered a describe with something else".into(), code: None, position: None }),
+        })
     }
 
     pub fn query(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
+        let (rows, first) = self.ask(sql, params, scope);
+        self.took(first);
+        rows
+    }
+
+    /// [`Host::query`], leaving it to the caller to count a held answer taken first.
+    fn ask(&self, sql: &str, params: Vec<Value>, scope: Scope) -> (Lazy<Result<Vec<Vec<Value>>, DbError>>, bool) {
         let id = format!("query:{sql}|{}", serde_json::to_string(&params).unwrap_or_default());
-        match self.answers.get(&id) {
-            Some(Answer::Rows { rows }) => Some(Ok(rows.clone())),
-            Some(Answer::Error { error }) => Some(Err(error.clone())),
-            Some(Answer::Describe { .. }) => Some(Err(DbError { message: "the host answered a query with a describe".into(), code: None, position: None })),
-            None => {
-                self.record(Need::Query { id, sql: sql.to_string(), params, scope });
-                None
-            }
-        }
+        let (answer, first) = self.answer(id, |id| Need::Query { id, sql: sql.to_string(), params, scope });
+        let rows = answer.map(|answer| match answer {
+            Answer::Rows { rows } => Ok(rows),
+            Answer::Error { error } => Err(error),
+            Answer::Describe { .. } => Err(DbError { message: "the host answered a query with a describe".into(), code: None, position: None }),
+        });
+        (rows, first)
     }
 
     /// A catalog query asked once per set of parameters, its rows together: the host keeps the
@@ -87,18 +145,21 @@ impl<'a, D: Describe> Host<'a, D> {
     /// `None` until each is answered; the first error otherwise.
     pub fn query_each(&self, sql: &str, each: impl IntoIterator<Item = Vec<Value>>, scope: Scope) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
         let mut asked = Vec::new();
-        let (mut rows, mut error, mut pending) = (Vec::new(), None, false);
+        let (mut rows, mut error, mut pending, mut first) = (Vec::new(), None, false, false);
         for params in each {
             if asked.contains(&params) {
                 continue;
             }
             asked.push(params.clone());
-            match self.query(sql, params, scope) {
+            let (answer, taken) = self.ask(sql, params, scope);
+            first |= taken;
+            match answer {
                 Some(Ok(found)) => rows.extend(found),
                 Some(Err(e)) => error = error.or(Some(e)),
                 None => pending = true,
             }
         }
+        self.took(first);
         if pending {
             return None;
         }

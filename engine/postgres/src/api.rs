@@ -70,8 +70,8 @@ impl Database for Postgres {
     /// One round of the replay, through the server's extension where there is one: the
     /// whole analysis from a server with this engine inside, a round's needs in one query from a
     /// server with another build, and the needs as they are otherwise.
-    fn round(sql: &str, answers: &Answers) -> Response {
-        round_of(sql, answers)
+    fn round(sql: &str, host: &Host) -> Response {
+        round_of(sql, host)
     }
 
     fn unbundle(answers: &mut Answers) {
@@ -79,28 +79,38 @@ impl Database for Postgres {
     }
 }
 
-fn round_of(sql: &str, answers: &Answers) -> Response {
-    let host = Host::new(answers);
+fn round_of(sql: &str, host: &Host) -> Response {
     // What the server offers is settled before the statement asks for anything: were the
     // statement's own needs asked in the same round, a statement that settles in one round would
     // be done before the answer came, and the extension would never be used.
-    let Some(server) = extension::server(&host) else { return Response::Need { needs: host.needs() } };
+    let Some(server) = extension::server(host) else { return Response::Need { needs: host.needs() } };
+    // Where a round's needs travel as one bundle, which a host keeps by the needs it holds, a lookup
+    // takes nothing the host holds beside its answers: what a round took would change which needs the
+    // bundle holds, and the host would not find the bundle it keeps.
+    let bundles = matches!(server, Server::Same | Server::Other { answers: true });
+    let own;
+    let host = if bundles {
+        own = Host::new(host.answers());
+        &own
+    } else {
+        host
+    };
     // A structured parameter, a typed JSON one and a cast to `nullable(…)` are expanded before
     // the analysis, and the server's answer carries neither the expansion nor the lists the
     // run time writes again, so such a statement is analyzed here, with the server answering
     // its needs.
     if server == Server::Same && !reylo_engine_core::structured::present(sql, Dialect::Postgres) {
-        match extension::analyze(sql, &host) {
-            Some(Some(analysis)) => return with_facts::<Postgres>(analysis, &host),
+        match extension::analyze(sql, host) {
+            Some(Some(analysis)) => return with_facts::<Postgres>(analysis, host),
             Some(None) => {}
             None => return Response::Need { needs: host.needs() },
         }
     }
-    match Postgres::analyze(sql, &host) {
-        Some(analysis) => with_facts::<Postgres>(analysis, &host),
+    match Postgres::analyze(sql, host) {
+        Some(analysis) => with_facts::<Postgres>(analysis, host),
         None => {
             let needs = host.needs();
-            let bundled = matches!(server, Server::Same | Server::Other { answers: true }) && !extension::bundle_failed(&needs, answers);
+            let bundled = bundles && !extension::bundle_failed(&needs, host.answers());
             Response::Need { needs: if bundled { extension::bundle(needs) } else { needs } }
         }
     }
@@ -109,8 +119,9 @@ fn round_of(sql: &str, answers: &Answers) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extension::{ANALYZE_QUERY, PROBE_QUERY, VERSION_QUERY};
-    use serde_json::json;
+    use crate::extension::{ANALYZE_QUERY, ANSWER_QUERY, PROBE_QUERY, VERSION_QUERY};
+    use reylo_engine_core::replay::{run, AnswerCache, Answerer};
+    use serde_json::{json, Value};
 
     fn need_ids(response: &Response) -> Vec<String> {
         match response {
@@ -124,7 +135,7 @@ mod tests {
     #[test]
     fn the_server_is_settled_before_the_statement_asks_for_anything() {
         let sql = "select 1";
-        let analyze = |answers: &Answers| Postgres::round(sql, answers);
+        let analyze = |answers: &Answers| Postgres::round(sql, &Host::new(answers));
         let mut answers = Answers::new();
         // The first round of a session is the probe alone.
         assert_eq!(need_ids(&analyze(&answers)), vec![format!("query:{PROBE_QUERY}|[]")]);
@@ -147,7 +158,7 @@ mod tests {
         let mut answers = Answers::new();
         answers.insert(format!("query:{PROBE_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!("0.1.0")]] });
         answers.insert(format!("query:{VERSION_QUERY}|[]"), Answer::Rows { rows: vec![vec![json!({ "fingerprint": crate::FINGERPRINT })]] });
-        let asks_the_server = |sql: &str| need_ids(&Postgres::round(sql, &answers)).iter().any(|id| id.starts_with(&format!("query:{ANALYZE_QUERY}|")));
+        let asks_the_server = |sql: &str| need_ids(&Postgres::round(sql, &Host::new(&answers))).iter().any(|id| id.starts_with(&format!("query:{ANALYZE_QUERY}|")));
         // The server's answer carries the statement as the lexer writes it, so a cast the engine
         // writes otherwise is expanded here.
         assert!(!asks_the_server("select * from :ids::rows(id int8)"));
@@ -157,6 +168,68 @@ mod tests {
         // An ordinary cast, `json` and `jsonb` included, is the server's to analyze whole.
         assert!(asks_the_server("select :n::int as n"));
         assert!(asks_the_server("select :doc::jsonb as doc"));
+    }
+
+    /// A server with the extension, whose `reylo.version()` answers `version`: it answers every
+    /// describe with one integer column, every catalog query with no rows, and a bundle where
+    /// `bundles`, refusing it and `reylo.analyze` otherwise, and counts what it is asked and refuses.
+    struct Extended {
+        version: Value,
+        bundles: bool,
+        asked: usize,
+        refused: usize,
+    }
+
+    impl Answerer<RawDescribe> for Extended {
+        type Error = String;
+        fn describe(&mut self, _sql: &str) -> Result<Result<RawDescribe, DbError>, String> {
+            self.asked += 1;
+            Ok(Ok(RawDescribe { params: vec![], columns: vec![RawColumn { name: "n".into(), oid: 23, table: 0, attnum: 0, typmod: -1 }] }))
+        }
+        fn query(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, String> {
+            self.asked += 1;
+            Ok(match sql {
+                PROBE_QUERY => Ok(vec![vec![json!("0.1.0")]]),
+                VERSION_QUERY => Ok(vec![vec![self.version.clone()]]),
+                ANSWER_QUERY if self.bundles => {
+                    let needs: Vec<Value> = serde_json::from_str(params[0].as_str().unwrap()).unwrap();
+                    let answered = needs.iter().map(|need| {
+                        let answer = match need["kind"].as_str() {
+                            Some("describe") => json!({ "describe": { "params": [], "columns": [{ "name": "n", "oid": 23 }] } }),
+                            _ => json!({ "rows": [] }),
+                        };
+                        (need["id"].as_str().unwrap().to_string(), answer)
+                    });
+                    Ok(vec![vec![Value::Object(answered.collect())]])
+                }
+                ANSWER_QUERY | ANALYZE_QUERY => {
+                    self.refused += 1;
+                    Err(DbError { message: "function reylo.answer(jsonb) does not exist".into(), code: Some("42883".into()), position: None })
+                }
+                _ => Ok(Vec::new()),
+            })
+        }
+    }
+
+    #[test]
+    fn a_statement_reads_the_same_through_the_extension_whatever_the_host_keeps() {
+        // A set operation's arms are asked for once a round has read which of the session's
+        // built-ins a statement may trust, an answer a host keeps on its own: taken inside the
+        // round, it would change which needs the round's bundle holds.
+        let sql = "select 1 as n union all select 2";
+        let read = |analysis: Analysis| serde_json::to_value(analysis).unwrap();
+        let builds = [(json!({ "fingerprint": "another" }), true), (json!({ "fingerprint": "another" }), false), (json!({ "fingerprint": crate::FINGERPRINT }), false), (json!({}), false)];
+        for (version, bundles) in builds {
+            let server = || Extended { version: version.clone(), bundles, asked: 0, refused: 0 };
+            let alone = read(run::<Postgres, _>(sql, &mut server(), &mut AnswerCache::new(std::time::Duration::ZERO, std::time::Duration::ZERO)).unwrap());
+            let (mut kept, mut cache) = (server(), AnswerCache::until_cleared());
+            assert_eq!(read(run::<Postgres, _>(sql, &mut kept, &mut cache).unwrap()), alone, "{version} {bundles}");
+            // Again with every answer kept: only what the server refused, which no host keeps, is
+            // asked again, a failed bundle among it, which the needs it held follow on their own.
+            let (asked, refused) = (kept.asked, kept.refused);
+            assert_eq!(read(run::<Postgres, _>(sql, &mut kept, &mut cache).unwrap()), alone, "{version} {bundles}");
+            assert_eq!(kept.asked - asked, refused, "{version} {bundles}");
+        }
     }
 }
 

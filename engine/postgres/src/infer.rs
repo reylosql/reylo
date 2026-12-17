@@ -330,8 +330,9 @@ pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_obje
 /// SELECT's FROM ([`Level::may_read`], all of it where `level` is unknown). Such a SELECT reads
 /// its FROM only inside its aggregates, so what it reads outside them is a constant or a column
 /// of a query around it, which its WHERE tested in no row it may return: the WHERE narrows
-/// nothing there.
-pub(crate) fn untested(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> bool {
+/// nothing there. `json` is the SELECT as its tree's JSON holds it where the caller has that
+/// ([`crate::stack::Tree::statement_json`]); else it is written out here.
+pub(crate) fn untested(s: &SelectStmt, json: Option<&serde_json::Value>, trust: &Trust, level: Option<&Level>) -> bool {
     if !s.group_clause.is_empty() {
         return !groups_formed_from_rows(s);
     }
@@ -355,11 +356,21 @@ pub(crate) fn untested(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> 
             _ => false,
         }
     }
-    let Ok(serde_json::Value::Object(mut tree)) = serde_json::to_value(s) else { return true };
-    for clause in ["from_clause", "where_clause", "with_clause", "larg", "rarg"] {
-        tree.remove(clause);
-    }
-    walk(&serde_json::Value::Object(tree), false, trust, level)
+    let written;
+    let json = match json {
+        Some(json) => json,
+        None => match serde_json::to_value(s) {
+            Ok(json) => {
+                written = json;
+                &written
+            }
+            Err(_) => return true,
+        },
+    };
+    let Some(clauses) = json.as_object() else { return true };
+    // Every clause but the FROM, the WHERE, the WITH and a set operation's arms. A field's name is
+    // never a node's kind, so walking each clause reads what walking the whole SELECT would.
+    clauses.iter().any(|(clause, v)| !matches!(clause.as_str(), "from_clause" | "where_clause" | "with_clause" | "larg" | "rarg") && walk(v, false, trust, level))
 }
 
 /// Whether a call, as its JSON holds it, may be an aggregate: one its syntax says is (`*`,
@@ -441,26 +452,30 @@ pub fn postgres_operator_names() -> Vec<&'static str> {
 
 /// Every function name a Postgres rule reads, which is what a host asks the catalog about: a
 /// name a user or an extension has also defined is shadowed, and its rule proves nothing
-/// ([`Trust::shadowed`]).
-pub fn postgres_function_names() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = Vec::new();
-    let typed = POSTGRES_TOTAL_FOR.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-    let constructors = POSTGRES_RANGE_CONSTRUCTORS.iter().chain(POSTGRES_MULTIRANGE_CONSTRUCTORS).map(|(name, _)| *name).collect::<Vec<_>>();
-    let lists: &[&[&'static str]] = &[
-        FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
-        POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
-        POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], crate::jsonshape::POSTGRES_FUNCTIONS,
-        &constructors,
-    ];
-    let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
-    for list in lists.iter().copied().chain([from.as_slice()]) {
-        for name in list.iter() {
-            if !names.contains(name) {
-                names.push(*name);
+/// ([`Trust::shadowed`]). Gathered from the rules' lists once, in their order, since every rule
+/// that reads a call asks whether its name is one of them.
+pub fn postgres_function_names() -> &'static [&'static str] {
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<&'static str> = Vec::new();
+        let typed = POSTGRES_TOTAL_FOR.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let constructors = POSTGRES_RANGE_CONSTRUCTORS.iter().chain(POSTGRES_MULTIRANGE_CONSTRUCTORS).map(|(name, _)| *name).collect::<Vec<_>>();
+        let lists: &[&[&'static str]] = &[
+            FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
+            POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
+            POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], crate::jsonshape::POSTGRES_FUNCTIONS,
+            &constructors,
+        ];
+        let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
+        for list in lists.iter().copied().chain([from.as_slice()]) {
+            for name in list.iter() {
+                if !names.contains(name) {
+                    names.push(*name);
+                }
             }
         }
-    }
-    names
+        names
+    });
+    &NAMES
 }
 /// SQLite's cast targets with a type of their own, by the name Postgres's parser gives them
 /// (`INTEGER` parses as `int4`, `REAL` as `float4`). A cast to anything else still carries its
@@ -1172,7 +1187,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let Some((targets, from, with)) = top_context(top) else { return Plan::default() };
     // A write whose WITH clause has a query named like its target writes the table, where its leaf
     // probe, carrying the clause, would read the query by that name: the describe answers alone.
-    if target_named_by_with(top, with.as_ref()) {
+    if target_named_by_with(top, with) {
         return Plan::default();
     }
     // A grouping set nulls a grouping key in the rows of a set that leaves it out, which a probe
@@ -1186,15 +1201,17 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         NodeEnum::SelectStmt(s) => &s.window_clause,
         _ => &[],
     };
-    let withs = Withs::default().with(with.as_ref(), columns);
+    let withs = Withs::default().with(with, columns);
     // The old and the new row of a RETURNING, with the relations a bare name is a column of first.
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
     let fields = parsed.json().map(row_fields).unwrap_or_default();
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0 };
+    // The statement as the tree's JSON holds it, which the rules that read it as JSON read there.
+    let statement = parsed.statement_json();
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, targets, statement, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0 };
     let scope = match top {
         NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => {
-            reader.untested = reader.untested(s);
+            reader.untested = reader.untested(s, statement);
             Some(if reader.untested { Scope::over(&s.from_clause, None, false, &mut reader) } else { Scope::of(s, &mut reader) })
         }
         _ => None,
@@ -1273,11 +1290,11 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
             NodeEnum::SelectStmt(s) => s.where_clause.as_deref(),
             _ => None,
         };
-        plan.leaves = select_text(version, &leaves, &from, filter, with.as_ref());
+        plan.leaves = select_text(version, &leaves, &from, filter, with);
         if !reader.operands.is_empty() {
             let null = Node { node: Some(NodeEnum::AConst(protobuf::AConst { isnull: true, location: -1, val: None })) };
             let plain: Vec<Node> = leaves.iter().enumerate().map(|(i, leaf)| if reader.operands.contains(&i) { null.clone() } else { leaf.clone() }).collect();
-            plan.plain_leaves = select_text(version, &plain, &from, filter, with.as_ref());
+            plan.plain_leaves = select_text(version, &plain, &from, filter, with);
             plan.operands = reader.operands.clone();
         }
     }
@@ -2713,19 +2730,41 @@ fn monotonic_field(node: &Node) -> bool {
 /// GROUP BY is an entry of the same target list, so it counts too (`SELECT generate_series(1, 2)
 /// ORDER BY generate_series(1, 4)` is `NULL, NULL, 2, 1`), and so does one in a window's
 /// definition, which only costs precision. HAVING takes none. A call an ORDER BY repeats from the
-/// select list counts twice, which only costs precision too.
-pub(crate) fn targets_lockstep(top: &NodeEnum, targets: &[Node], dialect: Dialect, trust: &Trust) -> bool {
-    let clauses: &[&[Node]] = match top {
-        NodeEnum::SelectStmt(s) => &[&s.sort_clause, &s.distinct_clause, &s.group_clause, &s.window_clause],
-        _ => &[],
-    };
-    let calls = targets.iter().chain(clauses.iter().flat_map(|c| c.iter())).map(|t| set_calls(t, trust)).sum::<usize>();
-    dialect == Dialect::Postgres && calls > 1
+/// select list counts twice, which only costs precision too. `targets` are the statement's, its
+/// select list or a write's RETURNING list ([`crate::jsonshape::top_context`]). `json` is the
+/// statement as its tree's JSON holds it where the caller has that
+/// ([`crate::stack::Tree::statement_json`]), where the lists are read; else each is written out here.
+pub(crate) fn targets_lockstep(top: &NodeEnum, targets: &[Node], json: Option<&serde_json::Value>, dialect: Dialect, trust: &Trust) -> bool {
+    match top {
+        NodeEnum::SelectStmt(s) => lockstep(&in_step(s), json, dialect, trust),
+        _ => lockstep(&[(RETURNING_AT, targets)], json, dialect, trust),
+    }
 }
+
+/// Where a write's JSON holds its RETURNING list ([`crate::jsonshape::returning`]).
+const RETURNING_AT: &str = "/returning_clause/exprs";
 
 /// [`targets_lockstep`] of a subquery's SELECT, whose select list is its own.
 fn select_lockstep(s: &SelectStmt, dialect: Dialect, trust: &Trust) -> bool {
-    let calls = [&s.target_list, &s.sort_clause, &s.distinct_clause, &s.group_clause, &s.window_clause].iter().flat_map(|c| c.iter()).map(|t| set_calls(t, trust)).sum::<usize>();
+    lockstep(&in_step(s), None, dialect, trust)
+}
+
+/// The lists of a SELECT whose set-returning calls run in step ([`targets_lockstep`]), each by
+/// where the SELECT's JSON holds it.
+fn in_step(s: &SelectStmt) -> [(&'static str, &[Node]); 5] {
+    [("/target_list", &s.target_list), ("/sort_clause", &s.sort_clause), ("/distinct_clause", &s.distinct_clause), ("/group_clause", &s.group_clause), ("/window_clause", &s.window_clause)]
+}
+
+/// Whether `lists`, of a statement whose JSON `json` is where the caller has it, call more than
+/// one function that may return a set ([`set_calls`]).
+fn lockstep(lists: &[(&str, &[Node])], json: Option<&serde_json::Value>, dialect: Dialect, trust: &Trust) -> bool {
+    let calls = lists
+        .iter()
+        .map(|(at, list)| match json.and_then(|json| json.pointer(at)) {
+            Some(list) => set_calls_in(list, trust),
+            None => list.iter().map(|t| set_calls(t, trust)).sum(),
+        })
+        .sum::<usize>();
     dialect == Dialect::Postgres && calls > 1
 }
 
@@ -2734,6 +2773,11 @@ fn select_lockstep(s: &SelectStmt, dialect: Dialect, trust: &Trust) -> bool {
 /// built-in ones the rules read. A subquery is a value of its own, and an aggregate's arguments
 /// hold no set-returning call.
 pub(crate) fn set_calls(target: &Node, trust: &Trust) -> usize {
+    serde_json::to_value(target).map_or(2, |v| set_calls_in(&v, trust))
+}
+
+/// [`set_calls`] of targets as JSON: one, or a list of them.
+fn set_calls_in(targets: &serde_json::Value, trust: &Trust) -> usize {
     use serde_json::Value;
     fn name(names: Option<&Value>) -> Option<&str> {
         let parts: Vec<&str> = names?.as_array()?.iter().map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect::<Option<_>>()?;
@@ -2775,7 +2819,7 @@ pub(crate) fn set_calls(target: &Node, trust: &Trust) -> usize {
             _ => 0,
         }
     }
-    serde_json::to_value(target).map_or(2, |v| walk(&v, trust))
+    walk(targets, trust)
 }
 
 /// Whether an array's elements may be `jsonb` values: its type is `jsonb[]`, or one a database
@@ -4159,11 +4203,11 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let (targets, from, with) = crate::jsonshape::top_context(top)?;
     // A write's target is the table even where a WITH query goes by its name, which the items
     // would read in its place.
-    if target_named_by_with(top, with.as_ref()) {
+    if target_named_by_with(top, with) {
         return None;
     }
     let rows = Rows::of(top);
-    let mut items = Items { version, with: with.as_ref(), names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
+    let mut items = Items { version, with, names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
     for (at, item) in from.iter().enumerate() {
         items.before = Some(from[..at].to_vec());
         items.beside = from[..at].to_vec();
@@ -4186,7 +4230,7 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
         }).collect()
     };
     let mut reads = Vec::with_capacity(targets.len());
-    for target in &targets {
+    for target in targets {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
         let mut rt = rt.clone();
         if let (Some(rows), Some(val)) = (&rows, rt.val.as_deref()) {
@@ -4723,7 +4767,7 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
 pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
     let parsed = crate::stack::view(sql).ok()?;
     let targets = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
-        NodeEnum::SelectStmt(s) if set_kind(s).is_none() && s.values_lists.is_empty() => s.target_list.clone(),
+        NodeEnum::SelectStmt(s) if set_kind(s).is_none() && s.values_lists.is_empty() => s.target_list.as_slice(),
         NodeEnum::InsertStmt(s) => crate::jsonshape::returning(&s.returning_clause),
         NodeEnum::UpdateStmt(s) => crate::jsonshape::returning(&s.returning_clause),
         NodeEnum::DeleteStmt(s) => crate::jsonshape::returning(&s.returning_clause),
@@ -5040,9 +5084,9 @@ impl Reader<'_> {
         out
     }
 
-    /// [`untested`] of a SELECT where the reader stands.
-    fn untested(&self, s: &SelectStmt) -> bool {
-        untested(s, self.trust, self.scope.as_ref().and_then(|scope| scope.last()))
+    /// [`untested`] of a SELECT where the reader stands, as JSON `json` where the caller has that.
+    fn untested(&self, s: &SelectStmt, json: Option<&serde_json::Value>) -> bool {
+        untested(s, json, self.trust, self.scope.as_ref().and_then(|scope| scope.last()))
     }
 
     /// Whether a call is an aggregate of the SELECT the reader stands in: its syntax or the
@@ -5723,11 +5767,11 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
         _ => return None,
     };
     let (targets, from, with) = top_context(top)?;
-    if targets.is_empty() || target_named_by_with(top, with.as_ref()) {
+    if targets.is_empty() || target_named_by_with(top, with) {
         return None;
     }
     let rows = Rows::of(top)?;
-    let withs = Withs::default().with(with.as_ref(), columns);
+    let withs = Withs::default().with(with, columns);
     let level = Level::of(&from, &withs, columns);
     let target = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
     let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0 };
@@ -5748,7 +5792,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
         Some(if item == target { WriteRead::Target(fields.last()?.clone()) } else { WriteRead::Joined })
     };
     let mut out = Vec::new();
-    for t in &targets {
+    for t in targets {
         let Some(NodeEnum::ResTarget(rt)) = t.node.as_ref() else { return None };
         let val = rt.val.as_deref()?;
         let Some(NodeEnum::ColumnRef(c)) = val.node.as_ref() else {
@@ -5901,11 +5945,11 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
         _ => return None,
     };
     let (targets, from, with) = top_context(top)?;
-    if targets.is_empty() || target_named_by_with(top, with.as_ref()) {
+    if targets.is_empty() || target_named_by_with(top, with) {
         return None;
     }
     let rows = Rows::of(top)?;
-    let withs = Withs::default().with(with.as_ref(), columns);
+    let withs = Withs::default().with(with, columns);
     let level = Level::of(&from, &withs, columns);
     let name = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
     let target = crate::analyze::relation_name(&relation.schemaname, &relation.relname);
@@ -5932,7 +5976,7 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
     };
     // The result columns that read the new row's column of the target.
     let mut out = Vec::new();
-    for t in &targets {
+    for t in targets {
         let Some(NodeEnum::ResTarget(rt)) = t.node.as_ref() else { return None };
         let val = rt.val.as_deref()?;
         let Some(NodeEnum::ColumnRef(c)) = val.node.as_ref() else {
@@ -7385,6 +7429,64 @@ mod tests {
         assert!(!resolve(plan("SELECT name FROM t WHERE name = $1", Dialect::Postgres, &untyped).head[0].as_ref().unwrap(), Some(&[col(true, oid::TEXT)])).non_null);
         // A NULL a probe wrote for a parameter is of any type too.
         assert!(!fact("SELECT name FROM t WHERE name = NULL", &[col(true, oid::TEXT)], 0));
+    }
+
+    #[test]
+    fn a_statement_s_json_in_its_tree_is_the_statement_written_out_with_each_list_read_in_step() {
+        let statements = [
+            "SELECT DISTINCT ON (generate_series(1, 2)) generate_series(1, a) AS g, count(*) OVER w AS n FROM t GROUP BY unnest(ARRAY[a]), a WINDOW w AS (ORDER BY generate_series(1, 3)) ORDER BY generate_series(1, 4) FOR UPDATE",
+            "WITH w AS (SELECT 1 AS x) SELECT (SELECT count(*) FROM u WHERE u.a = t.a) AS c FROM t, w HAVING count(*) > 0",
+            "INSERT INTO t (a) VALUES (1) RETURNING generate_series(1, a) AS g, unnest(ARRAY[a]) AS u",
+            "UPDATE t SET a = 1 FROM u WHERE u.a = t.a RETURNING old.a, new.a, generate_series(1, 2)",
+            "DELETE FROM t USING u RETURNING lower(t.b)",
+            "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE RETURNING generate_series(1, 2) AS g",
+            "INSERT INTO t (a) VALUES (1)",
+        ];
+        for sql in statements {
+            let tree = crate::stack::view(sql).unwrap();
+            let top = tree.protobuf.stmts[0].stmt.as_deref().and_then(|n| n.node.as_ref()).unwrap();
+            let written = match top {
+                NodeEnum::SelectStmt(s) => serde_json::to_value(s),
+                NodeEnum::InsertStmt(s) => serde_json::to_value(s),
+                NodeEnum::UpdateStmt(s) => serde_json::to_value(s),
+                NodeEnum::DeleteStmt(s) => serde_json::to_value(s),
+                NodeEnum::MergeStmt(s) => serde_json::to_value(s),
+                _ => unreachable!(),
+            };
+            let json = tree.statement_json().unwrap();
+            assert_eq!(json, &written.unwrap(), "{sql}");
+            let (targets, ..) = crate::jsonshape::top_context(top).unwrap();
+            let lists = match top {
+                NodeEnum::SelectStmt(s) => in_step(s).to_vec(),
+                _ => vec![(RETURNING_AT, targets)],
+            };
+            // A list the JSON holds is there as it is written out; one it does not is empty.
+            for (at, list) in lists {
+                match json.pointer(at) {
+                    Some(found) => assert_eq!(found, &serde_json::to_value(list).unwrap(), "{sql}: {at}"),
+                    None => assert!(list.is_empty(), "{sql}: {at}"),
+                }
+            }
+            // Read from the tree's JSON or written out, the rules read the same.
+            let trust = Trust::default();
+            assert_eq!(targets_lockstep(top, targets, Some(json), Dialect::Postgres, &trust), targets_lockstep(top, targets, None, Dialect::Postgres, &trust), "{sql}");
+            if let NodeEnum::SelectStmt(s) = top {
+                assert_eq!(untested(s, Some(json), &trust, None), untested(s, None, &trust, None), "{sql}");
+            }
+        }
+        // Each list counts: two calls that may return a set, one in the select list and one in
+        // each other list in turn, run in step, and one alone does not.
+        let lockstep = |sql: &str| {
+            let tree = crate::stack::view(sql).unwrap();
+            let top = tree.protobuf.stmts[0].stmt.as_deref().and_then(|n| n.node.as_ref()).unwrap();
+            let (targets, ..) = crate::jsonshape::top_context(top).unwrap();
+            targets_lockstep(top, targets, tree.statement_json(), Dialect::Postgres, &Trust::default())
+        };
+        for other in ["ORDER BY generate_series(1, 2)", "GROUP BY generate_series(1, 2)", "WINDOW w AS (PARTITION BY generate_series(1, 2))"] {
+            assert!(lockstep(&format!("SELECT generate_series(1, 3) AS a FROM t {other}")), "{other}");
+            assert!(!lockstep(&format!("SELECT 1 AS a FROM t {other}")), "{other}");
+        }
+        assert!(lockstep("SELECT DISTINCT ON (generate_series(1, 2)) generate_series(1, 3) AS a FROM t"));
     }
 
     #[test]

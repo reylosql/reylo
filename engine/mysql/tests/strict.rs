@@ -1,6 +1,6 @@
 //! `STRICT_FUNCTIONS` measured on the server `REYLO_TEST_MYSQL` names (skipped where it is not
 //! set): each row's function, at every number of arguments the row covers, with an argument the row
-//! names NULL and the others drawn from values chosen to give a value in its place (numbers at their
+//! names NULL, then of each other type in turn, and the others drawn from values chosen to give a value in its place (numbers at their
 //! bounds, empty and non-empty text and binary strings, JSON documents and paths, dates, times and
 //! time zones, a point, formats and patterns), which it never does; and each row's function NULL
 //! for some such call, so that a function the server lacks, or a stored function of the name in its
@@ -14,6 +14,14 @@ const VALUES: &[&str] = &[
     "'%'", "'_'", "'1'", "'0'", "'-1'", "'2.5'", "'%Y'", "'%H'", "'$'", "'$.a'", "'$[0]'", "'$[*]'", "'[1]'", "'{\"a\":1}'", "'null'", "'\"a\"'", "'one'", "'all'",
     "'2020-01-02'", "'2020-01-02 03:04:05'", "'12:00:00'", "'+00:00'", "'SYSTEM'", "'en_US'", "'1.2.3.4'", "'::1'", "x''", "x'00'", "x'0102030405060708090a0b0c0d0e0f10'",
     "'POINT(1 2)'", "st_geomfromtext('POINT(1 2)')", "cast('[1]' as json)", "cast('{\"a\":1}' as json)",
+];
+
+/// A NULL of each type an argument may take: a function may look at its argument's type before it
+/// asks whether it is NULL, as `is_ipv4` does, which is 0 for a NULL number. The DOUBLE is no CAST,
+/// which a date or time function reads as a zero time (`floating_cast` in `mysql_nulls`).
+const NULLS: &[&str] = &[
+    "NULL", "cast(NULL as signed)", "cast(NULL as decimal(9, 2))", "(cast(NULL as signed) * 1e0)", "cast(NULL as char)", "cast(NULL as binary)", "cast(NULL as date)", "cast(NULL as datetime)",
+    "cast(NULL as time)", "cast(NULL as year)", "cast(NULL as json)",
 ];
 
 /// `k` arguments drawn from [`VALUES`], 200 calls' worth, seeded by the call they are for, so the
@@ -64,8 +72,12 @@ fn each_row_is_null_for_a_null_argument_as_the_server_answers() {
                     Strict::Last => vec![count - 1],
                 };
                 for i in positions {
-                    for mut args in draws(count - 1, &format!("{name} {count} {i}")) {
-                        args.insert(i, "NULL");
+                    let drawn = draws(count - 1, &format!("{name} {count} {i}"));
+                    // Every call with the NULL itself, and as many again shared by the other types.
+                    let calls = drawn.iter().map(|args| (args, &NULLS[0])).chain(drawn.iter().zip(NULLS[1..].iter().cycle()));
+                    for (args, null) in calls {
+                        let mut args = args.clone();
+                        args.insert(i, null);
                         let sql = call(name, &args);
                         // A call the server refuses says nothing.
                         match conn.query_first::<i64, _>(format!("select ({sql}) is null")).await {

@@ -11,7 +11,7 @@ A PlanetScale MySQL database is MySQL, so everything on the [MySQL](/docs/mysql)
 | --- | --- |
 | Dialect | MySQL, served through Vitess; a [PlanetScale Postgres](#planetscale-postgres) database is Postgres |
 | What the type check reads | A MySQL 8.0.38 or later server with your schema, such as a local one |
-| Drivers | `@planetscale/database` 1.x, `mysql2` and Drizzle |
+| Drivers | `@planetscale/database` 1.14 or later (not 2.0), `mysql2`, and Drizzle |
 | Schema | The migrations you deploy to PlanetScale, applied to that server too |
 | Monitoring | Insights shows the `.sql` file each query came from |
 
@@ -55,6 +55,7 @@ where id = :id
 
 About the driver:
 
+- Use 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Values from 2^53 up can then match adjacent rows.
 - Version 2.0 isn't supported, since it can't bind parameters.
 - The driver sends each query over HTTP, so it runs where there are no TCP sockets, as in [Cloudflare Workers](/docs/d1#setup).
 - It rounds a `FLOAT` to its shorter text, such as `1.1`. The `mysql2` driver returns its [exact value](/docs/mysql#decimals).

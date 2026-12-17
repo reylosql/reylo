@@ -1,0 +1,1 @@
+select u.id, p.m from users u join lateral (select x.m from (select m from users v left join (select user_id, 1 + 1 as m from posts) d on d.user_id = v.id where v.id = u.id) x) p on true where p.m is not null

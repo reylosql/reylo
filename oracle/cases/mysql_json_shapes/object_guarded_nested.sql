@@ -1,0 +1,1 @@
+select json_object('k', coalesce(cast(coalesce(json_arrayagg(p.id), '[]') as json), json_array()), 't', coalesce(coalesce(json_object('id', p.user_id), '{}'), json_object())) as o, coalesce(cast(coalesce(json_arrayagg(p.id), '[]') as json), json_array()) as top from posts p group by p.user_id

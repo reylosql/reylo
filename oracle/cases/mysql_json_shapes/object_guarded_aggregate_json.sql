@@ -1,0 +1,1 @@
+select json_object('k', coalesce(json_arrayagg(p.id), json_array()), 'l', ifnull(json_arrayagg(p.id), cast('[]' as json)), 'o', coalesce(json_object('id', p.user_id), json_object())) as o from posts p group by p.user_id

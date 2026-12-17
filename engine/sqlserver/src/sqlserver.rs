@@ -59,7 +59,7 @@ type Deduced = Vec<Option<Described>>;
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The server deduces each use of a parameter on its own ([`UNDECLARED`]).
     crate::uses::analyze(sql, Dialect::Sqlserver, host, crate::uses::Typing::Apart, &|sql| {
-        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|_| None, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
     })
 }
 
@@ -232,11 +232,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         })
         .collect();
     let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    // `@p_n` binds the parameters in their order, so the `i`th is declared `i`th.
     let params: Vec<Param> = lexed
         .params
         .iter()
-        .map(|name| {
-            let declared = rewritten.order.iter().position(|n| n == name).and_then(|i| deduced.get(i)?.as_ref());
+        .enumerate()
+        .map(|(i, name)| {
+            let declared = deduced.get(i).and_then(Option::as_ref);
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
             let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }

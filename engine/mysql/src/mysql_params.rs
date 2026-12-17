@@ -50,13 +50,34 @@ pub(crate) type Names = HashMap<(u64, u64), String>;
 
 pub(crate) fn names(rewritten: &lex::Rewritten) -> Names {
     let mut out = Names::new();
-    for (i, &(_, _, start, _)) in rewritten.spans.iter().enumerate() {
-        let before = &rewritten.sql[..start.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
+    for (i, place) in line_columns(rewritten).into_iter().enumerate() {
         if let Some(name) = rewritten.order.get(i) {
-            out.insert((line, column), name.clone());
+            out.insert(place, name.clone());
         }
+    }
+    out
+}
+
+/// Where each `?` of the rewritten text stands, as the parser counts: lines and characters from 1,
+/// one per span, read in one pass over the text.
+pub(crate) fn line_columns(rewritten: &lex::Rewritten) -> Vec<(u64, u64)> {
+    let sql = &rewritten.sql;
+    let (mut line, mut column, mut at) = (1, 1, 0);
+    let mut out = Vec::with_capacity(rewritten.spans.len());
+    for &(_, _, start, _) in &rewritten.spans {
+        let start = start.min(sql.len());
+        if start < at {
+            (line, column, at) = (1, 1, 0);
+        }
+        for c in sql[at..start].chars() {
+            if c == '\n' {
+                (line, column) = (line + 1, 1);
+            } else {
+                column += 1;
+            }
+        }
+        at = start;
+        out.push((line, column));
     }
     out
 }
@@ -722,6 +743,14 @@ fn table_name(name: &ast::ObjectName) -> Option<String> {
     }
 }
 
+/// A table named by its schema (`db.t`), as `(schema, table)`.
+fn schema_and_table(name: &ast::ObjectName) -> Option<(String, String)> {
+    match name.0.as_slice() {
+        [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(table)] => Some((schema.value.clone(), table.value.clone())),
+        _ => None,
+    }
+}
+
 /// The parameter an expression is, whole: under casts, parentheses and the `JSON_COMPACT()` a
 /// `::json` cast compiles to on MariaDB, which leave a NULL as it is.
 fn direct(e: &Expr, names: &Names) -> Option<String> {
@@ -879,6 +908,8 @@ struct Walk {
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
+    /// A FROM item the walk doesn't read, which may reach tables neither `tables` nor `qualified` name.
+    unread: bool,
 }
 
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
@@ -896,6 +927,24 @@ pub(crate) fn sources(statement: &Statement) -> Vec<(Option<String>, String)> {
     let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.tables.into_iter().map(|table| (None, table)).chain(walk.qualified.into_iter().map(|(schema, table)| (Some(schema), table))).collect()
+}
+
+/// Each table the statement names by its schema (`db.t`), a FROM item's or the one an INSERT
+/// writes, as `(schema, table)`, beside the tables of the current schema [`tables`] lists, so that
+/// the views a statement reads or writes through are read whatever schema they are of: `None`
+/// where a FROM item is one the walk doesn't read.
+pub(crate) fn by_their_schema(statement: &Statement) -> Option<Vec<(String, String)>> {
+    let mut walk = Walk::default();
+    walk.statement(statement, &Env::default());
+    let mut others = walk.qualified;
+    if let Some(Statement::Insert(insert)) = crate::mysql::write(statement) {
+        if let ast::TableObject::TableName(name) = &insert.table {
+            others.extend(schema_and_table(name));
+        }
+    }
+    others.sort();
+    others.dedup();
+    (!walk.unread).then_some(others)
 }
 
 impl Walk {
@@ -942,9 +991,16 @@ impl Walk {
 
     fn query(&mut self, q: &Query, env: &Env) {
         let mut env = env.clone();
+        // A WITH query sees those before it, and under RECURSIVE its own name too.
+        let recursive = q.with.as_ref().is_some_and(|w| w.recursive);
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            self.query(&cte.query, &env);
-            env.ctes.push(cte.alias.name.value.clone());
+            if recursive {
+                env.ctes.push(cte.alias.name.value.clone());
+                self.query(&cte.query, &env);
+            } else {
+                self.query(&cte.query, &env);
+                env.ctes.push(cte.alias.name.value.clone());
+            }
         }
         self.body(&q.body, &env);
         for o in q.order_by.iter().flat_map(|o| match &o.kind {
@@ -1050,8 +1106,9 @@ impl Walk {
                 // one a server may read as a table counts as one.
                 let table = table_name(name);
                 self.by_schema |= table.is_none();
-                if let [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() {
-                    self.qualified.push((schema.value.clone(), table.value.clone()));
+                match schema_and_table(name) {
+                    Some(qualified) => self.qualified.push(qualified),
+                    None => self.unread |= table.is_none(),
                 }
                 if !table.as_ref().is_some_and(|t| matches!(crate::mysql_names::with_query(env.ctes.iter().map(String::as_str), t), Reads::With(_))) {
                     self.tables.extend(table);
@@ -1063,7 +1120,10 @@ impl Walk {
             TableFactor::TableFunction { expr, .. } => self.expr(expr, env),
             // A FROM item the walk doesn't read may reach tables it can't list, as a table named by
             // its schema does.
-            _ => self.by_schema = true,
+            _ => {
+                self.by_schema = true;
+                self.unread = true;
+            }
         }
     }
 
@@ -1201,6 +1261,14 @@ pub(crate) fn arg_expr(a: &FunctionArg) -> Option<&Expr> {
 mod tests {
 
     use crate::api::{Answer, Need};
+
+    #[test]
+    fn a_recursive_with_querys_own_name_is_no_table() {
+        let read = |sql: &str| super::tables(&crate::mysql::parse_default(sql).unwrap().remove(0)).read;
+        assert_eq!(read("with recursive c (n) as (select 1 union all select n + 1 from c where n < 3) select n from c"), Vec::<String>::new());
+        // Without RECURSIVE, a WITH query's own body names the table of its name.
+        assert_eq!(read("with c as (select id from c) select id from c"), ["c"]);
+    }
     use crate::host::Host;
     use serde_json::json;
     use std::collections::HashMap;
@@ -1439,4 +1507,19 @@ mod tests {
         assert_eq!(may_be_null("update users set email = :e::nullable(text), bio = :b::nullable(json('{\"type\": \"object\"}')) where id = :id"), ["e", "b"]);
     }
 
+    #[test]
+    fn each_placeholder_stands_where_the_parser_counts_it() {
+        use crate::dialect::Dialect;
+        use crate::lex::{self, Target};
+        // Lines and characters from 1, a character past ASCII one, as counted from the text's start.
+        let counted = |sql: &str, at: usize| {
+            let before = &sql[..at];
+            (before.matches('\n').count() as u64 + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1)
+        };
+        for sql in ["select :a, :b", "select :a,\n  :b, 'é\n:x' as \"ü\"\r\n, :a\n\n:c", "select 'αβγ', :a -- :z\n, :b /* \n */ :c", "\n\n:a"] {
+            let rewritten = lex::rewrite(sql, &lex::lex(sql, Dialect::Mysql).unwrap(), Target::Question);
+            let expected: Vec<(u64, u64)> = rewritten.spans.iter().map(|&(_, _, start, _)| counted(&rewritten.sql, start)).collect();
+            assert_eq!(super::line_columns(&rewritten), expected, "{sql}");
+        }
+    }
 }

@@ -31,6 +31,10 @@ pub enum Shape {
     Param(i32),
     /// The value of a scalar subquery that may find no row: the shape inside, or NULL.
     Nullable(Box<Shape>),
+    /// What a guard (`coalesce`, `ifnull`) around a constructor returns, where the guard's type may make
+    /// the document something else: `shape` where the server types column `index` of probe `probe`, the
+    /// guard, as JSON, or, where `parsed` by a cast to JSON, as text, and otherwise a value of its type.
+    Guarded { shape: Box<Shape>, probe: usize, index: usize, parsed: bool },
     /// Nothing the build derived.
     Unknown,
 }

@@ -1,0 +1,45 @@
+aggregate_test.sql: many () -> { store: int, best: decimal, mean: decimal, total: decimal }
+alias_of_the_name.sql: many () -> { amt: int | bigint?, total: decimal }
+between.sql: many () -> { total: decimal, skus: json string?[] }
+both_counts.sql: many () -> { store: int, total: decimal, best: int | bigint }
+count_at_least_zero.sql: many () -> { total: decimal?, ids: json int32[]? }
+either_arm_value.sql: many () -> { store: int, total: decimal, lo: int | bigint, best: int | bigint? }
+either_count.sql: many () -> { store: int, total: decimal?, best: int | bigint? }
+empty_table.sql: many () -> { qty: decimal, ids: json int32[] }
+expression_argument.sql: many () -> { best: decimal }
+grouped_count.sql: many () -> { store: int, total: decimal, lo: decimal, hi: decimal, mean: decimal }
+in_object.sql: many () -> { doc: json { qty: number(decimal)?, ids: int32[], amounts: number(decimal)?[] } }
+lateral_outer.sql: many () -> { id: int, best: decimal? }
+left_joined.sql: many () -> { id: int, best: decimal, ids: json int32?[] }
+left_joined_rows_only.sql: many () -> { id: int, best: int | bigint? }
+materialized_volatile.sql: many () -> { best: bigint }
+merged_constant.sql: many () -> { id: int, m: bigint | int? }
+mirrored.sql: many () -> { best: decimal, ids: json int32[] }
+no_from.sql: one () -> { n: decimal, m: bigint | int, x: double?, j: json int64[] }
+no_from_where.sql: one () -> { n: decimal?, j: json int64[]? }
+null_input.sql: many () -> { best: decimal?, ids: json int32[] }
+null_test.sql: many () -> { store: int, best: decimal? }
+other_column.sql: many () -> { store: int, total: decimal? }
+parameters.sql: many (a: int32, b: int32) -> { best: bigint? }
+rebound_with.sql: many () -> { id: int, best: bigint | int? }
+rollup.sql: many () -> { store: int | bigint?, total: decimal?, ids: json int32[]? }
+rows_either_arm.sql: many () -> { total: decimal, ids: json int32[] }
+scalar_subquery_outer.sql: many () -> { ids: json? }
+scalar_subquery_own.sql: many () -> { id: int, ids: json int32[]? }
+subquery_aggregate_derived.sql: many () -> { id: int, best: int | bigint? }
+uncertain_alias.sql: many () -> { id: int, best: bigint | int? }
+ungrouped_count_star.sql: many () -> { qty: decimal, ids: json int32[] }
+ungrouped_no_match.sql: many () -> { qty: decimal, ids: json int32[] }
+view.sql: many () -> { store: int | bigint, best: decimal }
+volatile_call.sql: many () -> { store: int, best: decimal? }
+volatile_derived.sql: many () -> { best: int | bigint? }
+volatile_folded.sql: many () -> { best: int | bigint? }
+volatile_lateral.sql: many () -> { best: int | bigint? }
+volatile_nested_view.sql: many () -> { store: int, best: decimal? }
+volatile_select_all.sql: many () -> { best: int | bigint? }
+volatile_view.sql: many () -> { store: int | bigint, best: decimal? }
+volatile_with.sql: many () -> { best: int | bigint? }
+window.sql: many () -> { id: int, best: decimal? }
+window_derived.sql: many () -> { best: decimal }
+window_over_aggregate.sql: many () -> { top: decimal, ids: json int32[] }
+zero_allowed.sql: many () -> { total: decimal?, ids: json int32[]? }
