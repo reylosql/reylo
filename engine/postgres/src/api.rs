@@ -303,10 +303,10 @@ mod tests {
                 // The relation's columns, which type the result, are read either way; its keys only
                 // for the whole analysis, and its triggers and rules too where the statement writes,
                 // since they say what its rows hold.
-                assert!(whole_asks(COLUMNS_QUERY) && alone_asks(COLUMNS_QUERY), "{context}");
-                assert!(whole_asks(UNIQUE_KEYS_QUERY) && !alone_asks(UNIQUE_KEYS_QUERY), "{context}: {alone:?}");
-                assert!(whole_asks(TRIGGERS_QUERY), "{context}");
-                assert_eq!(alone_asks(TRIGGERS_QUERY), writes, "{context}: {alone:?}");
+                assert!(whole_asks(COLUMNS_QUERY.sql()) && alone_asks(COLUMNS_QUERY.sql()), "{context}");
+                assert!(whole_asks(UNIQUE_KEYS_QUERY.sql()) && !alone_asks(UNIQUE_KEYS_QUERY.sql()), "{context}: {alone:?}");
+                assert!(whole_asks(TRIGGERS_QUERY.sql()), "{context}");
+                assert_eq!(alone_asks(TRIGGERS_QUERY.sql()), writes, "{context}: {alone:?}");
             }
         }
     }

@@ -36,6 +36,8 @@ pub struct Tally {
     /// Other refusals of statements the database ran.
     pub refused: Vec<String>,
     pub contradictions: Vec<String>,
+    /// Statements the analysis calls read-only that ran where the database refuses a write.
+    pub read_only: usize,
 }
 
 /// What one run of a statement returned: its rows, and per column whether any held NULL.
@@ -49,6 +51,14 @@ impl Tally {
     pub fn typed(&mut self, at: &str, sql: &str, analysis: &Value) {
         for v in crate::validity::violations(analysis) {
             self.contradictions.push(format!("{at}: {} -- {v}", one_line(sql)));
+        }
+    }
+
+    /// Counts a statement the analysis calls read-only, and holds it to the database's refusal of the run, if it refused it as a write.
+    pub fn held_read_only(&mut self, at: &str, sql: &str, refusal: Option<String>) {
+        self.read_only += 1;
+        if let Some(why) = refusal {
+            self.contradictions.push(format!("{at}: {} -- read-only by the analysis, and the database says otherwise: {why}", one_line(sql)));
         }
     }
 
@@ -101,6 +111,7 @@ impl Tally {
             println!("    {a}");
         }
         println!("{} of {} columns of the statements that ran inferred non-null; {} statements inferred one or at_most_one", self.non_null, self.columns, self.bounded);
+        println!("{} of the statements are read-only by the analysis and ran where the database refuses a write", self.read_only);
         println!("{} of the statements that ran were typed from the describe alone, their syntax beyond the engine's parser:", self.unread.len());
         for u in &self.unread {
             println!("    {u}");

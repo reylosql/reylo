@@ -1209,7 +1209,7 @@ Reylo also narrows each error to the names it can carry. A unique violation name
 
 ### `.readOnly`
 
-To tell whether a query writes nothing, read `.readOnly`. It is `true` only when nothing in the query can write. Such a query is safe to retry after a lost connection:
+To tell whether a query only reads, read `.readOnly`:
 
 ```ts twoslash
 import getUser from "./get_user.sql";
@@ -1218,7 +1218,12 @@ getUser.readOnly;
 //      ^?
 ```
 
-A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
+It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:
+
+- Writes (including after `with`, in `into`, or through a view, policy, or function), row locks, and session changes (`set`, user variables, `set_config`, or named and advisory locks).
+- Queries that reach outside the database (linked servers, files, or remote hosts) or run code Reylo can't read.
+
+On Postgres, a function from you or an extension counts by its declared volatility (`volatile` by default). On MySQL, a query that calls a stored function is always `false`. On SQL Server, a query that reads tables is `false` for a login without `VIEW DEFINITION`.
 
 When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
 

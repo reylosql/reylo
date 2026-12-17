@@ -537,6 +537,8 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |
 
+For an `INTEGER` parameter, `.run()` binds whole numbers below 2^53 as SQLite `INTEGER`. Outside JSON parameters, `true` and `false` bind as `INTEGER` `1` and `0`. Integer division (`total_cents / :d`) and FTS5 `rowid` lookups then match a literal. Fractions like `2.5` stay `REAL`, and parameters that may be `REAL` keep the driver's binding. D1 and Durable Objects bind every number as `REAL`, and `sqlite3` binds one outside the 32-bit range as `REAL`.
+
 A `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which SQLite would store as `TEXT`. Decode the text into a `Uint8Array` first.
 
 SQLite stores `NaN` as `NULL`, so a parameter rejects `NaN`, inside JSON too.

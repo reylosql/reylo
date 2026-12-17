@@ -415,11 +415,11 @@ test("postgres: postgres.js, which binds a date or time string through new Date(
 
 test("what run returns goes back in: a SQLite truth value as 1 or 0, a Postgres extended or BC year in Postgres's own form", async () => {
   const s = (name: string) => ({ type: pgType(name) });
-  // SQLite: better-sqlite3 refuses a boolean and libSQL binds it as the REAL 1.0.
-  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :a as a, :b as b, :n as n", params: ["a", "b", "n"], inputs: { a: s("numeric"), b: s("integer"), n: s("integer") } };
+  // SQLite: better-sqlite3 refuses a boolean, and libSQL binds a number as a REAL, so an integer's goes as a BigInt.
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select :a as a, :b as b, :n as n", params: ["a", "b", "n"], inputs: { a: s("numeric"), b: { type: liteType("integer") }, n: { type: liteType("integer") } } };
   const seen: unknown[][] = [];
   await execute({ execute: async (st: { args: unknown[] }) => (seen.push(st.args), { rows: [] }), executeMultiple: async () => {} }, lq, { a: true, b: false, n: 7 });
-  assert.deepEqual([...seen], [[1, 0, 7]]);
+  assert.deepEqual([...seen], [[1n, 0n, 7n]]);
   // MySQL's drivers bind a boolean as 1 themselves.
   const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :f as f", params: ["f"], inputs: { f: s("int4") } };
   seen.length = 0;
@@ -2311,6 +2311,67 @@ test("sqlite: sql.js's Database answers at once, its statements read row by row 
   } finally {
     db.close();
   }
+});
+
+test("sqlite: a parameter typed as an integer, and a truth value, bind as the INTEGER the same value written in the statement is, on every driver", { skip: existsSync(join(DRIVERS, "sql.js")) ? false : "lab/drivers is not installed" }, async () => {
+  const integer = liteType("integer");
+  const level: EngineType = { kind: "enum", type: integer, values: [{ value: "1" }, { value: "2" }] };
+  // A parameter beside a BOOLEAN column is NUMERIC, which may be a REAL, so only a truth value there is an INTEGER.
+  const sql = "select typeof(:n) as t, 7 / :n as q, json_object('n', :n) as j, typeof(:b) as tb, typeof(:e) as te, typeof(:r) as tr, typeof(:u) as tu, typeof(:f) as tf";
+  const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql, params: ["n", "b", "e", "r", "u", "f"], inputs: { n: { type: integer }, b: { type: { kind: "boolean" } }, e: { type: level }, r: { type: liteType("real") }, u: { type: oneOf(integer, liteType("text")) }, f: { type: liteType("bool") } } };
+  const params = { n: 2, b: true, e: 1, r: 2, u: 2, f: false };
+  // better-sqlite3, node:sqlite and libSQL bind a number as a REAL, which divides as one and is
+  // written in JSON as 2.0; the rest bind a whole number as an INTEGER themselves.
+  const expected = { t: "integer", q: 3, j: '{"n":2}', tb: "integer", te: "integer", tu: "integer", tf: "integer" };
+  const read = (rows: unknown) => (rows as Record<string, unknown>[]).map(({ t, q, j, tb, te, tu, tf }) => ({ t, q: Number(q), j, tb, te, tu, tf }));
+  const node = new DatabaseSync(":memory:");
+  assert.deepEqual(read(execute(node, q, params)), [expected]);
+  // A REAL's parameter goes as the driver binds the number given.
+  assert.equal((execute(node, q, params) as { tr: string }[])[0]!.tr, "real");
+  node.close();
+  const Better = driver("better-sqlite3");
+  const better = new Better(":memory:");
+  assert.deepEqual(read(execute(better, q, params)), [expected]);
+  better.close();
+  const libsql = driver("@libsql/client").createClient({ url: ":memory:" });
+  assert.deepEqual(read(await execute(libsql, q, params)), [expected]);
+  libsql.close();
+  const sqlite3 = driver("sqlite3");
+  const callback = new sqlite3.Database(":memory:");
+  assert.deepEqual(read(await execute(callback, q, params)), [expected]);
+  await new Promise((done) => callback.close(done));
+  const promised = await driver("sqlite").open({ filename: ":memory:", driver: sqlite3.Database });
+  assert.deepEqual(read(await execute(promised, q, params)), [expected]);
+  await promised.close();
+  const SQL = await driver("sql.js")();
+  const js = new SQL.Database();
+  assert.deepEqual(read(execute(js, q, params)), [expected]);
+  js.close();
+  const wasm = new (await sqliteWasm()).oo1.DB(":memory:");
+  assert.deepEqual(read(execute(wasm, q, params)), [expected]);
+  wasm.close();
+  const turso = await driver("@tursodatabase/database").connect(":memory:");
+  assert.deepEqual(read(await execute(turso, q, params)), [expected]);
+  turso.close();
+  // sqlite3 binds no BigInt, and binds a whole number past 32 bits as a REAL itself.
+  const wide = { dialect: "sqlite", sql: "select typeof(:n) as t", params: ["n"], inputs: { n: { type: integer } } } as const satisfies QueryModule<"sqlite">;
+  const kinds = async (db: unknown) => {
+    const out: unknown[] = [];
+    for (const n of [2 ** 31 - 1, 2 ** 31, -(2 ** 31), -(2 ** 31) - 1]) out.push(((await execute(db as never, wide, { n })) as { t: string }[])[0]!.t);
+    return out;
+  };
+  const both = new DatabaseSync(":memory:");
+  assert.deepEqual(await kinds(both), ["integer", "integer", "integer", "integer"]);
+  both.close();
+  const narrow = new sqlite3.Database(":memory:");
+  assert.deepEqual(await kinds(narrow), ["integer", "real", "integer", "real"]);
+  await new Promise((done) => narrow.close(done));
+  // A JSON parameter's truth value stays JSON's, alone and inside a document.
+  const json = { dialect: "sqlite", sql: "select json_type(json(:a)) as a, json_object('d', json(:d)) as d", params: ["a", "d"], inputs: { a: { type: { kind: "json" } }, d: { type: { kind: "json" } } } } as const satisfies QueryModule<"sqlite">;
+  const doc = new DatabaseSync(":memory:");
+  assert.deepEqual(plain(execute(doc, json, { a: true, d: false }) as object[]), [{ a: "true", d: '{"d":false}' }]);
+  assert.deepEqual(plain(execute(doc, json, { a: { b: true }, d: { b: false } }) as object[]), [{ a: "object", d: '{"d":{"b":false}}' }]);
+  doc.close();
 });
 
 test("sqlite: better-sqlite3's statement that returns no rows is run(), since its all() throws", () => {
