@@ -145,6 +145,16 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     await assert.rejects(prefix.query.run(db, { prefix: 1, code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "prefix" is text, a string; got 1/);
     await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALAN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "code" is char\(3\), at most 3 characters; got 4/);
     await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALN", uid: "not-a-uuid" }), /Parameter "uid" is uuid, a UUID in hexadecimal/);
+    // `float(n)` keeps its precision: MySQL's FLOAT holds 24 bits, where 16777217 is 16777216, so a
+    // FLOAT key lookup can find the neighbouring id.
+    await db.query("create table bill (id int primary key, counter int not null default 0)");
+    await db.query("insert into bill (id) values (16777216), (16777217)");
+    const wide = await built(root, url.href, "wide", "select id from bill where id = :v::float(53)");
+    assert.equal(wide.text, "select id from bill where id = CAST(? AS DOUBLE)");
+    assert.deepEqual(plain(await wide.query.run(db, { v: 16777217 })), [{ id: 16777217 }]);
+    const narrow = await built(root, url.href, "narrow", "select id from bill where id = :v::float(24)");
+    assert.equal(narrow.text, "select id from bill where id = CAST(? AS FLOAT)");
+    assert.deepEqual(plain(await narrow.query.run(db, { v: 16777217 })), [{ id: 16777216 }]);
     await assert.rejects(built(root, url.href, "flag", "select :b::bool as b"), /MySQL has no boolean type/);
     await assert.rejects(built(root, url.href, "zone", "select :t::timestamptz as t"), /drops the zone/);
   } finally {

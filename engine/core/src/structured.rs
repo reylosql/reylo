@@ -476,6 +476,13 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         b if integer_type(b) && b.ends_with("unsigned") => cast("UNSIGNED"),
         b if integer_type(b) => cast("SIGNED"),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
+        // `float(n)` keeps the precision written, as on Postgres: MySQL's FLOAT holds 24 bits, and
+        // compared with it a key at or past 2^24 can equal its neighbour.
+        "float" if !modifiers.is_empty() => match modifiers.trim_matches(['(', ')']).trim().parse::<u32>() {
+            Ok(1..=24) => cast("FLOAT"),
+            Ok(25..=53) => cast("DOUBLE"),
+            _ => Err(format!("A float's precision is 1 to 53 bits, as in `::float(24)` or `::float(53)`, not `::{written}`.")),
+        },
         "float4" | "real" | "float" => cast("FLOAT"),
         "float8" | "double" | "double precision" => cast("DOUBLE"),
         // A CAST to CHAR takes the connection's collation with IMPLICIT coercibility
@@ -2685,6 +2692,11 @@ mod tests {
         assert!(err("select :p::bool", Dialect::Mysql).contains("no boolean type"));
         assert!(err("select :p::timestamptz", Dialect::Mysql).contains("drops the zone"));
         assert!(err("select :p::interval", Dialect::Mysql).contains("has no type for `::interval`"));
+        // `float(n)` is FLOAT to 24 bits and DOUBLE to 53, as Postgres reads it.
+        assert_eq!(my("select :a::float(24), :b::float(25), :c::float(53), :d::float, :e::real"), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS FLOAT), CAST(:e AS FLOAT)");
+        for written in ["float(0)", "float(54)"] {
+            assert!(err(&format!("select :p::{written}"), Dialect::Mysql).contains("precision is 1 to 53 bits"), "{written}");
+        }
         assert!(err("select :p::int[]", Dialect::Mysql).contains("no arrays"));
         assert!(err("select 1 from t limit :n::text", Dialect::Mysql).contains("take an integer"));
         assert_eq!(my("select 1 from t where a = ?::int or b = ? :: smallint"), "select 1 from t where a = CAST(? AS SIGNED) or b = CAST(? AS SIGNED)");
