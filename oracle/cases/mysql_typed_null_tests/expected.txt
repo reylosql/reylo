@@ -1,0 +1,19 @@
+case_of_double.sql: many () -> { id: int, n: int? }
+derived_double.sql: many () -> { id: int, score: double? }
+derived_if_double.sql: many () -> { top: double? }
+double_column.sql: many () -> { id: int, score: double }
+double_compared.sql: many () -> { id: int, n: int }
+extract_of_real.sql: many () -> { id: int, n: int? }
+folded_double.sql: many () -> { id: int, v: double? }
+folded_values.sql: many () -> { id: int, v: double? }
+having_case.sql: many () -> { ids: json int32[]?, top: int | bigint? }
+having_ipv4.sql: many () -> { ids: json int32[]?, top: int | bigint? }
+having_json_valid.sql: many () -> { ids: json int32[]? }
+having_second.sql: many () -> { ids: json int32[]?, top: int | bigint? }
+ipv4_number.sql: many () -> { id: int, n: int? }
+ipv6_number.sql: many () -> { id: int, n: int? }
+json_valid_date.sql: many () -> { id: int, at: date? }
+negated_double.sql: many () -> { id: int, n: int }
+outer_joined.sql: many () -> { id: int, post: int? }
+second_of_double.sql: many () -> { id: int, n: int? }
+time_of_float.sql: many () -> { id: int, n: int? }

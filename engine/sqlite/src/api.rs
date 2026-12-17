@@ -30,7 +30,7 @@ impl Database for Sqlite {
             };
             // SQLite types each use of a parameter on its own.
             crate::uses::analyze(sql, Dialect::Sqlite, host, crate::uses::Typing::Apart, &|sql| {
-                crate::structured::analyze(sql, Dialect::Sqlite, host, &inner, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlite, diagnostics))
+                crate::structured::analyze(sql, Dialect::Sqlite, host, &inner, &crate::sqlite::member_type, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlite, diagnostics))
             })
         })
     }

@@ -375,6 +375,9 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
+  // Beside a column the server doesn't prepare outside its statement, and over a window the statement names.
+  const beside = `select id as i, json_object('n', count(*)) as o, json_object('amount', amount) as doc from prices where id = 1 group by i\n`;
+  const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
     assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
@@ -385,7 +388,55 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
       { id: 1, doc: { amount: "1.23456789012345678901", total: "12.50" }, amounts },
       { id: 2, doc: { amount: "0.00000000000000000000", total: null }, amounts },
     ];
-    for (const db of [own.db, mariadb]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+    const alone = await built(root, "beside", beside);
+    const windowed = await built(root, "window", window);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: json_array is a tuple of its values, each as inside json_object: a DECIMAL its exact digits and a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_tuples", "create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993), (2, 'delta', -100.000000000001, null), (3, 'echo', 12.34, 7)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const docs = `select json_array(id, tag, price) as doc, json_object('pair', json_array(id = 1, price)) as nested, json_array() as none from entries order by id\n`;
+  const lists = `select json_arrayagg(json_array(tag, price)) as list from entries where id > 1\n`;
+  const counts = `select json_array(quantity) as doc from entries where id = :id\n`;
+  // A tuple costs no other document its types: beside a value no probe can prepare alone, and past the number of probes one statement takes.
+  const beside = `select price as p, json_array(count(*)) as pair, json_object('price', price) as doc from entries where id = 1 group by p\n`;
+  const many = `select ${Array.from({ length: 7 }, (_, i) => `(select json_object('tag', e${i}.tag) from entries e${i} where e${i}.id = 1 limit 1) as s${i}`).join(", ")}, json_array((select f.price from entries f where f.id = 1 limit 1)) as pair, json_object('price', price) as doc from entries where id = 1\n`;
+  try {
+    const declared = await declarations(root, { "docs.sql": docs, "lists.sql": lists, "counts.sql": counts });
+    assert.deepEqual(types(declared["docs.sql"]!).slice(-1), ["export type Row = { doc: [number, string, string]; nested: { pair: [boolean, string] }; none: [] };"]);
+    assert.deepEqual(types(declared["lists.sql"]!).slice(-1), ["export type Row = { list: [string, string][] | null };"]);
+    assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: [number | null] };"]);
+    await closeSessions();
+    const read = await built(root, "docs", docs);
+    const list = await built(root, "lists", lists);
+    const count = await built(root, "counts", counts);
+    const siblings = [await built(root, "beside", beside), await built(root, "many", many)];
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), [
+        { doc: [1, "bravo", "1234567890123456.123456789012"], nested: { pair: [true, "1234567890123456.123456789012"] }, none: [] },
+        { doc: [2, "delta", "-100.000000000001"], nested: { pair: [false, "-100.000000000001"] }, none: [] },
+        { doc: [3, "echo", "12.340000000000"], nested: { pair: [false, "12.340000000000"] }, none: [] },
+      ]);
+      // json_arrayagg's order is the server's.
+      const { list: items } = (await list.run(db)) as { list: [string, string][] };
+      assert.deepEqual(items.toSorted(([a], [b]) => a.localeCompare(b)), [["delta", "-100.000000000001"], ["echo", "12.340000000000"]]);
+      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: [null] });
+      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: [7] });
+      for (const sibling of siblings) assert.deepEqual(((await sibling.run(db)) as { doc: unknown }).doc, { price: "1234567890123456.123456789012" });
+    }
   } finally {
     await mariadb.end();
     await closeSessions();
@@ -526,15 +577,17 @@ test("MySQL: an insert's text member compares in the database's collation, from 
   }
 });
 
-test("MySQL: an insert's enum member matches its labels as the connection's collation does, in a database of any collation", { skip: mysqlLive }, async () => {
+test("MySQL: an insert's enum member takes exactly its labels, in a database of any collation, and other text is refused before it is sent", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_enum_labels", "create table e (id int primary key, s enum('ready','done') not null)");
   const root = project(own.url, "mysql2");
   try {
     await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
     const one = await built(root, "one", "insert into e :n::row(id int not null, s enum('ready','done') not null)\n");
     const many = await built(root, "many", "insert into e :n::rows(id int not null, s enum('ready','done') not null)\n");
-    await one.run(own.db, { n: { id: 1, s: "READY" } });
-    await many.run(own.db, { n: [{ id: 2, s: "Done" }] });
+    await one.run(own.db, { n: { id: 1, s: "ready" } });
+    await many.run(own.db, { n: [{ id: 2, s: "done" }] });
+    // MySQL would store "2" as the second label and "READY" as the first: the run time refuses each.
+    for (const s of ["READY", "2"]) await assert.rejects(one.run(own.db, { n: { id: 3, s } }), new RegExp(`one of "ready", "done"; got "${s}"`));
     assert.deepEqual(await own.rows("select id, s from e order by id"), [{ id: 1, s: "ready" }, { id: 2, s: "done" }]);
   } finally {
     await closeSessions();

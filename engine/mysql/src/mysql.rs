@@ -20,7 +20,7 @@ use crate::shape::Shape;
 use crate::dialect::Dialect;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, MysqlText, Style, Target};
-use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, Type};
+use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, TupleType, Type};
 use serde_json::{json, Value};
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -193,7 +193,7 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // MySQL types each `?` on its own.
     crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
-        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &crate::mysql_types::member_type, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
     })
 }
 
@@ -356,7 +356,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
-        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
+        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), crate::mysql_params::by_their_schema(statement).as_deref(), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
     let (raw, (misread, ignore_space), pipes, server, _) = (raw?, misread?, pipes?, server?, current?);
     let misread = misread.or_else(|| pipes.clone().err());
@@ -368,6 +368,24 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     } else {
         (dialect, read, past_bounds)
     };
+    // What the statement does beside its rows, off the tree as the session reads it, where the engine
+    // reads the statement as the server does, and through the views it reads, whatever schema each is
+    // of: nothing where it can't be read, as a command's isn't here. Every read after the analysis (its
+    // errors, whether it writes nothing, its capabilities) and the host take it from here, the host
+    // for a statement refused below too: MySQL folds a comparison before it resolves the names after
+    // it, so a prepare it refuses may have run some of the statement.
+    let read_does = read.as_ref().filter(|_| misread.is_none() && !matches!(statement, lex::Statement::Command(_))).and_then(|_| crate::does::read(&reading, dialect.options()));
+    // From the tree as the session reads the statement, also where it reads some part of it
+    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
+    let tables = read.as_ref().map(crate::mysql_params::tables);
+    let does = match (&read_does, &read, &tables) {
+        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
+            Some(others) => crate::errors::through_views(read_does.does(kind(Some(statement))), tables, &others, host)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let refusal = |diagnostic: Diagnostic| Some(Analysis { does: does.clone(), ..crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![diagnostic]) });
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
     let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
@@ -397,7 +415,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         };
         let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
         // Refused as the database refuses a statement: it fails the build, and nothing is typed.
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
+        return refusal(Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None });
     }
     let raw = match raw {
         Ok(r) => r,
@@ -409,7 +427,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() });
         }
     };
     // Where the engine's lexer and the server part text from code differently, a placeholder of
@@ -421,7 +439,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             raw.params.len(),
             rewritten.order.len()
         );
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None }]));
+        return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None });
     }
     // A command (DDL, a session setting, SHOW, EXPLAIN) has no tree to read: the prepare says what
     // it takes and returns, and nothing says where a column comes from, so each may be NULL. One
@@ -429,7 +447,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let lex::Statement::Command(kind) = statement {
         if raw.columns.is_empty() && MAY_RETURN_ROWS.contains(&kind.as_str()) {
             let message = format!("MySQL does not describe the rows of {} before it runs, so they cannot be typed", kind.to_ascii_uppercase());
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None });
         }
         let columns: Vec<Column> = raw
             .columns
@@ -743,14 +761,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => (Cardinality::Many, Some(misread.unwrap_or_else(|| "the engine could not parse the statement, so nothing bounds its rows".into()))),
     };
     let targets = read.as_ref().and_then(result_targets);
-    // What it does beside its rows, off the tree as the session reads it, where the engine reads
-    // the statement as the server does: its errors, whether it writes nothing and its capabilities
-    // read it.
-    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
     // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
     // them; a statement whose locks the reading could not give takes no clauses.
     let locks = read_does.as_ref().map(|read| read.locks);
-    let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -779,10 +792,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         capabilities: read.as_ref().filter(|r| crate::mysql_params::reads_by_schema(r)).map(|_| crate::capabilities::by_schema()),
         read_only: false,
         notes,
-        // From the tree as the session reads the statement, also where it reads some part of it
-        // otherwise than the parser (a spaced `count (`): which tables a FROM names does not
-        // turn on that.
-        tables: read.as_ref().map(crate::mysql_params::tables),
+        tables,
         domains: Default::default(),
         does,
         places: Default::default(),
@@ -984,6 +994,40 @@ impl Proven {
     }
 }
 
+/// What the server says of a plan's probes: each one's prepare, `None` where it refuses it, with the
+/// JSON Schema a CHECK holds each JSON column it reads to, and the text it prepared.
+#[derive(Default)]
+struct Probed<'p> {
+    outcomes: Vec<Option<MysqlDescribe>>,
+    documents: Vec<Vec<Option<Value>>>,
+    texts: Vec<&'p str>,
+}
+
+/// Prepare a plan's probes, and whether an answer is still to come.
+fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
+    let mut probed = Probed::default();
+    let mut pending = false;
+    for probe in probes {
+        let mut described = &probe.sql;
+        let mut outcome = host.describe(&probe.sql);
+        if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
+            described = wider;
+            outcome = host.describe(wider);
+        }
+        pending |= outcome.is_none();
+        let outcome = outcome.and_then(Result::ok);
+        let documents = outcome.as_ref().map_or(Some(Vec::new()), |d| {
+            let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
+            self::documents(read.as_ref(), d, host)
+        });
+        pending |= documents.is_none();
+        probed.documents.push(documents.unwrap_or_default());
+        probed.outcomes.push(outcome);
+        probed.texts.push(described);
+    }
+    (probed, pending)
+}
+
 /// What the engine knows of a query's result columns being NULL: the server's flags, from `raw`
 /// (or its own prepare where there is none) or, where merging could make them wrong, from the
 /// copy that materializes what the server would merge ([`crate::mysql_derived`]); and what it
@@ -1043,46 +1087,25 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.
     // Whose an aggregate in a scalar subquery is can turn on the columns of the subquery's
     // tables, which the plan asks for by naming them; the probes are the same either way.
-    let mut plan = crate::mysql_shape::plan(q, &Default::default());
+    let mut columns = Default::default();
+    let mut plan = crate::mysql_shape::plan(q, &columns);
     if !plan.wanted.is_empty() {
         match table_columns(host, &plan.wanted) {
-            Some(columns) => plan = crate::mysql_shape::plan(q, &columns),
+            Some(found) => {
+                columns = found;
+                plan = crate::mysql_shape::plan(q, &columns);
+            }
             None => pending = true,
         }
     }
-    let mut outcomes: Vec<Option<MysqlDescribe>> = Vec::with_capacity(plan.probes.len());
-    // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
-    let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
-    for probe in &plan.probes {
-        let mut described = &probe.sql;
-        let mut outcome = host.describe(&probe.sql);
-        if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
-            described = wider;
-            outcome = host.describe(wider);
-        }
-        match outcome {
-            Some(Ok(d)) => {
-                let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
-                match self::documents(read.as_ref(), &d, host) {
-                    Some(found) => documents.push(found),
-                    None => {
-                        pending = true;
-                        documents.push(Vec::new());
-                    }
-                }
-                outcomes.push(Some(d));
-            }
-            Some(Err(_)) => {
-                outcomes.push(None);
-                documents.push(Vec::new());
-            }
-            None => {
-                pending = true;
-                outcomes.push(None);
-                documents.push(Vec::new());
-            }
-        }
+    let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
+    // A probe the server refuses for one column's value is asked again for each column alone.
+    if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
+        plan = crate::mysql_shape::plan_apart(q, &columns);
+        (probed, waits) = probe(&plan.probes, host, dialect);
     }
+    pending |= waits;
+    let Probed { outcomes, documents, texts } = probed;
     // The flags of the statement with its outer joins reduced, by position.
     if let Some(reduced) = &reduced {
         match host.describe(&reduced.to_string()) {
@@ -1091,9 +1114,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             None => pending = true,
         }
     }
-    // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
-    match grouped_flags(q, &definitions, host) {
-        Some(found) => not_null.extend(found),
+    // An aggregate whose every group holds a row, a column or a value in the JSON the statement
+    // builds: the argument's flag over the rows it aggregates.
+    let (asking, own) = plan.asking(q);
+    match grouped_flags(&asking, &definitions, host) {
+        Some(found) => {
+            for i in found {
+                if i < own {
+                    not_null.push(i);
+                } else {
+                    plan.never_null.insert(plan.aggregates[i - own].0);
+                }
+            }
+        }
         None => pending = true,
     }
     // A window aggregate over a frame that holds the current row: the argument's flag there.
@@ -1134,8 +1167,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
         return None;
     }
     let described = described.expect("a query described when nothing is pending");
-    // What may reach each leaf: a placeholder in a document is the value it is given too.
-    let flows: Vec<Vec<u8>> = plan.probes.iter().zip(&outcomes).map(|(probe, outcome)| outcome.as_ref().map(|d| probe_flow(&probe.sql, d, dialect)).unwrap_or_default()).collect();
+    // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
+    // off the text the server prepared, whose tables a placeholder may reach a leaf through.
+    let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
     // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
     let widths: Vec<Option<usize>> = match q.body.as_ref() {
         SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
@@ -1986,7 +2020,7 @@ fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Vie
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
                 let tested = crate::mysql_nulls::tested(&probe, views);
-                // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
+                // An argument that is an aggregate whose every group holds a row (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
                 let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
@@ -1996,13 +2030,14 @@ fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Vie
     Some(found)
 }
 
-/// The positions of the columns that are an aggregate under a plain GROUP BY
-/// ([`crate::mysql_nulls::grouped_aggregate`]) and are never NULL: a JSON aggregate, and one that
-/// follows its argument where the statement that selects the arguments from the same FROM and
-/// WHERE flags that argument NOT NULL or the WHERE proves it. The server flags every such call
-/// nullable but the bit functions and `count`.
+/// The positions of the columns that are an aggregate ([`crate::mysql_nulls::grouped_aggregate`])
+/// whose every group holds a row ([`crate::mysql_nulls::input`]) and are never NULL: a JSON
+/// aggregate, one that follows an argument the HAVING holds a value of, and one that follows its
+/// argument where the statement that selects the arguments from the same FROM and WHERE flags that
+/// argument NOT NULL or the WHERE proves it. The server flags every such call nullable but the bit
+/// functions and `count`.
 fn grouped_flags(q: &Query, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
-    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q) else { return Some(Vec::new()) };
+    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q, views) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if d.columns.len() == follows.len() {
@@ -2608,6 +2643,13 @@ impl Flow<'_> {
         self.body(&q.body, carried)
     }
 
+    /// What the WITH queries of `q` and the tables of `from` carry.
+    fn tables(&self, q: &Query, from: &[TableWithJoins]) -> u8 {
+        let any = |items: Vec<Item>| items.iter().fold(0, |all, item| all | match item { Item::One(k) | Item::Star(k) => *k });
+        let with = q.with.iter().flat_map(|w| &w.cte_tables).fold(0, |all, cte| all | any(self.query(&cte.query, all)));
+        from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).fold(with, |all, factor| all | self.factor(factor, all))
+    }
+
     fn body(&self, body: &SetExpr, mut carried: u8) -> Vec<Item> {
         let any = |items: &[Item]| items.iter().fold(0, |all, item| all | match item { Item::One(k) | Item::Star(k) => *k });
         match body {
@@ -2870,11 +2912,16 @@ fn opens_without_result_sets(sql: &str) -> bool {
 
 /// Whether a query's rows go into variables or a file (`select … into @n`), so it returns none.
 fn assigns(q: &ast::Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => assigns(q),
-        _ => false,
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => body(&q.body),
+            // A set operation's INTO is its last SELECT's, which takes the rows of the whole.
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
     }
+    body(&q.body)
 }
 
 /// What about a query a query written around it would undo or could not take
@@ -2963,7 +3010,22 @@ fn probe_flow(sql: &str, described: &MysqlDescribe, dialect: &SessionDialect) ->
     let (Some(Statement::Query(q)), None) = (statements.pop(), statements.pop()) else { return unread };
     let kinds = HashMap::new();
     let flow = Flow { kinds: &kinds, all };
-    flow.query(&q, 0).iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+    let items = match probed_items(&q) {
+        Some((before, inner)) => flow.query(inner, flow.tables(&q, before)),
+        None => flow.query(&q, 0),
+    };
+    items.iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+}
+
+/// The derived table a probe reads its items through where it needs one ([`crate::mysql_shape`]), whose
+/// select list is the items, with the tables before it.
+fn probed_items(q: &Query) -> Option<(&[TableWithJoins], &Query)> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let (last, before) = select.from.split_last()?;
+    match &last.relation {
+        TableFactor::Derived { subquery, alias: Some(alias), .. } if alias.name.value == crate::mysql_shape::WRAPPED => Some((before, subquery)),
+        _ => None,
+    }
 }
 
 /// The kind of a placeholder the server typed with this protocol type.
@@ -3299,25 +3361,30 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
 fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
+    // A value inside the document, in its slot: nullable where it may be NULL.
+    let child = |s: &Shape| {
+        let (ty, non_null) = resolve(s, outcomes, plan, flows, documents, views, true);
+        Slot::new(ty, !non_null)
+    };
+    // The server's flag, or what the statement's groups say of an aggregate.
+    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
     match shape {
         Shape::Object { fields, non_null } => {
             let fields = fields
                 .iter()
                 .map(|(k, s)| {
-                    let (ty, nn) = resolve(s, outcomes, plan, flows, documents, views, true);
-                    Field::new(k.clone(), ty, !nn)
+                    let Slot { ty, nullable } = child(s);
+                    Field::new(k.clone(), ty, nullable)
                 })
                 .collect();
             (Type::structure(fields), *non_null)
         }
-        Shape::Array { items, non_null, .. } => {
-            let (ty, nn) = resolve(items, outcomes, plan, flows, documents, views, true);
-            (Type::array(Slot::new(ty, !nn)), *non_null)
-        }
+        Shape::Array { items, non_null, .. } => (Type::array(child(items)), *non_null),
+        Shape::Tuple { items, non_null, skips_nulls: false } => (Type::new(TyKind::Tuple(TupleType { elements: items.iter().map(child).collect(), ..TupleType::default() })), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
-            Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), c.flags & 1 != 0),
+            Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
-            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), c.flags & 1 != 0),
+            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
                 let ty = defined_type(c, Some(views), None);
@@ -3343,7 +3410,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 // JSON the statement did not build may be JSON's null (`'null'` in a NOT NULL JSON
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
-                let non_null = c.flags & 1 != 0 && !(inside && may_be_json_null(&ty));
+                let non_null = flagged(c) && !(inside && may_be_json_null(&ty));
                 if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {
@@ -3352,6 +3419,24 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             }
             None => (Type::unknown(), false),
         },
+        // The constructor's document where MySQL keeps the guard JSON, or a cast to JSON parses its
+        // text; a text a document holds is a string. A `?` that reaches the guard may be sent as one,
+        // and bytes are written as a string whose form turns on the server's version.
+        Shape::Guarded { shape, probe, index, parsed } => {
+            let column = outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index));
+            let placed = flows.get(*probe).and_then(|f| f.get(*index)).is_none_or(|reached| reached & (ANY | PLACEHOLDERS) != 0);
+            let (ty, non_null) = resolve(shape, outcomes, plan, flows, documents, views, inside);
+            match column {
+                Some(_) if placed => (Type::unknown(), false),
+                Some(c) if c.r#type == 245 => (ty, non_null),
+                Some(c) if matches!(crate::mysql_types::of(c.r#type, c.flags, c.charset, c.length).kind, TyKind::String(_)) => match crate::mysql_types::unconverted_in_json(c.charset) {
+                    _ if *parsed => (ty, non_null),
+                    Some(encoding) => (crate::mysql_types::in_encoding(Type::string(), encoding), non_null),
+                    None => (Type::string(), non_null),
+                },
+                _ => (Type::unknown(), false),
+            }
+        }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
         Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
         _ => (Type::unknown(), false),
@@ -5834,6 +5919,62 @@ mod tests {
         assert!(nullable("select json_arrayagg(title) as titles from posts"));
         assert!(nullable("select json_arrayagg(title) as titles from posts group by user_id with rollup"));
         assert!(nullable("select json_arrayagg(title) over (rows between 1 following and 1 following) as titles from posts group by title"));
+        // Every group holds a row where the HAVING keeps only such groups, and over no FROM and
+        // no WHERE; a HAVING a group with no row passes keeps none.
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) > 0",
+            "select json_arrayagg(title) as titles from posts having max(id) > 0 and sum(id) < 9",
+            "select json_arrayagg(1) as titles",
+        ] {
+            assert!(!nullable(sql), "{sql}");
+        }
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) >= 0",
+            "select json_arrayagg(title) as titles from posts having count(*) = 0 or max(id) > 0",
+            "select json_arrayagg(title) as titles from posts group by user_id with rollup having count(*) > 0",
+            "select json_arrayagg(1) as titles where false",
+        ] {
+            assert!(nullable(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_aggregate_in_json_is_as_null_as_its_argument_where_every_group_holds_a_row() {
+        // As 8.4 flags them: a column by its definition, an aggregate nullable.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let describe = |sql: &str| {
+            asked.borrow_mut().push(sql.to_string());
+            let text = sql.to_lowercase();
+            let list = text.trim_start_matches("select ").split(" from ").next().unwrap_or_default();
+            let column = |name: &str, code: u8, not_null: bool| json!({ "name": name, "type": code, "flags": u8::from(not_null) });
+            let columns: Vec<Value> = if list.starts_with("json_object") {
+                std::iter::once(column("doc", 245, false)).chain(list.ends_with(" as top").then(|| column("top", 3, false))).collect()
+            } else {
+                list.split(", ").map(|item| column(item, 3, item == "qty")).collect()
+            };
+            json!({ "columns": columns, "params": [] })
+        };
+        let fields = |sql: &str| {
+            asked.borrow_mut().clear();
+            analyzed_by(sql, &describe).columns[0].ty.short()
+        };
+        for (sql, qty, amt) in [
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales group by store", true, false),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales having count(amt) > 0", true, true),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales", false, false),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales group by store with rollup", false, false),
+            ("select json_object('q', min(qty) + 1, 'a', group_concat(qty)) as doc from sales group by store", false, false),
+        ] {
+            let read = fields(sql);
+            let nullable = |field: &str| read.split(", ").find(|f| f.contains(&format!("{field}: "))).is_some_and(|f| f.contains('?') || f.contains("any"));
+            assert_eq!((!nullable("q"), !nullable("a")), (qty, amt), "{sql}: {read}");
+        }
+        // One prepare answers for the plain columns and the document, and none is made for an
+        // argument the HAVING holds a value of.
+        fields("select json_object('q', sum(qty)) as doc, max(qty) as top from sales group by store");
+        assert_eq!(asked.borrow().iter().filter(|sql| !sql.contains('(')).collect::<HashSet<_>>().len(), 1);
+        fields("select json_object('a', sum(amt)) as doc from sales group by store having max(amt) > 0");
+        assert!(asked.borrow().iter().all(|sql| sql.contains('(')), "{:?}", asked.borrow());
     }
 
     #[test]

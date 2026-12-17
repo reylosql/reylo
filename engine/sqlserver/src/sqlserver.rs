@@ -59,7 +59,7 @@ type Deduced = Vec<Option<Described>>;
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The server deduces each use of a parameter on its own ([`UNDECLARED`]).
     crate::uses::analyze(sql, Dialect::Sqlserver, host, crate::uses::Typing::Apart, &|sql| {
-        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|_| None, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
     })
 }
 

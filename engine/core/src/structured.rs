@@ -76,6 +76,9 @@ pub struct Member {
     pub not_null: bool,
     /// `?`: a `not null` key the caller may leave out, so that the column's default applies.
     pub optional: bool,
+    /// In insert position on MySQL, the character set and collation of the column an ENUM or a SET
+    /// is stored in, which tell its labels apart, read from the catalog ([`stored_in`]).
+    pub collation: Option<(String, String)>,
     /// Byte offsets in the author's text: the whole member, its name and its type.
     pub span: (usize, usize),
     pub name_span: (usize, usize),
@@ -180,16 +183,15 @@ impl Server {
     pub fn of(rows: &[Vec<Value>]) -> Server {
         let Some(row) = rows.first() else { return Server::default() };
         let text = |k: usize| row.get(k).and_then(as_str).map(str::to_string);
-        // A name the expansion writes bare must be a plain collation name.
-        let plain = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        Server {
-            mariadb: text(0).is_some_and(|v| v.to_ascii_lowercase().contains("mariadb")),
-            collation: match (text(1), text(2)) {
-                (Some(cs), Some(co)) if plain(&cs) && plain(&co) => Some((cs, co)),
-                _ => None,
-            },
-        }
+        Server { mariadb: text(0).is_some_and(|v| v.to_ascii_lowercase().contains("mariadb")), collation: collation_of(text(1), text(2)) }
     }
+}
+
+/// A character set and its collation as the catalog names them, which the expansion writes bare, so
+/// each must be a plain name.
+fn collation_of(charset: Option<String>, collation: Option<String>) -> Option<(String, String)> {
+    let plain = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    charset.filter(plain).zip(collation.filter(plain))
 }
 
 /// Whether this pass rewrites the statement at all, without reading what it finds: a cheap test
@@ -1069,7 +1071,7 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
         if name.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("reylo.")) {
             return error(format!("The column list names `{name}`: a name under `reylo.` is the expansion's own. Name the column another way."), name_span.0, name_span.1);
         }
-        out.push(Member { name, ty, schema, not_null, optional, span, name_span, type_span });
+        out.push(Member { name, ty, schema, not_null, optional, collation: None, span, name_span, type_span });
     }
     Ok(out)
 }
@@ -1356,11 +1358,6 @@ fn bit_width(m: &Member, dialect: Dialect) -> Option<u64> {
     mysql_type(&m.ty).strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
 }
 
-/// MySQL's `BIT(n)`, typed as the MySQL engine types a table's: `n` bits, each a truth value.
-fn bits(width: u64) -> Type {
-    Type::new(Kind::Array(crate::types::ArrayType { size: Some(crate::types::Size::exact(width)), ..crate::types::ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit")
-}
-
 /// The JSON column type of a JSON member in each dialect's reader.
 fn json_type(member: &Member, dialect: Dialect) -> String {
     match dialect {
@@ -1392,6 +1389,12 @@ fn text_member(m: &Member) -> bool {
 fn bare_text(m: &Member) -> bool {
     let t = mysql_type(&m.ty);
     text_member(m) && !text_qualified(m) && !t.starts_with("enum") && !t.starts_with("set")
+}
+
+/// Whether a MySQL member is an ENUM or a SET that names no character set of its own.
+fn bare_labels(m: &Member) -> bool {
+    let t = mysql_type(&m.ty);
+    text_member(m) && !text_qualified(m) && (t.starts_with("enum") || t.starts_with("set"))
 }
 
 /// Whether a MySQL text member's type says more than its name and length or labels: a character
@@ -1648,6 +1651,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         "longtext".to_string()
                     } else if let Some((charset, collation)) = own(m).filter(|_| read) {
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
+                    } else if let Some((charset, collation)) = m.collation.as_ref().filter(|_| !read) {
+                        format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
                     } else if !read && explicit(m).is_some() {
                         format!("{} CHARACTER SET utf8mb4", m.ty)
                     } else {
@@ -1679,7 +1684,9 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 // column names none for would compare in the connection's, as in ON DUPLICATE KEY
                 // UPDATE, and one named on that column would clash with a table's column of another
                 // collation. A character set other than JSON's own would convert the JSON's text
-                // into it, and an ENUM's or a SET's labels are matched where the value is stored.
+                // into it. An ENUM's or a SET's column takes the table's column's own character set
+                // and collation instead (`stored_in`): JSON_TABLE keeps the first label its column's
+                // collation holds equal to the value, `m` for `M` in one that ignores case.
                 // Every other member passes through as the JSON_TABLE reads it, and is decoded in
                 // the list the insert writes, so ON DUPLICATE KEY UPDATE sees it as it always has.
                 w.push("(");
@@ -1866,9 +1873,11 @@ pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, 
 /// The analysis of a statement that may have structured parameters: what `inner` answers for the
 /// statement with each one expanded, read back in the author's text, with each parameter typed by
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
-/// cast to `nullable(…)`, which the caller may pass null for; `bare` is the analysis of the
-/// author's statement that only reports the diagnostics it is given.
-pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
+/// cast to `nullable(…)`, which the caller may pass null for; `declared` is the type the database
+/// gives a column declared as a member is written, where its describe of the expansion says less
+/// (a MySQL BIT, truth value or ENUM, a SQLite BOOLEAN), and None elsewhere; `bare` is the analysis
+/// of the author's statement that only reports the diagnostics it is given.
+pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
@@ -1930,6 +1939,14 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         }
         for (f, c) in found.iter_mut().zip(&columns) {
             f.copied = copies(f, c, dialect);
+        }
+    }
+    // On MySQL an insert's ENUM or SET is declared as the column it is stored in, a round later too.
+    if dialect == Dialect::Mysql {
+        for (f, t) in found.iter_mut().zip(&tables) {
+            if f.insert && f.members.iter().any(bare_labels) {
+                stored_in(f, &t.clone()?);
+            }
         }
     }
     let marked: Vec<String> = found.iter().filter(|f| f.nullable).map(|f| f.name.clone()).collect();
@@ -2017,11 +2034,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     // Binary data, whatever the reader's unhex() is typed: SQLite's analysis types
                     // no such call.
                     None if binary(m, dialect) => Type::bytes().named(m.ty.split('(').next().unwrap_or(&m.ty).trim()),
-                    // A MySQL BIT, which the probe's JSON_TABLE column is of no known type for.
-                    None => match bit_width(m, dialect) {
-                        Some(width) => bits(width),
-                        None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
-                    },
+                    None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -2242,6 +2255,8 @@ pub struct TableColumn {
     /// A Postgres view's column with no default of its own, where an insert that leaves it out
     /// takes the default of the view's table, which the catalog does not give with the view.
     pub inherited: bool,
+    /// On MySQL, a text column's character set and collation.
+    pub collation: Option<(String, String)>,
 }
 
 /// A Postgres column's default as SQL text (`pg_attribute a`, `pg_attrdef d`, `pg_type t` of the
@@ -2284,9 +2299,12 @@ pub const PG_TABLE_QUERY: &str = concat!(
 /// Every column of a SQLite table: its name and its schema.
 pub const SQLITE_TABLE_QUERY: &str = "select name, type, \"notnull\", dflt_value, pk, hidden, (select count(*) from pragma_table_xinfo(?1, ?2) where pk > 0) from pragma_table_xinfo(?1, ?2)";
 
-/// Every column of a MySQL table: its schema (the session's, when null) and its name.
+/// Every column of a MySQL table: its schema (the session's, when null) and its name. An ENUM or a
+/// SET always has a character set, and the catalog gives NULL where it is `binary`, so the query
+/// names that one.
 pub const MYSQL_TABLE_QUERY: &str = "select column_name, data_type, column_type, is_nullable = 'NO', \
-    column_default is not null or extra like '%auto_increment%', extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%' \
+    column_default is not null or extra like '%auto_increment%', extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%', \
+    if(data_type in ('enum', 'set'), coalesce(character_set_name, 'binary'), character_set_name), if(data_type in ('enum', 'set'), coalesce(collation_name, 'binary'), collation_name) \
     from information_schema.columns where table_schema = coalesce(?, database()) and table_name = ? order by ordinal_position";
 
 /// The same on MariaDB, where a JSON column is LONGTEXT with a `json_valid` CHECK MariaDB adds
@@ -2342,10 +2360,10 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
             .map(|r| match dialect {
                 Dialect::Postgres => {
                     let default = r.get(7).and_then(as_str).map(|e| copy_of(e, &text(r, 8), dialect));
-                    TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: flag(r, 6), default, inherited: flag(r, 9) }
+                    TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: flag(r, 6), default, inherited: flag(r, 9), collation: None }
                 }
                 Dialect::Clickhouse => unreachable!("ClickHouse's parameters carry their types, so its engine never runs this pass"),
-                Dialect::Mysql => TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: false, default: None, inherited: false },
+                Dialect::Mysql => TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: false, default: None, inherited: false, collation: collation_of(r.get(6).and_then(as_str).map(str::to_string), r.get(7).and_then(as_str).map(str::to_string)) },
                 Dialect::Sqlserver => unreachable!("SQL Server refuses rows(…) and row(…) before the pass reads them (analyze)"),
                 Dialect::Sqlite => {
                     let declared = text(r, 1);
@@ -2359,7 +2377,7 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
                         Some(Value::String(e)) => Some(copy_of(e, "", dialect)),
                         Some(other) => Some(copy_of(&other.to_string(), "", dialect)),
                     };
-                    TableColumn { name: text(r, 0), base: declared.clone(), written: declared, not_null: flag(r, 2), has_default: default.is_some() || rowid, generated: hidden == 2 || hidden == 3, always: false, default, inherited: false }
+                    TableColumn { name: text(r, 0), base: declared.clone(), written: declared, not_null: flag(r, 2), has_default: default.is_some() || rowid, generated: hidden == 2 || hidden == 3, always: false, default, inherited: false, collation: None }
                 }
             })
             .collect(),
@@ -2421,6 +2439,14 @@ pub fn copies(f: &Found, columns: &[TableColumn], dialect: Dialect) -> Option<Ve
         return None;
     }
     Some(f.members.iter().map(|m| if m.omittable() { column_of(columns, &m.name, dialect).and_then(|c| c.default.clone()) } else { None }).collect())
+}
+
+/// Gives each ENUM and SET of an insert's column list the character set and collation of the column
+/// it is stored in, from `columns`, the catalog's columns of the table.
+fn stored_in(f: &mut Found, columns: &[TableColumn]) {
+    for m in f.members.iter_mut().filter(|m| bare_labels(m)) {
+        m.collation = column_of(columns, &m.name, Dialect::Mysql).and_then(|c| c.collation.clone());
+    }
 }
 
 /// The column named `name`, as the dialect compares names.
@@ -2801,13 +2827,11 @@ mod tests {
     }
 
     #[test]
-    fn a_mysql_bit_member_is_typed_by_its_width_as_written() {
+    fn a_read_takes_a_mysql_bit_member_at_its_width_and_in_whole_bytes() {
         let f = one("select * from :p::rows(a bit, b BIT (8), c bit(64), d bigint, e varbinary(8)) as p", Dialect::Mysql);
         let widths: Vec<Option<u64>> = f.members.iter().map(|m| bit_width(m, Dialect::Mysql)).collect();
         assert_eq!(widths, [Some(1), Some(8), Some(64), None, None]);
         assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
-        let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
-        assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
         // A read takes a BIT member at its own width, which refuses a value past it, and compares
         // it in whole bytes; an insert takes it as written.
         let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
@@ -3080,12 +3104,12 @@ mod tests {
                 seen.borrow_mut().push(s.to_string());
                 Some(crate::analysis::bare_of(s, dialect, Vec::new()))
             };
-            if let Some(a) = analyze(sql, dialect, &host, &inner, &|d| crate::analysis::bare_of(sql, dialect, d)) {
+            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
                 return (a, seen.into_inner());
             }
             for need in host.needs() {
                 if let Need::Query { id, sql: q, .. } = need {
-                    let answer = if q.contains("pg_attribute") || q.contains("pragma_table_xinfo") { rows.clone() } else { Vec::new() };
+                    let answer = if q.contains("pg_attribute") || q.contains("pragma_table_xinfo") || q.contains("information_schema.columns") { rows.clone() } else { Vec::new() };
                     answers.insert(id, Answer::Rows { rows: answer });
                 }
             }
@@ -3152,7 +3176,7 @@ mod tests {
                     }
                     Some(a)
                 };
-                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
+                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
                     return a;
                 }
                 for need in host.needs() {
@@ -3172,6 +3196,23 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_inserts_labels_are_read_in_the_collation_of_the_column_they_are_stored_in() {
+        use serde_json::json;
+        let column = |name: &str, ty: &str, charset: &str, collation: &str| vec![json!(name), json!(ty.split('(').next()), json!(ty), json!(1), json!(0), json!(0), json!(charset), json!(collation)];
+        let rows = vec![column("e", "enum('m','M')", "utf8mb4", "utf8mb4_bin"), column("S", "set('a','b')", "latin1", "latin1_swedish_ci"), column("q", "enum('a\"b','A\"b')", "utf8mb4", "utf8mb4_bin"), column("b", "enum('m','M')", "binary", "binary"), column("v", "varchar(9)", "latin1", "latin1_bin")];
+        let of = |sql: &str| drive(sql, Dialect::Mysql, rows.clone()).1.last().unwrap().clone();
+        for kind in ["row", "rows"] {
+            let insert = of(&format!("insert into t :p::{kind}(e enum('m','M') not null, s set('a','b') not null, q enum('a\"b','A\"b') not null, b enum('m','M') not null, v varchar(9) not null)"));
+            for declared in ["`e` enum('m','M') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`s` set('a','b') CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH", "`q` enum('a\"b','A\"b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH", "`b` enum('m','M') CHARACTER SET binary COLLATE binary PATH", "`v` varchar(9) PATH"] {
+                assert!(insert.contains(declared), "{declared} in {insert}");
+            }
+        }
+        // A type that names its character set is kept as written, and so is a read's, which is stored in no one column.
+        assert!(of("insert into t :p::rows(e enum('m','M') binary not null)").contains("`e` enum('m','M') binary PATH"));
+        assert!(of("insert into t (e) select r.e from :p::rows(e enum('m','M') not null) r").contains("`e` enum('m','M') PATH"));
+    }
+
+    #[test]
     fn a_default_is_copied_by_each_databases_rules() {
         // Postgres: cast to the column's type without its modifiers, which the column applies.
         assert_eq!(copy_of("CURRENT_USER", "text", Dialect::Postgres), "(CURRENT_USER)::text");
@@ -3187,7 +3228,7 @@ mod tests {
         let found = find(sql, Dialect::Postgres, &Server::default()).unwrap();
         let columns: Vec<TableColumn> = rows
             .iter()
-            .map(|r| TableColumn { name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true })
+            .map(|r| TableColumn { name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true, collation: None })
             .collect();
         let fields: Vec<Field> = found[0].members.iter().map(|m| Field { optional: m.omittable(), ..Field::new(m.name.clone(), Type::string().named("text"), !m.not_null) }).collect();
         let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
@@ -3199,7 +3240,7 @@ mod tests {
     fn a_member_written_as_its_columns_domain_or_quoted_type_is_the_columns_type() {
         let sql = "insert into t :a::rows(d dom_t not null, s \"Status\" not null)";
         let found = find(sql, Dialect::Postgres, &Server::default()).unwrap();
-        let column = |name: &str, base: &str, written: &str| TableColumn { name: name.into(), base: base.into(), written: written.into(), not_null: true, has_default: false, generated: false, always: false, default: None, inherited: false };
+        let column = |name: &str, base: &str, written: &str| TableColumn { name: name.into(), base: base.into(), written: written.into(), not_null: true, has_default: false, generated: false, always: false, default: None, inherited: false, collation: None };
         let columns = vec![column("d", "text", "text"), column("s", "Status", "\"Status\"")];
         let named = |name: &str| Type::string().named(name);
         let fields: Vec<Field> = vec![

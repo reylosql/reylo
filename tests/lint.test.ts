@@ -402,6 +402,26 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
   }
 });
 
+test("lint plans no MySQL statement whose plan would take a lock or set a variable, and says so", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_lint_claim", "create table calls (id bigint primary key, status varchar(20) not null)");
+  try {
+    const root = mkdtempSync(join(tmpdir(), "reylo-lint-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+    mkdirSync(join(root, "q"));
+    // MySQL's optimizer evaluates the GET_LOCK as it plans, before anything runs.
+    writeFileSync(join(root, "q/claim.sql"), "select id from calls where status = :status and get_lock('reylo_lint_claim', 0) = 1\n");
+    writeFileSync(join(root, "q/pending.sql"), "select id from calls where status = :status\n");
+    const found = lint(root, ["q"]);
+    assert.equal(found.status, 1, found.err);
+    assert.ok(found.out.startsWith("» MySQL stopped planning q/claim.sql before it began: planning runs some of its calls, which would leave a lock or a variable on the session or reach past the database\n"), found.out);
+    assert.ok(found.out.includes("q/pending.sql:1:16: MySQL reads every row of calls: no index serves its filter on status\n"), found.out);
+    assert.ok(found.out.endsWith("✗ Missing indexes: 1 of 2 statements reads every row of a table\n"), found.out);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("lint reads MySQL's plan, and reports a full scan only where no index MySQL could use starts with the condition's column", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_lint", "create table workspaces (id bigint primary key, name varchar(100) not null); create table calls (id bigint primary key, workspace_id bigint not null, status varchar(20) not null, at datetime not null, index (workspace_id, at))");
   try {

@@ -92,6 +92,7 @@ const routes = (command: 'build' | 'serve') => {
   // /llms.txt and sitemap; the pages, their Markdown and their link previews are routed here, at
   // their own addresses.
   ...docsRoutes({ page: false, markdown: false, llms: 'routes/llms.ts', sitemap: 'routes/sitemap.ts', og: false }),
+  route('search.json', 'routes/search.ts'),
   route('opengraph-image.png', 'routes/opengraph-image.tsx'),
   route('migrate/opengraph-image.png', 'routes/migrate-opengraph-image.tsx'),
   // Each docs page's link preview, its title on Darjeeling's card (docs.config.ts), at

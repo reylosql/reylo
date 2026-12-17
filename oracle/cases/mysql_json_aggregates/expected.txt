@@ -1,0 +1,28 @@
+arrayagg_over_groups.sql: many () -> { o: json number(decimal)[] }
+beside_columns.sql: many () -> { store: int, total: decimal, o: json { total: number(decimal), ids: int32[] } }
+beside_wildcard.sql: many () -> { id: int, name: varchar(≤20), o: json { total: number(decimal), paid: number(decimal)? } }
+bits.sql: many () -> { o: json { b: string(/^base64:type[0-9]+:/), any: uint64 } }
+derived.sql: many () -> { o: json? }
+distinct_argument.sql: many () -> { o: json { kinds: number(decimal), paid: number(decimal)? } }
+expression_argument.sql: many () -> { o: json { value: number(decimal), next: int64? } }
+grouped.sql: many () -> { o: json { total: number(decimal), mean: number(decimal), low: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), high: number(double), paid: number(decimal)?, n: int64 } }
+guarded.sql: many () -> { o: json { paid: number(decimal), total: number(decimal) } }
+having_row.sql: many () -> { o: json { total: number(decimal), paid: number(decimal)? } }
+having_value.sql: many () -> { o: json { paid: number(decimal), top: number(decimal) } }
+json_null.sql: many () -> { o: json { d: any } }
+left_joined.sql: many () -> { o: json { name: string, total: number(decimal)?, last: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } }
+left_joined_tested.sql: many () -> { o: json { name: string, total: number(decimal) } }
+merged_constant.sql: many () -> { o: json { m: int32? } }
+nested.sql: many () -> { o: json { range: { low: int32, high: int32 }, ids: ({ id: int32, amt: number(decimal)? })[] } }
+no_from.sql: one () -> { o: json { n: number(decimal), x: any } }
+outer_aggregate.sql: many () -> { o: json? }
+parameter.sql: many (p: int32) -> { o: json { p: int64?, total: number(decimal) } }
+rollup.sql: many () -> { o: json { store: any, total: any } }
+scalar_subquery.sql: many () -> { id: int, o: json { total: number(decimal)? } }
+scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: number(decimal)? }? }
+ungrouped.sql: one () -> { o: json { total: number(decimal)? } }
+union_arms.sql: many () -> { o: json? }
+volatile_view.sql: many () -> { o: json { paid: number(decimal)? } }
+where_tested.sql: many () -> { o: json { paid: number(decimal) } }
+window.sql: many () -> { o: json { running: number(decimal)?, own: number(decimal) } }
+with_left_joined.sql: many () -> { id: int, o: json? }

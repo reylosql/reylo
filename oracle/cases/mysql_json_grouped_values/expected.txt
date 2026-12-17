@@ -70,7 +70,11 @@ rollup_correlated.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: i
 rollup_count.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64? }? }
 rollup_cte_outer.sql: many () -> { o: json { k: int64?, c: int64 }? }
 rollup_derived_outer.sql: many () -> { o: json { k: int64?, c: int64 }? }
+rollup_guarded_aggregate.sql: many () -> { id: int | bigint?, o: json { a: int32?[] }? }
+rollup_key_literal.sql: many () -> { o: json { k: (boolean | int64)?, n: string? }? }
+rollup_key_literal_alias.sql: many () -> { t: boolean(true)?, o: json { k: (boolean | int64)? }? }
 rollup_key_subquery.sql: many () -> { o: json int32?[]?, n: bigint }
+rollup_key_truth_strict.sql: many () -> { o: json { k: (boolean | int64)?, t: string? }? }
 rollup_max_outer.sql: many () -> { id: int | bigint?, o: json { m: int64?, c: int64? }? }
 rollup_mid_level.sql: one () -> { o: json { k: int32?, c: int64? }? }
 rollup_nested_object.sql: many () -> { id: int | bigint?, o: json { o: { k: int32? }?, c: int64? }? }
@@ -84,6 +88,9 @@ rollup_sub_no_agg.sql: one () -> { o: json { t: string? }? }
 rollup_three_levels.sql: many () -> { id: int | bigint?, o: json { k: int32?, x: int32?, c: int64?, a: int32?[] }? }
 rollup_top.sql: many () -> { o: json { t: any, c: any, a: any[]?, m: any } }
 rollup_top_arrayagg.sql: many () -> { o: json { t: string?, a: int32[]? } }
+rollup_truth_aggregated.sql: many () -> { o: json ({ k: boolean })[]? }
+rollup_truth_not_key.sql: many () -> { o: json { k: (boolean | int64)?, l: (boolean | int64)? }? }
+rollup_truth_total.sql: many () -> { o: json { total: (boolean | int64)?, user: int32?, kind: (boolean | int64)? }? }
 rollup_ungrouped_arrayagg.sql: many () -> { id: int | bigint?, o: json { k: int32?, a: int32?[]? }? }
 rollup_window_in_object.sql: many () -> { user_id: int | bigint?, o: json { w: int32?[] } }
 rollup_window_items.sql: many () -> { user_id: int | bigint?, w: json int32?[] }

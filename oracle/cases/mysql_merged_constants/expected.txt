@@ -10,9 +10,12 @@ inner_join_on.sql: many () -> { id: int, user_id: int?, m: bigint | int?, w: int
 is_null_folded.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 isnull_call.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 joined_inside.sql: many () -> { id: int, m: bigint | int? }
+lateral_around.sql: many () -> { id: int, m: bigint | int? }
+lateral_around_time.sql: many () -> { id: int, m: text? }
 lateral_bare.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 lateral_maybe_own.sql: many () -> { id: int, m: bigint | int? }
 lateral_nested.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
+lateral_own.sql: many () -> { id: int, m: text(≤65535) }
 lateral_with.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 listed_space.sql: many () -> { id: int,  v: int?, v: bigint | int? }
 literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
@@ -22,15 +25,19 @@ outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
 parameter.sql: many (m: int32) -> { id: int, user_id: int?, m: bigint? }
 parenthesized.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 passed_through.sql: many () -> { id: int, user_id: int, m: text(≤65535) }
+rebound_view.sql: many () -> { id: int, x: bigint | int? }
+rebound_with.sql: many () -> { id: int, x: bigint | int? }
 select_all.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 spaced_alias.sql: many () -> { id: int, v: bigint | int? }
 starred_unnamed.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 subquery.sql: many () -> { id: int, user_id: int?, m: bigint? }
 unnamed_column.sql: many () -> { id: int, m: bigint | int? }
+value_for_null_row.sql: many () -> { id: int, user_id: int?, day: text? }
 view.sql: many () -> { id: int, user_id: int | bigint?, label: varchar? }
 view_column_list.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
 view_column_list_bare.sql: many () -> { id: int, user_id: int | bigint?, m: bigint | int? }
 view_reads_rows.sql: many () -> { id: int, user_id: int | bigint, size: bigint }
+view_value_for_null_row.sql: many () -> { id: int, user_id: int | bigint?, day: text? }
 volatile.sql: many () -> { id: int, v: int | bigint? }
 windowed.sql: many () -> { id: int, user_id: int, m: bigint }
 windowed_case.sql: many () -> { id: int, user_id: int, m: int }

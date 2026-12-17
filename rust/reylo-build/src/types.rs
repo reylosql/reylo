@@ -441,24 +441,18 @@ impl Types {
 
     /// A parameter's Rust type, `Option` where it may be null; text is borrowed, a `&'a str`.
     pub fn param(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<(Shape, bool)> {
-        self.param_with_members(t, nullable, label, &[])
-    }
-
-    /// A parameter's Rust type, with the structured column list's written types where the parameter
-    /// is a `::row(…)` or `::rows(…)`.
-    pub fn param_with_members(&mut self, t: &Type, nullable: bool, label: &str, members: &[reylo_engine_core::api::Member]) -> syn::Result<(Shape, bool)> {
         // Whether the row derives `Serialize` turns on its columns alone.
         let serialize = self.serialize;
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
-            (self.param_value(t, label, members)?, false)
+            (self.param_value(t, label)?, false)
         };
         self.serialize = serialize;
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
     }
 
-    fn param_value(&mut self, t: &Type, label: &str, members: &[reylo_engine_core::api::Member]) -> syn::Result<Shape> {
+    fn param_value(&mut self, t: &Type, label: &str) -> syn::Result<Shape> {
         let based = self.based(t);
         let t: &Type = &based;
         // A structured parameter (`::row(…)` or `::rows(…)`): an unlabeled `Kind::Struct`, or an
@@ -466,12 +460,12 @@ impl Types {
         if t.label.is_none() {
             match &t.kind {
                 Kind::Struct(s) => {
-                    let ident = self.row_struct(s, label, members)?;
+                    let ident = self.row_struct(s, label)?;
                     return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Structured { many: false }, enumeration: None });
                 }
                 Kind::Array(a) if a.element.ty.label.is_none() => {
                     if let Kind::Struct(s) = &a.element.ty.kind {
-                        let ident = self.row_struct(s, &names::singular(label), members)?;
+                        let ident = self.row_struct(s, &names::singular(label))?;
                         return Ok(Shape::Leaf { ty: quote!(::std::vec::Vec<#ident>), leaf: Leaf::Structured { many: true }, enumeration: None });
                     }
                 }
@@ -502,7 +496,7 @@ impl Types {
         let t: &Type = &based;
         if at == Use::StructField && t.label.is_none() {
             if let Kind::Struct(s) = &t.kind {
-                let ident = self.row_struct(s, label, &[])?;
+                let ident = self.row_struct(s, label)?;
                 return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Plain, enumeration: None });
             }
         }
@@ -1408,13 +1402,13 @@ impl Types {
     /// A `::row(…)` or `::rows(…)` parameter's struct: one field per member of `s`, with `rename`
     /// keeping the SQL key, `skip_serializing_if` omitting a `?` non-null default when `None`, and
     /// `serialize_with` where the dialect's JSON reader expects a specific wire form.
-    fn row_struct(&mut self, s: &reylo_engine_core::types::StructType, label: &str, members: &[reylo_engine_core::api::Member]) -> syn::Result<Ident> {
+    fn row_struct(&mut self, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
         let mut seen: HashMap<String, String> = HashMap::new();
         let mut fields = Vec::with_capacity(s.fields.len());
-        for (idx, f) in s.fields.iter().enumerate() {
+        for f in &s.fields {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s member {:?} is no Rust field name: rename it", f.name)))?;
             if let Some(other) = seen.insert(field.to_string(), f.name.clone()) {
                 return Err(syn::Error::new(self.span, format!("{label}'s members {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
@@ -1426,9 +1420,8 @@ impl Types {
                     format!("{label}'s member {}? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", f.name),
                 ));
             }
-            let written = members.get(idx).map(|m| m.written.as_str()).unwrap_or("");
-            let field_ty = self.resolve_structured_member_type(&f.ty, written);
-            let shape = self.value(&field_ty, &f.name, Use::StructField)?;
+            let field_ty = &f.ty;
+            let shape = self.value(field_ty, &f.name, Use::StructField)?;
             let ty = if (f.nullable || f.optional) && !matches!(shape, Shape::Option(_)) {
                 let inner = shape.ty();
                 quote!(::core::option::Option<#inner>)
@@ -1436,7 +1429,7 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            let wire = self.field_wire(&field_ty);
+            let wire = self.field_wire(field_ty);
             let mut attrs = vec![quote!(rename = #key)];
             if omit {
                 attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
@@ -1454,36 +1447,6 @@ impl Types {
             pub struct #ident { #(#fields,)* }
         ));
         Ok(ident)
-    }
-
-    /// Restores a structured parameter member's declared semantics when the dialect's probe SELECT
-    /// loses them: SQLite `CAST(… AS boolean)` carries NUMERIC affinity, and MySQL `JSON_TABLE`
-    /// strips `boolean`/`tinyint(1)` to `tinyint` and reports `enum(…)` as `varchar` without its
-    /// labels. The engine types a `bit(N)` member itself (engine/core `structured.rs`).
-    fn resolve_structured_member_type<'a>(&self, ty: &'a Type, written: &str) -> Cow<'a, Type> {
-        let written = written.trim();
-        if written.is_empty() {
-            return Cow::Borrowed(ty);
-        }
-        match self.dialect {
-            Dialect::Sqlite => {
-                if is_bool(written) && matches!(ty.kind, Kind::Union(_)) {
-                    return Cow::Owned(Type::boolean());
-                }
-            }
-            Dialect::Mysql => {
-                if is_mysql_bool(written) && matches!(ty.kind, Kind::Integer(_)) {
-                    return Cow::Owned(Type::boolean());
-                }
-                if matches!(ty.kind, Kind::String(_)) {
-                    if let Some(labels) = parse_mysql_enum_labels(written) {
-                        return Cow::Owned(Type::string_of(labels).named("enum"));
-                    }
-                }
-            }
-            Dialect::Postgres => {}
-        }
-        Cow::Borrowed(ty)
     }
 
     /// The `serialize_with` function a field of a `::row`/`::rows` struct needs so its JSON matches
@@ -1601,20 +1564,11 @@ impl Types {
         if members.iter().any(|m| matches!(m, SchemaMember::Kind("string", _))) {
             members.retain(|m| !matches!(m, SchemaMember::Literals(values) if values.iter().all(|v| v.is_string())));
         }
-        // serde_json reads a number with a fraction as an f64, which rounds a decimal, beside the
-        // text of its NaN or narrowed to values too.
-        if holds_decimal(schema) {
-            return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
-        }
-        // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
-        // a sum: serde_json's Number, which holds either as it is written.
-        if let [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] = members.as_slice() {
-            return Ok(Some((quote!(::reylo::serde_json::Number), null)));
-        }
-        let [member] = members.as_slice() else { return Ok(None) };
-        let ty = match member {
-            SchemaMember::Any => None,
-            SchemaMember::Literals(values) => {
+        let ty = match members.as_slice() {
+            // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
+            // a sum: serde_json's Number, which holds either as it is written.
+            [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] => Some(quote!(::reylo::serde_json::Number)),
+            [SchemaMember::Literals(values)] => {
                 if values.iter().all(|v| v.is_string()) {
                     Some(quote!(::std::string::String))
                 } else if values.iter().all(|v| v.is_i64()) {
@@ -1629,13 +1583,12 @@ impl Types {
                     None
                 }
             }
-            SchemaMember::Kind("string", _) => Some(quote!(::std::string::String)),
-            SchemaMember::Kind("integer", m) => Some(integer_type(m)),
-            SchemaMember::Kind("number", _) => Some(quote!(f64)),
-            SchemaMember::Kind("boolean", _) => Some(quote!(bool)),
+            [SchemaMember::Kind("string", _)] => Some(quote!(::std::string::String)),
+            [SchemaMember::Kind("integer", m)] => Some(integer_type(m)),
+            [SchemaMember::Kind("number", _)] => Some(quote!(f64)),
+            [SchemaMember::Kind("boolean", _)] => Some(quote!(bool)),
             // A tuple has no one element type.
-            SchemaMember::Kind("array", m) if m.contains_key("prefixItems") => None,
-            SchemaMember::Kind("array", m) => {
+            [SchemaMember::Kind("array", m)] if !m.contains_key("prefixItems") => {
                 let element = match m.get("items") {
                     Some(items) => self.schema_value(items, &format!("{label}_item"))?,
                     None => None,
@@ -1643,10 +1596,25 @@ impl Types {
                 let element = element.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
                 Some(quote!(::std::vec::Vec<#element>))
             }
-            SchemaMember::Kind("object", m) => self.schema_object(m, label)?,
-            SchemaMember::Kind(..) => None,
+            [SchemaMember::Kind("object", m)] => self.schema_object(m, label)?,
+            // Any value, or one of several kinds.
+            _ => None,
         };
+        // An array's or an object's type reads each value inside it as that value's own, which refuses
+        // a decimal under its name.
+        if ty.is_none() || !matches!(members.as_slice(), [SchemaMember::Kind("array" | "object", _)]) {
+            self.reads_exactly(schema, label)?;
+        }
         Ok(ty.map(|ty| (ty, null)))
+    }
+
+    /// Refuses a value read whole, as one number or as any JSON, that may hold a decimal: serde_json
+    /// reads a number with a fraction as an f64, which rounds it.
+    fn reads_exactly(&self, schema: &serde_json::Value, label: &str) -> syn::Result<()> {
+        if holds_decimal(schema) {
+            return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
+        }
+        Ok(())
     }
 
     /// An object a JSON Schema describes: a struct of its properties, each one the object may
@@ -1685,6 +1653,7 @@ impl Types {
             });
         }
         if !closed {
+            self.reads_exactly(additional, &format!("{label}_value"))?;
             let mut rest = String::from("additional_properties");
             while idents.contains(&rest) {
                 rest.push('_');
@@ -1811,11 +1780,14 @@ fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 
     }
 }
 
-/// Whether a value `schema` describes may be a decimal: a number of the format `decimal`, its
-/// values listed or not, or an `anyOf` member that may be one.
+/// Whether a value `schema` describes may be a decimal, a number of the format `decimal`, or hold one
+/// at any depth: in a union's members, an array's items or an object's values.
 fn holds_decimal(schema: &serde_json::Value) -> bool {
     let decimal = schema.get("format").and_then(|f| f.as_str()) == Some("decimal") && schema.get("type").is_some_and(|t| t == "number" || t.as_array().is_some_and(|ts| ts.iter().any(|t| t == "number")));
-    decimal || schema.get("anyOf").and_then(|a| a.as_array()).is_some_and(|members| members.iter().any(holds_decimal))
+    let lists = ["anyOf", "prefixItems"].into_iter().filter_map(|key| schema.get(key)?.as_array()).flatten();
+    let values = schema.get("properties").and_then(|p| p.as_object()).into_iter().flat_map(|p| p.values());
+    let rest = ["items", "additionalProperties"].into_iter().filter_map(|key| schema.get(key));
+    decimal || lists.chain(values).chain(rest).any(holds_decimal)
 }
 
 /// The kinds `schema` admits, an `anyOf`'s and a `type` list's each one, into `members`, and
@@ -2122,77 +2094,6 @@ fn is_date(declared: &str) -> bool {
 fn is_bool(declared: &str) -> bool {
     let d = declared.trim().to_ascii_lowercase();
     d == "bool" || d == "boolean"
-}
-
-/// Whether a MySQL structured member is declared as a truth value (`bool`, `boolean`, `tinyint(1)`).
-fn is_mysql_bool(written: &str) -> bool {
-    let lower: String = written.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
-    matches!(lower.as_str(), "bool" | "boolean" | "tinyint(1)")
-}
-
-/// Parses the labels of a MySQL `enum('a', 'b', …)` column type, preserving case and unescaping
-/// doubled quotes and backslash escapes.
-fn parse_mysql_enum_labels(written: &str) -> Option<Vec<String>> {
-    let s = written.trim();
-    if s.len() < 4 || !s[..4].eq_ignore_ascii_case("enum") {
-        return None;
-    }
-    let rest = s[4..].trim_start().strip_prefix('(')?;
-    let mut chars = rest.chars().peekable();
-    let mut labels = Vec::new();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            chars.next();
-        }
-        let quote = match chars.peek().copied() {
-            Some(q @ ('\'' | '"')) => {
-                chars.next();
-                q
-            }
-            _ => return None,
-        };
-        let mut label = String::new();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            if c == quote {
-                if chars.peek() == Some(&quote) {
-                    chars.next();
-                    label.push(quote);
-                } else {
-                    closed = true;
-                    break;
-                }
-            } else if c == '\\' {
-                let esc = chars.next()?;
-                match esc {
-                    '0' => label.push('\0'),
-                    'b' => label.push('\x08'),
-                    'n' => label.push('\n'),
-                    'r' => label.push('\r'),
-                    't' => label.push('\t'),
-                    'Z' => label.push('\x1a'),
-                    '%' => label.push_str("\\%"),
-                    '_' => label.push_str("\\_"),
-                    other => label.push(other),
-                }
-            } else {
-                label.push(c);
-            }
-        }
-        if !closed {
-            return None;
-        }
-        labels.push(label);
-        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            chars.next();
-        }
-        match chars.next()? {
-            ',' => continue,
-            ')' => break,
-            _ => return None,
-        }
-    }
-    (!labels.is_empty()).then_some(labels)
 }
 
 #[cfg(test)]
@@ -2545,6 +2446,45 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_read_as_any_json_is_refused_wherever_it_stands() {
+        let decimal = json!({ "type": "number", "format": "decimal" });
+        let text = json!({ "type": "string" });
+        let tuple = |item: &serde_json::Value| json!({ "type": "array", "prefixItems": [text, item], "items": false, "minItems": 2 });
+        let object = |key: &str, value: &serde_json::Value, rest: serde_json::Value| json!({ "type": "object", "properties": { key: value }, "required": [key], "additionalProperties": rest });
+        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
+        // The innermost value with a name of its own is the one refused.
+        for (schema, label) in [
+            (tuple(&decimal), "c"),
+            (tuple(&tuple(&decimal)), "c"),
+            (tuple(&json!({ "type": ["number", "null"], "format": "decimal" })), "c"),
+            (tuple(&json!({ "type": "array", "items": decimal })), "c"),
+            (tuple(&object("price", &decimal, json!(false))), "c"),
+            (tuple(&json!({ "type": "object", "additionalProperties": decimal })), "c"),
+            (json!({ "type": "array", "items": tuple(&decimal) }), "c_item"),
+            (object("pair", &tuple(&decimal), json!(false)), "c_pair"),
+            (json!({ "anyOf": [object("price", &decimal, json!(false)), { "type": "null" }] }), "c_price"),
+            (object("--", &decimal, json!(false)), "c"),
+            (json!({ "type": "object", "properties": { "a-b": text, "a_b": decimal }, "required": ["a-b", "a_b"], "additionalProperties": false }), "c"),
+            (object("name", &text, decimal.clone()), "c_value"),
+            (json!({ "anyOf": [object("price", &decimal, json!(false)), { "type": "string" }] }), "c"),
+            (json!({ "anyOf": [{ "type": "array", "items": decimal }, object("name", &text, json!(false))] }), "c"),
+        ] {
+            assert!(refused(schema.clone()).starts_with(&format!("{label} holds a decimal inside JSON")), "{schema}: {}", refused(schema.clone()));
+        }
+        // Only a schema's own positions are read, never a listed value that looks like one.
+        for schema in [
+            tuple(&json!({ "type": "number", "format": "double" })),
+            tuple(&json!({ "type": "integer", "format": "int64" })),
+            tuple(&text),
+            tuple(&json!({})),
+            json!({ "enum": ["a", { "type": "number", "format": "decimal" }] }),
+            object("--", &text, json!(true)),
+        ] {
+            assert_eq!(checked(schema.clone()).0, "::reylo::serde_json::Value", "{schema}");
+        }
+    }
+
+    #[test]
     fn structured_parameters_generate_structs_with_dialect_wire_codecs() {
         use reylo_engine_core::types::{Field, Slot};
         let on = Options {
@@ -2684,37 +2624,30 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::vec::Vec<::core::option::Option<::std::string::String>>"), "{all}");
         assert!(all.contains("#[serde(rename=\"docs\",serialize_with=\"::reylo::__private::pg_json_array_wire\")]pubdocs:::core::option::Option<::std::vec::Vec<::core::option::Option<::reylo::serde_json::Value>>>"), "{all}");
 
-        // SQLite `boolean` probe loses BOOLEAN to NUMERIC union; member.written restores `bool`.
+        // A SQLite `boolean` member, which the engine names by its declaration, as a BOOLEAN column.
         let sqlite_bool_rows = Type::array(Slot::non_null(Type::structure(vec![
-            Field { optional: true, ..Field::new("active", Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named("NUMERIC"), false) },
+            Field { optional: true, ..Field::new("active", Type::union(vec![Type::integer(64), Type::double(), Type::string(), Type::bytes()]).named("boolean"), false) },
         ])));
-        let sqlite_members = vec![reylo_engine_core::api::Member { written: "boolean".into(), schema: None }];
         let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
-        types.param_with_members(&sqlite_bool_rows, false, "users", &sqlite_members).unwrap();
+        types.param(&sqlite_bool_rows, false, "users").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains("#[serde(rename=\"active\",skip_serializing_if=\"::core::option::Option::is_none\")]pubactive:::core::option::Option<bool>"), "{all}");
 
-        // MySQL JSON_TABLE loses boolean and enum(...) labels; member.written restores them. A
-        // bit(N) member comes typed as its BIT from the engine.
+        // MySQL members as the engine types them: a truth value as a TINYINT(1), a BIT as its bits,
+        // an ENUM with its labels.
         let bit = |width: u64| {
             let array = reylo_engine_core::types::ArrayType { size: Some(reylo_engine_core::types::Size::exact(width)), ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::boolean())) };
             Type { kind: Kind::Array(array), ..Type::boolean() }.named("bit")
         };
         let mysql_probe_rows = Type::array(Slot::non_null(Type::structure(vec![
-            Field::new("active", Type::integer(8).named("tinyint"), false),
+            Field::new("active", Type::integer(8).named("tinyint(1)"), false),
             Field::new("flag", bit(1), false),
             Field::new("flags", bit(8), true),
-            Field::new("status", Type::string().named("varchar"), false),
+            Field::new("status", Type::string_of(vec!["new".into(), "gone".into()]).named("enum"), false),
         ])));
-        let mysql_members = vec![
-            reylo_engine_core::api::Member { written: "boolean".into(), schema: None },
-            reylo_engine_core::api::Member { written: "bit(1)".into(), schema: None },
-            reylo_engine_core::api::Member { written: "bit(8)".into(), schema: None },
-            reylo_engine_core::api::Member { written: "enum('new', 'gone')".into(), schema: None },
-        ];
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
-        types.param_with_members(&mysql_probe_rows, false, "users", &mysql_members).unwrap();
+        types.param(&mysql_probe_rows, false, "users").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains("#[serde(rename=\"active\",serialize_with=\"::reylo::__private::mysql_wire\")]pubactive:bool"), "{all}");
@@ -2722,7 +2655,6 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"flags\")]pubflags:::core::option::Option<u64>"), "{all}");
         assert!(all.contains("#[serde(rename=\"status\")]pubstatus:Status"), "{all}");
         assert!(all.contains("pubenumStatus{New,Gone,}"), "{all}");
-        assert_eq!(parse_mysql_enum_labels(r#"enum('a\%b', 'c\_d', 'it''s')"#), Some(vec![r"a\%b".into(), r"c\_d".into(), "it's".into()]));
     }
 
     #[test]

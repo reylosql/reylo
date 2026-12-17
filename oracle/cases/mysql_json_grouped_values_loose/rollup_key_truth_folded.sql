@@ -1,0 +1,1 @@
+select (select json_object('k', p.title = 'a')) as o, (select json_object('k', p.title = 'a') from dual) as d, (select json_object('k', q.title = 'a') from posts q where q.id = 1) as kept from posts p group by p.title = 'a' with rollup

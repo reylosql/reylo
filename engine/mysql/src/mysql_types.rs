@@ -98,6 +98,70 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
     Some(labels)
 }
 
+/// The type MySQL gives a column declared as a structured parameter's member is written, where the
+/// prepare's describe of the expansion's JSON_TABLE column says less: a BIT, of no known type where
+/// a derived table computes it ([`crate::mysql`]), a truth value (`bool`, `boolean`, `tinyint(1)`),
+/// which it describes as a TINYINT, and an ENUM, which it describes as text without its labels.
+/// None for every other type.
+pub(crate) fn member_type(written: &str) -> Option<Type> {
+    let t: String = written.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
+    if t == "bit" {
+        return Some(bits(Some(1)));
+    }
+    if let Some(n) = t.strip_prefix("bit(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse().ok()) {
+        return Some(bits(Some(n)));
+    }
+    if matches!(t.as_str(), "bool" | "boolean" | "tinyint(1)") {
+        return Some(of(1, 0, 0, Some(1)));
+    }
+    literal_labels(written).map(|labels| enumeration(Some(labels)))
+}
+
+/// The labels of an `enum('a', 'b', …)` as a statement writes them: each a string literal with a
+/// quote doubled, its trailing spaces dropped as MySQL drops them from a label; what follows the
+/// list, as a character set does, leaves them as they are. One that holds a backslash names
+/// no label known here, since the session's escape mode decides how MySQL reads it.
+fn literal_labels(written: &str) -> Option<Vec<String>> {
+    let s = written.trim();
+    if !s.get(..4)?.eq_ignore_ascii_case("enum") {
+        return None;
+    }
+    let rest = s[4..].trim_start().strip_prefix('(')?;
+    let mut chars = rest.chars().peekable();
+    let mut labels = Vec::new();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let quote = match chars.next()? {
+            q @ ('\'' | '"') => q,
+            _ => return None,
+        };
+        let mut label = String::new();
+        loop {
+            match chars.next()? {
+                c if c == quote && chars.peek() == Some(&quote) => {
+                    chars.next();
+                    label.push(quote);
+                }
+                c if c == quote => break,
+                '\\' => return None,
+                c => label.push(c),
+            }
+        }
+        labels.push(label.trim_end_matches(' ').to_string());
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        match chars.next()? {
+            ',' => continue,
+            ')' => break,
+            _ => return None,
+        }
+    }
+    (!labels.is_empty()).then_some(labels)
+}
+
 /// MySQL's `BIT(n)`, a string of `n` bits: exactly `n` where the length is known.
 pub(crate) fn bits(length: Option<u32>) -> Type {
     Type::new(Kind::Array(ArrayType { size: length.map(|n| Size::exact(n.into())), ..ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit")
@@ -442,6 +506,23 @@ pub(crate) fn has_integer(ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_structured_member_is_typed_as_a_column_declared_as_it_is_written() {
+        let label = |t: Option<Type>| t.map(|t| t.label.clone().unwrap_or_default());
+        assert_eq!(member_type("bit"), Some(bits(Some(1))));
+        assert_eq!(member_type("BIT (64)"), Some(bits(Some(64))));
+        for truth in ["bool", "BOOLEAN", "tinyint(1)", "tinyint ( 1 )"] {
+            assert_eq!(member_type(truth), Some(of(1, 0, 0, Some(1))), "{truth}");
+        }
+        assert_eq!(member_type(r#"enum('new', 'it''s', "say ""hi""", 'gone  ')"#), Some(enumeration(Some(vec!["new".into(), "it's".into(), r#"say "hi""#.into(), "gone".into()]))));
+        assert_eq!(label(member_type("ENUM('a')")), Some("enum".into()));
+        assert_eq!(member_type("enum('new','done') character set utf8mb4"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
+        // A backslash reads one way or another as the session's escape mode says.
+        for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set('a')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {
+            assert_eq!(member_type(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn each_protocol_type_is_its_values_under_mysqls_name() {
