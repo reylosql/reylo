@@ -19,14 +19,16 @@
 //!
 //! A name of one part binds as SQL Server binds it, compared under the catalog's collation
 //! ([`crate::identifiers`]): a write's target to an alias of the statement's own first, then to a
-//! WITH query in scope, then to the catalog's object. A WITH query sees the ones before it, and
-//! itself only where it is recursive, as a set operation: a name of a later one is the catalog's.
+//! WITH query in scope, then to the catalog's object. A WITH query sees the ones before it, and a
+//! name of a later one is the catalog's. Its own name in it is itself only in a set operation, as a
+//! recursive one is: anywhere else SQL Server refuses it (error 252), so the walk never compares it.
 //! The table an `output … into` or a `select … into` fills is always the catalog's. The walk records
 //! what each table factor binds to ([`Binding`]), which every other rule reads rather than deciding
 //! again; a name it cannot bind, where the server did not compare it, leaves the tables unknown.
 
 use std::ops::ControlFlow;
 
+use crate::host::{Host, Lazy};
 use crate::identifiers::{Identifiers, Same};
 use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::types::Access;
@@ -117,8 +119,40 @@ impl Reading<'_> {
     }
 }
 
+/// What the batch does, its names compared as the catalog compares them: read once by spelling,
+/// and read again once the server has ranked the spellings that reading could not tell apart.
+pub fn of<'a>(statements: &'a [Statement], host: &Host) -> Lazy<Reading<'a>> {
+    let spelled = Identifiers::default();
+    let reading = read(statements, &spelled);
+    let asked = spelled.asked();
+    if asked.is_empty() {
+        return Some(reading);
+    }
+    Some(read(statements, &Identifiers::ranked_by(&asked, host)?))
+}
+
+/// What the batch does where its collation compares names equal when `key` gives them one key:
+/// [`of`], the server's ranking answered so.
+#[cfg(test)]
+pub(crate) fn read_as<'a>(statements: &'a [Statement], key: &dyn Fn(&str) -> String) -> Reading<'a> {
+    use crate::api::{Answer, Answers, Need};
+    let mut answers = Answers::new();
+    for _ in 0..2 {
+        let host = Host::new(&answers);
+        if let Some(reading) = of(statements, &host) {
+            return reading;
+        }
+        for need in host.needs() {
+            if let Need::Query { id, params, .. } = need {
+                answers.insert(id, Answer::Rows { rows: crate::identifiers::ranks_by(&params, key) });
+            }
+        }
+    }
+    panic!("the reading took more than one ranking");
+}
+
 /// What the batch does, with its names compared as `identifiers` compares them.
-pub fn read<'a>(statements: &'a [Statement], identifiers: &Identifiers) -> Reading<'a> {
+fn read<'a>(statements: &'a [Statement], identifiers: &Identifiers) -> Reading<'a> {
     let mut walk = Walk::new(identifiers);
     for statement in statements {
         let _ = statement.visit(&mut walk);
@@ -254,8 +288,11 @@ impl<'a> Walk<'a> {
         self.call(name, access);
     }
 
+    /// What `factor` binds to, where the walk has not bound it already, as a write's target.
     fn bind(&mut self, factor: &TableFactor, binding: Binding) {
-        self.bindings.push((factor as *const TableFactor, binding));
+        if !self.bindings.iter().any(|(f, _)| std::ptr::eq(*f, factor)) {
+            self.bindings.push((factor as *const TableFactor, binding));
+        }
     }
 
     /// A statement whose effect the engine does not read.
@@ -265,8 +302,8 @@ impl<'a> Walk<'a> {
     }
 
     /// The WITH queries of frame `k` a name in it sees, where it stands in the body of the one
-    /// `inside` names: those before it, and itself where it may be recursive. Anywhere else in the
-    /// query, all of them.
+    /// `inside` names: those before it, and itself where it may be recursive, a set operation (the
+    /// server refuses one that names itself anywhere else). Anywhere else in the query, all of them.
     fn visible(&self, k: usize, inside: Option<usize>) -> Vec<usize> {
         let ctes = &self.scopes[k].ctes;
         (0..ctes.len()).filter(|&j| inside.is_none_or(|i| j < i || (j == i && ctes[i].recursive))).collect()
@@ -278,9 +315,6 @@ impl<'a> Walk<'a> {
     /// object. A spelling alike binds at once; every other pair is asked, never short of an
     /// unanswered one, so that what the server is asked holds every pair the binding turns on.
     fn lookup(&self, name: &str, from: usize, inside: Option<usize>) -> Bound {
-        if self.scopes.is_empty() {
-            return Bound::Object;
-        }
         let mut unknown = false;
         for k in (0..=from).rev() {
             let visible = self.visible(k, if k == from { inside } else { self.scopes[k + 1].inside });
@@ -405,10 +439,10 @@ impl<'a> Walk<'a> {
     fn write(&mut self, target: &ObjectName, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
         let binding = match self.written(target, factors) {
             Target::Object => {
-                let name = target.to_string();
                 // A table variable is the batch's own: `[@t]`, in brackets, is a table's name.
-                self.writes |= !name.starts_with('@');
+                let name = target.to_string();
                 if !name.starts_with('@') {
+                    self.writes = true;
                     self.touch(name, Access::Write);
                 }
                 Binding::Object
@@ -807,7 +841,7 @@ mod tests {
     /// What a batch does, its names compared as a case-insensitive collation compares them.
     fn reading(sql: &str) -> Reading<'static> {
         let statements: &'static [Statement] = crate::batch::parse(sql).unwrap_or_else(|| panic!("{sql}: the parser reads it")).leak();
-        read(statements, &crate::identifiers::compared_by(statements, crate::identifiers::insensitive))
+        read_as(statements, &crate::identifiers::insensitive)
     }
 
     fn reads(sql: &str) -> bool {

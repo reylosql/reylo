@@ -367,6 +367,28 @@ test("analyze says what a SQL Server write writes where its target binds to a WI
   }
 });
 
+test("analyze binds a SQL Server lookup's name as a case-sensitive database's collation compares names", { skip: sqlserverLive }, async () => {
+  const db = await sqlserverDatabase("reylo_analyze_api_binding_cs", "create table customers (id int primary key); insert into customers values (1), (2);", {}, "Latin1_General_100_CS_AS");
+  try {
+    const [cased, padded, self] = await same(db.url, [
+      // `CUSTOMERS` is another name than `customers` here, so the lookup reads the table, by its key.
+      "with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = :id",
+      // The spaces after a name are no part of it under any collation: the lookup reads the WITH query.
+      "with [customers ] (id) as (select 1 union all select 1) select id from customers where id = :id",
+      // A WITH query that names itself outside a set operation is one SQL Server refuses.
+      "with c (id) as (select id from c) select id from c",
+    ]);
+    assert.equal(cased!.result.cardinality, "at_most_one");
+    assert.equal(padded!.result.cardinality, "many");
+    assert.notDeepEqual(self!.diagnostics, []);
+    for (const [sql, rows] of [["with CUSTOMERS (id) as (select 1 union all select 1) select id from customers where id = 1", 1], ["with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", 2]] as const) {
+      assert.equal((await db.pool.request().query(sql)).recordset.length, rows, sql);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
   const url = `file:${sqliteFile(`
     create table t (id integer primary key, name text, data text);

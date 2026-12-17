@@ -117,8 +117,7 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         everything.unknown_tables();
         return Some(Some(everything));
     };
-    let identifiers = crate::identifiers::Identifiers::of(&statements, host)?;
-    let reading = crate::reads::read(&statements, &identifiers);
+    let reading = crate::reads::of(&statements, host)?;
     let mut capabilities = Capabilities { ddl: reading.ddl, transaction: reading.transaction, session: reading.session, external: reading.external, ..Capabilities::default() };
     for (name, access) in &reading.temporary {
         capabilities.touch(name.clone(), *access);

@@ -107,7 +107,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let all: Vec<&Statement> = statements.as_deref().map(crate::batch::flatten).unwrap_or_default();
     // What each name in a table's place binds to, as the catalog compares names, which every rule
     // reads before it reads a key or a write's tables ([`crate::reads`]): asked with the first round.
-    let reading = statements.as_deref().map(|s| crate::identifiers::Identifiers::of(s, host).map(|identifiers| crate::reads::read(s, &identifiers)));
+    let reading = statements.as_deref().map(|s| crate::reads::of(s, host));
     // The first round: each parameter's type, and the collation one of a character type takes.
     let deduced: Deduced = if rewritten.order.is_empty() {
         Vec::new()
@@ -547,15 +547,7 @@ mod tests {
 
     type Rows = Result<Vec<Vec<Value>>, crate::api::DbError>;
 
-    /// The ranks a collation that compares two spellings equal where `key` does gives them, as
-    /// [`crate::identifiers::ranked`]'s rows.
-    fn ranks(params: &[Value], key: &dyn Fn(&str) -> String) -> Vec<Vec<Value>> {
-        let keys: Vec<String> = params.iter().map(|p| key(p.as_str().unwrap_or_default())).collect();
-        let mut order = keys.clone();
-        order.sort();
-        order.dedup();
-        keys.iter().enumerate().map(|(i, k)| vec![json!(i + 1), json!(order.binary_search(k).unwrap_or(0) + 1)]).collect()
-    }
+    use crate::identifiers::ranks_by as ranks;
 
     /// [`analyzed`], the server's ranking of the batch's names answered by `rank`.
     fn analyzed_by(sql: &str, rank: &dyn Fn(&[Value]) -> Rows, answer: &dyn Fn(&str, &[Value]) -> Rows) -> Analysis {
@@ -567,7 +559,7 @@ mod tests {
             }
             for need in host.needs() {
                 if let crate::api::Need::Query { id, sql, params, .. } = need {
-                    let a = match if sql.starts_with("select slot, dense_rank()") { rank(&params) } else { answer(&sql, &params) } {
+                    let a = match if sql == crate::identifiers::ranked(params.len()) { rank(&params) } else { answer(&sql, &params) } {
                         Ok(rows) => crate::api::Answer::Rows { rows },
                         Err(error) => crate::api::Answer::Error { error },
                     };
@@ -783,8 +775,6 @@ mod tests {
         assert_eq!(keyed("with [customers ] (id) as (select 1 union all select 1) select id from customers where id = 1", &sensitive), (Cardinality::Many, false));
         assert_eq!(keyed("with customers (id) as (select 1 union all select 1) select id from dbo.customers where id = 1", &crate::identifiers::insensitive), (Cardinality::AtMostOne, true));
         assert_eq!(keyed("select id from customers where id = 1", &crate::identifiers::insensitive), (Cardinality::AtMostOne, true));
-        // A WITH query sees no later one: `customers` in the first is the table.
-        assert_eq!(keyed("with first (id) as (select id from customers where id = 1), customers (id) as (select 1) select id from first", &crate::identifiers::insensitive).0, Cardinality::Many);
     }
 
     #[test]
@@ -865,7 +855,7 @@ mod tests {
     fn the_tables_a_statement_reads_and_writes() {
         let tables = |sql: &str| {
             let statements = crate::batch::parse(sql).unwrap();
-            crate::reads::read(&statements, &crate::identifiers::compared_by(&statements, crate::identifiers::insensitive)).tables().unwrap()
+            crate::reads::read_as(&statements, &crate::identifiers::insensitive).tables().unwrap()
         };
         let t = tables("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id");
         assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));

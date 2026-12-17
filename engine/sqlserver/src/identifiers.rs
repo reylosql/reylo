@@ -4,23 +4,23 @@
 //! under most, the WITH query `[customers ]` is what `customers` names, and under a case-sensitive
 //! one `Customers` is not `customers`. The engine decides none of that itself. Two names it reads
 //! spelled alike are one identifier; any other pair a binding turns on, the server ranks under
-//! `catalog_default`, all of a batch's in one query ([`RANKED`]), and a pair it has no rank for is
+//! `catalog_default`, all of a batch's in one query ([`ranked`]), and a pair it has no rank for is
 //! one the engine cannot tell apart.
 
 use crate::api::Scope;
 use crate::host::{Host, Lazy};
 use serde_json::{json, Value};
-use sqlparser::ast::Statement;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
-/// The most spellings one query ranks: past them, no pair is known.
+/// The most spellings one query ranks, which keeps it small: a batch that needs more has no pair
+/// known.
 const MOST: usize = 256;
 
 /// The query that ranks `n` spellings, `@P1` to `@Pn`, under the catalog's collation: one row per
 /// spelling, its number and its rank, two spellings the collation compares equal ranked alike. A
 /// table value constructor, which every compatibility level reads, where `openjson` needs 130.
-pub fn ranked(n: usize) -> String {
+pub(crate) fn ranked(n: usize) -> String {
     let rows: Vec<String> = (1..=n).map(|i| format!("({i}, @P{i})")).collect();
     format!("select slot, dense_rank() over (order by spelling collate catalog_default) from (values {}) as q (slot, spelling)", rows.join(", "))
 }
@@ -35,94 +35,77 @@ pub enum Same {
 }
 
 /// How the catalog compares a batch's identifiers.
-#[derive(Debug, Default)]
-pub struct Identifiers {
-    /// Each spelling's rank under the catalog's collation, once the server was asked: none for a
-    /// spelling it did not rank, past [`MOST`] or where it refused.
-    ranks: Option<HashMap<String, i64>>,
-    /// The spellings a comparison needed and found no rank for, before the server was asked.
-    asked: RefCell<BTreeSet<String>>,
+#[derive(Debug)]
+pub enum Identifiers {
+    /// Spelling alone, before the server is asked: each spelling a comparison needed and could not
+    /// tell is kept, to be asked.
+    Spelled(RefCell<BTreeSet<String>>),
+    /// Each spelling's rank under the catalog's collation, as the server answered: none where it
+    /// refused, or the batch needed more than [`MOST`].
+    Ranked(HashMap<String, i64>),
+}
+
+impl Default for Identifiers {
+    fn default() -> Identifiers {
+        Identifiers::Spelled(RefCell::default())
+    }
 }
 
 impl Identifiers {
-    /// How the catalog compares the identifiers of `statements`: the batch read once with spellings
-    /// alone, and every pair that read needed and could not tell, ranked by the server.
-    pub fn of(statements: &[Statement], host: &Host) -> Lazy<Identifiers> {
-        let spelled = Identifiers::default();
-        let _ = crate::reads::read(statements, &spelled);
-        let asked: Vec<String> = spelled.asked.into_inner().into_iter().collect();
-        let ranks = if asked.is_empty() || asked.len() > MOST {
-            HashMap::new()
-        } else {
-            match host.query(&ranked(asked.len()), asked.iter().map(|s| json!(s)).collect(), Scope::Statement)? {
-                Ok(rows) => ranks(&rows, &asked).unwrap_or_default(),
-                Err(_) => HashMap::new(),
-            }
-        };
-        Some(Identifiers { ranks: Some(ranks), asked: RefCell::default() })
-    }
-
     /// Whether `a` and `b`, each a name as the statement spells it inside its quotes, are one
     /// identifier.
     pub fn same(&self, a: &str, b: &str) -> Same {
         if a == b {
             return Same::Yes;
         }
-        match &self.ranks {
-            Some(ranks) => match (ranks.get(a), ranks.get(b)) {
+        match self {
+            Identifiers::Ranked(ranks) => match (ranks.get(a), ranks.get(b)) {
                 (Some(x), Some(y)) if x == y => Same::Yes,
                 (Some(_), Some(_)) => Same::No,
                 _ => Same::Unknown,
             },
-            None => {
-                let mut asked = self.asked.borrow_mut();
+            Identifiers::Spelled(asked) => {
+                let mut asked = asked.borrow_mut();
                 asked.insert(a.to_string());
                 asked.insert(b.to_string());
                 Same::Unknown
             }
         }
     }
-}
 
-/// Each spelling's rank, where the rows hold one for each of `spellings` and nothing else.
-fn ranks(rows: &[Vec<Value>], spellings: &[String]) -> Option<HashMap<String, i64>> {
-    let int = |v: Option<&Value>| v.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
-    if rows.len() != spellings.len() {
-        return None;
-    }
-    let mut out = HashMap::new();
-    for row in rows {
-        let slot = usize::try_from(int(row.first())?).ok()?.checked_sub(1)?;
-        if out.insert(spellings.get(slot)?.clone(), int(row.get(1))?).is_some() {
-            return None;
+    /// The spellings comparisons needed and could not tell by spelling, in order.
+    pub fn asked(self) -> Vec<String> {
+        match self {
+            Identifiers::Spelled(asked) => asked.into_inner().into_iter().collect(),
+            Identifiers::Ranked(_) => Vec::new(),
         }
     }
-    Some(out)
-}
 
-/// How the catalog compares `statements`' identifiers where its collation compares two equal when
-/// `key` gives them one key: [`Identifiers::of`], its rank query answered so.
-#[cfg(test)]
-pub(crate) fn compared_by(statements: &[Statement], key: impl Fn(&str) -> String) -> Identifiers {
-    use crate::api::{Answer, Answers, Need};
-    let mut answers = Answers::new();
-    for _ in 0..3 {
-        let host = Host::new(&answers);
-        if let Some(identifiers) = Identifiers::of(statements, &host) {
-            return identifiers;
+    /// The catalog's comparison of `spellings`, as the server ranks them.
+    pub fn ranked_by(spellings: &[String], host: &Host) -> Lazy<Identifiers> {
+        if spellings.len() > MOST {
+            return Some(Identifiers::Ranked(HashMap::new()));
         }
-        for need in host.needs() {
-            if let Need::Query { id, params, .. } = need {
-                let keys: Vec<String> = params.iter().map(|p| key(p.as_str().unwrap_or_default())).collect();
-                let mut order = keys.clone();
-                order.sort();
-                order.dedup();
-                let rows = keys.iter().enumerate().map(|(i, k)| vec![json!(i + 1), json!(order.binary_search(k).unwrap_or(0) + 1)]).collect();
-                answers.insert(id, Answer::Rows { rows });
+        let ranks = match host.query(&ranked(spellings.len()), spellings.iter().map(|s| json!(s)).collect(), Scope::Statement)? {
+            Ok(rows) => {
+                let int = |v: Option<&Value>| v.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+                rows.iter().filter_map(|row| Some((spellings.get(usize::try_from(int(row.first())?).ok()?.checked_sub(1)?)?.clone(), int(row.get(1))?))).collect()
             }
-        }
+            Err(_) => HashMap::new(),
+        };
+        Some(Identifiers::Ranked(ranks))
     }
-    panic!("the identifiers took more than one round");
+}
+
+/// The rows a collation that compares two spellings equal where `key` gives them one key ranks the
+/// parameters `params` with, as [`ranked`]'s.
+#[cfg(test)]
+pub(crate) fn ranks_by(params: &[Value], key: &dyn Fn(&str) -> String) -> Vec<Vec<Value>> {
+    let keys: Vec<String> = params.iter().map(|p| key(p.as_str().unwrap_or_default())).collect();
+    let mut order = keys.clone();
+    order.sort();
+    order.dedup();
+    keys.iter().enumerate().map(|(i, k)| vec![json!(i + 1), json!(order.binary_search(k).unwrap_or(0) + 1)]).collect()
 }
 
 /// A case-insensitive collation's key, which pads with spaces: `Users ` is `users`.
@@ -134,10 +117,7 @@ pub(crate) fn insensitive(spelling: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn answered(pairs: &[(&str, i64)]) -> Identifiers {
-        Identifiers { ranks: Some(pairs.iter().map(|(s, r)| (s.to_string(), *r)).collect()), asked: RefCell::default() }
-    }
+    use crate::api::{Answer, Answers, Need};
 
     #[test]
     fn a_spelling_is_itself_and_any_other_pair_waits_on_the_server() {
@@ -145,21 +125,36 @@ mod tests {
         assert_eq!(spelled.same("customers", "customers"), Same::Yes);
         assert_eq!(spelled.same("customers ", "customers"), Same::Unknown);
         assert_eq!(spelled.same("x", "y"), Same::Unknown);
-        assert_eq!(spelled.asked.borrow().iter().cloned().collect::<Vec<_>>(), ["customers", "customers ", "x", "y"]);
-        let ranked = answered(&[("customers", 1), ("customers ", 1), ("CUSTOMERS", 2)]);
+        assert_eq!(spelled.asked(), ["customers", "customers ", "x", "y"]);
+        let spellings = ["CUSTOMERS".to_string(), "customers".into(), "customers ".into()];
+        let mut answers = Answers::new();
+        let host = Host::new(&answers);
+        assert!(Identifiers::ranked_by(&spellings, &host).is_none());
+        for need in host.needs() {
+            if let Need::Query { id, sql, params, .. } = need {
+                assert_eq!(sql, ranked(3));
+                answers.insert(id, Answer::Rows { rows: ranks_by(&params, &|s| s.trim_end_matches(' ').to_string()) });
+            }
+        }
+        let ranked = Identifiers::ranked_by(&spellings, &Host::new(&answers)).unwrap();
         assert_eq!((ranked.same("customers ", "customers"), ranked.same("CUSTOMERS", "customers"), ranked.same("x", "customers")), (Same::Yes, Same::No, Same::Unknown));
-        // Once asked, nothing more is recorded.
-        assert!(ranked.asked.borrow().is_empty());
     }
 
     #[test]
-    fn ranks_count_only_a_whole_answer() {
-        let spellings = ["a".to_string(), "b".into()];
-        assert_eq!(ranks(&[vec![json!(1), json!(1)], vec![json!(2), json!("1")]], &spellings), Some(HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])));
-        // A row missing, a slot twice, a slot out of range or a rank that is no number.
-        for rows in [vec![vec![json!(1), json!(1)]], vec![vec![json!(1), json!(1)], vec![json!(1), json!(2)]], vec![vec![json!(1), json!(1)], vec![json!(3), json!(2)]], vec![vec![json!(1), json!(1)], vec![json!(2), json!(null)]]] {
-            assert_eq!(ranks(&rows, &spellings), None, "{rows:?}");
+    fn a_ranking_the_server_refused_or_too_long_tells_nothing() {
+        let spellings = ["a".to_string(), "A".into()];
+        let mut answers = Answers::new();
+        let host = Host::new(&answers);
+        let _ = Identifiers::ranked_by(&spellings, &host);
+        for need in host.needs() {
+            if let Need::Query { id, .. } = need {
+                answers.insert(id, Answer::Error { error: crate::api::DbError { message: "no".into(), code: None, position: None } });
+            }
         }
-        assert_eq!(ranked(2), "select slot, dense_rank() over (order by spelling collate catalog_default) from (values (1, @P1), (2, @P2)) as q (slot, spelling)");
+        assert_eq!(Identifiers::ranked_by(&spellings, &Host::new(&answers)).unwrap().same("a", "A"), Same::Unknown);
+        let many: Vec<String> = (0..=MOST).map(|i| format!("t{i}")).collect();
+        let host = Host::new(&answers);
+        assert_eq!(Identifiers::ranked_by(&many, &host).unwrap().same("t1", "t2"), Same::Unknown);
+        assert!(host.needs().is_empty());
     }
 }
