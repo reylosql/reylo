@@ -196,8 +196,8 @@ pub fn dialect_of(url: &str) -> Option<Dialect> {
     Dialect::of_scheme(scheme)
 }
 
-/// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
-pub use reylo_engine_core::url::{sqlite_path, sqlite_target};
+/// The file a SQLite URL names, what an analysis opens for it, and the name its entries are kept by: [`reylo_engine_core::url`].
+pub use reylo_engine_core::url::{sqlite_name, sqlite_path, sqlite_target};
 
 /// The variables an env file sets, none when it is missing or cannot be read: [`parse_env`]. A byte
 /// that is not UTF-8 reads as U+FFFD, as Node reads it.

@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
-import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
+import { packageDir, resolveProject, sqliteName, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import type { BuildInputs } from "./build-inputs.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
@@ -642,7 +642,7 @@ export class Session {
   #server(): string {
     const { dialect, url, root } = this.project;
     if (!url) return "";
-    if (dialect === "sqlite") return sqlitePath(url, root);
+    if (dialect === "sqlite") return sqliteName(url, root);
     return serverName(url, dialect);
   }
 

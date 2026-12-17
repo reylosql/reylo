@@ -1564,20 +1564,11 @@ impl Types {
         if members.iter().any(|m| matches!(m, SchemaMember::Kind("string", _))) {
             members.retain(|m| !matches!(m, SchemaMember::Literals(values) if values.iter().all(|v| v.is_string())));
         }
-        // serde_json reads a number with a fraction as an f64, which rounds a decimal, beside the
-        // text of its NaN or narrowed to values too.
-        if holds_decimal(schema) {
-            return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
-        }
-        // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
-        // a sum: serde_json's Number, which holds either as it is written.
-        if let [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] = members.as_slice() {
-            return Ok(Some((quote!(::reylo::serde_json::Number), null)));
-        }
-        let [member] = members.as_slice() else { return Ok(None) };
-        let ty = match member {
-            SchemaMember::Any => None,
-            SchemaMember::Literals(values) => {
+        let ty = match members.as_slice() {
+            // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
+            // a sum: serde_json's Number, which holds either as it is written.
+            [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] => Some(quote!(::reylo::serde_json::Number)),
+            [SchemaMember::Literals(values)] => {
                 if values.iter().all(|v| v.is_string()) {
                     Some(quote!(::std::string::String))
                 } else if values.iter().all(|v| v.is_i64()) {
@@ -1592,13 +1583,12 @@ impl Types {
                     None
                 }
             }
-            SchemaMember::Kind("string", _) => Some(quote!(::std::string::String)),
-            SchemaMember::Kind("integer", m) => Some(integer_type(m)),
-            SchemaMember::Kind("number", _) => Some(quote!(f64)),
-            SchemaMember::Kind("boolean", _) => Some(quote!(bool)),
+            [SchemaMember::Kind("string", _)] => Some(quote!(::std::string::String)),
+            [SchemaMember::Kind("integer", m)] => Some(integer_type(m)),
+            [SchemaMember::Kind("number", _)] => Some(quote!(f64)),
+            [SchemaMember::Kind("boolean", _)] => Some(quote!(bool)),
             // A tuple has no one element type.
-            SchemaMember::Kind("array", m) if m.contains_key("prefixItems") => None,
-            SchemaMember::Kind("array", m) => {
+            [SchemaMember::Kind("array", m)] if !m.contains_key("prefixItems") => {
                 let element = match m.get("items") {
                     Some(items) => self.schema_value(items, &format!("{label}_item"))?,
                     None => None,
@@ -1606,10 +1596,25 @@ impl Types {
                 let element = element.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
                 Some(quote!(::std::vec::Vec<#element>))
             }
-            SchemaMember::Kind("object", m) => self.schema_object(m, label)?,
-            SchemaMember::Kind(..) => None,
+            [SchemaMember::Kind("object", m)] => self.schema_object(m, label)?,
+            // Any value, or one of several kinds.
+            _ => None,
         };
+        // An array's or an object's type reads each value inside it as that value's own, which refuses
+        // a decimal under its name.
+        if ty.is_none() || !matches!(members.as_slice(), [SchemaMember::Kind("array" | "object", _)]) {
+            self.reads_exactly(schema, label)?;
+        }
         Ok(ty.map(|ty| (ty, null)))
+    }
+
+    /// Refuses a value read whole, as one number or as any JSON, that may hold a decimal: serde_json
+    /// reads a number with a fraction as an f64, which rounds it.
+    fn reads_exactly(&self, schema: &serde_json::Value, label: &str) -> syn::Result<()> {
+        if holds_decimal(schema) {
+            return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
+        }
+        Ok(())
     }
 
     /// An object a JSON Schema describes: a struct of its properties, each one the object may
@@ -1648,6 +1653,7 @@ impl Types {
             });
         }
         if !closed {
+            self.reads_exactly(additional, &format!("{label}_value"))?;
             let mut rest = String::from("additional_properties");
             while idents.contains(&rest) {
                 rest.push('_');
@@ -1774,11 +1780,14 @@ fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 
     }
 }
 
-/// Whether a value `schema` describes may be a decimal: a number of the format `decimal`, its
-/// values listed or not, or an `anyOf` member that may be one.
+/// Whether a value `schema` describes may be a decimal, a number of the format `decimal`, or hold one
+/// at any depth: in a union's members, an array's items or an object's values.
 fn holds_decimal(schema: &serde_json::Value) -> bool {
     let decimal = schema.get("format").and_then(|f| f.as_str()) == Some("decimal") && schema.get("type").is_some_and(|t| t == "number" || t.as_array().is_some_and(|ts| ts.iter().any(|t| t == "number")));
-    decimal || schema.get("anyOf").and_then(|a| a.as_array()).is_some_and(|members| members.iter().any(holds_decimal))
+    let lists = ["anyOf", "prefixItems"].into_iter().filter_map(|key| schema.get(key)?.as_array()).flatten();
+    let values = schema.get("properties").and_then(|p| p.as_object()).into_iter().flat_map(|p| p.values());
+    let rest = ["items", "additionalProperties"].into_iter().filter_map(|key| schema.get(key));
+    decimal || lists.chain(values).chain(rest).any(holds_decimal)
 }
 
 /// The kinds `schema` admits, an `anyOf`'s and a `type` list's each one, into `members`, and
@@ -2434,6 +2443,45 @@ mod tests {
         }
         // `{"not": {}}` admits nothing, so a union with it collapses to the other member.
         assert_eq!(checked(json!({ "anyOf": [{ "type": "string" }, { "not": {} }] })).0, "::reylo::sqlx::types::Json<::std::string::String>");
+    }
+
+    #[test]
+    fn a_decimal_read_as_any_json_is_refused_wherever_it_stands() {
+        let decimal = json!({ "type": "number", "format": "decimal" });
+        let text = json!({ "type": "string" });
+        let tuple = |item: &serde_json::Value| json!({ "type": "array", "prefixItems": [text, item], "items": false, "minItems": 2 });
+        let object = |key: &str, value: &serde_json::Value, rest: serde_json::Value| json!({ "type": "object", "properties": { key: value }, "required": [key], "additionalProperties": rest });
+        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
+        // The innermost value with a name of its own is the one refused.
+        for (schema, label) in [
+            (tuple(&decimal), "c"),
+            (tuple(&tuple(&decimal)), "c"),
+            (tuple(&json!({ "type": ["number", "null"], "format": "decimal" })), "c"),
+            (tuple(&json!({ "type": "array", "items": decimal })), "c"),
+            (tuple(&object("price", &decimal, json!(false))), "c"),
+            (tuple(&json!({ "type": "object", "additionalProperties": decimal })), "c"),
+            (json!({ "type": "array", "items": tuple(&decimal) }), "c_item"),
+            (object("pair", &tuple(&decimal), json!(false)), "c_pair"),
+            (json!({ "anyOf": [object("price", &decimal, json!(false)), { "type": "null" }] }), "c_price"),
+            (object("--", &decimal, json!(false)), "c"),
+            (json!({ "type": "object", "properties": { "a-b": text, "a_b": decimal }, "required": ["a-b", "a_b"], "additionalProperties": false }), "c"),
+            (object("name", &text, decimal.clone()), "c_value"),
+            (json!({ "anyOf": [object("price", &decimal, json!(false)), { "type": "string" }] }), "c"),
+            (json!({ "anyOf": [{ "type": "array", "items": decimal }, object("name", &text, json!(false))] }), "c"),
+        ] {
+            assert!(refused(schema.clone()).starts_with(&format!("{label} holds a decimal inside JSON")), "{schema}: {}", refused(schema.clone()));
+        }
+        // Only a schema's own positions are read, never a listed value that looks like one.
+        for schema in [
+            tuple(&json!({ "type": "number", "format": "double" })),
+            tuple(&json!({ "type": "integer", "format": "int64" })),
+            tuple(&text),
+            tuple(&json!({})),
+            json!({ "enum": ["a", { "type": "number", "format": "decimal" }] }),
+            object("--", &text, json!(true)),
+        ] {
+            assert_eq!(checked(schema.clone()).0, "::reylo::serde_json::Value", "{schema}");
+        }
     }
 
     #[test]
