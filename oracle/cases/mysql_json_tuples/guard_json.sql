@@ -1,0 +1,1 @@
+select json_array(tag, coalesce(json_arrayagg(id), json_array()), ifnull(json_arrayagg(id), cast('[]' as json)), coalesce(json_arrayagg(json_array(id)), json_array())) as doc from entries group by tag

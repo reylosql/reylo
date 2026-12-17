@@ -31,7 +31,7 @@ array_agg_truth_window.sql: many () -> { l: json (boolean | int64)[] }
 array_agg_window.sql: many () -> { ids: json int32[] }
 cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
 cast_guarded_binary.sql: many () -> { o: json any?, d: json { k: any, t: { id: int32 } } }
-json_array_literal.sql: many () -> { a: json?, none: json? }
+json_array_literal.sql: many () -> { a: json [int32, string, string?], none: json never[] }
 json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, changed: json?, removed: json?, k: json?, q: varchar?, u: varchar? }
 json_objectagg.sql: one () -> { by_name: json? }
 json_table_column.sql: many () -> { a: int?, o: json { a: int32? } }
@@ -48,7 +48,7 @@ nested_object_first.sql: many () -> { id: int, first: json { id: int32, title: s
 nested_two_levels.sql: many () -> { o: json { id: int32, posts: ({ id: int32, author: { name: string }? })[] } }
 object_aggregate_field.sql: one () -> { o: json { n: int64, max: int32?, names: string[]? } }
 object_alias_of_column.sql: many () -> { o: varchar(≤20), name: json { id: int32 } }
-object_array_value.sql: many () -> { o: json { id: int32, pair: any } }
+object_array_value.sql: many () -> { o: json { id: int32, pair: [int32, string] } }
 object_backticked_constructor.sql: many () -> { o: json?, l: json? }
 object_beside_group_alias.sql: many () -> { i: int, o: json { n: int64 }, doc: json { score: number(decimal)?, t: boolean } }
 object_beside_lone_aggregate.sql: one () -> { o: json?, c: json { n: int64, r: number(decimal)? } }
@@ -121,5 +121,16 @@ object_truth_values.sql: many () -> { o: json { lit: boolean, cmp: boolean, eq: 
 object_two_same_alias.sql: many () -> { o: json { id: int32 }, o: json { name: string } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
 object_window.sql: many () -> { o: json { id: int32, rank: uint64, previous: (boolean | int32)? } }
+object_window_beside_subquery_window.sql: many () -> { ids: json int32[], other: json int32[]? }
+object_window_hidden_aggregate.sql: one () -> { doc: json { m: any, xs: int64?[]? }? }
+object_window_hidden_aggregate_case.sql: one () -> { doc: json { m: int64?, xs: int64?[]? }? }
+object_window_hidden_aggregate_leaf.sql: one () -> { doc: json { m: any, titles: string?[]? }? }
+object_window_hidden_aggregate_plain.sql: one () -> { doc: json { m: any, titles: string[]? } }
+object_window_lone_aggregate.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
+object_window_lone_aggregate_rows.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
+object_window_lone_subquery.sql: one () -> { doc: json { n: int64, xs: int64?[]? } }
+object_window_lone_subquery_aggregate.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
+object_window_lone_subquery_own.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
+object_window_lone_subquery_top.sql: one () -> { doc: json? }
 repeated_key.sql: one () -> { v: json { a: any } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 scalar_guarded_by_object.sql: one () -> { o: text? }

@@ -1,0 +1,5 @@
+rollup_truth_alias.sql: many () -> { expensive: boolean?, doc: json [(boolean | int64)?]? }
+rollup_truth_cast.sql: many () -> { doc: json [(boolean | int64)?, (boolean | int64)?]? }
+rollup_truth_key.sql: many () -> { bucket: json [(boolean | int64)?, (boolean | int64)?]?, n: bigint }
+rollup_truth_subquery.sql: many () -> { doc: json [(boolean | int64)?]?, obj: json { k: any }?, kept: json [boolean?]?, n: bigint }
+rollup_truth_window.sql: many () -> { doc: json (([(boolean | int64)?])?)[] }

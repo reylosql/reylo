@@ -202,7 +202,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -225,7 +225,14 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
     let text = |from: &[Node], inner: Option<usize>, d: &Draft| match inner {
         Some(at) => wrapped_text(version, &d.items, &from[..at], &from[at..], d.filter.as_ref(), with),
         None => {
-            let group = builder.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
+            // What a window call reads of the grouped rows may aggregate too, and reads a column
+            // beside its aggregate only under the GROUP BY: a probe that holds such a value is
+            // refused without it.
+            let group = match d.grouped {
+                true => builder.groups.get(&d.ctx),
+                false => builder.groups.get(builder.opened.get(&d.ctx).unwrap_or(&d.ctx)).filter(|_| d.aggregates && d.items.iter().any(|i| builder.reads_beside_aggregates(i))),
+            };
+            let group = group.map_or(&[][..], Vec::as_slice);
             grouped_select_text(version, &d.items, from, d.filter.as_ref(), group, with)
         }
     };
@@ -361,7 +368,9 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
             }
         }
         Shape::RowOrValue { row, value } => {
-            oids(&Shape::Row { probe: *row }, probes, param_oids, out);
+            if let Some(row) = row {
+                oids(&Shape::Row { probe: *row }, probes, param_oids, out);
+            }
             oids(value, probes, param_oids, out);
         }
         Shape::Guarded { shape, .. } => oids(shape, probes, param_oids, out),
@@ -444,6 +453,10 @@ struct Builder<'a> {
     /// that only aggregates): what the probe of its own expressions outside an aggregate carries.
     /// The top statement's is context 0's, and a scalar subquery's its own ([`Builder::subquery_group`]).
     groups: HashMap<usize, Vec<Node>>,
+    /// By the context of a part of a select list read apart (a window's FILTER, a defaulted aggregate),
+    /// the context whose GROUP BY a probe there carries where a value needs it: the query's, for a
+    /// window, which reads its grouped rows.
+    opened: HashMap<usize, usize>,
     /// How many aggregates of the query the walk stands in it is inside the arguments of.
     in_aggregate: usize,
     /// Whether the top statement groups by grouping sets, which null a grouping column in the
@@ -681,6 +694,7 @@ impl Builder<'_> {
                         // own over the same `FROM`: a probe without the statement's GROUP BY
                         // would fail beside a bare column of the context's own probe. Where the
                         // statement's own expressions have a probe that carries it, that one does.
+                        // It is read under the same GROUP BY, where it needs one.
                         let from = Level::of(&self.stack[self.stack.len() - 1].from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
                         if !crate::infer::aggregates(expr, self.dialect, self.trust, None, Some(&self.fields), &|n| from.column_type(n, self.columns)) || self.outside_aggregates(self.stack.len() - 1) {
                             return self.leaf(expr);
@@ -688,6 +702,8 @@ impl Builder<'_> {
                         let top = self.stack.len() - 1;
                         self.next_ctx += 1;
                         let ctx = std::mem::replace(&mut self.stack[top].ctx, self.next_ctx);
+                        let query = *self.opened.get(&ctx).unwrap_or(&ctx);
+                        self.opened.insert(self.next_ctx, query);
                         let shape = self.leaf(expr);
                         self.stack[top].ctx = ctx;
                         shape
@@ -775,7 +791,7 @@ impl Builder<'_> {
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
-                let shape = self.walk(&inner);
+                let shape = self.target(&inner);
                 self.in_aggregate = in_aggregate;
                 self.rows = rows;
                 self.withs.pop();
@@ -822,7 +838,7 @@ impl Builder<'_> {
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
-                let items = self.walk(&inner);
+                let items = self.target(&inner);
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
@@ -875,6 +891,11 @@ impl Builder<'_> {
                 let frame = Frame { aggregate_filter: Some(filter.clone()), ..Frame::new(self.next_ctx, top.from.clone(), top.filter.clone()) };
                 if !own_rows {
                     self.untested.insert(self.next_ctx);
+                }
+                // A window's FILTER reads the grouped rows, by their own columns and no aggregate, and
+                // what the window reads there is read under the GROUP BY.
+                if f.over.is_some() {
+                    self.opened.insert(self.next_ctx, top.ctx);
                 }
                 self.stack.push(frame);
                 self.withs.push(self.withs.last().cloned().unwrap_or_default());
@@ -1032,7 +1053,19 @@ impl Builder<'_> {
         let whole = Node { node: Some(NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr { args: vec![star], location: -1, ..Default::default() }))) };
         // Whether a function's value is NULL is not read: it is a value the function returned.
         let value = force_nullable(self.leaf(&whole));
-        Shape::RowOrValue { row: probe, value: Box::new(value) }
+        Shape::RowOrValue { row: Some(probe), value: Box::new(value) }
+    }
+
+    /// What a query's one target reads. As a value a star (`s.*`) is its item's row
+    /// ([`Builder::whole`]), but in a select list it is the item's columns: the value of the one
+    /// column it must have there, of a type the build doesn't read. Over a function that returns no
+    /// row, that column is the value it returns, which its star reads as a value too.
+    fn target(&mut self, target: &Node) -> Shape {
+        match (self.walk(target), star_alias(target)) {
+            (shape, None) | (shape @ Shape::Unknown, _) => shape,
+            (Shape::RowOrValue { value, .. }, _) => Shape::RowOrValue { row: None, value },
+            _ => Shape::Nullable(Box::new(Shape::Unknown)),
+        }
     }
 
     /// Whether the innermost FROM with an item of this name reads it from one function with no
@@ -1307,6 +1340,35 @@ impl Builder<'_> {
         let aggregates: Vec<&Value> = found.into_iter().filter(|f| crate::infer::surely_aggregate(f, self.trust)).collect();
         let owners: Vec<usize> = aggregates.iter().filter_map(|f| self.owner(f)).collect();
         ((0..self.stack.len()).map(|at| self.reads(at) || owners.contains(&at)).collect(), !aggregates.is_empty(), held && !aggregates.is_empty())
+    }
+
+    /// Whether `expr` reads a column of its own query beside a call that surely aggregates there: each
+    /// outside every query nested in it, and the column outside every call that may aggregate. A
+    /// type's modifier (`geometry(Point)`) is written as a column and is none.
+    fn reads_beside_aggregates(&self, expr: &Node) -> bool {
+        fn read(v: &Value, trust: &Trust, found: &mut (bool, bool)) {
+            match v {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        match key.as_str() {
+                            "ColumnRef" => found.0 = true,
+                            "SubLink" => child.get("testexpr").into_iter().for_each(|test| read(test, trust, found)),
+                            "SelectStmt" | "JsonArrayAgg" | "JsonObjectAgg" | "typmods" => {}
+                            "FuncCall" if crate::infer::surely_aggregate(child, trust) => found.1 = true,
+                            "FuncCall" if crate::infer::may_aggregate(child, trust) => {}
+                            _ => read(child, trust, found),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|i| read(i, trust, found)),
+                _ => {}
+            }
+        }
+        let mut found = (false, false);
+        if let Ok(tree) = serde_json::to_value(expr) {
+            read(&tree, self.trust, &mut found);
+        }
+        found == (true, true)
     }
 
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
@@ -2077,7 +2139,11 @@ impl ResolveCtx<'_> {
                 }
             },
             Shape::Guarded { shape, .. } => self.node(shape, path, unresolved),
-            Shape::RowOrValue { row, value } => match self.whole_value(value).map(|col| (self.is_row(col), self.field_names(col))) {
+            Shape::RowOrValue { row: None, value } => match self.whole_value(value).is_some_and(|col| !self.is_row(col)) {
+                true => self.node(value, path, unresolved),
+                false => self.node(&Shape::Unknown, path, unresolved),
+            },
+            Shape::RowOrValue { row: Some(row), value } => match self.whole_value(value).map(|col| (self.is_row(col), self.field_names(col))) {
                 // A row of a named type keeps its type's names, whatever an alias calls its columns;
                 // a `record`'s are the ones its columns go by.
                 Some((true, Some(names))) => match self.node(&Shape::Row { probe: *row }, path, unresolved) {
@@ -2606,6 +2672,46 @@ mod tests {
     }
 
     #[test]
+    fn a_window_call_reads_the_grouped_rows() {
+        let probes = |sql: &str| shapes(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        // A column beside an aggregate there is the GROUP BY's to allow: without it the server refuses
+        // the probe, and every value the probe holds loses its type.
+        assert_eq!(
+            probes("SELECT jsonb_agg(max(p.title)) OVER () AS a, jsonb_agg(count(*) + p.id) OVER () AS b, jsonb_build_object('n', count(*)) AS o FROM posts p GROUP BY p.id, p.title"),
+            ["SELECT max(p.title) AS a0, count(*) + p.id AS a1 FROM posts p GROUP BY p.id, p.title", "SELECT count(*) AS a0 FROM posts p GROUP BY p.id, p.title"]
+        );
+        assert_eq!(
+            probes("SELECT jsonb_agg(count(*) + p.id) FILTER (WHERE p.id > 1) OVER () AS a FROM posts p GROUP BY p.id"),
+            ["SELECT count(*) + p.id AS a0 FROM posts p WHERE p.id > 1 GROUP BY p.id"]
+        );
+        // What needs no GROUP BY there is read as it was, its bare columns beside the rest, and so is
+        // a LATERAL subquery's select list under a filtered aggregate.
+        assert_eq!(
+            probes("SELECT jsonb_agg(max(p.title)) FILTER (WHERE p.id > 1) OVER () AS a, jsonb_agg(jsonb_build_object('k', p.id, 'v', p.id + 1)) FILTER (WHERE p.id > 1) OVER () AS b FROM posts p GROUP BY p.id, $1"),
+            ["SELECT max(p.title) AS a0 FROM posts p WHERE p.id > 1", "SELECT p.id AS a0, p.id + 1 AS a1 FROM posts p WHERE p.id > 1"]
+        );
+        assert_eq!(
+            probes("SELECT jsonb_agg(l.doc) FILTER (WHERE true) AS a FROM posts p, LATERAL (SELECT jsonb_build_object('hi', coalesce(max(c.id), 0), 'lo', coalesce(min(c.id), 0)) AS doc FROM comments c GROUP BY c.post_id) l"),
+            ["SELECT COALESCE(max(c.id), 0) AS a0, COALESCE(min(c.id), 0) AS a1 FROM comments c GROUP BY c.post_id"]
+        );
+        assert_eq!(
+            probes("SELECT jsonb_agg(coalesce(count(*) + p.id, 0)) FILTER (WHERE p.id > 1) OVER () AS a FROM posts p GROUP BY p.id"),
+            ["SELECT COALESCE(count(*) + p.id, 0) AS a0 FROM posts p WHERE p.id > 1 GROUP BY p.id"]
+        );
+        assert_eq!(
+            probes("SELECT jsonb_agg(coalesce(count(*) + p.id, 0)) OVER () AS a, jsonb_agg(p.id) OVER () AS b FROM posts p GROUP BY p.id"),
+            ["SELECT COALESCE(count(*) + p.id, 0) AS a0 FROM posts p GROUP BY p.id", "SELECT p.id AS a0 FROM posts p"]
+        );
+        // An aggregate alone is valid without the GROUP BY, which may name what a probe does not hold,
+        // such as a column of the select list. So is one beside a subquery's own columns, another
+        // aggregate's or a type's modifier, and a column beside a subquery's own aggregate.
+        for value in ["max(p.title)", "max(p.title) || (SELECT c.body FROM comments c LIMIT 1)", "max(p.title) || JSON_ARRAY(SELECT c.body FROM comments c)::text", "max(p.title) || JSON_ARRAYAGG(p.title)::text", "max(p.body)::geometry(point)", "p.title || JSON_ARRAY(SELECT max(c.body) FROM comments c)::text"] {
+            let own = probes(&format!("SELECT jsonb_agg({value}) OVER () AS a FROM posts p GROUP BY p.id"));
+            assert!(own.len() == 1 && !own[0].contains("GROUP BY"), "{own:?}");
+        }
+    }
+
+    #[test]
     fn a_scalar_subquery_probes_its_aggregates_under_its_own_group_by() {
         let probes = |sql: &str| shapes(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
         // The subquery's own expressions under its GROUP BY, its bare columns without it.
@@ -2737,7 +2843,7 @@ mod tests {
             let p = shapes(sql);
             let row_probe = p.probes.iter().position(|probe| probe.sql.contains(".*")).expect("a probe of the star");
             let value_probe = p.probes.iter().position(|probe| probe.sql.contains("COALESCE(")).expect("a probe of the value");
-            assert_eq!(p.columns[0].1, Shape::RowOrValue { row: row_probe, value: Box::new(nullable(Shape::Column { probe: value_probe, index: 0 })) }, "{sql}");
+            assert_eq!(p.columns[0].1, Shape::RowOrValue { row: Some(row_probe), value: Box::new(nullable(Shape::Column { probe: value_probe, index: 0 })) }, "{sql}");
         }
         // WITH ORDINALITY, two functions, or any other item's whole row is a row.
         for sql in ["SELECT to_jsonb(f.*) AS o FROM many_bodies(1) WITH ORDINALITY f", "SELECT to_jsonb(f.*) AS o FROM rows from (many_bodies(1), many_bodies(2)) f", "SELECT to_jsonb(u.*) AS o FROM users u"] {
@@ -2862,6 +2968,31 @@ mod tests {
         assert!(matches!(&shapes("SELECT array_to_json(ARRAY(SELECT p.title FROM posts p)) AS t").columns[0].1, Shape::Array { non_null: true, .. }));
         assert!(matches!(&shapes("SELECT array_to_json(array_agg(p.title)) AS t FROM posts p").columns[0].1, Shape::Array { non_null: false, .. }));
         assert!(matches!(&shapes("SELECT p.user_id, array_to_json(array_agg(p.title)) AS t FROM posts p GROUP BY p.user_id").columns[0].1, Shape::Array { non_null: true, .. }));
+    }
+
+    #[test]
+    fn a_star_target_of_a_query_is_its_items_column_and_never_the_row() {
+        for sql in ["SELECT array_to_json(ARRAY(SELECT p.* FROM posts p)) AS t", "SELECT array_to_json(ARRAY(SELECT s.* FROM (SELECT p.id FROM posts p) s)) AS t"] {
+            let Shape::Array { items, non_null: true, .. } = &shapes(sql).columns[0].1 else { panic!("{sql}") };
+            assert_eq!(**items, Shape::Nullable(Box::new(Shape::Unknown)), "{sql}");
+        }
+        let field = |sql: &str| match &shapes(sql).columns[0].1 {
+            Shape::Object { fields, .. } => fields[0].1.clone(),
+            shape => panic!("{sql}: {shape:?}"),
+        };
+        assert_eq!(field("SELECT jsonb_build_object('v', (SELECT p.* FROM posts p LIMIT 1)) AS o"), Shape::Nullable(Box::new(Shape::Unknown)));
+        // Under a default the whole is one value, whose type its probe describes.
+        assert!(matches!(field("SELECT jsonb_build_object('v', coalesce((SELECT s.* FROM (SELECT p.id FROM posts p) s LIMIT 1), 0)) AS o"), Shape::Column { .. }));
+        // The one value a function returns is that value.
+        let shape = field("SELECT jsonb_build_object('v', (SELECT g.* FROM generate_series(1, 1) g)) AS o");
+        assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::RowOrValue { row: None, .. })), "{shape:?}");
+        // Its row as a value is the row all the same.
+        let shape = field("SELECT jsonb_build_object('v', (SELECT to_jsonb(p.*) FROM posts p LIMIT 1)) AS o");
+        assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::Row { .. })), "{shape:?}");
+        // A star left unread, as a grouping set leaves one, costs its default no probe.
+        let grouped = "SELECT jsonb_build_object('v', coalesce((SELECT s.* FROM (SELECT p.id FROM posts p) s LIMIT 1), 0)) AS o FROM posts q GROUP BY ROLLUP (q.title)";
+        assert_eq!(field(grouped), Shape::Unknown);
+        assert!(shapes(grouped).probes.is_empty());
     }
 
     #[test]
@@ -3141,7 +3272,7 @@ mod tests {
     fn a_renamed_row_takes_its_types_names_or_none() {
         let registry = TypeRegistry::with_builtins();
         let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new() });
-        let shape = Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) };
+        let shape = Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) };
         let row = || outcome(vec![column("a", oid::INT8, "int8", false), column("name", oid::TEXT, "text", false)]);
         // A `record` takes the names its columns go by.
         let record = resolve(&shape, &[row(), outcome(vec![column("coalesce", oid::RECORD, "record", true)])], &registry, &[]);

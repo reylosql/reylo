@@ -1,0 +1,1 @@
+select p.id, jsonb_build_object('n', coalesce((select s.* from (select count(*) from posts q where q.id < p.id) s), 0), 'ts', coalesce((select jsonb_agg(s.*) from (select q.title from posts q where q.id = p.id) s), '[]')) as doc from posts p
