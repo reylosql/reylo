@@ -238,11 +238,13 @@ fn integer(e: &Expr) -> Option<i64> {
 }
 
 /// Whether a window's frame clause makes a frame that holds the current row: one that starts at
-/// or before it and ends at or after it. With no clause the frame is the partition, or with an
-/// ORDER BY its rows up to the current row's last peer, and holds it too.
+/// or before it and ends at or after it, `0 preceding` and `0 following` being the current row.
+/// With no clause the frame is the partition, or with an ORDER BY its rows up to the current row's
+/// last peer, and holds it too.
 fn holds_current_row(frame: &WindowFrame) -> bool {
     use WindowFrameBound::{CurrentRow, Following, Preceding};
-    matches!(frame.start_bound, Preceding(_) | CurrentRow) && matches!(frame.end_bound, None | Some(CurrentRow | Following(_)))
+    let current = |b: &WindowFrameBound| matches!(b, CurrentRow) || matches!(b, Preceding(Some(n)) | Following(Some(n)) if integer(n) == Some(0));
+    (matches!(frame.start_bound, Preceding(_)) || current(&frame.start_bound)) && frame.end_bound.as_ref().is_none_or(|end| matches!(end, Following(_)) || current(end))
 }
 
 /// The functions that are never NULL.
@@ -498,8 +500,8 @@ mod tests {
 
     #[test]
     fn a_window_reads_a_row_where_its_frame_holds_the_current_one() {
-        let holding = ["", "rows unbounded preceding", "rows 3 preceding", "rows current row", "range unbounded preceding", "range current row", "rows between unbounded preceding and current row", "rows between 2 preceding and 1 following", "rows between current row and unbounded following", "range between current row and current row", "rows between 0 preceding and 0 following"];
-        let missing = ["rows between unbounded preceding and 1 preceding", "rows between 2 preceding and 1 preceding", "rows between 1 following and 2 following", "rows between 1 following and unbounded following"];
+        let holding = ["", "rows unbounded preceding", "rows 3 preceding", "rows current row", "range unbounded preceding", "range current row", "rows between unbounded preceding and current row", "rows between 2 preceding and 1 following", "rows between current row and unbounded following", "range between current row and current row", "rows between 0 preceding and 0 following", "rows between unbounded preceding and 0 preceding", "rows between 0 following and 2 following", "rows between 0 following and 0 preceding"];
+        let missing = ["rows between unbounded preceding and 1 preceding", "rows between 2 preceding and 1 preceding", "rows between 1 following and 2 following", "rows between 1 following and unbounded following", "rows between 1 following and 0 following"];
         for (frame, holds) in holding.iter().map(|f| (f, true)).chain(missing.iter().map(|f| (f, false))) {
             let over = format!("over (partition by item order by id {frame})");
             let sql = format!("select sum(qty) {over} as s, avg(qty) {over} as a, max(title) {over} as m, first_value(qty) {over} as f, last_value(title) {over} as l, sum(n) {over} as nullable, last_value(n) {over} as last_n, count(*) {over} as c from sales");
