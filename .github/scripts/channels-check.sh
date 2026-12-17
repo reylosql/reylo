@@ -80,7 +80,10 @@ homebrew() {
   local gems=formula_test
   [ -n "${REYLO_DOWNLOAD_URL:-}" ] || gems="$gems,audit,ast,style"
   retry brew install-bundler-gems --add-groups="$gems" || true
-  retry brew install reylocheck/test/reylo
+  # Only the download is tried again: an install that failed after it can leave the formula counted
+  # as installed, and a second install then passes.
+  retry brew fetch reylocheck/test/reylo
+  brew install reylocheck/test/reylo
   brew test reylocheck/test/reylo
   # The audit reads the formula's URLs, so it runs on a release's own.
   if [ -z "${REYLO_DOWNLOAD_URL:-}" ]; then
@@ -97,7 +100,10 @@ homebrew() {
 # failed is removed, with the 7-Zip it unpacks with, before a retry installs them again.
 scoop_setup() {
   pwsh -NoProfile -Command "Invoke-RestMethod https://get.scoop.sh -OutFile '$(cygpath -w "$work/scoop.ps1")'; & '$(cygpath -w "$work/scoop.ps1")' -RunAsAdmin" || true
-  [ -e "$HOME/scoop/shims/scoop.cmd" ]
+  [ -e "$HOME/scoop/shims/scoop.cmd" ] && return 0
+  # Its installer refuses a directory that isn't empty, as one that failed part way leaves.
+  rm -rf "${HOME:?}/scoop"
+  return 1
 }
 scoop_install() {
   "$HOME/scoop/shims/scoop.cmd" install "$2" || true
