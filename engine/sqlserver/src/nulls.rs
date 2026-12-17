@@ -5,8 +5,8 @@
 //! `sqlparser` tree of a lone SELECT's list:
 //!
 //! - a column the statement reads is never NULL where the server says so of it read alone, in the
-//!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]), so an
-//!   outer join's null-extended columns stay nullable;
+//!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]) where its
+//!   answer can narrow a column, so an outer join's null-extended columns stay nullable;
 //! - and where the WHERE's top-level conjuncts filter out its NULLs (`x = …`, `x is not null`,
 //!   `x like …`, `x in (…)`, `x between …`);
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
@@ -39,6 +39,8 @@ pub struct Plan {
     pub probe: Option<String>,
     /// The columns the probe selects, each as the statement writes it.
     pub refs: Vec<String>,
+    /// Whether the probe's answer can change a column's nullability, so that it is worth asking.
+    pub decides: bool,
 }
 
 /// The lone SELECT the rules read: a query that is one SELECT with no wildcard, no `INTO` and no
@@ -66,24 +68,36 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 /// the list's expressions read where a rule looks at it. Reading the list asks `levels` where its
 /// subqueries' aggregates belong, beside the probe, which is why it reads the list even where no
 /// probe comes of it: [`never_null`] reads the same subqueries once every answer is in.
+///
+/// The probe only adds columns to those the WHERE already keeps no NULL of, and every rule is
+/// never NULL of more columns where more are, so it decides an expression only where the rules
+/// call it never NULL with every column it reads not NULL and not with the WHERE's alone. A column
+/// the list names bare is decided by the statement's own describe, which reads it through the same
+/// FROM. Until `levels` has every answer, a subquery's count may yet be one row's, and the probe is
+/// asked as if it decides.
 pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Some((q, s)) = lone_select(statement) else { return Plan::default() };
     let g = crate::grouping::of(s, Level::Statement);
+    let filtered = filtered_by(s, g);
     let mut refs: Vec<String> = Vec::new();
+    let mut decides = false;
     for item in &s.projection {
         if let Some(e) = item_expr(item) {
-            never_null_by(e, g, levels, &mut |r| {
+            let with_every = never_null_by(e, g, levels, &mut |r| {
                 let key = r.to_string();
                 if !refs.contains(&key) {
                     refs.push(key);
                 }
                 true
             });
+            let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+            decides |= with_every && !bare && !never_null_by(e, g, levels, &mut |r| filtered.contains(&r.to_string()));
         }
     }
     if s.from.is_empty() || refs.is_empty() || g == Grouping::Sets {
         return Plan::default();
     }
+    let decides = decides || levels.settled().is_none();
     let mut probe_select = s.clone();
     probe_select.projection = refs.iter().map(|r| SelectItem::UnnamedExpr(parse_ref(r))).collect();
     probe_select.distinct = None;
@@ -96,7 +110,7 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     probe.order_by = None;
     probe.limit_clause = None;
     probe.fetch = None;
-    Plan { probe: Some(probe.to_string()), refs }
+    Plan { probe: Some(probe.to_string()), refs, decides }
 }
 
 /// A column reference as the statement wrote it, back from its text.
@@ -116,15 +130,10 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
         return none;
     }
     let g = crate::grouping::of(s, Level::Statement);
-    // Each column the probe described as not NULL.
-    let mut known: HashSet<String> = HashSet::new();
+    // Each column the WHERE keeps no NULL of, and each the probe described as not NULL.
+    let mut known = filtered_by(s, g);
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
-    }
-    if g != Grouping::Sets {
-        if let Some(w) = &s.selection {
-            filtered(w, &mut known);
-        }
     }
     s.projection
         .iter()
@@ -134,6 +143,16 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
             None => false,
         })
         .collect()
+}
+
+/// The columns a lone SELECT's WHERE keeps no NULL of in every row it returns: none where grouping
+/// sets null a grouped column in the rows that sum others up.
+fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(w) = s.selection.as_ref().filter(|_| g != Grouping::Sets) {
+        filtered(w, &mut out);
+    }
+    out
 }
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
@@ -317,6 +336,7 @@ mod tests {
         let s = parse("select top 5 upper(p.name) as n, count(*) as c, dateadd(day, 1, c.at) as d, coalesce(c.title, p.name) as t from parent p left join child c on c.parent_id = p.id where p.id > @p_1 group by p.name, c.at, c.title order by n");
         let plan = plan(&s, &Levels::text());
         assert_eq!(plan.refs, ["p.name", "c.at", "c.title"]);
+        assert!(plan.decides);
         let probe = plan.probe.as_deref().unwrap();
         assert!(probe.starts_with("SELECT p.name, c.at, c.title FROM parent"), "{probe}");
         assert!(probe.ends_with("WHERE p.id > @p_1") && !probe.contains("GROUP") && !probe.contains("TOP") && !probe.contains("ORDER"), "{probe}");
@@ -324,6 +344,60 @@ mod tests {
         assert_eq!(never_null(Some(&s), &plan, Some(&[false, true, true]), 4, &Levels::text()), [true, true, false, true]);
         // With no probe answered, only what needs no column holds.
         assert_eq!(never_null(Some(&s), &plan, None, 4, &Levels::text()), [false, true, false, false]);
+    }
+
+    #[test]
+    fn the_probe_decides_only_what_the_where_leaves_open() {
+        let text = Levels::text();
+        for (sql, decides) in [
+            // Columns the list names bare, which the statement's describe says of.
+            ("select id, a.name, b.title as t from parent a left join child b on b.pid = a.id order by a.name", false),
+            ("select top 3 g, n from t group by g, n", false),
+            ("select @p_1 as p, t.n from t", false),
+            // Never NULL, or nullable, whatever the probe says.
+            ("select count(*) as n, count_big(x) as m, row_number() over (order by id) as r, newid() as g, 1 + 2 as c, null as d from t", false),
+            ("select coalesce(alt, N'_') as y, isnull(n, 2) as z, iif(n > 1, 'a', 'b') as i from t", false),
+            ("select try_cast(name as int) as x, nullif(name, 'a') as y, dbo.f(n) as z from t", false),
+            ("select max(qty) as m from t", false),
+            ("select g, sum(n) over (order by g rows between 1 following and 2 following) as f from t", false),
+            ("select id, (select b.title from b where b.pid = t.id for json path) as j, (select count(*) from o where o.t = t.id) as c from t", false),
+            // Never NULL by the WHERE alone.
+            ("select upper(name) as x, n + 1 as y, coalesce(alt, name) as z from t where name is not null and n > @p_1", false),
+            ("select g, max(qty) as m from t where qty in (1, 2) group by g", false),
+            // Never NULL only where the probe says so of a column the WHERE leaves open.
+            ("select upper(name) as x from t", true),
+            ("select id, coalesce(alt, name) as y from t", true),
+            ("select g, max(qty) as m from t group by g", true),
+            ("select alt + name as x from t where name like @p_1", true),
+            ("select n + 1 as y from t where name is not null", true),
+            ("select (name) as y from t", true),
+        ] {
+            let s = parse(sql);
+            let plan = plan(&s, &text);
+            assert_eq!(plan.decides, decides, "{sql}");
+            if decides {
+                continue;
+            }
+            // Whatever the probe answers, every computed column is never NULL where it is with no
+            // answer; a bare one is, by the statement's own describe, which reads it through the
+            // same FROM.
+            let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
+            let count = select.projection.len();
+            let without = never_null(Some(&s), &plan, None, count, &text);
+            for mask in 0..1u32 << plan.refs.len() {
+                let probed: Vec<bool> = (0..plan.refs.len()).map(|i| mask & 1 << i != 0).collect();
+                let with = never_null(Some(&s), &plan, Some(&probed), count, &text);
+                for (i, item) in select.projection.iter().enumerate() {
+                    if !matches!(item_expr(item), Some(Expr::Identifier(_) | Expr::CompoundIdentifier(_))) {
+                        assert_eq!(with[i], without[i], "{sql}: column {i}, the probe answering {probed:?}");
+                    }
+                }
+            }
+        }
+        // Until the server says whose a subquery's count is, it may be one row's.
+        let s = parse("select c.id, (select count(c.code) from orders o where o.cid = c.id) as k from customers c");
+        assert!(plan(&s, &Levels::new(Some(&s), |_| None)).decides);
+        assert!(!plan(&s, &Levels::new(Some(&s), |_| Some(true))).decides);
     }
 
     #[test]
