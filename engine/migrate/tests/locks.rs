@@ -223,7 +223,7 @@ async fn waits_read_apart_stay_apart() {
     admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
     admin.exec(&format!("create database {name}")).await.unwrap();
     let url = with_database(&base, &name);
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
+    let control = tokio::time::timeout(Duration::from_secs(60), async move {
         let mut holder = Db::connect(&url, &here).await.unwrap();
         holder.exec("create table t (id int primary key, n int); insert into t values (1, 1)").await.unwrap();
         let mut writer = Db::connect(&url, &here).await.unwrap();
@@ -256,8 +256,10 @@ async fn waits_read_apart_stay_apart() {
         monitor.db.close().await;
         writer.close().await;
         holder.close().await;
-    }).await;
+    });
+    // A failed assertion or query must not leave the test database behind.
+    let result = tokio::spawn(control).await;
     admin.exec(&format!("drop database if exists {name} with (force)")).await.unwrap();
     admin.close().await;
-    result.expect("the two lock waits did not finish within a minute");
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())).expect("the two lock waits did not finish within a minute");
 }
