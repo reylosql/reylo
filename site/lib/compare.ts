@@ -1,5 +1,5 @@
-import results from './compare-results.json' with { type: 'json' };
-import migrateResultsJson from './migrate-compare-results.json' with { type: 'json' };
+import results from '@/lib/compare-results.json';
+import migrateResultsJson from '@/lib/migrate-compare-results.json';
 
 /**
  * The docs' comparison, /docs/compare: which tools and rows it shows. Every mark comes from

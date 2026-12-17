@@ -148,7 +148,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           nub run build
-          nub run export-cli-docs --check
+          nub run export-cli-docs --check --no-build
 
   stage:
     needs: [preflight, test, build, playground, cli-docs]

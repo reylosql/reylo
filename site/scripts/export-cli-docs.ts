@@ -1,16 +1,16 @@
-// `nub run export-cli-docs` in site/: renders every published docs page through the site's own
-// Markdown pipeline (`lib/markdown.ts`, the same pipeline behind `reylo.dev/llms.txt` and `*.md`)
-// and copies `skills/` into `engine/cli/docs/`, where `engine/cli/build.rs` compresses and embeds
-// them for `reylo agent docs` and `reylo agent skill`.
+// `nub run export-cli-docs` in site/: builds the docs site (`vite build`, unless `--no-build` is
+// passed right after `nub run build`) and snapshots every published prerendered Markdown page from
+// `site/build/client/` alongside `skills/` into `engine/cli/docs/`, where `engine/cli/build.rs`
+// compresses and embeds them for `reylo agent docs` and `reylo agent skill`.
 //
-//   nub run export-cli-docs          write engine/cli/docs/
-//   nub run export-cli-docs --check  exit 1 if engine/cli/docs/ differs from what would be written
+//   nub run export-cli-docs                 build site and write engine/cli/docs/
+//   nub run export-cli-docs --check         build site and exit 1 if engine/cli/docs/ differs
+//   nub run export-cli-docs --check --no-build  compare against an already-fresh site/build/client/
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { contentSlugOf, pageGroups } from '../lib/layout.shared.tsx';
-import { inspectTwoslashCache, markdownOf } from '../lib/markdown.ts';
+import { pageGroups } from '../lib/layout.shared.tsx';
 
 type ManifestPage = { slug: string; title: string; file: string };
 type ManifestGroup = { label: string; pages: ManifestPage[] };
@@ -21,17 +21,16 @@ type Manifest = { version: string; groups: ManifestGroup[]; skills: ManifestSkil
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const siteDir = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(siteDir, '..');
+const buildClientDir = path.join(siteDir, 'build', 'client');
 const outDir = path.join(repoRoot, 'engine', 'cli', 'docs');
 const skillsDir = path.join(repoRoot, 'skills');
 
-// `builtContent`, `remark-mapper`, `sql-errors`, and `typedefs` read relative to `site/`.
-process.chdir(siteDir);
-
 const rawArgs = process.argv.slice(2).filter((arg) => arg !== '--');
 const checkOnly = rawArgs.includes('--check');
-const unknown = rawArgs.filter((arg) => arg !== '--check');
+const noBuild = rawArgs.includes('--no-build');
+const unknown = rawArgs.filter((arg) => arg !== '--check' && arg !== '--no-build');
 if (unknown.length) {
-  console.error(`export-cli-docs: unexpected argument ${unknown.join(', ')}\nUsage: nub run export-cli-docs [--check]`);
+  console.error(`export-cli-docs: unexpected argument ${unknown.join(', ')}\nUsage: nub run export-cli-docs [--check] [--no-build]`);
   process.exit(2);
 }
 
@@ -64,28 +63,25 @@ function skillFrontmatterName(text: string, file: string): string {
   return name;
 }
 
-const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string };
-const ANSWERED_QUERY = /^[ \t]*\/\/[ \t]*\^\?[ \t]+\S/;
-
-const orderedSlugs = pageGroups.flatMap((group) => group.items.flatMap((item) => [item.href, ...(item.items ?? []).map((c) => c.href)]));
-let { missing: missingCache, expectedByHref } = inspectTwoslashCache(orderedSlugs);
-if (missingCache.length) {
-  if (checkOnly) {
-    console.error(`export-cli-docs: Twoslash query cache is missing or stale (${missingCache.length} block${missingCache.length === 1 ? '' : 's'}):\n${missingCache.map((m) => `  ${m}`).join('\n')}\n\nRun \`nub run build\` in site/ first.`);
-    process.exit(1);
-  }
-  console.log(`export-cli-docs: populating Twoslash query cache via site build (${missingCache.length} missing/stale)...`);
+if (!noBuild) {
+  // Always build the docs site fresh through Vite + Darjeeling so mounted package sources (`src/`),
+  // lockfiles (`site/pnpm-lock.yaml`), Darjeeling updates, captured SQL tables, and `package.json`
+  // version changes are resolved by the site's own content-addressed build with zero guessed inputs.
   execFileSync(process.execPath, [path.join(siteDir, 'scripts', 'playground-engine.ts')], { cwd: siteDir, stdio: 'inherit' });
   execFileSync(process.execPath, [path.join(siteDir, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], { cwd: siteDir, stdio: 'inherit' });
-  ({ missing: missingCache, expectedByHref } = inspectTwoslashCache(orderedSlugs));
-  if (missingCache.length) {
-    throw new Error(`export-cli-docs: Twoslash query cache still missing after vite build:\n${missingCache.join('\n')}`);
-  }
+} else if (!existsSync(path.join(buildClientDir, 'docs.md'))) {
+  console.error('export-cli-docs: site/build/client/docs.md is missing (run `nub run build` in site/ first, or omit --no-build)');
+  process.exit(1);
 }
+
+const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string };
+const ANSWERED_QUERY = /^[ \t]*\/\/[ \t]*\^\?[ \t]+\S/gm;
+const UNANSWERED_QUERY = /^[ \t]*\/\/[ \t]*\^\?[ \t]*$/m;
 
 const files = new Map<string, string>();
 const seenSlugs = new Set<string>();
 const groups: ManifestGroup[] = [];
+let totalAnsweredQueries = 0;
 
 for (const group of pageGroups) {
   const label = group.label ?? 'Docs';
@@ -98,16 +94,17 @@ for (const group of pageGroups) {
     seenSlugs.add(slug);
 
     const title = item.badge ? `${item.title} (${item.badge.toLowerCase()})` : item.title;
-    const file = `pages/${slug.slice(1)}.md`;
-    const body = normalize(await markdownOf(contentSlugOf(slug)));
-    if (!body.trim()) throw new Error(`${slug}: rendered markdown is empty`);
-    const expectedQueries = expectedByHref.get(slug) ?? 0;
-    if (expectedQueries > 0) {
-      const answered = body.split('\n').filter((line) => ANSWERED_QUERY.test(line)).length;
-      if (answered < expectedQueries) {
-        throw new Error(`${slug}: expected at least ${expectedQueries} answered Twoslash ^? queries in rendered markdown, found ${answered}`);
-      }
+    const relMd = `${slug.slice(1)}.md`;
+    const renderedPath = path.join(buildClientDir, relMd);
+    if (!existsSync(renderedPath)) {
+      throw new Error(`${slug}: missing prerendered markdown at ${path.relative(repoRoot, renderedPath)}`);
     }
+    const body = normalize(readFileSync(renderedPath, 'utf8'));
+    if (!body.trim()) throw new Error(`${slug}: rendered markdown is empty`);
+    if (UNANSWERED_QUERY.test(body)) throw new Error(`${slug}: rendered markdown contains unanswered Twoslash ^? query`);
+    totalAnsweredQueries += body.match(ANSWERED_QUERY)?.length ?? 0;
+
+    const file = `pages/${relMd}`;
     files.set(file, body);
     pages.push({ slug, title, file });
   }
@@ -115,6 +112,7 @@ for (const group of pageGroups) {
 }
 
 if (!groups.length) throw new Error('export-cli-docs: no docs pages exported');
+if (totalAnsweredQueries === 0) throw new Error('export-cli-docs: no answered Twoslash ^? queries found in rendered docs');
 
 const skills: ManifestSkill[] = [];
 for (const entry of readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => byCodeUnit(a.name, b.name))) {
@@ -164,7 +162,7 @@ if (checkOnly) {
     console.error(`engine/cli/docs is out of date (${diffs.length} difference${diffs.length === 1 ? '' : 's'}):\n${diffs.map((d) => `  ${d}`).join('\n')}\n\nRun \`nub run export-cli-docs\` in site/.`);
     process.exit(1);
   }
-  console.log(`engine/cli/docs: up to date (${seenSlugs.size} pages, ${skills.length} skills, v${pkg.version})`);
+  console.log(`engine/cli/docs: up to date (${seenSlugs.size} pages, ${skills.length} skills, ${totalAnsweredQueries} Twoslash queries, v${pkg.version})`);
 } else {
   rmSync(outDir, { recursive: true, force: true });
   for (const [rel, content] of [...files.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
@@ -173,5 +171,5 @@ if (checkOnly) {
     writeFileSync(full, content, 'utf8');
   }
   const refCount = skills.reduce((n, s) => n + s.references.length, 0);
-  console.log(`engine/cli/docs: ${seenSlugs.size} pages, ${skills.length} skills (${refCount} references), v${pkg.version}`);
+  console.log(`engine/cli/docs: ${seenSlugs.size} pages, ${skills.length} skills (${refCount} references), ${totalAnsweredQueries} Twoslash queries, v${pkg.version}`);
 }
