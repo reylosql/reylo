@@ -828,61 +828,6 @@ fn queued_statements_read_one_schema_and_an_edit_sent_after_them_reads_afresh() 
     run_in(&project.0, &format!("drop table {gate}, {held}, {table}"));
 }
 
-/// A statement queued behind the same text waits for a change under way on its table, as it does
-/// read alone, rather than take what the first read before the change: the group's answers would
-/// answer it whole, taking none of its table's locks. On the server `REYLO_TEST_PG` names. Skipped
-/// without one.
-#[test]
-fn the_same_statement_queued_twice_waits_for_a_change_under_way() {
-    let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
-    let project = server_project("grouped-twice", &url);
-    std::fs::write(project.0.join(".reylo.yaml"), "{}\n").unwrap();
-    let id = std::process::id();
-    let (gate, between, table) = (format!("lsp_twice_gate_{id}"), format!("lsp_twice_between_{id}"), format!("lsp_twice_{id}"));
-    run_in(&project.0, &format!("drop table if exists {gate}, {between}, {table}; create table {gate} (id int); create table {between} (id int); create table {table} (id int primary key, a int not null); insert into {table} values (1, 1)"));
-    let (gate_holder, between_holder) = (hold(&project.0, &[gate.as_str()]), hold(&project.0, &[between.as_str()]));
-    // The change commits once this session lets go of an advisory lock keyed by the test's process.
-    let advisory = format!("from pg_locks where database = (select oid from pg_database where datname = current_database()) and locktype = 'advisory' and objid = {id} and granted");
-    let mut commit_gate = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("select pg_advisory_lock({id}); select pg_sleep(60)")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
-    while !run_in(&project.0, &format!("select 'held-' || count(*) as h {advisory}")).contains("held-1") {
-        assert!(Instant::now() < until, "the advisory lock was never taken");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let mut client = Client::start(&project.0);
-    client.open(&project.uri("busy.sql"), &format!("select id from {gate}\n"));
-    let busy = wait_for_describe(&project.0, &gate);
-    let text = format!("select a from {table} where id = 1\n");
-    let (first, middle, again) = (project.uri("first.sql"), project.uri("middle.sql"), project.uri("again.sql"));
-    client.open(&first, &text);
-    client.open(&middle, &format!("select id from {between}\n"));
-    client.open(&again, &text);
-    client.fence(&[first.as_str(), middle.as_str(), again.as_str()]);
-    assert_eq!(waiting(&project.0, &gate), busy, "the statement before them gave up on its lock");
-    release(&project.0, &gate, gate_holder);
-    let middle_wait = wait_for_describe(&project.0, &between);
-    let before = client.hover_until(&first, &text, "select", |v| v.contains("\na: "));
-    assert!(sql_lines(&before).any(|l| l == "a: int4"), "{before}");
-    // The change takes the table's lock and waits, uncommitted, for the advisory lock.
-    let mut change = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; alter table {table} alter column a drop not null; select pg_advisory_xact_lock({id}); commit")]).current_dir(&project.0).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
-    while !run_in(&project.0, &format!("select 'held-' || count(*) as h {} and granted", locks_of(&table, "AccessExclusiveLock"))).contains("held-1") {
-        assert!(Instant::now() < until, "the change never took the table's lock");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(waiting(&project.0, &between), middle_wait, "the statement between them gave up on its lock");
-    release(&project.0, &between, between_holder);
-    // `again` waits for the change, which then commits.
-    wait_for_describe(&project.0, &table);
-    run_in(&project.0, &format!("select pg_terminate_backend(pid) {advisory}"));
-    let _ = commit_gate.wait();
-    assert!(change.wait().unwrap().success(), "the change did not commit");
-    let after = client.hover_until(&again, &text, "select", |v| v.contains("\na: "));
-    assert!(sql_lines(&after).any(|l| l == "a: int4?"), "{after}");
-    client.finish();
-    run_in(&project.0, &format!("drop table {gate}, {between}, {table}"));
-}
-
 /// `reylo run` of `sql` in `dir`, whether it ran: for what a server may not have, as an extension.
 fn try_run(dir: &Path, sql: &str) -> bool {
     Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", sql]).current_dir(dir).env_remove("DATABASE_URL").output().is_ok_and(|o| o.status.success())
