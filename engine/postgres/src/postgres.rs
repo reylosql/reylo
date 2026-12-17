@@ -572,7 +572,7 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     // Every analysis of this round reads the session from the same answers.
     let session = Session::default();
     crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
-        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })
 }
 

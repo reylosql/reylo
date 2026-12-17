@@ -193,7 +193,7 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // MySQL types each `?` on its own.
     crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
-        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &crate::mysql_types::member_type, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
     })
 }
 
@@ -356,7 +356,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
-        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
+        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), crate::mysql_params::by_their_schema(statement).as_deref(), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
     let (raw, (misread, ignore_space), pipes, server, _) = (raw?, misread?, pipes?, server?, current?);
     let misread = misread.or_else(|| pipes.clone().err());
@@ -368,6 +368,24 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     } else {
         (dialect, read, past_bounds)
     };
+    // What the statement does beside its rows, off the tree as the session reads it, where the engine
+    // reads the statement as the server does, and through the views it reads, whatever schema each is
+    // of: nothing where it can't be read, as a command's isn't here. Every read after the analysis (its
+    // errors, whether it writes nothing, its capabilities) and the host take it from here, the host
+    // for a statement refused below too: MySQL folds a comparison before it resolves the names after
+    // it, so a prepare it refuses may have run some of the statement.
+    let read_does = read.as_ref().filter(|_| misread.is_none() && !matches!(statement, lex::Statement::Command(_))).and_then(|_| crate::does::read(&reading, dialect.options()));
+    // From the tree as the session reads the statement, also where it reads some part of it
+    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
+    let tables = read.as_ref().map(crate::mysql_params::tables);
+    let does = match (&read_does, &read, &tables) {
+        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
+            Some(others) => crate::errors::through_views(read_does.does(kind(Some(statement))), tables, &others, host)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let refusal = |diagnostic: Diagnostic| Some(Analysis { does: does.clone(), ..crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![diagnostic]) });
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
     let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
@@ -397,7 +415,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         };
         let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
         // Refused as the database refuses a statement: it fails the build, and nothing is typed.
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
+        return refusal(Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None });
     }
     let raw = match raw {
         Ok(r) => r,
@@ -409,7 +427,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() });
         }
     };
     // Where the engine's lexer and the server part text from code differently, a placeholder of
@@ -421,7 +439,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             raw.params.len(),
             rewritten.order.len()
         );
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None }]));
+        return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None });
     }
     // A command (DDL, a session setting, SHOW, EXPLAIN) has no tree to read: the prepare says what
     // it takes and returns, and nothing says where a column comes from, so each may be NULL. One
@@ -429,7 +447,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let lex::Statement::Command(kind) = statement {
         if raw.columns.is_empty() && MAY_RETURN_ROWS.contains(&kind.as_str()) {
             let message = format!("MySQL does not describe the rows of {} before it runs, so they cannot be typed", kind.to_ascii_uppercase());
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None });
         }
         let columns: Vec<Column> = raw
             .columns
@@ -743,14 +761,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => (Cardinality::Many, Some(misread.unwrap_or_else(|| "the engine could not parse the statement, so nothing bounds its rows".into()))),
     };
     let targets = read.as_ref().and_then(result_targets);
-    // What it does beside its rows, off the tree as the session reads it, where the engine reads
-    // the statement as the server does: its errors, whether it writes nothing and its capabilities
-    // read it.
-    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
     // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
     // them; a statement whose locks the reading could not give takes no clauses.
     let locks = read_does.as_ref().map(|read| read.locks);
-    let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -779,10 +792,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         capabilities: read.as_ref().filter(|r| crate::mysql_params::reads_by_schema(r)).map(|_| crate::capabilities::by_schema()),
         read_only: false,
         notes,
-        // From the tree as the session reads the statement, also where it reads some part of it
-        // otherwise than the parser (a spaced `count (`): which tables a FROM names does not
-        // turn on that.
-        tables: read.as_ref().map(crate::mysql_params::tables),
+        tables,
         domains: Default::default(),
         does,
         places: Default::default(),
@@ -1093,7 +1103,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             None => pending = true,
         }
     }
-    // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
+    // An aggregate whose every group holds a row: the argument's flag over the rows it aggregates.
     match grouped_flags(q, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
@@ -1989,7 +1999,7 @@ fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Vie
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
                 let tested = crate::mysql_nulls::tested(&probe, views);
-                // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
+                // An argument that is an aggregate whose every group holds a row (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
                 let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
@@ -1999,13 +2009,14 @@ fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Vie
     Some(found)
 }
 
-/// The positions of the columns that are an aggregate under a plain GROUP BY
-/// ([`crate::mysql_nulls::grouped_aggregate`]) and are never NULL: a JSON aggregate, and one that
-/// follows its argument where the statement that selects the arguments from the same FROM and
-/// WHERE flags that argument NOT NULL or the WHERE proves it. The server flags every such call
-/// nullable but the bit functions and `count`.
+/// The positions of the columns that are an aggregate ([`crate::mysql_nulls::grouped_aggregate`])
+/// whose every group holds a row ([`crate::mysql_nulls::input`]) and are never NULL: a JSON
+/// aggregate, one that follows an argument the HAVING holds a value of, and one that follows its
+/// argument where the statement that selects the arguments from the same FROM and WHERE flags that
+/// argument NOT NULL or the WHERE proves it. The server flags every such call nullable but the bit
+/// functions and `count`.
 fn grouped_flags(q: &Query, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
-    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q) else { return Some(Vec::new()) };
+    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q, views) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if d.columns.len() == follows.len() {
@@ -2873,11 +2884,16 @@ fn opens_without_result_sets(sql: &str) -> bool {
 
 /// Whether a query's rows go into variables or a file (`select … into @n`), so it returns none.
 fn assigns(q: &ast::Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => assigns(q),
-        _ => false,
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => body(&q.body),
+            // A set operation's INTO is its last SELECT's, which takes the rows of the whole.
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
     }
+    body(&q.body)
 }
 
 /// What about a query a query written around it would undo or could not take
@@ -5860,6 +5876,23 @@ mod tests {
         assert!(nullable("select json_arrayagg(title) as titles from posts"));
         assert!(nullable("select json_arrayagg(title) as titles from posts group by user_id with rollup"));
         assert!(nullable("select json_arrayagg(title) over (rows between 1 following and 1 following) as titles from posts group by title"));
+        // Every group holds a row where the HAVING keeps only such groups, and over no FROM and
+        // no WHERE; a HAVING a group with no row passes keeps none.
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) > 0",
+            "select json_arrayagg(title) as titles from posts having max(id) > 0 and sum(id) < 9",
+            "select json_arrayagg(1) as titles",
+        ] {
+            assert!(!nullable(sql), "{sql}");
+        }
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) >= 0",
+            "select json_arrayagg(title) as titles from posts having count(*) = 0 or max(id) > 0",
+            "select json_arrayagg(title) as titles from posts group by user_id with rollup having count(*) > 0",
+            "select json_arrayagg(1) as titles where false",
+        ] {
+            assert!(nullable(sql), "{sql}");
+        }
     }
 
     #[test]

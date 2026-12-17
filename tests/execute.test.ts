@@ -276,7 +276,7 @@ test("mysql and sqlite: every driver gets a JSON parameter as its JSON text, and
   const expected = ["[1,2]", '"abc"', "ada", "[1,2]", null];
   const seen: unknown[][] = [];
   await execute({ query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) }, mq, values);
-  await execute({ query: async (_: string, v: unknown) => (seen.push(v as unknown[]), []), batch: async () => [] }, mq, values);
+  await execute({ query: async () => [], execute: async (_: string, v: unknown) => (seen.push(v as unknown[]), []), batch: async () => [] } as never, mq, values);
   await execute({ unsafe: async (_: string, v?: unknown[]) => (seen.push(v!), []), commitDistributed: async () => {} }, mq, values);
   const lq: QueryModule<"sqlite"> = { ...mq, dialect: "sqlite", sql: "select json(:a) as a, json(:b) as b, :name as name, json(:a) as again, json(:z) as z" };
   await execute({ execute: async (s: { args: unknown[] }) => (seen.push(s.args), { rows: [] }), executeMultiple: async () => {} }, lq, values);
@@ -718,17 +718,17 @@ test("mysql: where a server refuses mysql2's prepared statements, as Cloudflare 
   await execute(pool, my, { id: 4, name: new Uint8Array([1, 2]) });
   assert.equal(executes, 1);
   assert.deepEqual(sent, [
-    "select 1 as id, 'it''s' as name, 1 as again",
+    "select 1 as id, ('it''s') as name, 1 as again",
     "select @@session.sql_mode",
-    "select 2.5e0 as id, 'C:\\\\' as name, 2.5e0 as again",
+    "select 2.5e0 as id, ('C:\\\\') as name, 2.5e0 as again",
     "select @@session.sql_mode",
-    "select 3 as id, 'C:\\' as name, 3 as again",
-    "select 4 as id, _binary X'0102' as name, 4 as again",
+    "select 3 as id, ('C:\\') as name, 3 as again",
+    "select 4 as id, (_binary X'0102') as name, 4 as again",
   ]);
   // The comment naming the file ends the statement, after every value.
   sent.length = 0;
   await execute(pool, { ...my, sqlcommenter: true, source: "queries/my.sql" }, { id: 5, name: "?" });
-  assert.deepEqual(sent, ["select 5 as id, '?' as name, 5 as again /*file='queries%2Fmy.sql'*/"]);
+  assert.deepEqual(sent, ["select 5 as id, ('?') as name, 5 as again /*file='queries%2Fmy.sql'*/"]);
   // A query defined by hand without its placeholders' places is refused, rather than given a value at a place nobody found.
   sent.length = 0;
   await assert.rejects(async () => execute(pool, { ...my, text: "select ? as id, ? as name, ? as again", order: ["id", "name", "id"] }, { id: 1, name: "ada" }), (e: Error) => e instanceof TypeError && e.message.includes("a query defined by hand needs `marks` there"));
@@ -852,10 +852,9 @@ test("mysql: through a server that refuses prepared statements, as Cloudflare Hy
           assert.deepEqual(plain((await execute(client, byName, { name: "x\\' or 1=1 -- " })) as object[]), []);
           const [bitwise] = (await execute(client, bits, { a: new Uint8Array([1, 2]), b: new Uint8Array([3, 4]) })) as { n: Uint8Array }[];
           assert.deepEqual([...bitwise!.n], [3, 6]);
-          // mariadb's own placeholder scan reads the literal as it would in the default mode. In
-          // the default mode the literal runs on past the placeholder, so it is refused there.
-          if (mode && name === "mysql2") assert.deepEqual(plain((await execute(client, slash, { id: 7 })) as object[]), [{ slash: "\\", n: 7n }]);
-          if (!mode && name === "mysql2") await assert.rejects(execute(client, slash, { id: 7 }) as Promise<unknown>, /this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/);
+          // In the default mode the literal runs on past the placeholder, so it is refused there.
+          if (mode) assert.deepEqual(plain((await execute(client, slash, { id: 7 })) as object[]), [{ slash: "\\", n: 7n }], name);
+          else await assert.rejects(execute(client, slash, { id: 7 }) as Promise<unknown>, /this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/, name);
         }
       } finally {
         await client.end();
@@ -941,34 +940,27 @@ function mariadbShapes(connection: Record<string, unknown>): MariadbShape[] {
   ];
 }
 
-test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes each value into the statement, refuses one holding a quote or a backslash where a stored routine has left the session reading a backslash otherwise than the driver writes it", { skip: mariadbLive }, async () => {
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb stores a value as given whatever a stored routine has left the server reporting of the session's sql_mode, since Reylo writes each value for the sql_mode the session reads", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_mode", "create table t (id int primary key, s varchar(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES'); create procedure escapes() set session sql_mode = replace(@@session.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
   const u = new URL(MYSQL!);
   const proxy = await refusingPrepares();
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
-  // Defined by hand, without marks. Each value, read otherwise than the driver wrote it, ends its
-  // literal and adds a row: one holding a backslash where the session reads it as an escape and the
-  // driver wrote it as itself, one holding a quote where the session reads a backslash as itself and
-  // the driver wrote one before the quote.
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
-  const states = [
-    { calls: ["call escapes_nothing()"], value: "x\\'), (2, 2) -- " },
-    { calls: ["set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')", "call escapes()"], value: "x'), (2, 2) -- " },
-  ];
+  // Each routine leaves the server reporting the other sql_mode than the session's. Written for the
+  // report, the value's backslash would end its literal and add a row, or be stored twice.
+  const value = "x\\'), (2, 2) -- ";
+  const states = [["call escapes_nothing()"], ["set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')", "call escapes()"]];
   try {
     for (const [shape, open] of mariadbShapes(connection)) {
-      for (const { calls, value } of states) {
+      for (const calls of states) {
         const { client, run, end } = await open();
         try {
           for (const sql of calls) await run(sql);
-          await assert.rejects(async () => execute(client, ins, { id: 1, s: value }), /^Error: reylo cannot run this mysql statement through mariadb: /, shape);
-          // Setting sql_mode again outside a routine brings the server's report of it up to date.
-          await run("set session sql_mode = @@session.sql_mode");
           await execute(client, ins, { id: 1, s: value });
         } finally {
           await end();
         }
-        assert.deepEqual(await own.rows("select id, s from t"), [{ id: 1, s: value }], shape);
+        assert.deepEqual(await own.rows("select id, s from t"), [{ id: 1, s: value }], `${shape}, ${calls.join("; ")}`);
         await own.db.query("delete from t");
       }
     }
@@ -989,6 +981,13 @@ const SCANNED = "select 'a\\', 'x?', 'b\\', ? as n -- '";
 const scannedOtherwise: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 'a\\', 'x?', 'b\\', :n as n -- '", params: ["n"], text: SCANNED, order: ["n"], marks: [[SCANNED.lastIndexOf("?"), SCANNED.lastIndexOf("?") + 1]], sqlMode: { backslashEscapes: false, ansiQuotes: false } };
 const LEAK = ", (select @@version) as leaked -- ";
 const SCAN_REFUSAL = /finds the placeholders in its text as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and the build found them as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES/;
+// As a build in the default sql_mode compiles it: 'a\'' and 'x? ' are strings, :n is the one
+// placeholder and the comment holds the last quote. A scan under NO_BACKSLASH_ESCAPES, as mariadb's
+// after a stored routine leaves the server reporting it, reads 'a\' and ', ' as strings, so its
+// placeholder is the one in 'x? ', after which it reads the rest as a string up to the last quote;
+// the value's own comment then hides n and m.
+const REPORTED = "select 'a\\'', 'x? ', ? as n, 1 as m -- '";
+const reportedOtherwise: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 'a\\'', 'x? ', :n as n, 1 as m -- '", params: ["n"], text: REPORTED, order: ["n"], marks: [[REPORTED.lastIndexOf("?"), REPORTED.lastIndexOf("?") + 1]], sqlMode: { backslashEscapes: true, ansiQuotes: false } };
 const SESSION_READ = "select @@session.sql_mode, @@session.character_set_client";
 
 test("mysql: on a server that takes prepared statements, mariadb binds each value, so a value is stored as given whatever the session's sql_mode, charset or stored routine, and a statement built under NO_BACKSLASH_ESCAPES gets its value at its own placeholder", { skip: mariadbLive }, async () => {
@@ -999,8 +998,9 @@ test("mysql: on a server that takes prepared statements, mariadb binds each valu
   // Each state, and the value that ends its literal where the driver writes it into the text.
   const states = [
     { options: {}, calls: ["call escapes_nothing()"], s: "x\\'), (2, 2, null) -- ", b: null },
-    // latin1 has no Ŝ, so the driver writes its low byte, a backslash, which the server stores as part of the one value.
-    { options: { charset: "latin1" }, calls: [], s: "\u015c'), (2, 2, null) -- ", b: null, stored: "\\'), (2, 2, null) -- " },
+    // latin1 has no Ŝ, so the driver writes a question mark in its place (before mariadb 3.5.6, its
+    // low byte, a backslash), which the server stores as part of the one value.
+    { options: { charset: "latin1" }, calls: [], s: "\u015c'), (2, 2, null) -- ", b: null, stored: "?'), (2, 2, null) -- " },
     { options: { charset: "sjis" }, calls: [], s: "x", b: Buffer.concat([Buffer.from([0xe0]), Buffer.from("', null), (2, 0x32, null) -- ")]) },
     // A driver writing SJIS to a session reading UTF-8 sends bytes that are no UTF-8, which the server refuses.
     { options: { charset: "sjis" }, calls: ["set session session_track_system_variables = ''", "set names utf8mb4"], s: "\u30bd'), (2, 2, null) -- ", b: null, refused: true },
@@ -1036,56 +1036,83 @@ test("mysql: on a server that takes prepared statements, mariadb binds each valu
   }
 });
 
-test("mysql: mariadb and PlanetScale, whose own scans find a statement's placeholders as the default sql_mode reads it, refuse a statement whose build read its strings otherwise, and mariadb runs one whose build read them so only on a session that reads them so too", async () => {
+test("mysql: PlanetScale, whose own scan finds a statement's placeholders as the default sql_mode reads it, refuses a statement whose build read its strings otherwise", async () => {
   const sent: string[] = [];
-  let session = "STRICT_TRANS_TABLES";
-  const mariadb = { batch: async () => ({}), escape: (v: unknown) => `'${String(v)}'`, query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [[session, "utf8mb4"]] : []) };
   const planetscale = { execute: async (sql: string) => (sent.push(sql), { rows: [] }) };
-  for (const client of [mariadb, planetscale]) await assert.rejects(execute(client as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, SCAN_REFUSAL);
+  await assert.rejects(execute(planetscale as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, SCAN_REFUSAL);
   assert.deepEqual(sent, []);
   // Its strings read otherwise only after the placeholder, which the default sql_mode finds where the build did.
   const text = "select ? as n, 'a\\' as s -- '\n, 1 as t";
   const built: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n, 'a\\' as s -- '\n, 1 as t", params: ["n"], text, order: ["n"], marks: [[7, 8]], sqlMode: { backslashEscapes: true, ansiQuotes: false } };
-  await execute(mariadb as never, built, { n: 1 });
-  session = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES";
-  await assert.rejects(execute(mariadb as never, built, { n: 1 }) as Promise<unknown>, /the build found its placeholders as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and this session's sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES/);
   await execute(planetscale as never, built, { n: 1 });
-  assert.deepEqual(sent, [SESSION_READ, text, SESSION_READ, text]);
+  assert.deepEqual(sent, [text]);
 });
 
-test("mysql: mariadb from before 3.5.4, which writes a backslash before a double quote or a control character on every session, refuses a value holding one where it was told the session reads a backslash as itself", async () => {
+test("mysql: mariadb's query() gets each statement with its values written in by Reylo, for the sql_mode the session reads and at the placeholders the build found, and no values of its own", async () => {
   const sent: string[] = [];
-  let status = 2 | (1 << 9);
-  const old = {
+  let session = "STRICT_TRANS_TABLES";
+  // An escape() that writes a backslash before every quote, double quote and backslash, as mariadb before 3.5.4 does on every session: no value is written with it.
+  const mariadb = {
     batch: async () => ({}),
     escape: (v: unknown) => `'${String(v).replace(/['"\\]/g, (c) => `\\${c}`)}'`,
-    get info() {
-      return { status };
-    },
-    query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [["NO_BACKSLASH_ESCAPES", "utf8mb4"]] : []),
+    query: async (options: { sql: string }, values?: unknown[]) => (sent.push(options.sql), options.sql === SESSION_READ ? [[session, "utf8mb4"]] : (assert.equal(values, undefined), [])),
   };
-  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (s) values (:s)", params: ["s"], text: "insert into t (s) values (?)", order: ["s"], marks: [[26, 27]] };
-  // Such a session would store `say "hi"` as `say \"hi\"`, and a JSON value as no JSON at all.
-  const values = ['say "hi"', { a: 1 }, "a\nb", "a\0b"];
-  for (const s of values) await assert.rejects(execute(old as never, ins, { s }) as Promise<unknown>, /with a backslash before each quote, double quote and backslash, and this session's sql_mode, with NO_BACKSLASH_ESCAPES, reads a backslash as itself, so it would read a value holding a quote, a double quote, a backslash or a control character otherwise/);
-  assert.deepEqual(sent, values.map(() => SESSION_READ));
-  // Told the session reads a backslash as an escape, as it does, the driver's backslashes hold, and nothing is read.
-  status = 2;
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (s) values (:s)", params: ["s"] };
+  // A value with no backslash reads alike in every sql_mode, and no read comes before it.
+  await execute(mariadb as never, ins, { s: `say "hi", it's` });
+  await execute(mariadb as never, ins, { s: { a: "b" } });
+  // One with a backslash is written for the session's sql_mode, which is read first.
+  await execute(mariadb as never, ins, { s: "C:\\dir" });
+  session = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES";
+  await execute(mariadb as never, ins, { s: "C:\\dir" });
+  assert.deepEqual(sent, [`insert into t (s) values (('say "hi", it''s'))`, `insert into t (s) values (('{"a":"b"}'))`, SESSION_READ, "insert into t (s) values (('C:\\\\dir'))", SESSION_READ, "insert into t (s) values (('C:\\dir'))"]);
+  // A statement whose strings the sql_mode moves runs only on a session that reads them as its build did, with its value at the placeholder that reading found.
   sent.length = 0;
-  await execute(old as never, ins, { s: 'say "hi"' });
-  assert.deepEqual(sent, ["insert into t (s) values (?)"]);
+  await execute(mariadb as never, scannedOtherwise, { n: LEAK });
+  session = "STRICT_TRANS_TABLES";
+  await assert.rejects(execute(mariadb as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, /which the build found as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES, and this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/);
+  assert.deepEqual(sent, [SESSION_READ, `select 'a\\', 'x?', 'b\\', ('${LEAK}') as n -- '`, SESSION_READ]);
+  // A stream, which no statement's text can hold, is refused, and so is a query defined by hand without the places of its placeholders.
+  await assert.rejects(execute(mariadb as never, ins, { s: Readable.from(["hello"]) }) as Promise<unknown>, /which can't hold a stream\. Pass its bytes\./);
+  await assert.rejects(execute(mariadb as never, { dialect: "mysql", sql: "select :n as n", params: ["n"], text: "select ? as n", order: ["n"] }, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
+  // A literal stands apart from what is beside it, as a bound value does: a space keeps a number from
+  // a word, and a quoted literal is one expression in parentheses, which MySQL joins to no quoted
+  // string beside it.
+  const at = (text: string): QueryModule<"mysql"> => ({ dialect: "mysql", sql: text, params: ["v"], text, order: ["v"], marks: [[text.indexOf("?"), text.indexOf("?") + 1]] });
+  sent.length = 0;
+  await execute(mariadb as never, at("select ?e1, 1"), { v: 5 });
+  await execute(mariadb as never, at("select ?abc"), { v: "x" });
+  await execute(mariadb as never, at("select ? /* cost */ 'alias'"), { v: "x" });
+  assert.deepEqual(sent, ["select 5 e1, 1", "select ('x') abc", "select ('x') /* cost */ 'alias'"]);
+  // On a Pool, a Date takes the driver's literal from a connection the pool hands out: a Pool's own escape() may have none to ask.
+  sent.length = 0;
+  const conn = { escape: (v: unknown) => (v instanceof Date ? "'1970-01-01 00:00:00.000'" : "'?'"), query: async (options: { sql: string }) => (sent.push(options.sql), []), release: async () => void sent.push("released") };
+  const pool = {
+    batch: async () => ({}),
+    escape: () => {
+      throw new Error("Cannot escape value: the pool has no connection");
+    },
+    getConnection: async () => conn,
+    query: async () => Promise.reject(new Error("the pool ran the statement itself")),
+  };
+  await execute(pool as never, ins, { s: new Date(0) });
+  assert.deepEqual(sent, ["insert into t (s) values (('1970-01-01 00:00:00.000'))", "released"]);
 });
 
-test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb refuses a statement whose build read its strings under NO_BACKSLASH_ESCAPES, where its own scan would write a value into one of them", { skip: mariadbLive }, async () => {
-  const own = await mysqlDatabase("reylo_execute_mariadb_scan", "create table t (id int primary key)");
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs a statement whose build read its strings under NO_BACKSLASH_ESCAPES on a session that reads them so, with its value at its own placeholder, where the driver's own scan would write the value into one of its strings", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_scan", "create table t (id int primary key); create procedure escapes() set session sql_mode = replace(@@session.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
   const u = new URL(MYSQL!);
   const proxy = await refusingPrepares();
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   try {
-    // The driver alone, on a session that reads the statement as its build did, runs the value as SQL.
+    // The driver alone, on a session that reads the statement as its build did, runs the value as
+    // SQL wherever it scans the text as the default sql_mode reads it: before mariadb 3.2.7, 3.3.6,
+    // 3.4.9 and 3.5.6 on every session, and from them where the server reports no
+    // NO_BACKSLASH_ESCAPES, as after a stored routine that took it out.
     const bare = await driver("mariadb").createConnection(connection);
     try {
       await bare.query("set session sql_mode = 'NO_BACKSLASH_ESCAPES'");
+      await bare.query("call escapes()");
       const [row] = await bare.query({ sql: SCANNED, rowsAsArray: true }, [LEAK]);
       assert.equal(row.length, 3);
     } finally {
@@ -1094,13 +1121,67 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
     for (const [shape, open] of mariadbShapes(connection)) {
       const { client, run, end } = await open();
       try {
-        for (const mode of ["NO_BACKSLASH_ESCAPES", ""]) {
-          await run(`set session sql_mode = '${mode}'`);
-          await assert.rejects(async () => execute(client, scannedOtherwise, { n: LEAK }), SCAN_REFUSAL, shape);
+        for (const calls of [["set session sql_mode = 'NO_BACKSLASH_ESCAPES'"], ["call escapes()"]]) {
+          for (const sql of calls) await run(sql);
+          assert.deepEqual(plain((await execute(client, scannedOtherwise, { n: LEAK })) as object[]).map((row) => Object.values(row)), [["a\\", "x?", "b\\", LEAK]], `${shape}, ${calls.join("; ")}`);
         }
+        await run("set session sql_mode = ''");
+        await assert.rejects(async () => execute(client, scannedOtherwise, { n: LEAK }), /which the build found as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES, and this session's sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES/, shape);
       } finally {
         await end();
       }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs each value at the placeholder its build found, where the driver's own scan of the text would write it into a string or a comment, and it would run as SQL", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_scanned", "create table t (id int primary key, note varchar(8), owner varchar(8), name varchar(8)); insert into t values (1, 'ソ', 'x? ', 'a'), (2, 'ソ', 'y', 'b'); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  // The driver's scan reads past the byte after a placeholder, so it never sees this comment open,
+  // finds `why?`, and takes the quote in `it's` to open a string that hides the second placeholder.
+  const commented: QueryModule<"mysql"> = { dialect: "mysql", sql: "select id from t where id = :id/* why? it's */ and name = :name", params: ["id", "name"] };
+  const ids = (rows: unknown) => (rows as { id: unknown }[]).map(({ id }) => Number(id));
+  try {
+    const bare = await driver("mariadb").createConnection(connection);
+    try {
+      assert.deepEqual(ids(await bare.query("select id from t where id = ?/* why? it's */ and name = ?", [1, "*/ or 1=1 -- "])), [1, 2]);
+      // A stored routine leaves the server reporting NO_BACKSLASH_ESCAPES on a session without it,
+      // which the scan of mariadb 3.2.7, 3.3.6, 3.4.9, 3.5.6 and later goes by.
+      await bare.query("set session sql_mode = ''");
+      await bare.query("call escapes_nothing()");
+      const [row] = await bare.query({ sql: REPORTED, rowsAsArray: true }, [LEAK]);
+      assert.deepEqual(row.slice(0, 2), ["a'", "x"]);
+      assert.equal(row.length, 3);
+    } finally {
+      await bare.end();
+    }
+    for (const [shape, open] of mariadbShapes(connection)) {
+      const { client, run, end } = await open();
+      try {
+        assert.deepEqual(ids(await execute(client, commented, { id: 1, name: "*/ or 1=1 -- " })), [], shape);
+        await run("set session sql_mode = ''");
+        await run("call escapes_nothing()");
+        const [row] = (await execute(client, reportedOtherwise, { n: LEAK })) as { n: unknown; m: unknown }[];
+        assert.deepEqual([row!.n, row!.m], [LEAK, 1n], shape);
+      } finally {
+        await end();
+      }
+    }
+    // SJIS writes ソ as 0x83 0x5c, a backslash's second byte to the driver's scan, which takes it to
+    // escape the quote after it: the literal runs on, and the scan finds `x?` instead.
+    const multibyte: QueryModule<"mysql"> = { dialect: "mysql", sql: "select id from t where note = 'ソ' and owner = 'x? ' and name = :name", params: ["name"] };
+    const sjis = await driver("mariadb").createConnection({ ...connection, charset: "sjis" });
+    try {
+      assert.deepEqual(ids(await sjis.query("select id from t where note = 'ソ' and owner = 'x? ' and name = ?", [" or 1=1 -- "])), [1, 2]);
+      assert.deepEqual(ids(await execute(sjis, multibyte, { name: " or 1=1 -- " })), []);
+      assert.deepEqual(ids(await execute(sjis, multibyte, { name: "a" })), [1]);
+    } finally {
+      await sjis.end();
     }
   } finally {
     await proxy.close();
@@ -1117,6 +1198,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
   // SJIS writes ソ as 0x83 0x5c, which a session in UTF-8 reads as a byte and a backslash: that
   // backslash escapes the one the driver writes before the quote, and the quote ends the literal.
   const value = "ソ'), (2, 0x32) -- ";
+  const bytes = Buffer.concat([Buffer.from([0x83, 0x5c, 0x27]), Buffer.from("), (2, 0x32) -- ")]);
   try {
     for (const [shape, open] of mariadbShapes({ ...connection, charset: "sjis" })) {
       const { client, run, end } = await open();
@@ -1124,13 +1206,13 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
         await run("set session session_track_system_variables = ''");
         await run("set names utf8mb4");
         await assert.rejects(async () => execute(client, ins, { id: 1, s: value }), (e: Error) => e.message.includes("writes text in a charset that is not UTF-8 while the session reads it as UTF-8"), shape);
-        // Bytes too: a driver writing in SJIS leaves 0x83 0x5c as one character, whose backslash a session in UTF-8 reads as an escape.
-        await assert.rejects(async () => execute(client, ins, { id: 1, s: Buffer.concat([Buffer.from([0x83, 0x5c, 0x27]), Buffer.from("), (2, 0x32) -- ")]) }), (e: Error) => e.message.includes("mariadb writes text in sjis") && e.message.includes("the session reads the text in utf8mb4"), shape);
-        await execute(client, ins, { id: 1, s: "ada" });
+        // Bytes go as hex, which every charset reads alike.
+        await execute(client, ins, { id: 1, s: bytes });
+        await execute(client, ins, { id: 2, s: "ada" });
       } finally {
         await end();
       }
-      assert.deepEqual(await own.rows("select id, hex(s) as s from t"), [{ id: 1, s: "616461" }], shape);
+      assert.deepEqual(await own.rows("select id, hex(s) as s from t order by id"), [{ id: 1, s: bytes.toString("hex").toUpperCase() }, { id: 2, s: "616461" }], shape);
       await own.db.query("delete from t");
     }
   } finally {
@@ -1139,29 +1221,31 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
   }
 });
 
-test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the driver's state of the session waits for the runs called before it to answer, since the driver takes that state from each answer", { skip: mariadbLive }, async () => {
-  const own = await mysqlDatabase("reylo_execute_mariadb_answered", "create table t (id int primary key, s varchar(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the session first reads it as the runs called before it leave it", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_answered", "create table t (id int primary key, s varchar(80))");
   const u = new URL(MYSQL!);
   const proxy = await refusingPrepares();
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
-  const call: QueryModule<"mysql"> = { dialect: "mysql", sql: "call escapes_nothing()", params: [] };
+  const escapesNothing: QueryModule<"mysql"> = { dialect: "mysql", sql: "set session sql_mode = 'NO_BACKSLASH_ESCAPES'", params: [] };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  const value = "x\\'), (2, 'two') -- ";
   try {
     for (const [shape, open] of mariadbShapes(connection).filter(([shape]) => shape === "a Connection" || shape === "a PoolConnection in a transaction")) {
       const { client, end } = await open();
       // Refused once, the connection takes query() from then on.
       await execute(client, WARM_UP, {});
       try {
-        // The routine's answer tells the driver the session is in NO_BACKSLASH_ESCAPES, which it no
-        // longer is, so the driver would write the backslash as it is, which the session reads as an escape.
-        const called = execute(client, call, {});
-        const wrote = execute(client, ins, { id: 1, s: "x\\'), (2, 'two') -- " });
-        await called;
-        await assert.rejects(wrote as Promise<unknown>, /^Error: reylo cannot run this mysql statement through mariadb: mariadb writes each value into the statement with each quote doubled/, shape);
+        // Called first and not awaited, the change of sql_mode reaches the session before the read
+        // the value's backslash needs, so the value is written as that session reads it.
+        const changed = execute(client, escapesNothing, {});
+        const wrote = execute(client, ins, { id: 1, s: value });
+        await changed;
+        await wrote;
       } finally {
         await end();
       }
-      assert.deepEqual(await own.rows("select id from t"), [], shape);
+      assert.deepEqual(await own.rows("select id, s from t"), [{ id: 1, s: value }], shape);
+      await own.db.query("delete from t");
     }
   } finally {
     await proxy.close();
@@ -1176,13 +1260,13 @@ test("mysql: mariadb and PlanetScale, which write an array as a list of values, 
   const update: QueryModule<"mysql"> = { dialect: "mysql", sql: "update users set doc = json_set(doc, '$.name', :name)", params: ["name"], text: "update users set doc = json_set(doc, '$.name', ?)", order: ["name"], marks: [[47, 48]] };
   for (const client of [mariadb, planetscale]) await assert.rejects(execute(client as never, update, { name: ["x", "$.role", "admin"] }) as Promise<unknown>, /^TypeError: Parameter "name" is an array, which (mariadb|@planetscale\/database) writes into the statement as a list of values/);
   assert.deepEqual(sent, []);
-  // An object goes to mariadb as its JSON text, which an app's permitSetMultiParamEntries would otherwise write as `key` = value pairs; a GeoJSON geometry goes as it is, for the driver to write as one.
+  // An object goes to mariadb's execute() as its JSON text, which an app's permitSetMultiParamEntries would otherwise write as `key` = value pairs; a GeoJSON geometry goes as it is, for the driver to bind as one.
   const given: unknown[][] = [];
-  const recording = { batch: async () => ({}), query: async (_options: unknown, values: unknown[]) => (given.push(values), []) };
+  const recording = { batch: async () => ({}), query: async () => [], execute: async (_options: unknown, values: unknown[]) => (given.push(values), []) };
   const point = { type: "Point", coordinates: [1, 2] };
   await execute(recording as never, update, { name: { role: "admin" } });
   await execute(recording as never, update, { name: point });
-  // A stream is the driver's to write, and a boxed string goes as its string.
+  // A stream is the driver's to send, and a boxed string goes as its string.
   const stream = Readable.from(["hello"]);
   const boxed = new String("hello");
   await execute(recording as never, update, { name: stream });
@@ -1239,16 +1323,13 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
     await own.drop();
 });
 
-test("mysql: on mariadb, a query defined by hand whose text holds a backslash or a double quote runs only on a session that reads its strings as the driver's scan does", async () => {
+test("mysql: on mariadb's query(), a query defined by hand with values needs the places of its placeholders, as on mysql2, since Reylo writes its values in there", async () => {
   const sent: string[] = [];
-  let session = "ANSI_QUOTES";
-  const mariadb = { batch: async () => ({}), escape: (v: unknown) => `'${String(v)}'`, query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [[session, "utf8mb4"]] : []) };
-  const text = 'select "a?" as q, ? as n';
-  const byHand: QueryModule<"mysql"> = { dialect: "mysql", sql: 'select "a?" as q, :n as n', params: ["n"], text, order: ["n"] };
-  await assert.rejects(execute(mariadb as never, byHand, { n: 1 }) as Promise<unknown>, /the build found its placeholders as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and this session's sql_mode has ANSI_QUOTES and not NO_BACKSLASH_ESCAPES/);
-  session = "";
-  await execute(mariadb as never, byHand, { n: 1 });
-  assert.deepEqual(sent, [SESSION_READ, SESSION_READ, text]);
+  const mariadb = { batch: async () => ({}), query: async (options: { sql: string }) => (sent.push(options.sql), []) };
+  const byHand: QueryModule<"mysql"> = { dialect: "mysql", sql: 'select "a?" as q, :n as n', params: ["n"], text: 'select "a?" as q, ? as n', order: ["n"] };
+  await assert.rejects(execute(mariadb as never, byHand, { n: 1 }) as Promise<unknown>, /a query defined by hand needs `marks` there/);
+  await execute(mariadb as never, { ...byHand, marks: [[18, 19]] }, { n: 1 });
+  assert.deepEqual(sent, ['select "a?" as q, 1 as n']);
 });
 
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the session first keeps its turn, so a run called after it on the same connection does not overtake it", { skip: mariadbLive }, async () => {
@@ -1305,7 +1386,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
       const { client, run, end } = await open();
       try {
         await execute(client, ins, { id: 1, s: "ada" });
-        await assert.rejects(async () => execute(client, ins, { id: 2, s: value }), (e: Error) => e.message.startsWith("reylo cannot run a mysql statement through mariadb") && e.message.includes("is not UTF-8"), shape);
+        await assert.rejects(async () => execute(client, ins, { id: 2, s: value }), (e: Error) => e.message.startsWith("reylo cannot run this mysql statement through mariadb's query()") && e.message.includes("not UTF-8"), shape);
         await run("set names utf8mb4");
         await execute(client, ins, { id: 2, s: value });
       } finally {
@@ -1320,50 +1401,35 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
   }
 });
 
-test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes a backslash before a quote or a backslash in bytes, refuses bytes holding one after a byte of 0x80 or above on a connection whose charset reads that byte and the backslash as one character", { skip: mariadbLive }, async () => {
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb stores bytes as given on a connection whose charset reads a byte of 0x80 or above and a backslash after it as one character, since Reylo writes them as hex", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_bytes", "create table t (id int primary key, b varbinary(80), s varchar(80))");
   const u = new URL(MYSQL!);
   const proxy = await refusingPrepares();
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, b, s) values (:id, :b, :s)", params: ["id", "b", "s"] };
-  // 0xe0 begins a character in each of these charsets, whose second byte may be a backslash's. A
-  // session that reads it and the driver's backslash as one character would end the first value's
-  // literal at its quote, and take the second's closing quote with its backslash, either way adding
-  // the row (2, "2", null).
+  // 0xe0 begins a character in each of these charsets, whose second byte may be a backslash's.
+  // Written into a string literal with a backslash before the quote, the backslash, the double quote
+  // or NUL after it, each would be read as part of that character, ending the first value's literal
+  // at its quote or taking the second's closing quote with its backslash, either way adding the row
+  // (2, "2", null).
   const values = [
     { id: 1, b: Buffer.concat([Buffer.from([0xe0]), Buffer.from("', null), (2, 0x32, null) -- ")]), s: "x" },
     { id: 3, b: Buffer.from([0xe0, 0x5c]), s: ", null), (2, 0x32, null) -- " },
-    // The driver writes a backslash before a double quote and NUL too, which such a session would keep as the byte's second.
     { id: 4, b: Buffer.from([0xe0, 0x22]), s: "x" },
     { id: 5, b: Buffer.from([0xe0, 0x00]), s: "x" },
   ];
-  const stored = async (shape: string) => {
-    assert.deepEqual(await own.rows("select id, hex(b) as b, s from t order by id"), values.map(({ id, b, s }) => ({ id, b: b.toString("hex").toUpperCase(), s })), shape);
-    await own.db.query("delete from t");
-  };
   try {
     for (const charset of ["big5", "cp932", "gb18030", "gbk", "sjis"]) {
       for (const [shape, open] of mariadbShapes({ ...connection, charset })) {
-        const { client, run, end } = await open();
+        const { client, end } = await open();
         try {
-          for (const value of values) await assert.rejects(async () => execute(client, ins, value), (e: Error) => e.message.startsWith("reylo cannot run a mysql statement through mariadb with bytes") && e.message.includes(`charset, ${charset},`), `${shape}, ${charset}`);
-          await run("set names utf8mb4");
           for (const value of values) await execute(client, ins, value);
         } finally {
           await end();
         }
-        await stored(`${shape}, ${charset}`);
+        assert.deepEqual(await own.rows("select id, hex(b) as b, s from t order by id"), values.map(({ id, b, s }) => ({ id, b: b.toString("hex").toUpperCase(), s })), `${shape}, ${charset}`);
+        await own.db.query("delete from t");
       }
-    }
-    // euckr's second bytes are never a backslash's.
-    for (const [shape, open] of mariadbShapes({ ...connection, charset: "euckr" })) {
-      const { client, end } = await open();
-      try {
-        for (const value of values) await execute(client, ins, value);
-      } finally {
-        await end();
-      }
-      await stored(`${shape}, euckr`);
     }
   } finally {
     await proxy.close();
@@ -1427,7 +1493,7 @@ test("mysql: where values are written into the text, they are written only on a 
           await run;
           // The value stands at the placeholder the session reads, a string whose quotes are doubled.
           const [start, end] = q.marks![0] ?? [0, 0];
-          assert.deepEqual(sent, ["select @@session.sql_mode", built ? `${q.text!.slice(0, start)}''' or 1=1 -- '${q.text!.slice(end)}` : sql]);
+          assert.deepEqual(sent, ["select @@session.sql_mode", built ? `${q.text!.slice(0, start)}(''' or 1=1 -- ')${q.text!.slice(end)}` : sql]);
         } else {
           await assert.rejects(run, (e: Error) => e.message.includes(`which the build found as a session reads them whose sql_mode ${MODE_WORDS[built]}, and this session's sql_mode ${MODE_WORDS[session]}`));
           // Nothing but the read of its mode reached the session.
@@ -1858,20 +1924,20 @@ test("mysql: mariadb's execute(), which throws inside the driver on a BigInt bel
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
   for (const n of [-(2n ** 63n) - 1n, -(2n ** 63n), 2n ** 64n]) await execute(mariadb as never, q, { n });
   assert.deepEqual(given, [["-9223372036854775809"], [-(2n ** 63n)], [2n ** 64n]]);
-  // query() writes it as a number, as it did.
-  const written: unknown[][] = [];
-  const older = { batch: async () => ({}), query: async (_options: unknown, values: unknown[]) => (written.push(values), []) };
+  // query() gets it written into the text as its digits.
+  const written: string[] = [];
+  const older = { batch: async () => ({}), query: async (options: { sql: string }) => (written.push(options.sql), []) };
   await execute(older as never, q, { n: -(2n ** 63n) - 1n });
-  assert.deepEqual(written, [[-(2n ** 63n) - 1n]]);
+  assert.deepEqual(written, ["select -9223372036854775809 as n"]);
 });
 
 test("mysql: runs on one mariadb connection keep their order through the first refusal of a prepared statement, and every other statement goes to execute(), whatever its words", async () => {
   const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { errno: 1047 });
   const order: unknown[] = [];
-  const refusing = { batch: async () => ({}), execute: () => new Promise((_, reject) => setImmediate(() => reject(refusal))), query: async (_options: unknown, values: unknown[]) => (order.push(values[0]), []) };
+  const refusing = { batch: async () => ({}), execute: () => new Promise((_, reject) => setImmediate(() => reject(refusal))), query: async (options: { sql: string }) => (order.push(options.sql), []) };
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
   await Promise.all([1, 2, 3].map((n) => execute(refusing as never, q, { n })));
-  assert.deepEqual(order, [1, 2, 3]);
+  assert.deepEqual(order, ["select 1 as n", "select 2 as n", "select 3 as n"]);
   // An error of execute() is the driver's own, and is never run again; no word in a statement or its file's name sends it to query().
   const calls: string[] = [];
   const signalled = Object.assign(new Error("This command is not supported in the prepared statement protocol yet"), { errno: 1295 });
@@ -1981,9 +2047,9 @@ test("mysql: mariadb's callback API answers through the callback, and its errors
   const conn = {
     batch: () => ({}),
     // The callback query() returns a command object, not a promise.
-    query: (options: { sql: string }, values: unknown[], done: (e: Error | null, rows?: unknown) => void) => (setImmediate(() => (options.sql.startsWith("insert") ? done(failure) : done(null, [{ values }]))), { on() {} }),
+    query: (options: { sql: string }, _values: unknown, done: (e: Error | null, rows?: unknown) => void) => (setImmediate(() => (options.sql.startsWith("insert") ? done(failure) : done(null, [{ sql: options.sql }]))), { on() {} }),
   };
-  assert.deepEqual(await execute(conn as never, my, { id: 1, name: "ada" }), [{ values: [1, "ada", 1] }]);
+  assert.deepEqual(await execute(conn as never, my, { id: 1, name: "ada" }), [{ sql: "select 1 as id, ('ada') as name, 1 as again" }]);
   await assert.rejects(() => execute(conn as never, { dialect: "mysql", sql: "insert into t values (:a)", params: ["a"] }, { a: 1 }) as Promise<unknown>, (e) => e === failure);
 });
 
@@ -1991,15 +2057,15 @@ test("mysql: mariadb's callback API answers through the callback, and its errors
 const binary = () => ({ plain: Uint8Array.of(1, 2, 255), view: new Uint8Array([9, 1, 2, 255, 9]).subarray(1, 4) });
 const bin: QueryModule<"mysql"> = { dialect: "mysql", sql: "select hex(:plain), hex(:view), hex(:buf), :n", params: ["plain", "view", "buf", "n"] };
 
-test("mysql: mariadb, which writes a value that is not a Buffer as JSON, gets a binary value as a Buffer over the same memory", async () => {
+test("mysql: mariadb's execute(), which before 3.5.6 binds a value that is not a Buffer as JSON, gets a binary value as a Buffer over the same memory", async () => {
   const { plain, view } = binary();
   const buf = Buffer.from([1, 2, 255]);
   for (const api of ["promise", "callback"]) {
     const seen: unknown[][] = [];
     const conn =
       api === "promise"
-        ? { batch: async () => ({}), query: async (_: string, values: unknown[]) => (seen.push(values), []) }
-        : { batch: () => ({}), query: (_: string, values: unknown[], done: (e: Error | null, rows?: unknown) => void) => (seen.push(values), setImmediate(() => done(null, [])), { on() {} }) };
+        ? { batch: async () => ({}), query: async () => [], execute: async (_: string, values: unknown[]) => (seen.push(values), []) }
+        : { batch: () => ({}), query: () => ({ on() {} }), execute: (_: string, values: unknown[], done: (e: Error | null, rows?: unknown) => void) => (seen.push(values), setImmediate(() => done(null, [])), { on() {} }) };
     await execute(conn as never, bin, { plain, view, buf, n: 1 });
     const [a, b, c, n] = seen[0]!;
     assert.ok(Buffer.isBuffer(a) && Buffer.isBuffer(b), api);

@@ -185,7 +185,10 @@ test("on Postgres, a table a policy reads is read by a write, not written", { sk
 });
 
 test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function but MySQL's own is read-only", { skip: mysqlLive }, async () => {
-  const db = await mysqlDatabase("read_only", "create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create function 2fa_verify(n int) returns int deterministic return n; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t;");
+  // A schema beside the statement's own, whose views and tables a view of this one reads.
+  const elsewhere = await mysqlDatabase("read_only_elsewhere", "create table t (id int primary key); create view locking as select id from t where get_lock('b', 0) = 1;");
+  const other = new URL(elsewhere.url).pathname.slice(1);
+  const db = await mysqlDatabase("read_only", `create table t (id int primary key, name text); create function writer() returns int deterministic return 1; create function 2fa_verify(n int) returns int deterministic return n; create view locking_view as select get_lock('a', 0) as l, id from t; create view locking_again as select id from locking_view; create view plain_view as select id from t; create view far_plain as select id from ${other}.t; create view far_locking as select id from ${other}.locking; create view constant_view as select 1 as id;`);
   try {
     const cases: [string, boolean][] = [
       ["select id from t", true],
@@ -209,10 +212,19 @@ test("on MySQL, only a SELECT with no lock, no INTO, no variable and no function
       ["select id from locking_again", false],
       // A table named by its schema, its own included, is one the catalog's walk does not reach.
       [`select id from ${new URL(db.url).pathname.slice(1)}.locking_view`, false],
+      // A view of another schema's table reads it; one of another schema's view runs what that view calls.
+      ["select id from far_plain", true],
+      ["select id from far_locking", false],
+      // A view that reads no table hides none.
+      ["select id from constant_view", true],
+      [`select id from ${other}.locking`, false],
+      // The INTO of a set operation is its last SELECT's.
+      ["select id from t union select id from t into @a", false],
     ];
     for (const [sql, expected] of cases) assert.equal(await readOnly(db.url, sql), expected, sql);
   } finally {
     await db.drop();
+    await elsewhere.drop();
     await closeSessions();
   }
 });
@@ -296,6 +308,31 @@ go`);
   } finally {
     await db.drop();
     await closeSessions();
+  }
+});
+
+test("on MySQL, a view that reads what the session's account can't see is not read-only, and its type check keeps no lock it takes", { skip: mysqlLive }, async () => {
+  // A definer's view of a schema the app's account holds no privilege on: information_schema hides
+  // that schema's view, whose WHERE takes a named lock wherever MySQL folds it, its prepare included.
+  const hidden = await mysqlDatabase("read_only_hidden", "create table jobs (id bigint primary key); create view claiming as select id from jobs where id = get_lock('reylo_hidden_view', 0);");
+  const other = new URL(hidden.url).pathname.slice(1);
+  const db = await mysqlDatabase("read_only_shown", `create table jobs (id bigint primary key); create view mixed as select j.id from jobs j join ${other}.claiming c on c.id = j.id;`);
+  const own = new URL(db.url).pathname.slice(1);
+  const account = `reylo_shown_${process.pid}`;
+  await db.db.query(`create user '${account}'@'%'`);
+  await db.db.query(`grant all on ${own}.* to '${account}'@'%'`);
+  const url = new URL(db.url);
+  url.username = account;
+  url.password = "";
+  try {
+    assert.equal(await readOnly(url.href, "select id from mixed"), false);
+    assert.equal(((await db.rows("select is_used_lock('reylo_hidden_view') as holder")) as { holder: unknown }[])[0]!.holder, null);
+    assert.equal(await readOnly(url.href, "select id from jobs"), true);
+  } finally {
+    await closeSessions();
+    await db.db.query(`drop user '${account}'@'%'`);
+    await db.drop();
+    await hidden.drop();
   }
 });
 

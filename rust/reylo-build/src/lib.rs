@@ -275,7 +275,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut borrows = false;
     for param in &params {
         let field = field_ident(&param.name, span)?;
-        let (shape, borrowed) = types.param_with_members(&param.ty, param.nullable, &param.name, &param.members)?;
+        let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
         let (ty, encode) = match own {

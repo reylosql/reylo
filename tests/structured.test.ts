@@ -119,6 +119,29 @@ test("SQLite: a real member takes the infinities `.run()` returns and -0, and re
   }
 });
 
+test("SQLite: a BOOLEAN member takes the truth value its column returns or a number, finds its rows by either, and refuses text its cast would read as a number", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table flags (id integer primary key, on_off boolean not null); insert into flags values (1, 1), (2, 0)");
+  const url = "file:./app.db";
+  try {
+    const read = await built(root, url, "flags_read", "select id, on_off from flags order by id");
+    const rows = await read.run(db);
+    assert.deepEqual(plain(rows), [{ id: 1, on_off: true }, { id: 2, on_off: false }]);
+    const found = await built(root, url, "flags_found", "select f.id from flags f join :keys::rows(on_off boolean not null) as k on k.on_off = f.on_off order by f.id");
+    assert.deepEqual(plain(await found.run(db, { keys: [{ on_off: true }] })), [{ id: 1 }]);
+    assert.deepEqual(plain(await found.run(db, { keys: [{ on_off: 0 }] })), [{ id: 2 }]);
+    const insert = await built(root, url, "flags_insert", "insert into flags :r::rows(id integer not null, on_off boolean not null)");
+    await insert.run(db, { r: rows.map((r: { id: number; on_off: boolean }) => ({ ...r, id: r.id + 10 })) });
+    assert.deepEqual(plain(await read.run(db)).slice(2), [{ id: 11, on_off: true }, { id: 12, on_off: false }]);
+    // "true" would be cast to 0, the number its text begins with.
+    await assert.rejects(found.run(db, { keys: [{ on_off: "true" }] }), /"on_off" is boolean, true or false, or a number; got "true"/);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
 test("SQLite: rows that leave out different keys go in one insert, each such row with its column's default copied from the catalog", async () => {
   const root = project();
   const db = new DatabaseSync(join(root, "app.db"));
@@ -853,6 +876,25 @@ test("MySQL: a rows read picks an ENUM's label in the database's collation", { s
     const insert = await built(root, my.url, "label_insert", "insert into w (e) select r.e from :p::rows(e enum('a', 'A')) r");
     await insert.run(my.db, { p: [{ e: "A" }] });
     assert.deepEqual(plain((await my.db.query("select hex(e) as e from w"))[0]), [{ e: "41" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: a truth-value member takes a boolean, written as 1 or 0, and an enum member exactly its labels, which go in, find their rows and come back", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_declared");
+  const root = project("mysql2");
+  try {
+    await my.db.query("create table tasks (id int primary key, done bool not null, status enum('new','it''s done','gone') not null)");
+    const insert = await built(root, my.url, "tasks_insert", "insert into tasks :r::rows(id int not null, done bool not null, status enum('new','it''s done','gone') not null)");
+    await insert.run(my.db, { r: [{ id: 1, done: true, status: "it's done" }, { id: 2, done: false, status: "new" }, { id: 3, done: 1, status: "gone" }] });
+    const read = await built(root, my.url, "tasks_read", "select id, done, status from tasks order by id");
+    assert.deepEqual(plain(await read.run(my.db)), [{ id: 1, done: true, status: "it's done" }, { id: 2, done: false, status: "new" }, { id: 3, done: true, status: "gone" }]);
+    const found = await built(root, my.url, "tasks_found", "select t.id from tasks t join :keys::rows(done boolean not null, status enum('new','it''s done','gone') not null) as k on k.done = t.done and k.status = t.status order by t.id");
+    assert.deepEqual(plain(await found.run(my.db, { keys: [{ done: true, status: "gone" }, { done: false, status: "new" }] })), [{ id: 2 }, { id: 3 }]);
+    // MySQL would read "3" as the third label: the run time refuses it.
+    await assert.rejects(found.run(my.db, { keys: [{ done: true, status: "3" }] }), /one of "new", "it's done", "gone"; got "3"/);
   } finally {
     await closeSessions();
     await my.drop();

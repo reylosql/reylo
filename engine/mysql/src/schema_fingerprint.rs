@@ -79,7 +79,7 @@ fn query() -> String {
         // constraints with each CHECK's expression and whether it is enforced, which a JSON column
         // is typed by too.
         format!("select {} from information_schema.triggers where {}", line("g", &[&within("event_object_schema"), "event_object_table", "trigger_name", "event_manipulation", "action_timing"]), own("event_object_schema")),
-        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
+        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", &within("unique_constraint_schema"), "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
         format!("select {} from information_schema.table_constraints where {}", line("k", &[&within("table_schema"), "table_name", "constraint_name", "constraint_type", "enforced"]), own("table_schema")),
         format!("select {} from information_schema.check_constraints where {}", line("h", &[&within("constraint_schema"), "constraint_name", "sha2(check_clause, 256)"]), own("constraint_schema")),
         // The session's account's privileges, its own and its roles', which the server checks a
@@ -244,7 +244,7 @@ mod tests {
     /// migration check's shadow can't change an analysis without moving the fingerprint.
     #[test]
     fn the_engine_and_the_fingerprint_leave_out_the_same_shadows() {
-        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY)] {
+        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY), ("errors::WALK_QUERY", crate::errors::WALK_QUERY), ("errors::VIEWS_QUERY", crate::errors::VIEWS_QUERY)] {
             assert!(sql.contains(SHADOWS), "{name} reads Reylo Migrate's shadows");
         }
     }

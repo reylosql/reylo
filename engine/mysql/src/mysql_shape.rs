@@ -60,13 +60,13 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
-    let grouped = crate::mysql_nulls::grouped(&select.group_by);
+    let has_rows = crate::mysql_nulls::input(select).rows;
     let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -430,8 +430,9 @@ struct Builder<'a> {
     digits: Vec<(usize, usize)>,
     /// How the function that writes the value now walked reads a truth value.
     reads: Reads,
-    /// Whether the statement's SELECT has a plain GROUP BY, where no group is empty.
-    grouped: bool,
+    /// Whether every group the statement's own aggregates read holds a row
+    /// ([`crate::mysql_nulls::input`]).
+    has_rows: bool,
     /// For each query that groups or aggregates, by its context id, its GROUP BY (empty for one
     /// that only aggregates): what the probe of its own expressions outside an aggregate carries.
     /// The statement's is context 0's, and a scalar subquery's its own ([`Builder::subquery_group`]).
@@ -667,9 +668,9 @@ impl Builder<'_> {
                         Shape::Object { fields: keys.into_iter().zip(values).collect(), non_null: true }
                     }
                     // An aggregate over no rows is NULL, so the array is non-null only under a
-                    // guard, under a plain GROUP BY, where every group has a row, or over a window
-                    // frame that always holds the current row, for an aggregate of the statement's
-                    // own SELECT, or of a scalar subquery that groups ([`Builder::plain_group`]).
+                    // guard, where every group holds a row, or over a window frame that always
+                    // holds the current row, for an aggregate of the statement's own SELECT, or of
+                    // a scalar subquery that groups ([`Builder::plain_group`]).
                     // One inside any other subquery may be the outer query's, which says nothing of
                     // its rows, and the windows are the statement's.
                     "json_arrayagg" => {
@@ -868,12 +869,12 @@ impl Builder<'_> {
         self.in_aggregate == 0 && self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx)
     }
 
-    /// Whether an aggregate where the walk stands is one of a query with a plain GROUP BY, where
-    /// every group has a row: the statement's, or a scalar subquery's whose every aggregate is its
-    /// own ([`Builder::subquery_group`]).
+    /// Whether an aggregate where the walk stands is one of a query whose every group holds a row:
+    /// the statement's ([`crate::mysql_nulls::input`]), or a scalar subquery's with a plain GROUP BY
+    /// whose every aggregate is its own ([`Builder::subquery_group`]).
     fn plain_group(&self) -> bool {
         match self.stack.len() {
-            1 => self.grouped,
+            1 => self.has_rows,
             depth => self.groups.get(&self.stack[depth - 1].ctx).is_some_and(|g| !g.is_empty()),
         }
     }

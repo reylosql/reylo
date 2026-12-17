@@ -1356,11 +1356,6 @@ fn bit_width(m: &Member, dialect: Dialect) -> Option<u64> {
     mysql_type(&m.ty).strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()
 }
 
-/// MySQL's `BIT(n)`, typed as the MySQL engine types a table's: `n` bits, each a truth value.
-fn bits(width: u64) -> Type {
-    Type::new(Kind::Array(crate::types::ArrayType { size: Some(crate::types::Size::exact(width)), ..crate::types::ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit")
-}
-
 /// The JSON column type of a JSON member in each dialect's reader.
 fn json_type(member: &Member, dialect: Dialect) -> String {
     match dialect {
@@ -1866,9 +1861,11 @@ pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, 
 /// The analysis of a statement that may have structured parameters: what `inner` answers for the
 /// statement with each one expanded, read back in the author's text, with each parameter typed by
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
-/// cast to `nullable(…)`, which the caller may pass null for; `bare` is the analysis of the
-/// author's statement that only reports the diagnostics it is given.
-pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
+/// cast to `nullable(…)`, which the caller may pass null for; `declared` is the type the database
+/// gives a column declared as a member is written, where its describe of the expansion says less
+/// (a MySQL BIT, truth value or ENUM, a SQLite BOOLEAN), and None elsewhere; `bare` is the analysis
+/// of the author's statement that only reports the diagnostics it is given.
+pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
@@ -2017,11 +2014,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     // Binary data, whatever the reader's unhex() is typed: SQLite's analysis types
                     // no such call.
                     None if binary(m, dialect) => Type::bytes().named(m.ty.split('(').next().unwrap_or(&m.ty).trim()),
-                    // A MySQL BIT, which the probe's JSON_TABLE column is of no known type for.
-                    None => match bit_width(m, dialect) {
-                        Some(width) => bits(width),
-                        None => probe.columns.get(k).map(|c| c.ty.clone()).unwrap_or_else(Type::unknown),
-                    },
+                    None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -2801,13 +2794,11 @@ mod tests {
     }
 
     #[test]
-    fn a_mysql_bit_member_is_typed_by_its_width_as_written() {
+    fn a_read_takes_a_mysql_bit_member_at_its_width_and_in_whole_bytes() {
         let f = one("select * from :p::rows(a bit, b BIT (8), c bit(64), d bigint, e varbinary(8)) as p", Dialect::Mysql);
         let widths: Vec<Option<u64>> = f.members.iter().map(|m| bit_width(m, Dialect::Mysql)).collect();
         assert_eq!(widths, [Some(1), Some(8), Some(64), None, None]);
         assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
-        let Kind::Array(array) = &bits(64).kind else { panic!("{:?}", bits(64)) };
-        assert_eq!((bits(64).label.as_deref(), array.size.as_ref().and_then(|s| s.exact)), (Some("bit"), Some(64)));
         // A read takes a BIT member at its own width, which refuses a value past it, and compares
         // it in whole bytes; an insert takes it as written.
         let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
@@ -3080,7 +3071,7 @@ mod tests {
                 seen.borrow_mut().push(s.to_string());
                 Some(crate::analysis::bare_of(s, dialect, Vec::new()))
             };
-            if let Some(a) = analyze(sql, dialect, &host, &inner, &|d| crate::analysis::bare_of(sql, dialect, d)) {
+            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
                 return (a, seen.into_inner());
             }
             for need in host.needs() {
@@ -3152,7 +3143,7 @@ mod tests {
                     }
                     Some(a)
                 };
-                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
+                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
                     return a;
                 }
                 for need in host.needs() {

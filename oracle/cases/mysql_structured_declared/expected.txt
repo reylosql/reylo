@@ -1,0 +1,2 @@
+by_keys.sql: many (keys: ({ done: tinyint(1), status: enum('new' | 'it''s done' | 'gone') })[]) -> { id: int }
+insert_tasks.sql: none (rows: ({ id: int, done: tinyint(1), status: enum('new' | 'it''s done' | 'gone') })[]) -> {  }

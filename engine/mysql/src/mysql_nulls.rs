@@ -22,7 +22,9 @@
 //! NULL. Measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `select u.id, p.m from users u left join
 //! (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null` returns
 //! every user, with NULL in `m` for those with no post, and so does `where u.id = p.m` with `2 as
-//! m`. So a test proves the row of the column it tests only where that column [`tracks`] it.
+//! m`. Read as a date or a time it is its expression's value on such a row too, whatever it reads:
+//! `where year(p.day) = 2020` returns them with `coalesce(at, '2020-01-01') as day`. So a test
+//! proves the row of the column it tests only where that column [`tracks`] it.
 
 use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Cte, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
@@ -100,7 +102,9 @@ use Strict::{At, Every, Last};
 /// it reads a NULL after it. A position not named may give a value for NULL, as every argument of
 /// `coalesce`, `ifnull`, `if`, `char`, `field`, `interval`, `json_array`, `json_object`, `quote`
 /// and `isnull` does. That a function is NULL for more than its NULL arguments (`str_to_date` for
-/// text that is no date) changes nothing here.
+/// text that is no date) changes nothing here. A NULL of each type an argument may take counts:
+/// `is_ipv4`, `is_ipv6` and `json_valid` are 0 for one that is no string, a number, a date or a
+/// BIT, so none of them is here, and a time read from a NULL [`floating_cast`] is a zero time.
 pub const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
     // Strings.
     ("ascii", 1, 1, Every), ("bin", 1, 1, Every), ("bit_length", 1, 1, Every), ("char_length", 1, 1, Every), ("character_length", 1, 1, Every), ("compress", 1, 1, Every), ("concat", 1, 12, Every), ("concat_ws", 2, 12, At(&[0])), ("conv", 3, 3, Every), ("crc32", 1, 1, Every), ("elt", 2, 2, Every), ("elt", 3, 12, At(&[0])), ("export_set", 3, 5, Every), ("find_in_set", 2, 2, Every), ("format", 2, 3, At(&[0, 1])), ("from_base64", 1, 1, Every), ("greatest", 2, 12, Every), ("hex", 1, 1, Every), ("insert", 4, 4, Every), ("instr", 2, 2, Every), ("lcase", 1, 1, Every), ("least", 2, 12, Every), ("left", 2, 2, Every), ("length", 1, 1, Every), ("locate", 2, 3, Every), ("lower", 1, 1, Every), ("lpad", 3, 3, Every), ("ltrim", 1, 1, Every), ("make_set", 2, 12, At(&[0])), ("md5", 1, 1, Every), ("mid", 2, 3, Every), ("nullif", 2, 2, At(&[0])), ("oct", 1, 1, Every), ("octet_length", 1, 1, Every), ("ord", 1, 1, Every), ("regexp_instr", 2, 6, Every), ("regexp_like", 2, 3, Every), ("regexp_replace", 3, 6, Every), ("regexp_substr", 2, 5, Every), ("repeat", 2, 2, Every), ("replace", 3, 3, Every), ("reverse", 1, 1, Every), ("right", 2, 2, Every), ("rpad", 3, 3, Every), ("rtrim", 1, 1, Every), ("sha", 1, 1, Every), ("sha1", 1, 1, Every), ("sha2", 2, 2, Every), ("soundex", 1, 1, Every), ("space", 1, 1, Every), ("strcmp", 2, 2, Every), ("substr", 2, 3, Every), ("substring", 2, 3, Every), ("substring_index", 3, 3, Every), ("to_base64", 1, 1, Every), ("ucase", 1, 1, Every), ("uncompress", 1, 1, Every), ("uncompressed_length", 1, 1, Every), ("unhex", 1, 1, Every), ("upper", 1, 1, Every), ("weight_string", 1, 1, Every),
@@ -110,9 +114,9 @@ pub const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
     ("adddate", 2, 2, Every), ("addtime", 2, 2, Every), ("convert_tz", 3, 3, Every), ("date", 1, 1, Every), ("date_add", 2, 2, Every), ("date_format", 2, 2, Every), ("date_sub", 2, 2, Every), ("datediff", 2, 2, Every), ("day", 1, 1, Every), ("dayname", 1, 1, Every), ("dayofmonth", 1, 1, Every), ("dayofweek", 1, 1, Every), ("dayofyear", 1, 1, Every), ("from_days", 1, 1, Every), ("from_unixtime", 1, 2, Every), ("hour", 1, 1, Every), ("last_day", 1, 1, Every), ("makedate", 2, 2, Every), ("maketime", 3, 3, Every), ("microsecond", 1, 1, Every), ("minute", 1, 1, Every), ("month", 1, 1, Every), ("monthname", 1, 1, Every), ("period_add", 2, 2, Every), ("period_diff", 2, 2, Every), ("quarter", 1, 1, Every), ("sec_to_time", 1, 1, Every), ("second", 1, 1, Every), ("str_to_date", 2, 2, Every), ("subdate", 2, 2, Every), ("subtime", 2, 2, Every), ("time", 1, 1, Every), ("time_format", 2, 2, Every), ("time_to_sec", 1, 1, Every), ("timediff", 2, 2, Every), ("timestamp", 1, 2, Every), ("timestampadd", 3, 3, At(&[1, 2])), ("timestampdiff", 3, 3, At(&[1, 2])), ("to_days", 1, 1, Every), ("to_seconds", 1, 1, Every), ("unix_timestamp", 1, 1, Every), ("week", 1, 2, At(&[0])), ("weekday", 1, 1, Every), ("weekofyear", 1, 1, Every), ("year", 1, 1, Every), ("yearweek", 1, 2, At(&[0])),
     // JSON: a document's editors are NULL for a NULL document or path, and not for a NULL value,
     // which they write as JSON's null.
-    ("json_array_append", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_array_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_contains", 2, 3, Every), ("json_contains_path", 3, 10, At(&[0, 1, 2])), ("json_depth", 1, 1, Every), ("json_extract", 2, 10, Every), ("json_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_keys", 1, 2, Every), ("json_length", 1, 2, Every), ("json_merge_patch", 2, 10, Last), ("json_merge_preserve", 2, 10, Every), ("json_overlaps", 2, 2, Every), ("json_pretty", 1, 1, Every), ("json_quote", 1, 1, Every), ("json_remove", 2, 10, Every), ("json_replace", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_search", 3, 10, At(&[0, 1, 2, 4, 5, 6, 7, 8, 9])), ("json_set", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_storage_size", 1, 1, Every), ("json_type", 1, 1, Every), ("json_unquote", 1, 1, Every), ("json_valid", 1, 1, Every), ("json_value", 2, 2, At(&[0])),
+    ("json_array_append", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_array_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_contains", 2, 3, Every), ("json_contains_path", 3, 10, At(&[0, 1, 2])), ("json_depth", 1, 1, Every), ("json_extract", 2, 10, Every), ("json_insert", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_keys", 1, 2, Every), ("json_length", 1, 2, Every), ("json_merge_patch", 2, 10, Last), ("json_merge_preserve", 2, 10, Every), ("json_overlaps", 2, 2, Every), ("json_pretty", 1, 1, Every), ("json_quote", 1, 1, Every), ("json_remove", 2, 10, Every), ("json_replace", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_search", 3, 10, At(&[0, 1, 2, 4, 5, 6, 7, 8, 9])), ("json_set", 3, 13, At(&[0, 1, 3, 5, 7, 9, 11])), ("json_storage_size", 1, 1, Every), ("json_type", 1, 1, Every), ("json_unquote", 1, 1, Every), ("json_value", 2, 2, At(&[0])),
     // The rest.
-    ("any_value", 1, 1, Every), ("bin_to_uuid", 1, 2, At(&[0])), ("format_bytes", 1, 1, Every), ("inet6_aton", 1, 1, Every), ("inet6_ntoa", 1, 1, Every), ("inet_aton", 1, 1, Every), ("inet_ntoa", 1, 1, Every), ("is_ipv4", 1, 1, Every), ("is_ipv6", 1, 1, Every), ("st_astext", 1, 2, Every), ("st_geomfromtext", 1, 3, Every), ("st_x", 1, 2, Every), ("st_y", 1, 2, Every), ("statement_digest_text", 1, 1, Every), ("uuid_to_bin", 1, 2, At(&[0])),
+    ("any_value", 1, 1, Every), ("bin_to_uuid", 1, 2, At(&[0])), ("format_bytes", 1, 1, Every), ("inet6_aton", 1, 1, Every), ("inet6_ntoa", 1, 1, Every), ("inet_aton", 1, 1, Every), ("inet_ntoa", 1, 1, Every), ("st_astext", 1, 2, Every), ("st_geomfromtext", 1, 3, Every), ("st_x", 1, 2, Every), ("st_y", 1, 2, Every), ("statement_digest_text", 1, 1, Every), ("uuid_to_bin", 1, 2, At(&[0])),
 ];
 
 /// Which arguments of a call of `count` arguments make it NULL where they are NULL, by
@@ -169,22 +173,37 @@ struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     fn of(q: &'a Query, from: &'a [TableWithJoins], views: &'a Views<'a>) -> Scope<'a> {
-        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx { views, left: std::cell::Cell::new(WORK) } }
+        Scope { from, names: from_names(from), ctes: declared(q).collect(), cx: Cx::of(q, views, WORK) }
     }
 
     /// Whether a test of `column`, as this SELECT reads it, proves its row ([`tracks`]).
     fn tracks(&self, column: &[String]) -> bool {
         tracks(column, self.from, &self.ctes, &self.cx, false, false, 0)
     }
+
+    /// Whether an expression reads only columns that [`Scope::tracks`] says prove their row.
+    fn reads_tracked(&self, e: &Expr) -> bool {
+        read(e).is_some_and(|columns| columns.iter().all(|c| self.tracks(c)))
+    }
 }
 
-/// What [`tracks`] reads columns through: the views, and how many more columns it may follow for
-/// the SELECT, past which a column proves nothing. A statement whose columns each read several
+/// What [`tracks`] reads columns through: the views, the statement or view whose text holds the
+/// names, whose WITH queries MySQL may read otherwise where they are read prove nothing
+/// ([`crate::mysql_derived::rebound`], asked only where one is read), and how many more columns it
+/// may follow for the SELECT, past which a column proves nothing. A statement whose columns each read several
 /// of a table that reads several in turn would otherwise take a time that grows as their count
 /// raised to the depth.
 struct Cx<'a> {
     views: &'a Views<'a>,
+    text: &'a Query,
+    rebound: std::cell::OnceCell<crate::mysql_derived::Rebound>,
     left: std::cell::Cell<usize>,
+}
+
+impl<'a> Cx<'a> {
+    fn of(text: &'a Query, views: &'a Views<'a>, left: usize) -> Cx<'a> {
+        Cx { views, text, rebound: std::cell::OnceCell::new(), left: std::cell::Cell::new(left) }
+    }
 }
 
 /// How many columns [`tracks`] follows for one SELECT.
@@ -244,12 +263,17 @@ fn tracks(column: &[String], from: &[TableWithJoins], ctes: &[With], cx: &Cx, ex
                     // One that reads itself is materialized.
                     crate::mysql_names::Reads::With(i) => {
                         let ((cte, recursive), before) = (ctes[i], &ctes[..i]);
-                        (recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1)
+                        !cx.rebound.get_or_init(|| crate::mysql_derived::rebound(cx.text)).has(&cte.alias.name.value) && ((recursive && reads_itself(cte)) || passed_on(&cte.query, &renamed(Some(&cte.alias)), name, before, cx, reading, depth + 1))
                     }
                     crate::mysql_names::Reads::Unknown => false,
                     crate::mysql_names::Reads::Table if !cx.views.viewed.names(table) => true,
                     crate::mysql_names::Reads::Table => match cx.views.held(table) {
-                        Some((view, columns)) => passed_on(view, columns, name, &[], cx, Reading { outer: false, ..reading }, depth + 1),
+                        Some((view, columns)) => {
+                            let within = Cx::of(view, cx.views, cx.left.get());
+                            let passed = passed_on(view, columns, name, &[], &within, Reading { outer: false, ..reading }, depth + 1);
+                            cx.left.set(within.left.get());
+                            passed
+                        }
                         None => false,
                     },
                 }
@@ -272,15 +296,15 @@ struct Reading {
 /// Whether the query `q` of a FROM item gives its column `name` as a test of it reads it
 /// ([`tracks`]), the column at `name`'s place among `renames` (in lower case) where the item
 /// renames its columns. MySQL materializes the queries [`crate::mysql_keys::materialized`] names,
-/// and their columns are as they are stored. Merged, a column of the
-/// item's own FROM read as it is passes on whether it is NULL. Any other column holds where what it
-/// reads does, and where an outer join around may null-extend its row, only if it is no constant
-/// to MySQL, which reads a constant's value on such a row too: it must read a column of its own
-/// rows that tracks them, and outside an IS NULL, which MySQL takes for a constant over a column
-/// that is never NULL (`Item_func_isnull`); and none holds that calls what may give another value
-/// each time, which MySQL calls again where the column is read. `1 + 1`, `2`, a parameter, a subquery and a column of
-/// the query around it read none. A column the query may hold under a name no item writes (`1 +
-/// 1`, named by its text) is not known to be another item's, a wildcard's included.
+/// and their columns are as they are stored. Merged, a column is its expression, computed where it
+/// is read. One of the item's own FROM read as it is passes on whether it is NULL. Any other holds
+/// where each column it reads does and is for certain the item's own, as a bare name inside a
+/// LATERAL table is not, and where an outer join around may null-extend its row, only if the
+/// expression is itself NULL there, for one of those columns ([`answering`]): what reads the column
+/// may not ask whether the row is there. `1 + 1`, a parameter, a subquery, `id is null` and
+/// `coalesce(at, now())` are not. None holds that calls what may give another value each time, or that is a
+/// [`floating_cast`]. A column the query may hold under a name no item writes (`1 + 1`, named by
+/// its text) is not known to be another item's, a wildcard's included.
 fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, reading: Reading, depth: usize) -> bool {
     let mut scope = ctes.to_vec();
     scope.extend(declared(q));
@@ -362,18 +386,11 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
             }
             _ => continue,
         };
-        // A column of the query's own rows: one qualified with an item of its FROM, or a bare
-        // one where no enclosing query's may be meant. Inside a LATERAL table a bare name may be
-        // either, so it proves no row is there and must hold as the query's own would.
-        let own = from_names(&s.from);
+        // A column of the query's own rows for certain: one qualified with an item of its FROM, or a
+        // bare one outside every LATERAL table, where it may be a column of the query around.
         let mine = |c: &[String]| match c {
             [_] => !reading.outer,
-            [.., q, _] => own.contains(q),
-            [] => false,
-        };
-        let maybe = |c: &[String]| match c {
-            [_] => true,
-            [.., q, _] => own.iter().any(|n| crate::mysql_names::may_match(n, q)),
+            [.., q, _] => from_names(&s.from).contains(q),
             [] => false,
         };
         if let Some(c) = parts(e).filter(|c| mine(c)) {
@@ -381,16 +398,11 @@ fn passed_on(q: &Query, renames: &[String], name: &str, ctes: &[With], cx: &Cx, 
         }
         // A call the engine cannot vouch gives one value ([`crate::mysql_keys::calls_unvouched`])
         // is called again where the column is read, after the test, and may give NULL there.
-        let mut read = Read::default();
-        if !walk(e, &mut read) || crate::mysql_keys::calls_unvouched(e) {
-            return false;
-        }
-        for columns in [&mut read.columns, &mut read.rows] {
-            columns.sort_unstable();
-            columns.dedup();
-        }
-        let holds = read.columns.iter().all(|c| !maybe(c) || tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
-        return holds && (!reading.extended || read.rows.iter().any(|c| mine(c) && tracks(c, &s.from, &scope, cx, true, reading.outer, depth)));
+        let Some(mut columns) = read(e).filter(|_| !crate::mysql_keys::calls_unvouched(e) && !floating_cast(e)) else { return false };
+        columns.sort_unstable();
+        columns.dedup();
+        let holds = columns.iter().all(|c| mine(c) && tracks(c, &s.from, &scope, cx, false, reading.outer, depth));
+        return holds && (!reading.extended || answering(e).into_iter().filter_map(parts).any(|c| mine(&c) && tracks(&c, &s.from, &scope, cx, true, reading.outer, depth)));
     }
     // A name an item writes by its text, or one it may be, may be the one a wildcard seemed to
     // hold, or a bare name's.
@@ -465,53 +477,40 @@ fn parts(e: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// What an expression reads outside its subqueries ([`walk`]).
-#[derive(Default)]
-struct Read {
-    /// The columns it names, each as its parts in lower case.
-    columns: Vec<Vec<String>>,
-    /// Those it names outside an IS NULL, IS UNKNOWN or `isnull()`.
-    rows: Vec<Vec<String>>,
+/// The columns an expression names outside its subqueries, each as its parts in lower case; `None`
+/// where it has a part this does not read.
+fn read(e: &Expr) -> Option<Vec<Vec<String>>> {
+    let mut columns = Vec::new();
+    walk(e, &mut columns).then_some(columns)
 }
 
-/// Read an expression into `out`; false where it has a part this does not read.
-fn walk(e: &Expr, out: &mut Read) -> bool {
-    fn all(exprs: &[&Expr], out: &mut Read) -> bool {
+/// Read an expression's columns into `out` ([`read`]); false where it has a part this does not read.
+fn walk(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
+    fn all(exprs: &[&Expr], out: &mut Vec<Vec<String>>) -> bool {
         exprs.iter().fold(true, |whole, e| walk(e, out) && whole)
     }
     match e {
         _ if crate::mysql::is_variable(e) => true,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            out.columns.extend(parts(e));
-            out.rows.extend(parts(e));
+            out.extend(parts(e));
             true
-        }
-        Expr::IsNull(x) | Expr::IsUnknown(x) => {
-            let before = out.rows.len();
-            let whole = walk(x, out);
-            out.rows.truncate(before);
-            whole
-        }
-        Expr::Function(f) if crate::mysql::builtin(f) == "isnull" => {
-            let before = out.rows.len();
-            let (args, whole) = crate::mysql::call_args(f);
-            let whole = all(&args, out) && whole;
-            out.rows.truncate(before);
-            whole
         }
         Expr::MatchAgainst { columns, .. } => {
-            for name in columns {
-                let read: Vec<String> = name.0.iter().filter_map(|p| match p {
+            out.extend(columns.iter().map(|name| {
+                name.0.iter().filter_map(|p| match p {
                     ast::ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
                     _ => None,
-                }).collect();
-                out.columns.push(read.clone());
-                out.rows.push(read);
-            }
+                }).collect()
+            }));
             true
         }
-        Expr::Value(_) | Expr::TypedString { .. } | Expr::Subquery(_) | Expr::Exists { .. } => true,
-        Expr::InSubquery { expr, .. } => walk(expr, out),
+        Expr::Value(_) | Expr::TypedString { .. } | Expr::Exists { .. } => true,
+        // MySQL folds a subquery of no table into the expression (`(select x.v)` is `x.v`, `1 in
+        // (select x.v)` is `1 = x.v`), whose columns are then its own. One of a table it reads
+        // apart, and a table whose select list holds one that reads its rows it materializes,
+        // unless a MERGE hint or a view's ALGORITHM = MERGE forces it not to.
+        Expr::Subquery(q) => !folded(q),
+        Expr::InSubquery { expr, subquery, .. } => !folded(subquery) && walk(expr, out),
         Expr::Prefixed { value, .. } => walk(value, out),
         Expr::Nested(x)
         | Expr::UnaryOp { expr: x, .. }
@@ -521,6 +520,8 @@ fn walk(e: &Expr, out: &mut Read) -> bool {
         | Expr::Extract { expr: x, .. }
         | Expr::Ceil { expr: x, .. }
         | Expr::Floor { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsUnknown(x)
         | Expr::IsNotNull(x)
         | Expr::IsNotUnknown(x)
         | Expr::IsTrue(x)
@@ -546,6 +547,17 @@ fn walk(e: &Expr, out: &mut Read) -> bool {
             let (args, whole) = crate::mysql::call_args(f);
             all(&args, out) && whole
         }
+        _ => false,
+    }
+}
+
+/// Whether a subquery reads no table, so that MySQL folds it into the expression around it, as it
+/// does a VALUES of one row.
+fn folded(q: &Query) -> bool {
+    match q.body.as_ref() {
+        SetExpr::Select(s) => s.from.is_empty() || crate::mysql::is_dual(s),
+        SetExpr::Query(inner) => folded(inner),
+        SetExpr::Values(_) => true,
         _ => false,
     }
 }
@@ -666,11 +678,7 @@ pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
         return Vec::new();
     }
     let scope = Scope::of(q, &select.from, views);
-    let tracked = |e: &Expr| {
-        let mut read = Read::default();
-        walk(e, &mut read) && read.columns.iter().all(|c| scope.tracks(c))
-    };
-    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && tracked(t)).collect();
+    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
     let strict: Vec<Vec<String>> = strict_in(selection).into_iter().filter(|c| scope.tracks(c)).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
@@ -921,7 +929,7 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
         Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
         Expr::InList { expr, .. } | Expr::Between { expr, .. } => answering(expr),
         Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => answering(expr),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } if !floating_cast(expr) => answering(expr),
         Expr::Interval(i) => answering(&i.value),
         Expr::Substring { expr, substring_from, substring_for, .. } => {
             let mut out = answering(expr);
@@ -962,7 +970,7 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
                         Last => i + 1 == count,
                     })
                     .flat_map(|(_, a)| match a {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => answering(x),
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if !floating_cast(x) => answering(x),
                         _ => Vec::new(),
                     })
                     .collect()
@@ -970,6 +978,26 @@ fn reaching(e: &Expr) -> Vec<&Expr> {
             _ => Vec::new(),
         },
         _ => Vec::new(),
+    }
+}
+
+/// Whether an expression is a CAST or CONVERT to DOUBLE, FLOAT or REAL, which MySQL reads as a zero
+/// time where it reads a time from one that is NULL: measured on 8.4.11, `second(cast(NULL as
+/// double))` is 0, `extract(second from …)` too, and `cast(… as time)` of one is `00:00:00`, in 18
+/// of the date and time functions of [`STRICT_FUNCTIONS`] (and with no NO_ZERO_DATE in the mode,
+/// those that give a date). So does what may give one back as it is: a CASE, an IF or a unary
+/// plus. Read through any other operator it is NULL (`second(-cast(NULL as double))`). Rather than
+/// keep a list of the functions that read a time, which a release may lengthen, [`answering`]
+/// follows no call or cast into one, an operator's operand still.
+fn floating_cast(e: &Expr) -> bool {
+    use ast::DataType as T;
+    let floating = |t: &T| matches!(t, T::Float(_) | T::FloatUnsigned(_) | T::Float4 | T::Float8 | T::Float32 | T::Float64 | T::Real | T::RealUnsigned | T::Double(_) | T::DoubleUnsigned(_) | T::DoublePrecision | T::DoublePrecisionUnsigned);
+    match strip(e) {
+        Expr::Cast { data_type, .. } | Expr::Convert { data_type: Some(data_type), .. } => floating(data_type),
+        Expr::Case { conditions, else_result, .. } => conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).any(floating_cast),
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => floating_cast(expr),
+        Expr::Function(f) if crate::mysql::builtin(f) == "if" => crate::mysql::call_args(f).0.into_iter().skip(1).any(floating_cast),
+        _ => false,
     }
 }
 
@@ -1121,10 +1149,10 @@ pub(crate) fn window_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)>
     Some((probe, follows, always))
 }
 
-/// What a select-list item of a SELECT with a plain GROUP BY says of its column when it is an
-/// aggregate of its own, not a window call: every group holds a row, so `sum`, `avg`, `min` and
-/// `max` (DISTINCT or not) follow their argument over the group's rows, and `json_arrayagg` and
-/// `json_objectagg` are never NULL. `None` for anything else.
+/// What an aggregate call, not a window call, says of its value over a group that holds a row
+/// ([`input`]): `sum`, `avg`, `min` and `max` (DISTINCT or not) follow their argument over the
+/// group's rows, and `json_arrayagg` and `json_objectagg` are never NULL. Over no rows each is
+/// NULL. `None` for anything else.
 pub(crate) fn grouped_aggregate(e: &Expr) -> Option<Windowed<'_>> {
     let Expr::Function(f) = strip(e) else { return None };
     if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() || f.null_treatment.is_some() {
@@ -1150,23 +1178,166 @@ pub(crate) fn grouped_aggregate(e: &Expr) -> Option<Windowed<'_>> {
     }
 }
 
-/// For a SELECT with a plain GROUP BY: the statement that selects, from the same FROM and WHERE
-/// with no GROUP BY, the argument of each select-list item [`grouped_aggregate`] finds following
-/// its argument, one column each, beside the positions of those items and of the ones never NULL.
-/// Prepared, the copy's flag for a column is the argument's on every row a group aggregates, read
-/// from the rows before they are grouped as the aggregate reads them. `None` for anything but a
-/// plain SELECT with a plain GROUP BY and such an item, and where a wildcard makes the positions
-/// unreadable. A ROLLUP is left to the server's flags, as Postgres leaves a grouping set, though
-/// measured on 8.4 it adds no row over no rows and its summary rows aggregate the rows themselves.
-pub(crate) fn grouped_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)> {
-    let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    if !grouped(&select.group_by) || select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+/// What every group a SELECT's aggregates read holds, in each row the SELECT returns ([`input`]).
+#[derive(Default)]
+pub(crate) struct Input<'a> {
+    /// Whether the group holds a row: over none, `sum`, `avg`, `min`, `max`, `json_arrayagg` and
+    /// `json_objectagg` are NULL and `count` is 0.
+    pub(crate) rows: bool,
+    /// Arguments the HAVING's aggregates read, as it writes them, that the group holds a row where
+    /// they are not NULL: a `sum`, `avg`, `min` or `max` of one is not NULL. Each is matched as
+    /// written: on a server that keeps the case of names, `t.x` and `T.x` are two tables' columns.
+    values: Vec<&'a Expr>,
+}
+
+/// What every group a SELECT's own aggregates read holds ([`Input`]). Each group of a plain GROUP
+/// BY is formed from rows, and so is the one group of an aggregate with no FROM and no WHERE, over
+/// its one row. A HAVING lets through only the groups its test is true of: one strict in an
+/// aggregate NULL over no rows ([`strict_all`], [`grouped_aggregate`]) keeps only groups with a row
+/// where that aggregate's argument is not NULL, and a comparison of `count` with a number that
+/// leaves out 0 keeps only groups with a row where its arguments are not NULL; either term of an
+/// AND keeps what it keeps, and an OR what both its terms keep. A ROLLUP's summary rows are left
+/// to the server's flags, as [`grouped_probe`] leaves them. It says nothing of the rows the SELECT
+/// returns, which a HAVING may leave none of. The aggregates the HAVING calls are taken for the
+/// SELECT's own, as they are in a statement's SELECT and in the query of a derived table analyzed
+/// alone, where a column of a query around it does not prepare; in a scalar subquery one that
+/// reads only the outer query's columns is the outer query's.
+pub(crate) fn input(s: &ast::Select) -> Input<'_> {
+    if !matches!(s.group_by, GroupByExpr::Expressions(..)) || rolls_up(&s.group_by) {
+        return Input::default();
+    }
+    let kept = s.having.as_ref().map(kept).unwrap_or_default();
+    let alone = (s.from.is_empty() || crate::mysql::is_dual(s)) && s.selection.is_none();
+    Input { rows: kept.rows || grouped(&s.group_by) || alone, values: kept.values }
+}
+
+/// What a HAVING keeps of the groups ([`input`]).
+fn kept(having: &Expr) -> Input<'_> {
+    match strip(having) {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            let (mut left, right) = (kept(left), kept(right));
+            left.values.extend(right.values);
+            Input { rows: left.rows || right.rows, values: left.values }
+        }
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
+            let (left, right) = (kept(left), kept(right));
+            Input { rows: left.rows && right.rows, values: left.values.into_iter().filter(|v| right.values.iter().any(|r| strip(r) == strip(v))).collect() }
+        }
+        test => {
+            let mut out = Input::default();
+            if let Some(args) = counted(test) {
+                out.rows = true;
+                out.values = args;
+            }
+            for e in strict_all(test) {
+                match grouped_aggregate(e) {
+                    Some(Windowed::Follows(arg)) => {
+                        out.rows = true;
+                        out.values.push(arg);
+                    }
+                    Some(Windowed::Always) => out.rows = true,
+                    None => {}
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The arguments of a built-in `count` a test compares with a number, where the test is false of
+/// the 0 it counts over no rows (`count(*) > 0`, `1 <= count(x)`, `count(x) <> 0`, `count(x)
+/// between 1 and 5`): none for `count(*)`, whose rows are any. `None` for any other test.
+fn counted(test: &Expr) -> Option<Vec<&Expr>> {
+    let number = |e: &Expr| match strip(e) {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) => n.parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (args, true_of_none) = match test {
+        Expr::BinaryOp { left, op, right } => {
+            let (args, left, right) = match (count_args(left), count_args(right)) {
+                (Some(args), None) => (args, 0, number(right)?),
+                (None, Some(args)) => (args, number(left)?, 0),
+                _ => return None,
+            };
+            let holds = match op {
+                BinaryOperator::Gt => left > right,
+                BinaryOperator::GtEq => left >= right,
+                BinaryOperator::Lt => left < right,
+                BinaryOperator::LtEq => left <= right,
+                BinaryOperator::Eq | BinaryOperator::Spaceship => left == right,
+                BinaryOperator::NotEq => left != right,
+                _ => return None,
+            };
+            (args, holds)
+        }
+        Expr::Between { expr, negated, low, high } => {
+            let (args, low, _) = (count_args(expr)?, number(low)?, number(high)?);
+            (args, (low == 0) != *negated)
+        }
+        _ => return None,
+    };
+    (!true_of_none).then_some(args)
+}
+
+/// The arguments of a call of the built-in aggregate `count`, none for `count(*)`; `None` for
+/// anything else, a window call among them.
+fn count_args(e: &Expr) -> Option<Vec<&Expr>> {
+    let Expr::Function(f) = strip(e) else { return None };
+    if crate::mysql::builtin(f) != "count" || f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() || f.null_treatment.is_some() {
         return None;
     }
+    let ast::FunctionArguments::List(list) = &f.args else { return None };
+    if !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => None,
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => Some(Some(x)),
+            _ => Some(None),
+        })
+        .collect()
+}
+
+impl Input<'_> {
+    /// Whether the group holds a row where `arg`, an argument of an aggregate of the select list,
+    /// is not NULL: the HAVING's argument is the same, and reads the same value in both places. So
+    /// it must be [`one_value`], and read only columns that [`tracks`] their rows, as `scope` says:
+    /// never one a merged table recomputes at each read, nor a constant MySQL folds on a row an
+    /// outer join null-extends, where measured on 8.4 `count(p.m) > 0` passes with `count(p.m)`
+    /// 0 beside it. A name inside an aggregate of the HAVING reads a column of the FROM wherever
+    /// one has it, as one of the select list does, and a column of the select list only where
+    /// none has (measured on 8.0.46, 8.4.11 and 26.7.0), so an alias of the name hides nothing.
+    fn holds(&self, arg: &Expr, scope: &Scope) -> bool {
+        self.values.iter().any(|v| strip(v) == strip(arg)) && one_value(arg) && scope.reads_tracked(arg)
+    }
+}
+
+/// For a SELECT whose every group holds a row ([`input`]): the statement that selects, from the
+/// same FROM and WHERE with no GROUP BY, the argument of each select-list item
+/// [`grouped_aggregate`] finds following its argument, one column each, beside the positions of
+/// those items and of the ones never NULL. Prepared, the copy's flag for a column is the
+/// argument's on every row a group aggregates, read from the rows before they are grouped as the
+/// aggregate reads them. An item whose argument the HAVING holds a value of ([`Input::holds`])
+/// is never NULL, and needs no column. `None` for anything but a plain SELECT whose groups hold a
+/// row and that has such an item, and where a wildcard makes the positions unreadable. `views`
+/// says what a column read through a view is.
+pub(crate) fn grouped_probe(q: &Query, views: &Views) -> Option<(Query, Vec<usize>, Vec<usize>)> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let input = input(select);
+    if !input.rows || select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    let scope = Scope::of(q, &select.from, views);
     let (mut follows, mut always, mut args) = (Vec::new(), Vec::new(), Vec::new());
     for (i, item) in select.projection.iter().enumerate() {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
         match grouped_aggregate(e) {
+            Some(Windowed::Follows(arg)) if input.holds(arg, &scope) => always.push(i),
             Some(Windowed::Follows(arg)) => {
                 follows.push(i);
                 args.push(SelectItem::UnnamedExpr(arg.clone()));
@@ -1193,7 +1364,7 @@ pub(crate) fn grouped_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)
     Some((probe, follows, always))
 }
 
-/// Whether a SELECT has a plain GROUP BY, where every group has a row.
+/// Whether a SELECT has a plain GROUP BY, where every group is formed from rows.
 pub(crate) fn grouped(group_by: &GroupByExpr) -> bool {
     matches!(group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty()) && !rolls_up(group_by)
 }
@@ -1264,6 +1435,10 @@ mod tests {
             // name of the table it reads, which no RECURSIVE makes read itself.
             format!("select p.m {join} (select user_id, (select count(*) from posts) as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("with posts as (select user_id, 2 as m from posts) select p.m {join} posts p on p.user_id = u.id where u.id = p.m"),
+            // One that gives a value for a NULL row, which a date or time is read from all the same.
+            format!("select p.m {join} (select user_id, coalesce(at, '2020-01-01') as m from posts) p on p.user_id = u.id where year(p.m) = 2020"),
+            format!("select p.m {join} (select user_id, case when at is null then now() else at end as m from posts) p on p.user_id = u.id where p.m is not null"),
+            format!("select p.m {join} (select id, match (title) against ('a') as m from posts) p on p.id = u.id where p.m > 0"),
             // SELECT ALL is merged, as a SELECT that says nothing is.
             format!("select p.m {join} (select all user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
         ] {
@@ -1276,7 +1451,6 @@ mod tests {
         for sql in [
             format!("select p.m {join} (select user_id, user_id + 1 as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("select p.m {join} (select user_id, (id is null) + id as m from posts) p on p.user_id = u.id where p.m is not null"),
-            format!("select p.m {join} (select id, match (title) against ('a') as m from posts) p on p.id = u.id where p.m > 0"),
             format!("select p.m {join} (select user_id, 1 + 1 as m from posts) p on p.user_id = u.id where p.user_id is not null"),
             format!("select p.m {join} (select user_id, user_id as m from posts) p on p.user_id = u.id where p.m is not null"),
             format!("select p.m {join} (select user_id, count(*) as m from posts group by user_id) p on p.user_id = u.id where p.m > 0"),
@@ -1339,9 +1513,42 @@ mod tests {
         ] {
             assert_eq!(tested(&query(sql), &none()), Vec::<usize>::new(), "{sql}");
         }
+        // A floating cast, which a time is read from where it is NULL.
+        for cast in ["cast(n as double)", "+convert(n, float)", "case when id > 0 then cast(n as real) end", "if(id > 0, cast(n as double), 0)"] {
+            assert_eq!(tested(&query(&format!("select s.v from (select id, {cast} as v from posts) s where second(s.v) is not null")), &none()), Vec::<usize>::new(), "{cast}");
+        }
+        assert_eq!(tested(&query("select s.v from (select id, n * 1.5 as v from posts) s where second(s.v) is not null"), &none()), vec![0]);
+        // A subquery of no table is its expression, and a LATERAL table's column may be one of the
+        // query around, computed there: each is a value for a row that is not there, a floating
+        // cast, or another value at each read.
+        let lateral = "from users u left join (select user_id, coalesce(at, '2020-01-01') as day, 1 + 1 as k, cast(n as double) as d from posts) s on s.user_id = u.id join lateral";
+        for sql in [
+            "select s.v from (select id, (select cast(n as double)) as v from posts) s where second(s.v) is not null".to_string(),
+            "select s.v from (select id, (values row(cast(n as double))) as v from posts) s where second(s.v) is not null".to_string(),
+            "select d.m from (select (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
+            "select d.m from (select 1 in (select x.v) as m from (select if(rand() < 0.5, id, null) as v from users) x) d where d.m is not null".to_string(),
+            format!("select x.m {lateral} (select s.day as m from users where id = 1) x on true where year(x.m) = 2020"),
+            format!("select x.m {lateral} (select day as m from users where id = 1) x on true where year(x.m) = 2020"),
+            format!("select x.m {lateral} (select s.k as m from users where id = 1) x on true where x.m is not null"),
+            format!("select x.m {lateral} (select s.d as m from users where id = 1) x on true where second(x.m) is not null"),
+            format!("select x.m {lateral} (select y.m from (select s.k as m from users) y) x on true where x.m is not null"),
+        ] {
+            assert_eq!(tested(&query(&sql), &none()), Vec::<usize>::new(), "{sql}");
+        }
+        // A WITH query whose names MySQL reads again inside another WITH, as that one's.
+        let rebound = "with z as (select user_id, id as x from posts) select p.x from users u left join (with posts as (select id as user_id, 1 + 1 as id from users) select z.user_id, z.x from z) p on p.user_id = u.id + 100 where p.x is not null";
+        assert_eq!(tested(&query(rebound), &none()), Vec::<usize>::new());
+        // A LATERAL table's own column, qualified, and one beside a subquery of a table hold.
+        for sql in [
+            "select x.m from users u join lateral (select p.title as m from posts p where p.user_id = u.id) x on true where x.m is not null",
+            "select x.m from (select id, (select max(id) from posts where user_id = users.id) as m from users) x where x.m is not null",
+        ] {
+            assert_eq!(tested(&query(sql), &none()), vec![0], "{sql}");
+        }
         // Where no outer join null-extends it, a computed column is NULL only where what it reads is.
         assert_eq!(tested(&query("select x.m from (select concat(name, 'a') as m from users) x where x.m is not null"), &none()), vec![0]);
-        // A view's own query, as the server stores it, its names qualified with its schema.
+        // A view's own query, as the server stores it, its names qualified with its schema, but for
+        // those of a WITH query it reads again inside another WITH.
         let v = crate::mysql::Views::from_rows(&[vec![serde_json::json!("app"), serde_json::json!("v"), serde_json::json!("app"), serde_json::json!(2)]], Vec::new());
         let view = |columns: [&str; 2], text: &str| Views {
             viewed: &v,
@@ -1349,6 +1556,8 @@ mod tests {
             definitions: HashMap::from([("v".to_string(), query(text))]),
             columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
         };
+        let rebound = view(["user_id", "m"], "with `z` as (select `posts`.`user_id` AS `user_id`,`posts`.`id` AS `x` from `posts`) select `p`.`user_id` AS `user_id`,`p`.`x` AS `m` from (with `posts` as (select `app`.`users`.`id` AS `user_id`,(1 + 1) AS `id` from `app`.`users`) select `z`.`user_id` AS `user_id`,`z`.`x` AS `x` from `z`) `p`");
+        assert_eq!(tested(&query(&format!("select p.m {join} v p on p.user_id = u.id where p.m is not null")), &rebound), Vec::<usize>::new());
         let constant = view(["user_id", "m"], "select `app`.`posts`.`user_id` AS `user_id`,(1 + 1) AS `m` from `app`.`posts`");
         let sql = format!("select p.m {join} v p on p.user_id = u.id where p.m is not null");
         assert_eq!(reduce(&query(&sql), &constant), None);
@@ -1432,6 +1641,9 @@ mod tests {
         assert_eq!(strict("json_contains_path(p.doc, 'one', p.first, p.second)"), ["p.doc", "p.first"]);
         assert_eq!(strict("json_set(p.doc, '$.a', p.v, p.path, 1) is not null"), ["p.doc", "p.path"]);
         assert_eq!(strict("elt(1, p.title) = 'x'"), ["p.title"]);
+        // A floating cast read through an operator, or compared, is NULL where its column is.
+        assert_eq!(strict("second(-cast(p.n as double)) is not null"), ["p.n"]);
+        assert_eq!(strict("cast(p.n as double) > 0"), ["p.n"]);
         // What NULL can pass: an OR whose arms test different columns, `IS NULL`, `<=>`,
         // `coalesce`, `IS NOT TRUE`, NOT over a test that is true for NULL, and a `NOT IN` over a
         // subquery, which is true for NULL where the subquery is empty.
@@ -1457,6 +1669,17 @@ mod tests {
             "char(p.n) = ''",
             "1 between p.lo and 2",
             "`lower`(p.title) = 'x'",
+            // 0 for a NULL number, date or BIT; a time read from a NULL floating cast is a zero time.
+            "is_ipv4(p.n) is not null",
+            "is_ipv6(p.n) = 0",
+            "json_valid(p.at) = 0",
+            "second(cast(p.n as double)) = 0",
+            "minute(convert(p.n, real)) = 0",
+            "extract(second from cast(p.n as float)) = 0",
+            "cast(cast(p.n as double) as time) is not null",
+            "date_format(cast(p.n as double precision), '%s') = '00'",
+            "second(case when p.k then cast(p.n as double) end) = 0",
+            "hour(case p.k when 1 then 0 else case when p.m then convert(p.n, float) end end) = 0",
         ] {
             assert_eq!(strict(test), Vec::<String>::new(), "{test}");
         }
@@ -1526,7 +1749,7 @@ mod tests {
 
     #[test]
     fn an_aggregate_under_a_plain_group_by_follows_its_argument() {
-        let probe = |sql: &str| grouped_probe(&query(sql)).map(|(q, follows, always)| (q.to_string(), follows, always));
+        let probe = |sql: &str| grouped_probe(&query(sql), &none()).map(|(q, follows, always)| (q.to_string(), follows, always));
         // The arguments, read from the rows before they are grouped, and the JSON aggregates.
         assert_eq!(
             probe("select distinct user_id, sum(a) as s, max(distinct b), count(*), json_arrayagg(b) as j, json_objectagg(a, b) from t where a > 0 group by user_id having count(*) > 1 order by s limit 2"),
@@ -1546,6 +1769,111 @@ mod tests {
             "select user_id, a from t union all select user_id, max(a) from t group by user_id",
         ] {
             assert_eq!(probe(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_aggregate_whose_group_the_having_keeps_a_row_of_follows_what_it_keeps() {
+        let probe = |sql: &str| grouped_probe(&query(sql), &none()).map(|(q, follows, always)| (q.to_string(), follows, always));
+        // A value the HAVING keeps of an argument makes its aggregates never NULL, with no column
+        // to prepare, under a GROUP BY and without one.
+        let four = "sum(amt), min(amt), max(amt), avg(amt)";
+        let positions = |sql: &str| probe(sql).map(|(_, follows, always)| (follows, always));
+        for having in ["count(amt) > 0", "0 < count(amt)", "count(amt) >= 1", "1 <= count(amt)", "count(amt) = 2", "count(amt) <> 0", "count(amt) between 1 and 5", "count(amt) not between 0 and 2", "count(amt) <=> 3", "count(distinct amt) > 0", "count(distinct amt, tax) >= 1", "sum(amt) > 0", "max(amt) is not null", "not (min(amt) is null)", "avg(amt)", "min(amt) is false", "sum(amt) > count(*)", "json_length(json_arrayagg(amt)) > 0 and max(amt) <> 0", "count(amt) > 0 or max(amt) < 0", "(count(amt) >= 1 and min(qty) > 0) or (max(amt) < 4 and min(tax) < 7)"] {
+            assert_eq!(positions(&format!("select store, {four} from sales group by store having {having}")), Some((vec![], vec![1, 2, 3, 4])), "{having}");
+            assert_eq!(positions(&format!("select {four} from sales having {having}")), Some((vec![], vec![0, 1, 2, 3])), "{having}");
+        }
+        // A row the HAVING keeps, and one of no FROM and no WHERE: the arguments' flags decide.
+        for (sql, probed) in [
+            ("select sum(qty), json_arrayagg(id) from sales where qty > 4 having count(*) >= 1", "SELECT qty FROM sales WHERE qty > 4"),
+            ("select sum(qty), json_arrayagg(id) from sales having json_arrayagg(id) is not null", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(tax) > 0", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(1) > 2", "SELECT qty FROM sales"),
+            ("select sum(qty), json_arrayagg(id) from sales having count(*) > 0 or sum(amt) > 0", "SELECT qty FROM sales"),
+            ("select sum(1), json_arrayagg(1)", "SELECT 1"),
+            ("select sum(1), json_arrayagg(1) from dual", "SELECT 1 FROM dual"),
+        ] {
+            assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![1])), "{sql}");
+        }
+        // A HAVING that a group with no row passes, or with no row where the argument is not NULL,
+        // a ROLLUP, and a WHERE over no FROM keep nothing of it.
+        for sql in [
+            "select sum(amt), json_arrayagg(id) from sales",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) >= 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) = 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <> 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) < 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between 0 and 1",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) not between 1 and 2",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <= 3",
+            "select sum(amt), json_arrayagg(id) from sales having 2 > count(amt)",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) <=> 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between 0 and ?",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) between ? and 5",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) not between 1 and ?",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) > 1e-4",
+            "select sum(amt), json_arrayagg(id) from sales having count(amt) > ?",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) > 0 or true",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) = 0 or avg(amt) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having max(amt) is null",
+            "select sum(amt), json_arrayagg(id) from sales having not (max(amt) is not null)",
+            "select sum(amt), json_arrayagg(id) from sales having avg(amt) is not true",
+            "select sum(amt), json_arrayagg(id) from sales having ifnull(max(amt), 0) >= 0",
+            "select sum(amt), json_arrayagg(id) from sales having coalesce(sum(amt), 42) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having sum(amt) <=> 0",
+            "select sum(amt), json_arrayagg(id) from sales having count(*) over () > 0",
+            "select sum(amt), json_arrayagg(id) from sales having `count`(amt) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having app.count(amt) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having group_concat(amt) is not null",
+            "select sum(amt), json_arrayagg(id) from sales having (select count(*) from pending) > 0",
+            "select sum(amt), json_arrayagg(id) from sales having not is_ipv4(max(amt))",
+            "select sum(amt), json_arrayagg(id) from sales having json_valid(max(amt)) = 0",
+            "select sum(amt), json_arrayagg(id) from sales having second(cast(max(amt) as double)) is not null",
+            "select sum(amt), json_arrayagg(id) from sales having second(case when count(*) >= 0 then cast(max(amt) as double) end) is not null",
+            "select sum(amt), json_arrayagg(id) from sales group by store with rollup having count(amt) > 0",
+            "select sum(1), json_arrayagg(1) where false",
+            "select sum(1), json_arrayagg(1) from dual where 1 = 1",
+        ] {
+            assert_eq!(probe(sql), None, "{sql}");
+        }
+        // A value the HAVING keeps is one of the argument written the same way, read the same way
+        // in both places: never one of another argument, of a call or a parameter that each read
+        // may answer otherwise, or of a column a merged table computes so, nor of a constant one
+        // on the side an outer join null-extends.
+        for (sql, probed) in [
+            ("select max(amt) from sales having count(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(sales.amt) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(AMT) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(amt) > 0 or count(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(amt) from sales having count(*) > 0 and min(tax) > 0", "SELECT amt FROM sales"),
+            ("select max(if(rand() < 0.5, amt, null)) from sales having count(if(rand() < 0.5, amt, null)) > 0", "SELECT if(rand() < 0.5, amt, NULL) FROM sales"),
+            ("select max(nullif(amt, 0)) from sales having count(nullif(amt, 0)) > 0", "SELECT nullif(amt, 0) FROM sales"),
+            ("select max(?) from sales having count(?) > 0", "SELECT ? FROM sales"),
+            ("select max(@v) from sales having count(@v) > 0", "SELECT @v FROM sales"),
+            ("select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) s"),
+            ("select max(s.v) from (select all if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0", "SELECT s.v FROM (SELECT ALL if(rand() < 0.5, qty, NULL) AS v FROM sales) s"),
+            ("with s as (select if(rand() < 0.5, qty, null) as v from sales) select max(v) from s having count(v) > 0", "WITH s AS (SELECT if(rand() < 0.5, qty, NULL) AS v FROM sales) SELECT v FROM s"),
+            ("select max(p.m) from stores u left join (select store, 1 + 1 as m from sales) p on p.store = u.id having count(p.m) > 0", "SELECT p.m FROM stores u LEFT JOIN (SELECT store, 1 + 1 AS m FROM sales) p ON p.store = u.id"),
+        ] {
+            assert_eq!(probe(sql), Some((probed.into(), vec![0], vec![])), "{sql}");
+        }
+        // Where the server keeps the case of names, `t` and `T` are two tables.
+        for sql in ["select max(t.x) from a t join b T on true having count(T.x) > 0", "select max(T.x) from a t join b T on true having count(T.x) > 0 or count(t.x) > 0"] {
+            assert!(probe(sql).is_some_and(|(_, follows, always)| follows == [0] && always.is_empty()), "{sql}");
+        }
+        // One read as it is stored, as a materialized table's, an outer join's column that a
+        // count reads NULL on a null-extended row, an expression of such columns, and a select
+        // list's alias of the name, which the HAVING's aggregate does not read.
+        for sql in [
+            "select max(s.v) from (select if(rand() < 0.5, qty, null) as v from sales limit 10) s having count(s.v) > 0",
+            "select max(s.v) from (select distinct if(rand() < 0.5, qty, null) as v from sales) s having count(s.v) > 0",
+            "select max(p.amt) from stores u left join sales p on p.store = u.id group by u.id having count(p.amt) > 0",
+            "select max(p.m) from stores u left join (select store, amt + 1 as m from sales) p on p.store = u.id group by u.id having count(p.m) > 0",
+            "select max(qty * 2 + 1) from sales having count(qty * 2 + 1) > 0",
+            "select max(amt) as amt from sales having count(amt) > 0",
+            "select max(1) from sales having count(1) > 0",
+        ] {
+            assert!(probe(sql).is_some_and(|(_, follows, always)| follows.is_empty() && always == [0]), "{sql}");
         }
     }
 }

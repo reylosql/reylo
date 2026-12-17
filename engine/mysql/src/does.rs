@@ -67,6 +67,9 @@ pub(crate) struct Read {
     pub external: bool,
     /// A subquery, which reads tables a command's capabilities do not name.
     pub subquery: bool,
+    /// A FROM item that names a table, which may be a view, whose calls a command's reading does not
+    /// look into.
+    pub from: bool,
 }
 
 impl Read {
@@ -133,6 +136,7 @@ fn read_tree(tree: &Tree, top: NodeId, ignore_space: bool) -> Read {
             "OnDuplicateKeyUpdate" if node.end > node.start => out.upserts = true,
             "ReplaceIntoStmt" => out.replaces = true,
             "SubSelect" => out.subquery = true,
+            "TableFactor" if tree.children(id).first().is_some_and(|&c| kind_name(tree.node(c).kind) == "TableName") => out.from = true,
             _ => {}
         }
         for &child in tree.children(id).iter().rev() {
@@ -153,10 +157,13 @@ fn global(variable: &str) -> bool {
 
 /// A call as the engine takes it: its name in lower case where [`listed`] vouches for it, or else
 /// the call as written up to its parenthesis. A call by name (`FunctionCallGeneric`) is a stored
-/// function's where a schema stands before its name or the name is quoted, whatever built-in
-/// shares it; and so is a call of a name MySQL reads as a built-in only with its parenthesis right
-/// after it ([`crate::mysql::SPACE_SENSITIVE`]), where a blank or a comment stands between and the
-/// session has no IGNORE_SPACE.
+/// function's where a schema stands before its name, whatever built-in shares it; and so is a call
+/// of a name MySQL reads as a built-in only with its parenthesis right after it
+/// ([`crate::mysql::SPACE_SENSITIVE`]), where a blank or a comment stands between and the session
+/// has no IGNORE_SPACE. A quoted name is none of those the grammar reads, as `count` is, but the
+/// server still finds its native functions by it, ahead of a stored one: those that leave state on
+/// the session ([`SESSION`]), which a prepare may run, are read as themselves, and any other counts
+/// as a stored function's.
 fn call(tree: &Tree, call: NodeId, ignore_space: bool) -> Result<String, String> {
     let kind = |id: NodeId| kind_name(tree.node(id).kind);
     let written = || tree.leaves_of(call).take_while(|&l| kind(l) != "'('").map(|l| tree.slice(l)).collect::<String>();
@@ -164,10 +171,13 @@ fn call(tree: &Tree, call: NodeId, ignore_space: bool) -> Result<String, String>
     let (Some(first), second) = (leaves.next(), leaves.next()) else { return Err(written()) };
     let text = tree.slice(first);
     let by_name = kind(call) == "FunctionCallGeneric";
-    if by_name && (kind(first) != "\"identifier\"" || text.starts_with(['`', '"']) || second.is_some_and(|s| kind(s) == "'.'")) {
+    if by_name && (kind(first) != "\"identifier\"" || second.is_some_and(|s| kind(s) == "'.'")) {
         return Err(written());
     }
-    let name = text.to_ascii_lowercase();
+    let name = text.trim_matches(['`', '"']).to_ascii_lowercase();
+    if name.len() < text.len() && !SESSION.contains(&name.as_str()) {
+        return Err(written());
+    }
     let spaced = second.is_some_and(|s| kind(s) == "'('" && tree.node(s).lead < tree.node(s).start);
     let vouched = listed(&name) && !(spaced && !ignore_space && crate::mysql::SPACE_SENSITIVE.contains(&name.as_str()));
     if vouched { Ok(name) } else { Err(written()) }
@@ -204,6 +214,47 @@ pub(crate) fn temporary(sql: &str, opts: Options) -> bool {
         Some((tree, statement)) => tree.children(statement).iter().any(|&c| kind_name(tree.node(c).kind) == "OptTemporary" && tree.node(c).end > tree.node(c).start),
         None => true,
     }
+}
+
+/// Whether a START begins a transaction, rather than starting the server's replication (START
+/// REPLICA, START GROUP_REPLICATION), which the grammar does not read.
+pub(crate) fn begins_transaction(sql: &str, opts: Options) -> bool {
+    command_tree(sql, opts).is_some_and(|(tree, statement)| kind_name(tree.node(statement).kind) == "BeginTransactionStmt")
+}
+
+/// Whether a FLUSH leaves the session holding a lock on tables: FLUSH TABLES … WITH READ LOCK and
+/// FLUSH TABLES … FOR EXPORT, and a form the engine does not read.
+pub(crate) fn flush_locks(sql: &str, opts: Options) -> bool {
+    match command_tree(sql, opts) {
+        Some((tree, statement)) => {
+            let mut stack = vec![statement];
+            while let Some(id) = stack.pop() {
+                let node = tree.node(id);
+                if (kind_name(node.kind) == "WithReadLockOpt" && node.end > node.start) || kind_name(node.kind) == "\"EXPORT\"" {
+                    return true;
+                }
+                stack.extend(tree.children(id).iter().copied());
+            }
+            false
+        }
+        None => true,
+    }
+}
+
+/// How many tables and views a view's definition, as the server stores it, reads: each is written
+/// with its schema there, and a WITH query's name bare, so the names with a schema are those.
+/// `None` where the grammar refuses the definition.
+pub(crate) fn tables_named(definition: &str) -> Option<usize> {
+    let tree = tree(definition, Options::default())?;
+    let mut named = std::collections::BTreeSet::new();
+    let mut stack = vec![tree.root];
+    while let Some(id) = stack.pop() {
+        if kind_name(tree.node(id).kind) == "TableName" && tree.leaves_of(id).any(|l| kind_name(tree.node(l).kind) == "'.'") {
+            named.insert(tree.slice(id));
+        }
+        stack.extend(tree.children(id).iter().copied());
+    }
+    Some(named.len())
 }
 
 /// The one statement of a tree, under its list.
@@ -328,17 +379,21 @@ mod tests {
     fn a_call_is_the_servers_own_only_where_the_engine_lists_the_built_in() {
         // A name that starts with a digit is one name, a stored function's.
         assert_eq!(of("select 2fa_verify(?) as ok").unlisted, ["2fa_verify"]);
-        // A loadable function is in no catalog the engine reads, and a name with a schema or in
-        // backticks is a stored function's whatever built-in shares it.
+        // A loadable function is in no catalog the engine reads, a name with a schema is a stored
+        // function's whatever built-in shares it, and one in backticks counts as such.
         assert_eq!(of("select service_get_write_locks('ns', 'k', 0)").unlisted, ["service_get_write_locks"]);
         assert_eq!(of("select app.tax(price), `count`(x), `abs`(1) from t").unlisted, ["`abs`", "`count`", "app.tax"]);
+        // But for the server's own that leave state on the session, which it finds by a quoted name too.
+        assert_eq!(of("select id from t where id = `GET_LOCK`('x', 0)"), Read { session: true, from: true, ..Read::default() });
+        assert_eq!(of("select app.get_lock('x', 0), app.`get_lock`('x', 0)"), Read { unlisted: vec!["app.`get_lock`".into(), "app.get_lock".into()], ..Read::default() });
+        assert!(read("select \"last_insert_id\"(1)", Options { ansi_quotes: true, ..Options::default() }).unwrap().session);
         // Without IGNORE_SPACE a blank before the parenthesis makes `count` a stored function's.
         assert_eq!(of("select count (x) from t").unlisted, ["count"]);
         assert_eq!(read("select count (x) from t", Options { ignore_space: true, ..Options::default() }).unwrap().unlisted, Vec::<String>::new());
         // Built-ins, by the grammar's names and by the engine's list; a table, a WITH query or a
         // keyword before a parenthesis is no call.
         let plain = of("insert into total (n) with c (a) as (select 1) select coalesce(sum(a), 0) + abs (1) from c where a in (1, 2) and exists (select now(), substring(x from 1 for 3), values(n), json_extract(j, '$.a'), rank() over () from t)");
-        assert_eq!(plain, Read { subquery: true, ..Read::default() });
+        assert_eq!(plain, Read { subquery: true, from: true, ..Read::default() });
         // A schema's function that `sys` holds is a stored function.
         assert_eq!(of("select sys.format_bytes(1)").unlisted, ["sys.format_bytes"]);
         // A name the grammar reads itself is checked too: MySQL has no TIDB_CURRENT_TSO, and without
@@ -357,9 +412,9 @@ mod tests {
         assert_eq!(of("select a into @a from t").session, true);
         assert_eq!(of("select @a := 1").session, true);
         assert_eq!(of("update t set a := 1").session, false);
-        assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, ..Read::default() });
+        assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, from: true, ..Read::default() });
         assert_eq!(of("select get_lock('a', 1), load_file('/etc/hosts')"), Read { session: true, external: true, ..Read::default() });
-        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0), st_geometrycollectionfromtext(w) from t"), Read::default());
+        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0), st_geometrycollectionfromtext(w) from t"), Read { from: true, ..Read::default() });
         assert_eq!(of("select source_pos_wait('log', 4)"), Read { external: true, ..Read::default() });
         assert_eq!(of("select @@global.time_zone, @@session.sql_mode").external, true);
         assert_eq!(of("select @@sql_mode").external, false);
@@ -403,6 +458,15 @@ mod tests {
         for unread in ["SET @a = (select max(id) from t)", "SET @a = app.f()", "SET RESOURCE GROUP rg FOR 1"] {
             assert_eq!(set_of(unread), None, "{unread}");
         }
+    }
+
+    #[test]
+    fn a_views_definition_names_each_table_it_reads_by_its_schema() {
+        assert_eq!(tables_named("select `a`.`t`.`id` AS `id` from (`a`.`t` join `a`.`t` `b` on((`a`.`t`.`id` = `b`.`id`))) where `a`.`t`.`id` in (select `b`.`u`.`t_id` from `b`.`u`)"), Some(2));
+        // A WITH query's name is written bare, a recursive one's in its own body too.
+        assert_eq!(tables_named("with recursive `c` (`n`) as (select 1 AS `1` union all select (`c`.`n` + 1) AS `c.n + 1` from `c` where (`c`.`n` < 3)) select `c`.`n` AS `n` from `c`"), Some(0));
+        assert_eq!(tables_named("select `j`.`n` AS `n` from json_table('[1]', '$[*]' columns (`n` int path '$')) `j`"), Some(0));
+        assert_eq!(tables_named("select json_value(`a`.`t`.`j`, '$.a' returning char(512) default 'x' on empty) AS `v` from `a`.`t`"), Some(1));
     }
 
     #[test]

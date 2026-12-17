@@ -1,0 +1,2 @@
+by_flag.sql: many (keys: ({ on_off: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) })[]) -> { id: INTEGER }
+insert_flags.sql: none (rows: ({ id: int64, on_off: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) })[]) -> {  }

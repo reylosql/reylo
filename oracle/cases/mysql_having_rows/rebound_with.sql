@@ -1,0 +1,1 @@
+with z as (select store, qty as x from sales) select u.id, max(p.x) as best from stores u left join (with sales as (select id as store, 1 + 1 as qty from stores) select z.store, z.x from z) p on p.store = u.id + 100 group by u.id having count(p.x) > 0
