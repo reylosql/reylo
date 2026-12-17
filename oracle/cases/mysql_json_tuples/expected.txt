@@ -23,6 +23,7 @@ guard_text_nullable.sql: many () -> { doc: json { last: string } }
 guard_text_object.sql: many () -> { doc: json { pair: string, ids: any } }
 guard_text_top.sql: many () -> { doc: text, obj: text }
 lone_aggregate.sql: one () -> { doc: json [number(decimal)?, int64, string?] }
+mixed_past_the_limit.sql: many () -> { k: varchar(≤20), t: json [string, number(decimal)], s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }? }
 nested.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] } }
 nested_tuple.sql: many () -> { doc: json [int32, [string, [number(decimal), int64?]]] }
 nulls.sql: many () -> { doc: json [any, int32?, int32?, number(decimal), any, any] }

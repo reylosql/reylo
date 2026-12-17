@@ -69,6 +69,7 @@ object_geometry.sql: one () -> { o: json { pt: { type: string, coordinates?: any
 object_group.sql: many () -> { o: json { id: int32, n: int64, last: int32? } }
 object_group_alias.sql: many () -> { k: varchar(≤20), doc: json { name: string, n: int64, top: number(decimal)?, ids: int32[], t: boolean | int64 } }
 object_group_alias_mixed.sql: many () -> { k: varchar(≤20), o: json { n: any, twice: any }, doc: json { name: string } }
+object_group_alias_window.sql: many () -> { k: varchar(≤20), d: json { name: string, all: number(decimal)?[] } }
 object_group_position.sql: many () -> { name: varchar(≤20), doc: json { name: string, n: int64, top: number(decimal)? } }
 object_group_rollup.sql: many () -> { doc: json { name: string?, n: int64?, top: number(decimal)?, scores: number(decimal)?[]?, t: (boolean | int64)?, any: boolean? } }
 object_group_subquery.sql: one () -> { j: json { name: string, posts: int64 }? }

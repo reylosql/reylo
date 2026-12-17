@@ -87,22 +87,29 @@ impl Plan {
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
 pub fn plan(q: &Query, columns: &Columns) -> Plan {
-    planned(q, columns, false, true).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
+    first_plan(q, columns, &[(false, true, true), (false, true, false), (false, false, false)])
 }
 
 /// [`plan`] with no probe shared by two select items, for a statement the server refused such a
 /// probe of: a value it doesn't prepare outside the statement then costs no other column its type.
 /// The probes shared again where that takes more than [`MAX_PROBES`].
 pub fn plan_apart(q: &Query, columns: &Columns) -> Plan {
-    planned(q, columns, true, true).or_else(|| planned(q, columns, true, false)).or_else(|| planned(q, columns, false, false)).unwrap_or_default()
+    first_plan(q, columns, &[(true, true, true), (true, true, false), (true, false, false), (false, false, false)])
 }
 
-/// One way to plan a statement: its select items `apart` or not, and in `detail` or not: its
-/// `json_array`s as tuples, and where no probe can carry its GROUP BY, its aggregates in a probe of
-/// their own. `None` where the plan takes more than [`MAX_PROBES`] and another is left to try, so
-/// that no tuple and no aggregate asked for apart takes a probe a value after it needs; without
-/// `detail` the plan is the one before either.
-fn planned(q: &Query, columns: &Columns, apart: bool, detail: bool) -> Option<Plan> {
+/// The first of these ways to plan a statement, `(apart, tuples, split)` ([`planned`]), that fits
+/// in [`MAX_PROBES`], or the last as it is: each reading that takes more probes before the plan
+/// without it, so that none takes a probe a value read before it needs.
+fn first_plan(q: &Query, columns: &Columns, ways: &[(bool, bool, bool)]) -> Plan {
+    let last = ways.len() - 1;
+    ways.iter().enumerate().find_map(|(i, &(apart, tuples, split))| planned(q, columns, apart, tuples, split, i == last)).unwrap_or_default()
+}
+
+/// One way to plan a statement: its select items `apart` or not, its `json_array`s as `tuples` or as
+/// any other value is read, and where no probe can carry its GROUP BY, its aggregates `split` into a
+/// probe of their own or beside the rest. `None` where the plan takes more than [`MAX_PROBES`],
+/// unless it is the `last` way left, which keeps what fits.
+fn planned(q: &Query, columns: &Columns, apart: bool, tuples: bool, split: bool, last: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
@@ -112,7 +119,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool, detail: bool) -> Option<Pl
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, tuples: detail, in_tuple: false, split: detail, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, tuples, in_tuple: false, split, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -120,14 +127,14 @@ fn planned(q: &Query, columns: &Columns, apart: bool, detail: bool) -> Option<Pl
         // reliably, and the result refuses a name that is no identifier: only an aliased
         // constructor has a shape.
         let SelectItem::ExprWithAlias { expr, .. } = item else { continue };
-        if !is_constructor(expr, detail) && !matches!(expr, Expr::Subquery(_)) {
+        if !is_constructor(expr, tuples) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
         b.place = place;
         let before = b.drafts.len();
         let shape = b.walk(expr);
         if b.overflowed {
-            if apart || detail {
+            if !last {
                 return None;
             }
             b.drafts.truncate(before);
@@ -1073,7 +1080,11 @@ impl Builder<'_> {
         // column beside an aggregate, so the aggregates go in that probe alone.
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-        let grouped = self.in_aggregate == 0 && self.groups.get(&ctx).map_or_else(|| self.split && crate::mysql::calls_aggregate(e), |group| group.is_empty() || !bare);
+        // A window call's argument reads the grouped rows too, so an aggregate there goes apart as well.
+        let grouped = match self.groups.get(&ctx) {
+            Some(group) => self.in_aggregate == 0 && (group.is_empty() || !bare),
+            None => self.split && self.reads_grouped_rows() && crate::mysql::calls_aggregate(e),
+        };
         let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
         // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
         // (a subquery it folds in among them), through a function of its own, which a document
@@ -1673,6 +1684,13 @@ mod tests {
         let grouped = |n: usize| query(&format!("select u.id as k, json_object('one', 1, 'count', count(*)) as a, {} from users u group by k", nested(n)));
         assert_eq!([6, 7].map(|n| plan(&grouped(n), &Columns::new()).probes.len()), [8, 8]);
         assert_eq!(plan(&grouped(7), &Columns::new()).columns.len(), 8);
+        // A tuple that mixes a value with an aggregate keeps the plan it has without the split.
+        let tuple = |n: usize| query(&format!("select u.id as k, json_array(1, max(u.n)) as t, {} from users u group by k", nested(n)));
+        let tuples = |p: Plan| p.columns.iter().filter(|(_, shape)| matches!(shape, Shape::Tuple { .. })).count();
+        assert_eq!([6, 7].map(|n| { let p = plan(&tuple(n), &Columns::new()); (p.probes.len(), tuples(p)) }), [(8, 1), (8, 1)]);
+        // An aggregate in a window call's argument goes apart from the key too.
+        let windowed: Vec<String> = plan(&query("select u.name as k, json_object('name', u.name, 'all', json_arrayagg(sum(u.n)) over ()) as d from users u group by k"), &Columns::new()).probes.into_iter().map(|p| p.sql).collect();
+        assert_eq!(windowed, ["SELECT u.name FROM users u", "SELECT sum(u.n) FROM users u"]);
     }
 
     #[test]
