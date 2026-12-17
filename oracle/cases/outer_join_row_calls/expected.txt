@@ -1,3 +1,6 @@
+aliased_join_on_beside_a_namesake.sql: many () -> { format: text(¬NUL)? }
+aliased_join_on_expression.sql: many () -> { f: text(¬NUL)? }
+aliased_join_on_spelled_like_its_column.sql: many () -> { id: text(¬NUL)? }
 bare_name_beside_a_call.sql: many () -> { nn: int4? }
 builtin_num_nonnulls.sql: many () -> { id: int4, pid: int4? }
 builtin_typeof.sql: many () -> { id: int4, pid: int4? }
@@ -21,8 +24,10 @@ renamed_away_inner_join_on.sql: many () -> { id: int4, pid: int4? }
 renamed_column.sql: many () -> { id: int4, pid: int4 }
 renamed_first_columns.sql: many () -> { id: int4, pid: int4 }
 strict_call.sql: many () -> { id: int4, pid: int4? }
+unaliased_join_on.sql: many () -> { format: text(¬NUL) }
 user_call.sql: many () -> { id: int4, pid: int4? }
 user_comparison.sql: many () -> { id: int4, pid: int4? }
+using_alias_hides_nothing.sql: many () -> { format: text(¬NUL) }
 volatile_call.sql: many () -> { id: int4, pid: int4? }
 with_query.sql: many () -> { id: int4, pid: int4? }
 with_query_column.sql: many () -> { id: int4, pid: int4 } key (id, pid)
