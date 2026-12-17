@@ -757,9 +757,26 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 /// it says of the overloads of the others: one session-scoped query. A server that refuses it
 /// leaves every name shadowed.
 pub fn trust(host: &Host) -> Lazy<Trust> {
+    shared_trust(host).map(std::sync::Arc::unwrap_or_clone)
+}
+
+/// [`trust`], read once from the session's answer for every round and statement that shares it
+/// ([`Host::read`]).
+fn shared_trust(host: &Host) -> Lazy<std::sync::Arc<Trust>> {
     let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
-    let rows = host.rows(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
+    host.read(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)
+}
+
+impl reylo_engine_core::api::Reading for Trust {
+    /// [`trust`] as the answer to [`TRUST_QUERY`] says.
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
+        trust_of(rows, &infer::postgres_operator_names(), infer::postgres_function_names())
+    }
+}
+
+/// [`trust`] as `rows` say, the answer to [`TRUST_QUERY`] of `operators` and `functions`.
+fn trust_of(rows: Result<&[Vec<Value>], &DbError>, operators: &[&str], functions: &[&str]) -> Trust {
     let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {
@@ -767,7 +784,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
             // A domain's row names by oid the type its cast converts to, and the array type where
             // that cast converts each element; those types' own rows name them.
             let cast_names: HashMap<u32, &str> = rows.iter().filter(|row| row.first().and_then(as_str) == Some("cast")).filter_map(|row| Some((row.get(3).and_then(as_u32)?, row.get(1).and_then(as_str)?))).collect();
-            for row in rows.iter() {
+            for row in rows {
                 match row.first().and_then(as_str) {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
@@ -805,11 +822,11 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
                     _ => {}
                 }
             }
-            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(&rows, &mut trust.shadowed))));
+            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(crate::resolution::Overloads::read(rows, &mut trust.shadowed))));
         }
         Err(_) => trust.shadowed.extend(operators.iter().chain(functions).map(|n| n.to_string())),
     }
-    Some(trust)
+    trust
 }
 
 /// The catalog the row-count proof reads for a statement that calls `functions` and reads
@@ -886,14 +903,14 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 /// this one.
 #[derive(Default)]
 pub(crate) struct Session {
-    trust: OnceCell<Lazy<Trust>>,
+    trust: OnceCell<Lazy<std::sync::Arc<Trust>>>,
     operators: OnceCell<Lazy<Operators>>,
 }
 
 impl Session {
     /// The session's [`trust`].
     pub(crate) fn trust(&self, host: &Host) -> Lazy<&Trust> {
-        self.trust.get_or_init(|| trust(host)).as_ref()
+        self.trust.get_or_init(|| shared_trust(host)).as_deref()
     }
 
     /// The session's [`set_returning_operators`].

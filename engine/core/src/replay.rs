@@ -499,7 +499,7 @@ fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, Re
 
 fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
     Ok(match answered.map_err(ReplayError::Host)? {
-        Ok(rows) => Answer::Rows { rows: Arc::new(rows) },
+        Ok(rows) => Answer::Rows { rows: rows.into() },
         Err(error) => Answer::Error { error },
     })
 }
@@ -1633,5 +1633,66 @@ mod tests {
         let reads = read();
         assert_eq!(reads.len(), 4);
         assert!(reads.iter().all(|&at| Some(at) == kept(&fresh)));
+    }
+    /// How many readings of a version's rows were made ([`Count`]).
+    static READINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many rows an answer has, counting each reading made.
+    struct Count(usize);
+
+    impl crate::api::Reading for Count {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> Count {
+            READINGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Count(rows.map_or(0, <[_]>::len))
+        }
+    }
+
+    /// Whether an answer has rows, a reading of another type than [`Count`].
+    struct Answered(bool);
+
+    impl crate::api::Reading for Answered {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> Answered {
+            READINGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Answered(rows.is_ok())
+        }
+    }
+
+    /// A database that reads how many rows the server's version has, in every round, as [`Shared`]
+    /// reads the rows themselves.
+    struct Reads;
+
+    impl Database for Reads {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "reading";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session)?.0, 1);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn a_reading_of_an_answer_is_made_once_for_every_round_and_statement_that_shares_it() {
+        let readings = || READINGS.load(std::sync::atomic::Ordering::SeqCst);
+        let (mut counting, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        run::<Reads, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Reads, _>("select 2", &mut counting, &mut cache).unwrap();
+        assert_eq!(readings(), 1);
+        // An answer asked again is read again.
+        cache.clear();
+        run::<Reads, _>("select 3", &mut counting, &mut cache).unwrap();
+        assert_eq!((readings(), counting.queries), (2, 2));
+        // A refusal is read each time it is looked up, as is a reading of another type than the first.
+        let refused = DbError { message: "permission denied".into(), code: Some("42501".into()), position: None };
+        let answers: Answers<String> = Answers::from([("query:select version()|[]".to_string(), Answer::Error { error: refused }), ("query:show setting|[]".to_string(), Answer::Rows { rows: vec![vec![json!("on")]].into() })]);
+        let host = Host::new(&answers);
+        for _ in 0..2 {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session).map(|read| read.0), Some(0));
+            assert_eq!(host.read::<Count>("show setting", vec![], Scope::Session).map(|read| read.0), Some(1));
+            assert_eq!(host.read::<Answered>("show setting", vec![], Scope::Session).map(|read| read.0), Some(true));
+        }
+        assert_eq!(readings(), 2 + 2 + 1 + 2);
     }
 }

@@ -11,7 +11,7 @@
 //! the engine what it holds ([`Holding`]): a lookup the answers miss takes the held answer at once,
 //! so a round goes on past it rather than ending to be replayed with it.
 
-use crate::api::{Answer, Answers, DbError, Describe, Need, Scope};
+use crate::api::{Answer, Answers, DbError, Describe, Need, Reading, Rows, Scope};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -124,7 +124,7 @@ impl<'a, D: Describe> Host<'a, D> {
 
     /// A catalog query's rows, as the answer holds them: shared, not copied, for a caller that only
     /// reads them, as one that reads a whole session answer in every round does.
-    pub fn rows(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Arc<Vec<Vec<Value>>>, DbError>> {
+    pub fn rows(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Rows, DbError>> {
         let (rows, first) = self.ask(sql, params, scope);
         self.took(first);
         rows
@@ -132,11 +132,21 @@ impl<'a, D: Describe> Host<'a, D> {
 
     /// [`Host::rows`], copied for a caller that keeps or changes them.
     pub fn query(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
-        self.rows(sql, params, scope).map(|rows| rows.map(Arc::unwrap_or_clone))
+        self.rows(sql, params, scope).map(|rows| rows.map(|rows| rows.to_vec()))
+    }
+
+    /// A catalog query's [`Reading`], made once for every round and statement that shares its rows,
+    /// or of the database's refusal of it, made each time: for a reading of a session answer that
+    /// every round would otherwise make again.
+    pub fn read<T: Reading>(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Arc<T>> {
+        Some(match self.rows(sql, params, scope)? {
+            Ok(rows) => rows.read(),
+            Err(error) => Arc::new(T::read(Err(&error))),
+        })
     }
 
     /// [`Host::rows`], leaving it to the caller to count a held answer taken first.
-    fn ask(&self, sql: &str, params: Vec<Value>, scope: Scope) -> (Lazy<Result<Arc<Vec<Vec<Value>>>, DbError>>, bool) {
+    fn ask(&self, sql: &str, params: Vec<Value>, scope: Scope) -> (Lazy<Result<Rows, DbError>>, bool) {
         let id = format!("query:{sql}|{}", serde_json::to_string(&params).unwrap_or_default());
         let (answer, first) = self.answer(id, |id| Need::Query { id, sql: sql.to_string(), params, scope });
         let rows = answer.map(|answer| match answer {
