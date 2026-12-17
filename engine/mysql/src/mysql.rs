@@ -994,6 +994,40 @@ impl Proven {
     }
 }
 
+/// What the server says of a plan's probes: each one's prepare, `None` where it refuses it, with the
+/// JSON Schema a CHECK holds each JSON column it reads to, and the text it prepared.
+#[derive(Default)]
+struct Probed<'p> {
+    outcomes: Vec<Option<MysqlDescribe>>,
+    documents: Vec<Vec<Option<Value>>>,
+    texts: Vec<&'p str>,
+}
+
+/// Prepare a plan's probes, and whether an answer is still to come.
+fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
+    let mut probed = Probed::default();
+    let mut pending = false;
+    for probe in probes {
+        let mut described = &probe.sql;
+        let mut outcome = host.describe(&probe.sql);
+        if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
+            described = wider;
+            outcome = host.describe(wider);
+        }
+        pending |= outcome.is_none();
+        let outcome = outcome.and_then(Result::ok);
+        let documents = outcome.as_ref().map_or(Some(Vec::new()), |d| {
+            let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
+            self::documents(read.as_ref(), d, host)
+        });
+        pending |= documents.is_none();
+        probed.documents.push(documents.unwrap_or_default());
+        probed.outcomes.push(outcome);
+        probed.texts.push(described);
+    }
+    (probed, pending)
+}
+
 /// What the engine knows of a query's result columns being NULL: the server's flags, from `raw`
 /// (or its own prepare where there is none) or, where merging could make them wrong, from the
 /// copy that materializes what the server would merge ([`crate::mysql_derived`]); and what it
@@ -1053,48 +1087,27 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.
     // Whose an aggregate in a scalar subquery is can turn on the columns of the subquery's
     // tables, which the plan asks for by naming them; the probes are the same either way.
-    let mut plan = crate::mysql_shape::plan(q, &Default::default());
+    let mut columns = Default::default();
+    let mut plan = crate::mysql_shape::plan(q, &columns);
     if !plan.wanted.is_empty() {
         match table_columns(host, &plan.wanted) {
-            Some(columns) => plan = crate::mysql_shape::plan(q, &columns),
+            Some(found) => {
+                columns = found;
+                plan = crate::mysql_shape::plan(q, &columns);
+            }
             None => pending = true,
         }
     }
-    let mut outcomes: Vec<Option<MysqlDescribe>> = Vec::with_capacity(plan.probes.len());
-    // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
-    let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
-    let mut texts: Vec<&str> = Vec::with_capacity(plan.probes.len());
-    for probe in &plan.probes {
-        let mut described = &probe.sql;
-        let mut outcome = host.describe(&probe.sql);
-        if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
-            described = wider;
-            outcome = host.describe(wider);
-        }
-        texts.push(described);
-        match outcome {
-            Some(Ok(d)) => {
-                let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
-                match self::documents(read.as_ref(), &d, host) {
-                    Some(found) => documents.push(found),
-                    None => {
-                        pending = true;
-                        documents.push(Vec::new());
-                    }
-                }
-                outcomes.push(Some(d));
-            }
-            Some(Err(_)) => {
-                outcomes.push(None);
-                documents.push(Vec::new());
-            }
-            None => {
-                pending = true;
-                outcomes.push(None);
-                documents.push(Vec::new());
-            }
+    let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
+    // A probe the server refuses for one column's value is asked again for each column alone.
+    if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
+        if let Some(apart) = crate::mysql_shape::plan_apart(q, &columns) {
+            plan = apart;
+            (probed, waits) = probe(&plan.probes, host, dialect);
         }
     }
+    pending |= waits;
+    let Probed { outcomes, documents, texts } = probed;
     // The flags of the statement with its outer joins reduced, by position.
     if let Some(reduced) = &reduced {
         match host.describe(&reduced.to_string()) {

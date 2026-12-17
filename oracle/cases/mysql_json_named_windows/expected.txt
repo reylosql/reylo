@@ -1,0 +1,23 @@
+aggregate_definition.sql: one () -> { doc: json { rank: uint64, rep: string? }? }
+chained.sql: many () -> { doc: json { rank: uint64, price: number(decimal) } }
+clause_unused.sql: many () -> { doc: json { price: number(decimal) } }
+column_of_the_name.sql: many () -> { doc: json { qty: int64?, price: number(decimal) } }
+copied.sql: many () -> { doc: json { rank: uint64, price: number(decimal) } }
+correlated.sql: many () -> { region: varchar(≤20), doc: json { rank: uint64, manager: string? }? }
+framed.sql: many () -> { doc: json { first: number(decimal)?, next: number(decimal)?, price: number(decimal) } }
+grouped.sql: many () -> { doc: json { region: string, total: number(decimal), rank: uint64 } }
+grouped_definition.sql: many () -> { region: varchar(≤20), doc: json { rank: uint64, sales: int64 } }
+in_case.sql: many () -> { doc: json { rank: uint64?, price: number(decimal) } }
+inline.sql: many () -> { doc: json { rank: uint64, price: number(decimal), qty: int64? } }
+list.sql: many () -> { doc: json { prices: ({ price: number(decimal) })[], qty: int64? } }
+one_object.sql: many () -> { doc: json { rank: uint64, price: number(decimal), qty: int64? } }
+outer_aggregate_definition.sql: many () -> { doc: json { region: string? }, n: bigint? }
+outer_join.sql: many () -> { doc: json { rank: uint64, manager: string?, price: number(decimal) } }
+parameter_in_window.sql: many (1: int32) -> { doc: json { total: number(decimal)?, price: number(decimal)? } }
+rollup.sql: many () -> { doc: json { region: string?, rank: uint64? } }
+running_total.sql: many () -> { doc: json { total: number(decimal)?, share: number(decimal)?, price: number(decimal)? } }
+same_name_inside.sql: many () -> { doc: json { outer: uint64, inner: uint64?, price: number(decimal)? } }
+subquery.sql: many () -> { region: varchar(≤20), doc: json { rank: uint64, price: number(decimal) }? }
+truth_values.sql: many () -> { doc: json { cheap: (boolean | int64)?, any: int64?, first: boolean | int64 } }
+two_objects.sql: many () -> { ranked: json { rank: uint64 }, doc: json { price: number(decimal), qty: int64? } }
+unrelated_definition.sql: many (1: varchar) -> { doc: json { rank: uint64, price: number(decimal) } }

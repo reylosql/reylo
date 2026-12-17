@@ -1,0 +1,1 @@
+select json_object('first', first_value(s.price) over w, 'next', lead(s.price) over w, 'price', s.price) as doc from sales s window w as (partition by s.region order by s.id rows between unbounded preceding and current row)
