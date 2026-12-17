@@ -518,58 +518,100 @@ impl Analyzer {
                 }
             }
         }
-        let session = &mut opened.session;
-        let mut result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
-        if joined && matches!(result, Ok(Ok(_) | Err(Failure::Error(_)))) {
-            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.witness(&url)).await }) else {
+        let project = place.project.as_deref();
+        let mut outcome = read(runtime, &mut opened.session, &text, name, &version, project);
+        // A statement that read what its group learned stands only where nothing changed while it
+        // read. Where its describe was the group's, its plan was the first of its reads to take its
+        // tables' locks, so the witness is read after the plan, and a lock the plan gave up on is a
+        // change under way that its own describe would have waited for, which the next analysis
+        // reads once it ends.
+        if joined && !matches!(outcome, Read::Unavailable(..)) {
+            if matches!(outcome, Read::Found(_, _, Plan::Cut)) {
+                return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
+            }
+            let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
                 return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
             };
             if witness.is_none() || witness.as_deref() != opened.group.as_ref().map(|g| g.witness.as_str()) {
                 opened.group = None;
                 opened.moved = turn.newest;
-                session.forget();
-                result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+                opened.session.forget();
+                outcome = read(runtime, &mut opened.session, &text, name, &version, project);
+            } else if let Read::Found(_, _, Plan::Failed(Failure::Locked(message))) = &outcome {
+                let message = message.clone();
+                opened.group = None;
+                return self.unavailable(&key, uri, epoch, message, true);
             }
         }
-        // What an analysis that didn't finish read is left to no other statement.
-        if !matches!(result, Ok(Ok(_))) {
+        // What a statement that didn't finish reading read is left to no other statement.
+        if !matches!(outcome, Read::Found(Some(_), _, Plan::Done)) {
             opened.group = None;
         }
-        let lines = Lines::new(&text);
-        let (analysis, found) = match result {
-            Ok(Ok(analysis)) => {
-                let diagnostics = crate::analyze::descriptor(&text, &analysis, version, name, place.project.as_deref()).diagnostics;
-                let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
-                // A table the statement reads whole, where an index could narrow the read, is a
-                // warning on the table's name. A plan that fails or runs out of time says nothing.
-                if found.is_empty() {
-                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis)).await });
-                    // A plan cut off part way may leave its transaction open on the session, which
-                    // is given up on, as an analysis that runs out of time is.
-                    if planned.is_err() {
-                        place.sessions.remove(&app);
-                    } else if !matches!(planned, Ok(Ok(_))) {
-                        opened.group = None;
-                    }
-                    if let Ok(Ok(planned)) = planned {
+        match outcome {
+            Read::Found(analysis, found, plan) => {
+                // A plan cut off part way may leave its transaction open on the session, which is
+                // given up on, as an analysis that runs out of time is.
+                if matches!(plan, Plan::Cut) {
+                    place.sessions.remove(&app);
+                }
+                let _ = self.events.send(Event::Analyzed { uri, place: key, epoch, analysis, found });
+            }
+            Read::Unavailable(why, keep_session) => self.unavailable(&key, uri, epoch, why, keep_session),
+        }
+    }
+}
+
+/// How a statement's plan ended ([`read`]).
+enum Plan {
+    /// It ran, or the statement's diagnostics left nothing to plan.
+    Done,
+    /// The database refused it, or a lock it waited for was given up on.
+    Failed(Failure),
+    /// It ran out of time part way.
+    Cut,
+}
+
+/// What reading a statement on its session came to ([`read`]).
+enum Read {
+    /// Its analysis, where it has one, what it found, and how its plan ended.
+    Found(Option<Box<Analysis>>, Vec<Value>, Plan),
+    /// Why the database couldn't say, and whether the session stays.
+    Unavailable(String, bool),
+}
+
+/// Analyzes `text` on `session`, for its diagnostics and, where it has none, a warning on each
+/// table it reads whole where an index could narrow the read. A plan that fails or runs out of time
+/// says nothing.
+fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, name: Engine, version: &reylo_engine_core::types::DialectVersion, project: Option<&Project>) -> Read {
+    let result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(text)).await });
+    let lines = Lines::new(text);
+    match result {
+        Ok(Ok(analysis)) => {
+            let diagnostics = crate::analyze::descriptor(text, &analysis, version.clone(), name, project).diagnostics;
+            let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(text, &lines, byte_of(text, d.start), byte_of(text, d.end), &d.message, d.code.as_deref())).collect();
+            let mut plan = Plan::Done;
+            if found.is_empty() {
+                match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis)).await }) {
+                    Ok(Ok(planned)) => {
                         for scan in &planned.scans {
-                            let (start, end) = crate::scans::located(crate::scans::grammar(name), &text, scan);
-                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(name.title()), None);
+                            let (start, end) = crate::scans::located(crate::scans::grammar(name), text, scan);
+                            let mut warning = diagnostic(text, &lines, start, end, &scan.message(name.title()), None);
                             warning["severity"] = json!(2);
                             found.push(warning);
                         }
                     }
+                    Ok(Err(failure)) => plan = Plan::Failed(failure),
+                    Err(_) => plan = Plan::Cut,
                 }
-                (Some(Box::new(analysis)), found)
             }
-            // A wait for another session's lock, given up on, says nothing of the statement: the
-            // session stays, and the next analysis asks again.
-            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, uri, epoch, message, true),
-            Ok(Err(Failure::Error(message))) => (None, vec![diagnostic(&text, &lines, 0, text.len(), &message, None)]),
-            Ok(Err(failure)) => return self.unavailable(&key, uri, epoch, failure.to_string(), false),
-            Err(_) => return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
-        };
-        let _ = self.events.send(Event::Analyzed { uri, place: key, epoch, analysis, found });
+            Read::Found(Some(Box::new(analysis)), found, plan)
+        }
+        // A wait for another session's lock, given up on, says nothing of the statement: the
+        // session stays, and the next analysis asks again.
+        Ok(Err(Failure::Locked(message))) => Read::Unavailable(message, true),
+        Ok(Err(Failure::Error(message))) => Read::Found(None, vec![diagnostic(text, &lines, 0, text.len(), &message, None)], Plan::Done),
+        Ok(Err(failure)) => Read::Unavailable(failure.to_string(), false),
+        Err(_) => Read::Unavailable(format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
     }
 }
 
