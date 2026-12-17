@@ -107,10 +107,8 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), position: Position::Column, apart, place: 0 };
-    if b.may_be_rowless(select) {
-        b.rowless.insert(0);
-    }
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, place: 0 };
+    b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
         // The server names an unaliased expression by its text, which no build reproduces
@@ -547,11 +545,14 @@ struct Builder<'a> {
     /// keys it then reads as that query's select list does ([`Builder::leaf`]), and so does one whose
     /// WHERE is a constant it drops.
     folded: HashSet<usize>,
-    /// The context ids of the queries that may aggregate with no GROUP BY ([`Builder::may_be_rowless`]),
+    /// The context ids of the queries that may aggregate with no GROUP BY ([`Builder::over_no_rows`]),
     /// which return their one row over no rows too: a value that reads the row outside every
     /// aggregate's call ([`crate::mysql::reads_row`]) is NULL there, which its probe, with no
     /// aggregate of its own, never shows.
     rowless: HashSet<usize>,
+    /// Of those, the ones that surely aggregate: a call outside every window's, which a window
+    /// call's arguments read the one row of too ([`Builder::nulled_over_no_rows`]).
+    aggregated: HashSet<usize>,
     /// What reads the value now walked.
     position: Position,
     /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
@@ -731,6 +732,16 @@ impl Builder<'_> {
         self.stack.iter().any(|l| self.rollups.contains(&l.ctx) && (l.ctx != ctx || self.reads_grouped_rows()))
     }
 
+    /// Whether a value the walk reads in the query `ctx` is NULL in the one row that query returns over
+    /// no rows ([`Builder::rowless`]): a window call's argument reads that row too, where it surely
+    /// aggregates ([`Builder::aggregated`]); any other aggregate's reads rows that are there.
+    fn nulled_over_no_rows(&self, ctx: usize) -> bool {
+        match self.in_aggregate {
+            0 => self.rowless.contains(&ctx),
+            _ => self.reads_grouped_rows() && self.aggregated.contains(&ctx),
+        }
+    }
+
     /// Whether the walk reads its query's grouped rows, a ROLLUP's super-aggregate rows among them:
     /// outside the arguments of every aggregate but a window call's, which read the rows before they
     /// are grouped.
@@ -833,9 +844,7 @@ impl Builder<'_> {
                 if let Some(group) = group {
                     self.groups.insert(self.next_ctx, group);
                 }
-                if self.may_be_rowless(select) {
-                    self.rowless.insert(self.next_ctx);
-                }
+                self.over_no_rows(self.next_ctx, q);
                 let rolls_up = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
                 self.rolled += rolls_up;
                 if rolls_up > 0 {
@@ -872,7 +881,7 @@ impl Builder<'_> {
                 // subquery of its one row that reads that row, whatever the subquery returns. The
                 // statement's own such columns are read whole, with the catalog's columns
                 // (`rowless` in `crate::mysql`); a query inside it is read here.
-                if around != 0 && self.in_aggregate == 0 && self.rowless.contains(&around) && crate::mysql::reads_row(e, self.columns) {
+                if around != 0 && self.nulled_over_no_rows(around) && crate::mysql::reads_row(e, self.columns) {
                     match shape {
                         Shape::Column { .. } => Shape::Nullable(Box::new(shape)),
                         other => force_nullable(other),
@@ -949,18 +958,29 @@ impl Builder<'_> {
         group_of(select)
     }
 
-    /// Whether a query may aggregate with no GROUP BY, and so return one row over no rows: its
-    /// select list or HAVING calls an aggregate ([`crate::mysql::lone_aggregate`]), or an item of
-    /// its select list or its HAVING names one that is no scalar subquery's own
-    /// ([`Builder::own_aggregates`]), as an aggregate of the query's own inside a subquery is.
-    fn may_be_rowless(&mut self, select: &ast::Select) -> bool {
-        let ast::GroupByExpr::Expressions(keys, modifiers) = &select.group_by else { return false };
+    /// Whether the query `ctx` may aggregate with no GROUP BY, and so return one row over no rows, into
+    /// [`Builder::rowless`]: its select list or HAVING calls an aggregate ([`crate::mysql::lone_aggregate`]),
+    /// or an item of either names one that is no scalar subquery's own ([`Builder::own_aggregates`]),
+    /// as an aggregate of the query's own inside a subquery is. Whether it surely does, into
+    /// [`Builder::aggregated`]: by a call outside every window's, at its level or in a query inside
+    /// it that the call belongs to ([`crate::mysql::hides_aggregate`]).
+    fn over_no_rows(&mut self, ctx: usize, q: &Query) {
+        let SetExpr::Select(select) = q.body.as_ref() else { return };
+        let ast::GroupByExpr::Expressions(keys, modifiers) = &select.group_by else { return };
         if !keys.is_empty() || !modifiers.is_empty() {
-            return false;
+            return;
         }
-        crate::mysql::lone_aggregate(select)
-            || select.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if self.own_aggregates(e) > 0))
-            || select.having.as_ref().is_some_and(|having| self.own_aggregates(having) > 0)
+        let parts = || select.projection.iter().filter_map(crate::mysql::item_expr).chain(select.having.as_ref());
+        // What a query hides in a query inside it matters only to a window call's arguments, so only a
+        // query that calls one asks, and the columns it may need are asked for no other.
+        let columns = self.columns;
+        let surely = crate::mysql::lone_aggregate(select) || (parts().any(crate::mysql::calls_window_anywhere) && crate::mysql::hides_aggregate(q, columns, &mut self.wanted));
+        if surely || parts().any(|e| self.own_aggregates(e) > 0) {
+            self.rowless.insert(ctx);
+        }
+        if surely {
+            self.aggregated.insert(ctx);
+        }
     }
 
     /// Whether the walk stands in the select list of a query that groups or aggregates, outside the
@@ -1050,7 +1070,7 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (self.in_aggregate == 0 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
+        let nulled = rolled || (self.nulled_over_no_rows(ctx) && crate::mysql::reads_row(e, self.columns));
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
@@ -1491,6 +1511,13 @@ mod tests {
         // Under a GROUP BY every group has a row; a window function is no aggregate.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name"), pairs(&[("name", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', id, 'r', row_number() over ()) as o from users"), pairs(&[("id", false), ("r", false)]));
+        // A window reads that row too, where an aggregate's argument reads rows that are there.
+        let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
+            Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(items("select json_object('w', json_arrayagg(any_value(name)) over (), 'a', json_arrayagg(name), 'n', count(*)) as o from users"), [true, false]);
+        assert_eq!(items("select json_object('w', json_arrayagg(name) over (), 'a', json_arrayagg(name) over (partition by id)) as o from users"), [false, false]);
         // A super-aggregate row nulls what it groups by, in the row a subquery reads too.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name with rollup"), pairs(&[("name", true), ("n", true)]));
         let sub = plan(&query("select (select json_object('k', u.id, 'c', count(*)) from posts p group by p.user_id limit 1) as o from users u group by u.id with rollup"), &Columns::new());
