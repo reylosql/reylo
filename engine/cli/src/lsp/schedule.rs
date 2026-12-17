@@ -12,7 +12,16 @@ pub(super) trait Job: Send + Sized + 'static {
     fn document(&self) -> Option<&str> {
         None
     }
-    fn run(self, worker: &mut Self::Worker, runtime: &Runtime);
+    fn run(self, worker: &mut Self::Worker, runtime: &Runtime, turn: Turn);
+}
+
+/// Where a job stands among every job sent to the pool: its own place in the order they were sent,
+/// and the newest place sent when a worker took it. A job whose place is no later than another's
+/// `newest` was sent before that one was taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Turn {
+    pub(super) sent: u64,
+    pub(super) newest: u64,
 }
 
 struct Project<J: Job> {
@@ -52,14 +61,14 @@ impl<J: Job> Queue<J> {
         }
     }
 
-    fn take(&mut self) -> Option<(PathBuf, J::Worker, J)> {
+    fn take(&mut self) -> Option<(PathBuf, J::Worker, J, Turn)> {
         let root = self.ready.pop_front()?;
         let project = self.projects.get_mut(&root).unwrap();
-        let (_, job) = project.jobs.pop_first().unwrap();
+        let (sent, job) = project.jobs.pop_first().unwrap();
         if let Some(uri) = job.document() {
             self.documents.remove(uri);
         }
-        Some((root, project.worker.take().unwrap(), job))
+        Some((root, project.worker.take().unwrap(), job, Turn { sent, newest: self.next }))
     }
 
     fn finish(&mut self, root: PathBuf, worker: J::Worker) {
@@ -98,7 +107,7 @@ impl<J: Job> Pool<J> {
     pub(super) fn take(&self) -> Option<J> {
         let mut guard = self.queue.lock().unwrap();
         let queue = guard.as_mut()?;
-        let (root, worker, job) = queue.take()?;
+        let (root, worker, job, _) = queue.take()?;
         queue.finish(root, worker);
         Some(job)
     }
@@ -113,12 +122,12 @@ impl<J: Job> Pool<J> {
     fn work(&self, runtime: &Runtime) {
         let mut guard = self.queue.lock().unwrap();
         while let Some(queue) = guard.as_mut() {
-            let Some((root, mut worker, job)) = queue.take() else {
+            let Some((root, mut worker, job, turn)) = queue.take() else {
                 guard = self.ready.wait(guard).unwrap();
                 continue;
             };
             drop(guard);
-            job.run(&mut worker, runtime);
+            job.run(&mut worker, runtime, turn);
             guard = self.queue.lock().unwrap();
             let Some(queue) = guard.as_mut() else { return };
             queue.finish(root, worker);
@@ -152,7 +161,7 @@ mod tests {
         let register = |root: &str| Register { place: place(root), database: None, base: root.into(), project: None };
         let statement = |uri: &str, text: &str| Statement { place: place("a"), uri: uri.into(), text: text.into(), epoch: 0 };
         queue.push(register("a"), &events);
-        let (a, owner, _) = queue.take().unwrap();
+        let (a, owner, _, _) = queue.take().unwrap();
         queue.push(statement("x", "old"), &events);
         queue.push(statement("y", "other"), &events);
         queue.push(register("a"), &events);
@@ -162,16 +171,37 @@ mod tests {
         queue.push(register("b"), &events);
         queue.finish(a, owner);
         assert_eq!(queue.take().unwrap().0, Path::new("b"));
-        let (a, owner, first) = queue.take().unwrap();
+        let (a, owner, first, _) = queue.take().unwrap();
         assert!(matches!(first, Statement { text, .. } if text == "other"));
         queue.finish(a, owner);
-        let (a, owner, second) = queue.take().unwrap();
+        let (a, owner, second, _) = queue.take().unwrap();
         assert!(matches!(second, Register { .. }));
         queue.finish(a, owner);
-        let (a, owner, third) = queue.take().unwrap();
+        let (a, owner, third, _) = queue.take().unwrap();
         assert!(matches!(third, Statement { text, .. } if text == "new"));
         queue.finish(a, owner);
         assert!(queue.take().is_none());
+    }
+
+    #[test]
+    fn a_job_knows_which_jobs_were_sent_before_it_was_taken() {
+        let (events, _) = mpsc::channel();
+        let mut queue = Queue::new();
+        let statement = |uri: &str, text: &str| Statement { place: place("a"), uri: uri.into(), text: text.into(), epoch: 0 };
+        queue.push(statement("x", "1"), &events);
+        queue.push(statement("y", "1"), &events);
+        let (a, owner, _, first) = queue.take().unwrap();
+        assert_eq!(first, Turn { sent: 1, newest: 2 });
+        queue.push(statement("z", "1"), &events);
+        queue.finish(a, owner);
+        let (a, owner, _, second) = queue.take().unwrap();
+        assert_eq!(second, Turn { sent: 2, newest: 3 });
+        // Newer text takes a new place, after every job already taken.
+        queue.push(statement("z", "2"), &events);
+        queue.finish(a, owner);
+        let (_, _, job, third) = queue.take().unwrap();
+        assert!(matches!(job, Statement { text, .. } if text == "2"));
+        assert_eq!(third, Turn { sent: 4, newest: 4 });
     }
 
     #[test]
@@ -181,7 +211,7 @@ mod tests {
         for root in ["a", "b", "a"] {
             queue.push(Statement { place: place(root), uri: "x".into(), text: root.into(), epoch: 0 }, &events);
         }
-        let (root, owner, job) = queue.take().unwrap();
+        let (root, owner, job, _) = queue.take().unwrap();
         assert_eq!(root, Path::new("a"));
         assert!(matches!(job, Statement { text, .. } if text == "a"));
         queue.finish(root, owner);
@@ -199,7 +229,7 @@ mod tests {
             fn root(&self) -> &Path {
                 Path::new(self.0)
             }
-            fn run(self, events: &mut Self::Worker, _: &Runtime) {
+            fn run(self, events: &mut Self::Worker, _: &Runtime, _: Turn) {
                 events.send(Event::Closed).unwrap();
                 let _ = self.1.recv();
             }

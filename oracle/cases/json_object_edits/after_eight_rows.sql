@@ -1,0 +1,1 @@
+select to_jsonb(a) as a, to_jsonb(b) as b, to_jsonb(c) as c, to_jsonb(d) as d, to_jsonb(e) as e, to_jsonb(f) as f, to_jsonb(g) as g, coalesce(to_jsonb(h) - 'qty', '{}') as edited, jsonb_build_object('cost', a.cost) as beside from amounts a, amounts b, amounts c, amounts d, extras e, extras f, extras g, amounts h limit 5

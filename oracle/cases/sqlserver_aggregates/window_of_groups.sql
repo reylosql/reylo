@@ -1,0 +1,1 @@
+select customer_id, sum(sum(total)) over (order by customer_id rows unbounded preceding) as running, first_value(max(placed)) over (order by customer_id) as first_last, sum(sum(total)) over (order by customer_id rows between 1 following and 1 following) as next_total from orders group by customer_id

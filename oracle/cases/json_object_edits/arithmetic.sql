@@ -1,0 +1,1 @@
+select jsonb_build_object('n', l.n, 'x', case when a.ok then (a.qty - 1) - '1' else null::numeric end) as doc from amounts a, lateral (select (e.weight - 1) - '1' as n from extras e where e.amount_id = a.id) l

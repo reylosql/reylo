@@ -4,7 +4,7 @@
 //! each constraint error may name.
 
 use crate::analyze;
-use crate::cardinality::{names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
+use crate::cardinality::{by_relation, names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::errors::Errors;
@@ -101,6 +101,11 @@ macro_rules! relname {
 /// ([`reached_functions`]); and one `('locks')` where one locks the rows it reads (`FOR UPDATE`,
 /// `FOR SHARE`, at any level of it), as the statement's own locking clause would. A materialized view is a stored relation: what its definition calls
 /// runs at a refresh, and a read of it reaches none of the relations it was made from. A policy's relations are among what a read reaches, and never among what a write does: it only reads them.
+///
+/// What a write reaches and what a read reaches are one walk, which reads the edges between
+/// relations once: a relation comes once for each kind of path that reaches it (`path` 0 a read's,
+/// 1 a write's), so one that both reach is in both. `coded`'s types are distinct and joined: a
+/// search of them with `ANY` may be planned to build their set again for each relation reached.
 pub const ERRORS_QUERY: &str = concat!(
     "WITH RECURSIVE \
     named(oid, written) AS ( \
@@ -113,7 +118,7 @@ pub const ERRORS_QUERY: &str = concat!(
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     "), \
-    edge(parent, child, read, written) AS ( \
+    edge(parent, child, read, written) AS MATERIALIZED ( \
       SELECT h.inhparent, h.inhrelid, true, true FROM pg_catalog.pg_inherits h \
       UNION ALL SELECT q.ev_class, d.refobjid, true, true FROM pg_catalog.pg_rewrite q \
         JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class JOIN pg_catalog.pg_depend d \
@@ -125,8 +130,11 @@ pub const ERRORS_QUERY: &str = concat!(
       UNION ALL SELECT y.polrelid, d.refobjid, true, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
         ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
         AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid), \
-    w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
-    r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
+    walk(oid, path) AS ((SELECT n.oid, 0 FROM named n UNION ALL SELECT n.oid, 1 FROM named n WHERE n.written) \
+      UNION SELECT e.child, t.path FROM walk t JOIN edge e ON e.parent OPERATOR(pg_catalog.=) t.oid \
+        WHERE (t.path OPERATOR(pg_catalog.=) 0 AND e.read) OR (t.path OPERATOR(pg_catalog.=) 1 AND e.written)), \
+    w(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 1), \
+    r(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 0), \
     rel(oid) AS (SELECT w.oid FROM w UNION SELECT r.oid FROM r), \
     dom(oid) AS ( \
       SELECT t.oid FROM pg_catalog.pg_attribute a JOIN w ON a.attrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
@@ -197,12 +205,12 @@ pub const ERRORS_QUERY: &str = concat!(
           AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT q.oid FROM pg_catalog.pg_rewrite q JOIN rel ON q.ev_class OPERATOR(pg_catalog.=) rel.oid \
             JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) q.ev_class WHERE c.relkind OPERATOR(pg_catalog.<>) 'm'::pg_catalog.\"char\"))) \
     UNION ALL SELECT 'open', 'column type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_attribute a JOIN rel ON a.attrelid OPERATOR(pg_catalog.=) rel.oid \
-      JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-      WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND t.oid OPERATOR(pg_catalog.=) ANY (SELECT coded.oid FROM coded) \
+      JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid JOIN coded ON coded.oid OPERATOR(pg_catalog.=) t.oid \
+      WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
     UNION ALL SELECT 'open', 'function', p.proname::pg_catalog.text, 'reads' FROM pg_catalog.pg_proc p \
       WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) \
-    UNION ALL SELECT 'open', 'type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_type t \
-      WHERE t.typname OPERATOR(pg_catalog.=) ANY ($4::pg_catalog.text[]) AND t.oid OPERATOR(pg_catalog.=) ANY (SELECT coded.oid FROM coded) \
+    UNION ALL SELECT 'open', 'type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_type t JOIN coded ON coded.oid OPERATOR(pg_catalog.=) t.oid \
+      WHERE t.typname OPERATOR(pg_catalog.=) ANY ($4::pg_catalog.text[]) \
     UNION ALL SELECT 'open', 'cast', pg_catalog.textin(pg_catalog.oidout(c.oid)), \
         CASE WHEN (SELECT p.provolatile FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.=) c.castfunc) OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" THEN 'reads'::pg_catalog.text END FROM pg_catalog.pg_cast c \
       WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
@@ -313,7 +321,7 @@ pub(crate) fn field_calls(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<S
     let asked: Vec<&(String, String)> = parsed.columns.iter().filter(|(_, f)| callable.contains(f)).collect();
     let mut relations: Vec<&str> = asked.iter().map(|(t, _)| t.as_str()).collect();
     relations.dedup();
-    let columns = if relations.is_empty() { Ok(Vec::new()) } else { host.query_each(COLUMNS_QUERY, relations.iter().map(|t| vec![json!([t]), json!(1)]), Scope::Statement)? };
+    let columns = if relations.is_empty() { Ok(Vec::new()) } else { by_relation(host, COLUMNS_QUERY, &relations)? };
     let rows = columns.unwrap_or_default();
     let has = |t: &str, f: &str| rows.iter().any(|row| row.first().and_then(Value::as_str) == Some(t) && row.get(1).and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n.as_str() == Some(f))));
     let mut calls: Vec<String> = callable.iter().filter(|f| parsed.fields.contains(f)).cloned().collect();
@@ -332,7 +340,7 @@ fn callable_fields(parsed: &analyze::Analysis, host: &Host) -> Lazy<Vec<String>>
     if written.is_empty() {
         return Some(written);
     }
-    Some(match host.query(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
+    Some(match host.rows(ATTRIBUTE_FUNCTIONS_QUERY, Vec::new(), Scope::Session)? {
         Ok(rows) => {
             let may_act: std::collections::HashSet<&str> = rows.iter().filter(|row| row.get(2).and_then(reylo_engine_core::host::as_bool) != Some(false)).filter_map(|row| row.first().and_then(Value::as_str)).collect();
             written.into_iter().filter(|f| may_act.contains(f.as_str())).collect()
@@ -382,7 +390,7 @@ pub fn prefetch(rewritten: &str, host: &Host) {
     called.extend(callable_fields(&parsed, host).unwrap_or_default());
     if let Some(request) = request(&parsed, &called) {
         let _ = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
-        let _ = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
+        let _ = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
         let _ = functions(&called, host);
     }
 }
@@ -396,7 +404,7 @@ fn functions(called: &[String], host: &Host) -> Lazy<Result<Vec<Vec<Value>>, rey
 /// where a query was refused.
 pub(crate) fn catalog_rows(request: Request, host: &Host) -> Lazy<Option<Vec<Vec<Value>>>> {
     let rows = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
-    let defined = host.query(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
+    let defined = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
     let (rows, defined) = (rows?, defined?);
     let (Ok(mut rows), Ok(defined)) = (rows, defined) else { return Some(None) };
     let operators: Vec<&String> = request.operators.iter().filter(|o| defined.iter().any(|row| row.first().and_then(Value::as_str) == Some(o.as_str()))).collect();

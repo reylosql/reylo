@@ -55,6 +55,8 @@ use tokio_postgres::Client;
 /// What the seeding of one case found.
 #[derive(Default)]
 pub struct Report {
+    /// How many statements the analysis calls read-only a run held to the database's refusal of a write.
+    pub held: usize,
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
     pub notes: Vec<String>,
@@ -129,6 +131,9 @@ pub(crate) struct Tally {
     pub(crate) refused: Option<String>,
     /// Whether some of its runs over seeded rows were skipped ([`Tally::skips_seeded`]).
     pub(crate) cut_off: bool,
+    /// Whether a run where the database refuses a write ended, with rows or with that refusal: the
+    /// read-only verdict was held to the database's own word ([`read_only`]).
+    pub(crate) held: bool,
 }
 
 /// How many of one statement's runs over a seeded state the timeout may stop before its other runs
@@ -183,9 +188,18 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
         }
     }
+    let held = tallies.iter().filter(|tally| tally.held).count();
+    if held > 0 {
+        notes.push(format!("{held} of {} statement(s) read-only by the analysis ran where the database refuses a write", statements.len()));
+    }
+    // A statement no run of which ended where the database refuses a write was not held to it.
+    let unheld: Vec<&str> = statements.iter().zip(tallies).filter(|((_, _, analysis), tally)| read_only(analysis) && tally.refused.is_none() && !tally.held).map(|((file, _, _), _)| file.as_str()).collect();
+    if !unheld.is_empty() {
+        notes.push(format!("read-only by the analysis, and no run where the database refuses a write ended to say so: {}", unheld.join(", ")));
+    }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only, ran_whole, cut_off }
+    Report { held, problems, notes, unchecked, empty_only, ran_whole, cut_off }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -722,6 +736,70 @@ pub(crate) fn unwritten(analysis: &Value) -> Option<String> {
     analysis["diagnostics"].as_array()?.iter().find(|d| d["code"].as_u64() == Some(code)).map(|d| format!("the engine refused it: reylo{code}: {}", d["message"].as_str().unwrap_or("")))
 }
 
+/// Whether the analysis says the statement writes nothing (`readOnly`). Each database then judges
+/// it: the statement runs where the server itself refuses a write, so a verdict is held to what the
+/// server lets through rather than to the rule that gave it.
+pub(crate) fn read_only(analysis: &Value) -> bool {
+    analysis["readOnly"].as_bool() == Some(true)
+}
+
+/// Why a server refused a run in a read-only transaction, where that contradicts a read-only
+/// verdict. The verdict takes a function at its label, as the planner does, so a write inside one
+/// labelled `stable` or `immutable` is the label's: the error's context names each function it ran
+/// in. A label that could not be read excuses nothing.
+pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) -> Option<String> {
+    let db = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION)?;
+    let (names, identifiers) = frames(db.where_().unwrap_or_default());
+    if names.is_empty() && identifiers.is_empty() {
+        return Some(message(e));
+    }
+    // A frame names its function by a name its own search_path resolves, and not always with its
+    // arguments, so a name excuses the write only where every function of that name, in every
+    // schema, is labelled: never a write missed, at the cost of a name whose overloads differ.
+    // PL/pgSQL's identifier is read by the server's own parser, which keeps the catalog's spelling.
+    let labelled = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1::text[] || ARRAY(SELECT parts[cardinality(parts)] FROM unnest($2::text[]) f, LATERAL pg_catalog.parse_ident(f, false) AS i(parts))) GROUP BY proname HAVING bool_and(provolatile <> 'v'))",
+            &[&names, &identifiers],
+        )
+        .await;
+    match labelled {
+        Ok(row) if row.get::<_, bool>(0) => None,
+        Ok(_) => Some(message(e)),
+        Err(lookup) => Some(format!("{} (the labels of the functions it ran in were not read: {})", message(e), message(&lookup))),
+    }
+}
+
+/// The functions an error's context ran in, as its lines name them. A line quoting the name, as SQL
+/// functions and the other procedural languages' do (`SQL function "a.b" statement 1`, `PL/Python
+/// function "turn"`), holds it as the catalog spells it. PL/pgSQL's names it as an identifier, with its
+/// schema where its search_path does not see it, its arguments and the rest of the line
+/// (`PL/pgSQL function app."getId"(integer) line 1 at RETURN`), which goes to the server's own
+/// `parse_ident`. No other line names a function, the text of a statement included.
+fn frames(context: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut names = Vec::new();
+    let mut identifiers = Vec::new();
+    for line in context.lines() {
+        if let Some(rest) = line.strip_prefix("PL/pgSQL function ") {
+            // `parse_ident` refuses text that doesn't begin with an identifier, as an anonymous block's
+            // frame never does; a refusal would abort the transaction it runs in.
+            if rest.starts_with(|c: char| c == '"' || c == '_' || c.is_alphabetic()) {
+                identifiers.push(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("SQL function \"").or_else(|| line.strip_prefix("PL/").and_then(|l| l.split_once(" function \"")).map(|(_, rest)| rest)) {
+            if let Some(end) = rest.rfind('"') {
+                names.push(&rest[..end]);
+            }
+        }
+    }
+    (names, identifiers)
+}
+
+/// The problem of a statement the analysis calls read-only that its database refused as a write.
+pub(crate) fn not_read_only(file: &str, why: &str, shown: &str) -> String {
+    format!("{file}: read-only by the analysis, and the database says otherwise: {why} with ({shown})")
+}
+
 pub async fn check(client: &Client, statements: &[(String, String, Value)], timeout_ms: u64) -> Result<Report, String> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
@@ -799,9 +877,30 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     let text = text_of(&values);
                     // The savepoint goes first on its own: a statement that does not parse fails
                     // the whole query text it is sent in, a savepoint written before it included.
-                    client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                    // A statement called read-only runs with the transaction read-only, which the
+                    // rollback to the savepoint undoes.
+                    client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
-                    let messages = match client.simple_query(&text).await {
+                    let mut outcome = client.simple_query(&text).await;
+                    let mut held = read_only(analysis);
+                    // A refusal the verdict owns is a problem. One a function's label owns is not,
+                    // and the statement runs again as written, for the checks of its rows.
+                    if let Err(e) = &outcome {
+                        if read_only(analysis) && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
+                            client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                            match refused_write(client, e).await {
+                                Some(why) => {
+                                    problems.push(not_read_only(file, &why, &shown));
+                                    tally.held = true;
+                                }
+                                None => {
+                                    held = false;
+                                    outcome = client.simple_query(&text).await;
+                                }
+                            }
+                        }
+                    }
+                    let messages = match outcome {
                         Ok(m) => m,
                         Err(e) => {
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
@@ -916,6 +1015,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.held |= held;
                     tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
@@ -1993,6 +2093,10 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     // end holds none of them. A row returned before an error or the timeout was
                     // returned all the same, and a value in it that contradicts a type is reported.
                     let mut found = Vec::new();
+                    // SQLite refuses every write of a statement called read-only.
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
+                    }
                     let (returned, outcome) = run_sqlite_statement(db, &text, &bound, timeout_ms, |row| {
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
@@ -2062,6 +2166,15 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                         }
                     });
+                    if read_only(analysis) {
+                        db.run_batch("PRAGMA query_only = off").map_err(|e| e.to_string())?;
+                        if let Err(e) = &outcome {
+                            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
+                                found.push(not_read_only(file, &e.to_string(), &shown));
+                                tally.held = true;
+                            }
+                        }
+                    }
                     if db.in_autocommit() {
                         // The error ended the transaction, and the seeded rows went with it.
                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2075,6 +2188,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.held |= read_only(analysis);
                             tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
@@ -2808,6 +2922,36 @@ mod tests {
         assert_eq!(fts_content("create virtual table r using fts5(title, content)"), None);
         assert_eq!(fts_content("create virtual table r using rtree(id, content='x')"), None);
         assert_eq!(fts_content("create table using_fts5 (content text default 'content=x')"), None);
+    }
+
+    #[test]
+    fn an_error_s_context_names_the_functions_it_ran_in() {
+        let context = "SQL statement \"select nextval('turns'), 'SQL function \"x\"'\"\nPL/pgSQL function app.\"getId\"(integer) line 1 at PERFORM\nSQL function \"app.turn\" statement 1\nSQL function \"bump\" during inlining\nPL/Python function \"pyturn\"\nPL/pgSQL function \"position\".bump(integer) line 1 at RETURN\nPL/pgSQL function inline_code_block line 1 at RETURN\nPL/pgSQL function 1x line 1\nwhile scanning block 0";
+        let (names, identifiers) = frames(context);
+        assert_eq!(names, ["app.turn", "bump", "pyturn"]);
+        assert_eq!(identifiers, ["app.\"getId\"(integer) line 1 at PERFORM", "\"position\".bump(integer) line 1 at RETURN", "inline_code_block line 1 at RETURN"]);
+    }
+
+    /// A statement counts as held where a run held it, whatever its other runs did: never for a run
+    /// that ended outside the read-only mode alone.
+    #[test]
+    fn a_read_only_verdict_counts_as_held_by_the_run_that_held_it() {
+        let analyzed = |file: &str| (file.to_string(), String::new(), json!({ "readOnly": true }));
+        let statements = vec![analyzed("ran_unheld.sql"), analyzed("failed_held.sql")];
+        let tallies = vec![Tally { ran: 3, ..Tally::default() }, Tally { failed: 3, held: true, ..Tally::default() }];
+        let notes = report(&statements, &tallies, 1000, Vec::new(), Vec::new()).notes;
+        assert!(notes.iter().any(|n| n.starts_with("1 of 2 statement(s) read-only")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.ends_with("to say so: ran_unheld.sql")), "{notes:?}");
+    }
+
+    /// The verdict is read by the name the engine writes it under: by another, no statement would
+    /// be read-only, and the check would pass on nothing.
+    #[test]
+    fn the_read_only_verdict_is_read_by_the_engine_s_own_name() {
+        let mut analysis = reylo_engine_core::analysis::bare_of("select 1", reylo_engine_core::dialect::Dialect::Postgres, Vec::new());
+        assert!(!read_only(&serde_json::to_value(&analysis).unwrap()));
+        analysis.read_only = true;
+        assert!(read_only(&serde_json::to_value(&analysis).unwrap()));
     }
 
     #[test]

@@ -1,0 +1,1 @@
+select jsonb_build_object('qty', a.qty, 'kept', jsonb_build_object('b', a.bucket) - 'none') || jsonb_build_object('n', count(*)) as doc, jsonb_agg(to_jsonb(a) - 'doc') as rows, jsonb_build_object('cost', max(a.cost)) as beside from amounts a group by a.qty, a.bucket

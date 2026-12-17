@@ -9,6 +9,7 @@
 
 use crate::ts_module::{plan_holds_decimal, union_plan};
 use regex::Regex;
+use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -37,14 +38,40 @@ impl Printed {
             out.push_str(&format!("type Params = {params};\n"));
         }
         out.push_str(&format!("type Returns = {};\n", self.returns));
-        out
+        match id_declaration(&strip_comments(&out, true)) {
+            Some(id) => format!("{id}\n{out}"),
+            None => out,
+        }
     }
 }
 
-/// A statement's types from its analysis (core's `Analysis` as JSON), on `dialect`, with the
-/// project file's `js.codecs` (as JSON) and its `allow_nested_arrays`.
-pub fn printed(analysis: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> Printed {
-    let types = module_types(analysis, dialect, codecs, allow_nested_arrays && dialect == Dialect::Postgres);
+/// The project settings shared by printed and generated TypeScript.
+pub(crate) struct TypeOptions {
+    pub(crate) codecs: Value,
+    pub(crate) allow_nested_arrays: bool,
+    brand_ids: bool,
+}
+
+impl TypeOptions {
+    pub(crate) fn new(config: &config::Project) -> Self {
+        Self {
+            codecs: serde_json::to_value(&config.js.codecs).unwrap_or(Value::Null),
+            allow_nested_arrays: config.allow_nested_arrays.unwrap_or(false),
+            brand_ids: config.js.brand_ids.unwrap_or(true),
+        }
+    }
+
+    fn with_identity(&self, slot: &Value, ty: String) -> String {
+        match slot.get("identity").and_then(Value::as_str) {
+            Some(key) if self.brand_ids => format!("Id<{ty}, {}>", js_string(key)),
+            _ => ty,
+        }
+    }
+}
+
+/// A statement's types from its analysis (core's `Analysis` as JSON).
+pub fn printed(analysis: &Value, dialect: Dialect, config: &config::Project) -> Printed {
+    let types = module_types(analysis, dialect, &TypeOptions::new(config));
     Printed {
         params: (types.params != NO_PARAMS).then(|| format_type(&types.params, WIDTH)),
         returns: format_type(&if types.analyzed { result_type(&types.row, &types.cardinality) } else { "unknown".to_string() }, WIDTH),
@@ -1276,7 +1303,8 @@ pub(crate) const NO_PARAMS: &str = "Record<string, never>";
 /// refusal, and a statement a typed file cannot hold (src/engine-core.ts, `UNTYPED_CODES`).
 pub(crate) const UNTYPED: [u64; 6] = [1, 2, 3, 5, 6, 10];
 
-fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> ModuleTypes {
+fn module_types(written: &Value, dialect: Dialect, options: &TypeOptions) -> ModuleTypes {
+    let allow_nested_arrays = options.allow_nested_arrays && dialect == Dialect::Postgres;
     let empty = Map::new();
     let domains = written.get("domains").and_then(Value::as_object).unwrap_or(&empty);
     let based = |t: &Value| if domains.is_empty() { t.clone() } else { with_bases(t, domains) };
@@ -1296,10 +1324,16 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
     if refused || dialect == Dialect::Postgres && written.get("kind").is_none_or(Value::is_null) {
         return ModuleTypes { params: "unknown".into(), row: "unknown".into(), cardinality, analyzed: false };
     }
-    let column_types: Vec<(String, Option<&str>)> = last_of_each_name(&columns)
+    let (params, row) = render_fields(&params, &columns, is_true(&written["value"]), dialect, options);
+    ModuleTypes { params, row, cardinality, analyzed: true }
+}
+
+fn render_fields(params: &[Value], columns: &[Value], value: bool, dialect: Dialect, options: &TypeOptions) -> (String, String) {
+    let codecs = &options.codecs;
+    let column_types: Vec<(String, Option<&str>)> = last_of_each_name(columns)
         .into_iter()
         .map(|c| {
-            let ty = render_type(&c["type"], dialect, codecs);
+            let ty = options.with_identity(c, render_type(&c["type"], dialect, codecs));
             (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), if is_true(&c["nullable"]) { or_null(&ty) } else { ty }), c.get("comment").and_then(Value::as_str))
         })
         .collect();
@@ -1307,7 +1341,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
         .iter()
         .map(|q| {
             let members = q.get("members").filter(|m| !m.is_null());
-            let rendered = render_param_type(&q["type"], dialect, false, members, codecs);
+            let rendered = options.with_identity(q, render_param_type(&q["type"], dialect, false, members, codecs));
             let ty = if kind(&q["type"]) == "unknown" {
                 "unknown".to_string()
             } else if is_true(&q["nullable"]) {
@@ -1319,7 +1353,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
             (format!("{}{}: {ty}", ident(q["name"].as_str().unwrap_or_default()), if optional { "?" } else { "" }), q.get("comment").and_then(Value::as_str))
         })
         .collect();
-    let row = if is_true(&written["value"]) && !columns.is_empty() {
+    let row = if value && !columns.is_empty() {
         let ty = render_type(&columns[0]["type"], dialect, codecs);
         if is_true(&columns[0]["nullable"]) {
             or_null(&ty)
@@ -1331,7 +1365,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
     } else {
         object_type(&column_types)
     };
-    ModuleTypes { params: if param_types.is_empty() { NO_PARAMS.into() } else { object_type(&param_types) }, row, cardinality, analyzed: true }
+    (if param_types.is_empty() { NO_PARAMS.into() } else { object_type(&param_types) }, row)
 }
 
 fn with_type(slot: &Value, ty: Value) -> Value {
@@ -1431,6 +1465,12 @@ pub(crate) fn strip_comments(text: &str, blank_strings: bool) -> String {
     out
 }
 
+/// The statement and module both declare Id locally. Only type references
+/// count, so callers first strip comments and string literals.
+fn id_declaration(text: &str) -> Option<&'static str> {
+    text.contains("Id<").then_some(r#"type Id<T, K extends string> = T & { readonly "~reylo:id"?: K };"#)
+}
+
 /// The module's import from `reylo` (src/query-module.ts, `reyloImport`).
 pub(crate) fn reylo_import(types: &[&str]) -> String {
     let joined = types.join("\n");
@@ -1454,7 +1494,8 @@ pub(crate) fn reylo_import(types: &[&str]) -> String {
         }
     }
     let prefix: String = names.into_iter().map(|n| format!("{n}, ")).collect();
-    format!("import type {{ {prefix}Query, QueryColumns }} from \"reylo\";")
+    let id = id_declaration(&text).map(|id| format!("\n{id}")).unwrap_or_default();
+    format!("import type {{ {prefix}Query, QueryColumns }} from \"reylo\";{id}")
 }
 
 /// A row count as the query's type names it (src/query-module.ts, `cardinalityType`).
@@ -1478,7 +1519,7 @@ pub(crate) fn standard_query(columns: Option<&str>, ordered: bool) -> Option<Str
 }
 
 /// The type of a module's Standard Query `columns` (src/module-types.ts, `standardColumnsType`).
-pub(crate) fn standard_columns_type(columns: &[Value], dialect: Dialect, codecs: &Value) -> Option<String> {
+fn standard_columns_type(columns: &[Value], dialect: Dialect, options: &TypeOptions) -> Option<String> {
     if dialect == Dialect::Clickhouse {
         return None;
     }
@@ -1487,7 +1528,7 @@ pub(crate) fn standard_columns_type(columns: &[Value], dialect: Dialect, codecs:
         .iter()
         .map(|c| {
             let name = js_string(c["name"].as_str().unwrap_or_default());
-            let ty = render_type(&c["type"], dialect, codecs);
+            let ty = options.with_identity(c, render_type(&c["type"], dialect, &options.codecs));
             format!("{{ readonly name: {name}; decode(value: {raw}): {ty} }}")
         })
         .collect();
@@ -1589,11 +1630,10 @@ pub(crate) fn full_module_types(
     placeholders: &[(String, usize, usize)],
     strict_params: bool,
     project_file: &str,
-    codecs: &Value,
-    allow_nested_arrays: bool,
+    options: &TypeOptions,
 ) -> Result<FullModuleTypes, String> {
     let based = analysis_with_bases(written);
-    let analysis = if allow_nested_arrays { analysis_with_nested_arrays(&based) } else { based };
+    let analysis = if options.allow_nested_arrays && dialect == Dialect::Postgres { analysis_with_nested_arrays(&based) } else { based };
     let mut diagnostics: Vec<FileDiagnostic> = items(&analysis["diagnostics"])
         .iter()
         .map(|d| FileDiagnostic {
@@ -1646,47 +1686,12 @@ pub(crate) fn full_module_types(
     }
     let params_slice = items(&analysis["params"]);
     let columns_slice = items(&analysis["columns"]);
-    let kept = last_of_each_name(columns_slice);
-    let column_types: Vec<(String, Option<&str>)> = kept
-        .into_iter()
-        .map(|c| {
-            let ty = render_type(&c["type"], dialect, codecs);
-            (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), if is_true(&c["nullable"]) { or_null(&ty) } else { ty }), c.get("comment").and_then(Value::as_str))
-        })
-        .collect();
-    let param_types: Vec<(String, Option<&str>)> = params_slice
-        .iter()
-        .map(|q| {
-            let members = q.get("members").filter(|m| !m.is_null());
-            let rendered = render_param_type(&q["type"], dialect, false, members, codecs);
-            let ty = if kind(&q["type"]) == "unknown" {
-                "unknown".to_string()
-            } else if is_true(&q["nullable"]) {
-                or_null(&rendered)
-            } else {
-                rendered
-            };
-            let optional = is_true(&q["nullable"]) || is_true(&q["optional"]);
-            (format!("{}{}: {ty}", ident(q["name"].as_str().unwrap_or_default()), if optional { "?" } else { "" }), q.get("comment").and_then(Value::as_str))
-        })
-        .collect();
-    let row = if is_true(&analysis["value"]) && !columns_slice.is_empty() {
-        let ty = render_type(&columns_slice[0]["type"], dialect, codecs);
-        if is_true(&columns_slice[0]["nullable"]) {
-            or_null(&ty)
-        } else {
-            ty
-        }
-    } else if column_types.is_empty() {
-        "never".into()
-    } else {
-        object_type(&column_types)
-    };
-    let columns = standard_columns_type(columns_slice, dialect, codecs);
+    let (params, row) = render_fields(params_slice, columns_slice, is_true(&analysis["value"]), dialect, options);
+    let columns = standard_columns_type(columns_slice, dialect, options);
     let query_error = query_error_type(dialect, analysis.get("errors").and_then(Value::as_object))?;
     Ok(FullModuleTypes {
         diagnostics,
-        params: if param_types.is_empty() { NO_PARAMS.into() } else { object_type(&param_types) },
+        params,
         row,
         cardinality: Some(cardinality),
         query_error,
@@ -1987,7 +1992,33 @@ struct Item {
     rest: bool,
 }
 
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_$][A-Za-z0-9_$]*(?:<[^<>]*>)?|\.\.\.|\[\]|[{}()\[\]|;:?,]"#).unwrap());
+/// As in src/type-format.ts, a generic is one name. Brackets in a literal or doc comment are text.
+fn tokenize(text: &str) -> Option<Vec<&str>> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_$][A-Za-z0-9_$]*(<)?|\.\.\.|\[\]|[{}()\[\]|;:?,]|(\S)"#).unwrap());
+    let mut tokens = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for m in TOKEN.captures_iter(text) {
+        let token = m.get(0)?;
+        if m.get(1).is_some() {
+            if depth == 0 {
+                start = token.start();
+            }
+            depth += 1;
+        } else if depth == 0 {
+            if m.get(2).is_some() {
+                return None;
+            }
+            tokens.push(token.as_str());
+        } else if token.as_str() == ">" {
+            depth -= 1;
+            if depth == 0 {
+                tokens.push(&text[start..token.end()]);
+            }
+        }
+    }
+    (depth == 0).then_some(tokens)
+}
 
 /// The length JavaScript gives a string, in UTF-16 units, which the layout counts columns in.
 fn width(s: &str) -> usize {
@@ -2112,10 +2143,7 @@ impl<'a> Parser<'a> {
 
 /// The type's text as a tree; `None` on text outside the forms the renderer writes.
 fn parse_type(text: &str) -> Option<Node> {
-    if !TOKEN.replace_all(text, "").trim().is_empty() {
-        return None;
-    }
-    let mut parser = Parser { tokens: TOKEN.find_iter(text).map(|m| m.as_str()).collect(), at: 0 };
+    let mut parser = Parser { tokens: tokenize(text)?, at: 0 };
     let node = parser.union().ok()?;
     (parser.at == parser.tokens.len()).then_some(node)
 }
@@ -2299,8 +2327,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn nested() -> config::Project {
+        config::Project { allow_nested_arrays: Some(true), ..Default::default() }
+    }
+
     fn analysis(columns: Value, params: Value, cardinality: &str) -> Value {
         json!({ "kind": "select", "params": params, "columns": columns, "cardinality": cardinality, "diagnostics": [] })
+    }
+
+    #[test]
+    fn generic_brackets_outside_literals_determine_the_layout() {
+        let row = r#"{ op: Id<"<" | ">", "public.a\">b.id">; flags: NestedArray<Set<"<" | ">">> }"#;
+        let expected = r#"{
+  op: Id<"<" | ">", "public.a\">b.id">;
+  flags: NestedArray<Set<"<" | ">">>;
+}"#;
+        assert_eq!(format_type(row, 24), expected);
+        assert!(parse_type(r#"Set<">""#).is_none());
+    }
+
+    #[test]
+    fn an_id_in_a_comment_or_literal_needs_no_declaration() {
+        let types = Printed { params: None, returns: r#"{ /** Id<number> */ value: "Id<" }"#.into() };
+        assert_eq!(types.text(), format!("type Returns = {};\n", types.returns));
     }
 
     #[test]
@@ -2310,7 +2359,7 @@ mod tests {
             json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }]),
             "at_most_one",
         );
-        let p = printed(&a, Dialect::Postgres, &Value::Null, false);
+        let p = printed(&a, Dialect::Postgres, &Default::default());
         assert_eq!(p.text(), "type Params = { id: number | bigint | string };\ntype Returns = { id: bigint; bio: string | null } | null;\n");
     }
 
@@ -2327,9 +2376,9 @@ mod tests {
     #[test]
     fn codecs_give_a_family_another_type() {
         let a = analysis(json!([{ "name": "price", "type": { "kind": "decimal", "label": "numeric" } }, { "name": "at", "type": { "kind": "instant", "label": "timestamptz" } }]), json!([]), "many");
-        let codecs = json!({ "decimal": "number", "instant": "Temporal.Instant" });
-        assert_eq!(printed(&a, Dialect::Postgres, &codecs, false).text(), "type Returns = { price: number; at: Temporal.Instant }[];\n");
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).text(), "type Returns = { price: string; at: string }[];\n");
+        let config = config::parse("js:\n  codecs:\n    decimal: number\n    instant: Temporal.Instant\n").unwrap();
+        assert_eq!(printed(&a, Dialect::Postgres, &config).text(), "type Returns = { price: number; at: Temporal.Instant }[];\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).text(), "type Returns = { price: string; at: string }[];\n");
     }
 
     #[test]
@@ -2350,7 +2399,7 @@ mod tests {
             "many",
         );
         assert_eq!(
-            printed(&a, Dialect::Postgres, &Value::Null, true).text(),
+            printed(&a, Dialect::Postgres, &nested()).text(),
             "type Returns = {\n  flags: NestedArray<string | null>;\n  segments: NestedArray<{ x: number; y: number }[] | null>;\n  stacked: NestedArray<string | null>[];\n}[];\n"
         );
     }
@@ -2359,19 +2408,19 @@ mod tests {
     fn an_array_parameter_nests_at_any_depth_where_columns_do() {
         let int4 = json!({ "kind": "integer", "bits": 32, "label": "int4" });
         let a = analysis(json!([]), json!([{ "name": "cells", "type": { "kind": "array", "label": "_int4", "element": { "type": int4 } } }]), "none");
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).text(), "type Params = { cells: number[] };\ntype Returns = void;\n");
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, true).text(), "type Params = { cells: NestedArray<number> };\ntype Returns = void;\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).text(), "type Params = { cells: number[] };\ntype Returns = void;\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &nested()).text(), "type Params = { cells: NestedArray<number> };\ntype Returns = void;\n");
         // An array of whole arrays, a domain's over `int4[]`, keeps one level outside them, which a parameter writes each of whole.
         let ints = json!({ "kind": "array", "label": "public._ints", "element": { "type": { "kind": "array", "label": "public.ints", "element": { "type": int4 } } } });
         let mut b = analysis(json!([]), json!([{ "name": "x", "type": ints }]), "none");
         b["domains"] = json!({ "public.ints": "_int4" });
-        assert_eq!(printed(&b, Dialect::Postgres, &Value::Null, true).text(), "type Params = { x: NestedArray<number>[] };\ntype Returns = void;\n");
+        assert_eq!(printed(&b, Dialect::Postgres, &nested()).text(), "type Params = { x: NestedArray<number>[] };\ntype Returns = void;\n");
         // A JSON element may be an array itself, which a parameter writes whole.
         let docs = analysis(json!([]), json!([{ "name": "docs", "type": { "kind": "array", "label": "_jsonb", "element": { "type": { "kind": "json", "label": "jsonb" } } } }]), "none");
-        assert_eq!(printed(&docs, Dialect::Postgres, &Value::Null, true).text(), printed(&docs, Dialect::Postgres, &Value::Null, false).text());
+        assert_eq!(printed(&docs, Dialect::Postgres, &nested()).text(), printed(&docs, Dialect::Postgres, &Default::default()).text());
         // A column of it too, which `.run()` holds to one dimension under the flag.
         let column = analysis(json!([{ "name": "docs", "type": { "kind": "array", "label": "_jsonb", "element": { "nullable": true, "type": { "kind": "json", "label": "jsonb" } } } }]), json!([]), "many");
-        assert_eq!(printed(&column, Dialect::Postgres, &Value::Null, true).text(), printed(&column, Dialect::Postgres, &Value::Null, false).text());
+        assert_eq!(printed(&column, Dialect::Postgres, &nested()).text(), printed(&column, Dialect::Postgres, &Default::default()).text());
     }
 
     #[test]
@@ -2384,7 +2433,7 @@ mod tests {
             json!([]),
             "many",
         );
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).returns, "{\n  /** The user's id */\n  identifier: number;\n  email_address: string;\n}[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).returns, "{\n  /** The user's id */\n  identifier: number;\n  email_address: string;\n}[]");
         assert_eq!(format_type("{ a: string; b: number }", 10), "{\n  a: string;\n  b: number;\n}");
         assert_eq!(format_type(r#"import("geojson").Point & { srid: number }"#, 10), r#"import("geojson").Point & { srid: number }"#);
     }
@@ -2397,8 +2446,8 @@ mod tests {
         let mut a = analysis(json!([{ "name": "x", "type": ints }]), json!([]), "many");
         a["domains"] = json!({ "public.ints": "_int4" });
         assert_eq!(column_kind(&with_bases(&ints, a["domains"].as_object().unwrap()), Dialect::Postgres), "{int[]}[]");
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).returns, "{ x: ((number | null)[] | null)[] }[]");
-        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, true).returns, "{ x: NestedArray<NestedArray<number | null> | null> }[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).returns, "{ x: ((number | null)[] | null)[] }[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &nested()).returns, "{ x: NestedArray<NestedArray<number | null> | null> }[]");
     }
 
     #[test]
@@ -2413,14 +2462,14 @@ mod tests {
             json!([]),
             "many",
         );
-        assert_eq!(printed(&a, Dialect::Clickhouse, &Value::Null, false).returns, "{ v: number[] | string | null; w: unknown | null }[]");
+        assert_eq!(printed(&a, Dialect::Clickhouse, &Default::default()).returns, "{ v: number[] | string | null; w: unknown | null }[]");
     }
 
     #[test]
     fn a_statement_the_database_refused_is_unknown() {
         let mut a = analysis(json!([]), json!([]), "many");
         a["diagnostics"] = json!([{ "message": "no", "start": 0, "length": 1, "code": 6 }]);
-        assert_eq!(printed(&a, Dialect::Sqlite, &Value::Null, false).text(), "type Params = unknown;\ntype Returns = unknown;\n");
+        assert_eq!(printed(&a, Dialect::Sqlite, &Default::default()).text(), "type Params = unknown;\ntype Returns = unknown;\n");
         assert_eq!(Printed::unknown().text(), "type Params = unknown;\ntype Returns = unknown;\n");
     }
 

@@ -68,7 +68,7 @@ pub fn of_statement(t: &Tree) -> (Capabilities, bool) {
     for name in &t.unsafe_calls {
         unnamed_writes |= unsafe_call(name, &mut capabilities);
     }
-    let Capabilities { tables, ddl, transaction, session, external } = &capabilities;
+    let Capabilities { tables, ddl, transaction, session, external, reads: _, foreign_key_writes: _ } = &capabilities;
     let named_reads = match tables {
         CapabilityTables::Named(tables) => tables.values().all(|access| *access == Access::Read),
         CapabilityTables::Unknown(_) => true,
@@ -226,7 +226,7 @@ pub fn refine(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
     if written.is_empty() || all {
         return Some(Some(capabilities));
     }
-    let Ok(rows) = host.query(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
+    let Ok(rows) = host.rows(SCHEMA_QUERY, Vec::new(), Scope::Session)? else {
         unread(&mut capabilities);
         return Some(Some(capabilities));
     };

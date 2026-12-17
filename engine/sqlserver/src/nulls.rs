@@ -5,8 +5,8 @@
 //! `sqlparser` tree of a lone SELECT's list:
 //!
 //! - a column the statement reads is never NULL where the server says so of it read alone, in the
-//!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]), so an
-//!   outer join's null-extended columns stay nullable;
+//!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]) where its
+//!   answer can narrow a column, so an outer join's null-extended columns stay nullable;
 //! - and where the WHERE's top-level conjuncts filter out its NULLs (`x = …`, `x is not null`,
 //!   `x like …`, `x in (…)`, `x between …`);
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
@@ -17,18 +17,22 @@
 //!   `substring`, `dateadd`, …) are not where their arguments are not. SQL Server raises an error,
 //!   not a NULL, on a division by zero or an overflow under `ANSI_WARNINGS` and `ARITHABORT`, which
 //!   are on in every session SQL Server's drivers open, tedious's included;
-//! - an aggregate over a column that is not NULL is not NULL where a plain GROUP BY makes every
-//!   group hold a row, and a windowed one where its frame holds the current row, as one with no
-//!   frame clause does.
+//! - `sum`, `avg`, `min`, `max`, `checksum_agg` and `string_agg`, ordered or not, of values that are
+//!   never NULL are not NULL where the group they read holds a row ([`groups`]), and windowed, as
+//!   `first_value` and `last_value` are, where the window's frame holds the current row
+//!   ([`holds_current_row`]).
 //!
 //! Under `GROUP BY ROLLUP`, `CUBE`, `GROUPING SETS` or `ALL` a grouped column is NULL in the rows
 //! that sum others up, and `ALL` brings back groups no row of the WHERE reached
 //! ([`crate::grouping`]): there the engine narrows nothing a column or an aggregate reads.
+//!
+//! A HAVING's count of `x` above zero is not taken to make `x` non-null in another aggregate:
+//! SQL Server may evaluate an expression of a derived table again for each place that reads it.
 
 use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
 use reylo_engine_core::types::Cardinality;
-use sqlparser::ast::{BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement, UnaryOperator, Value, WindowType};
+use sqlparser::ast::{BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement, UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowType};
 use std::collections::HashSet;
 
 /// What narrowing a statement needs from the server: the probe, and the columns it selects.
@@ -39,6 +43,8 @@ pub struct Plan {
     pub probe: Option<String>,
     /// The columns the probe selects, each as the statement writes it.
     pub refs: Vec<String>,
+    /// Whether the probe's answer can change a column's nullability, so that it is worth asking.
+    pub decides: bool,
 }
 
 /// The lone SELECT the rules read: a query that is one SELECT with no wildcard, no `INTO` and no
@@ -66,24 +72,36 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 /// the list's expressions read where a rule looks at it. Reading the list asks `levels` where its
 /// subqueries' aggregates belong, beside the probe, which is why it reads the list even where no
 /// probe comes of it: [`never_null`] reads the same subqueries once every answer is in.
+///
+/// The probe only adds columns to those the WHERE already keeps no NULL of, and every rule is
+/// never NULL of more columns where more are, so it decides an expression only where the rules
+/// call it never NULL with every column it reads not NULL and not with the WHERE's alone. A column
+/// the list names bare is decided by the statement's own describe, which reads it through the same
+/// FROM. Until `levels` has every answer, a subquery's count may yet be one row's, and the probe is
+/// asked as if it decides.
 pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Some((q, s)) = lone_select(statement) else { return Plan::default() };
-    let g = crate::grouping::of(s, Level::Statement);
+    let (g, nonempty) = groups(s);
+    let filtered = filtered_by(s, g);
     let mut refs: Vec<String> = Vec::new();
+    let mut decides = false;
     for item in &s.projection {
         if let Some(e) = item_expr(item) {
-            never_null_by(e, g, levels, &mut |r| {
+            let with_every = never_null_by(e, nonempty, levels, &mut |r| {
                 let key = r.to_string();
                 if !refs.contains(&key) {
                     refs.push(key);
                 }
                 true
             });
+            let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+            decides |= with_every && !bare && !never_null_by(e, nonempty, levels, &mut |r| filtered.contains(&r.to_string()));
         }
     }
     if s.from.is_empty() || refs.is_empty() || g == Grouping::Sets {
         return Plan::default();
     }
+    let decides = decides || levels.settled().is_none();
     let mut probe_select = s.clone();
     probe_select.projection = refs.iter().map(|r| SelectItem::UnnamedExpr(parse_ref(r))).collect();
     probe_select.distinct = None;
@@ -96,7 +114,7 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     probe.order_by = None;
     probe.limit_clause = None;
     probe.fetch = None;
-    Plan { probe: Some(probe.to_string()), refs }
+    Plan { probe: Some(probe.to_string()), refs, decides }
 }
 
 /// A column reference as the statement wrote it, back from its text.
@@ -115,25 +133,30 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
     if s.projection.len() != count {
         return none;
     }
-    let g = crate::grouping::of(s, Level::Statement);
-    // Each column the probe described as not NULL.
-    let mut known: HashSet<String> = HashSet::new();
+    let (g, nonempty) = groups(s);
+    // Each column the WHERE keeps no NULL of, and each the probe described as not NULL.
+    let mut known = filtered_by(s, g);
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
-    }
-    if g != Grouping::Sets {
-        if let Some(w) = &s.selection {
-            filtered(w, &mut known);
-        }
     }
     s.projection
         .iter()
         .map(|item| match item_expr(item) {
-            Some(e) if g != Grouping::Sets => never_null_by(e, g, levels, &mut |r| known.contains(&r.to_string())),
-            Some(e) => never_null_by(e, g, levels, &mut |_| false),
+            Some(e) if g != Grouping::Sets => never_null_by(e, nonempty, levels, &mut |r| known.contains(&r.to_string())),
+            Some(e) => never_null_by(e, nonempty, levels, &mut |_| false),
             None => false,
         })
         .collect()
+}
+
+/// The columns a lone SELECT's WHERE keeps no NULL of in every row it returns: none where grouping
+/// sets null a grouped column in the rows that sum others up.
+fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(w) = s.selection.as_ref().filter(|_| g != Grouping::Sets) {
+        filtered(w, &mut out);
+    }
+    out
 }
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
@@ -172,6 +195,77 @@ fn strip(e: &Expr) -> &Expr {
     }
 }
 
+/// How the lone SELECT groups its rows ([`crate::grouping`]), and whether each group it returns a
+/// row of holds a row it read: the one reading the probe's plan and the rules that read its answer
+/// both take. A plain `GROUP BY` makes a group only of rows. With none, the one group of all its
+/// rows holds one where it reads no table and has no WHERE, so reads the one row a SELECT with no
+/// FROM makes, or where its HAVING, which every row it returns passes, keeps only a group whose count
+/// is above zero ([`least_count`]). No rule says it of a SELECT that groups by `ROLLUP`, `CUBE`,
+/// `GROUPING SETS` or `ALL`, nor of one whose aggregates the engine does not see as its own.
+fn groups(s: &Select) -> (Grouping, bool) {
+    let g = crate::grouping::of(s, Level::Statement);
+    let holds_a_row = match g {
+        Grouping::Plain => true,
+        Grouping::Whole => (s.from.is_empty() && s.selection.is_none()) || s.having.as_ref().is_some_and(|h| least_count(h) >= 1),
+        Grouping::None | Grouping::Sets => false,
+    };
+    (g, holds_a_row)
+}
+
+/// The least number of rows a count of the group's rows ([`counts`]) finds in a group a HAVING
+/// keeps: what a comparison of one with an integer lets through (`count(*) > 0`,
+/// `1 <= count_big(id)`, `count(*) <> 0`, `count(*) between 1 and 9`), the most either side of an
+/// AND asks for, the least either side of an OR does, and 0 for anything else.
+fn least_count(e: &Expr) -> i64 {
+    match strip(e) {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => least_count(left).max(least_count(right)),
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => least_count(left).min(least_count(right)),
+        Expr::Between { expr, negated: false, low, .. } if counts(expr) => integer(low).unwrap_or(0),
+        Expr::BinaryOp { left, op, right } => {
+            // A literal on the left mirrors the comparison.
+            let (mirrored, n) = match (counts(left), counts(right)) {
+                (true, _) => (false, integer(right)),
+                (_, true) => (true, integer(left)),
+                _ => return 0,
+            };
+            match (op, mirrored, n) {
+                (BinaryOperator::Gt, false, Some(n)) | (BinaryOperator::Lt, true, Some(n)) => n.saturating_add(1),
+                (BinaryOperator::GtEq, false, Some(n)) | (BinaryOperator::LtEq, true, Some(n)) | (BinaryOperator::Eq, _, Some(n)) => n,
+                (BinaryOperator::NotEq, _, Some(0)) => 1,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether `e` is a count of its group's rows, of `*` or of anything: the built-in `count` or
+/// `count_big`, with no window.
+fn counts(e: &Expr) -> bool {
+    matches!(strip(e), Expr::Function(f) if matches!(name_of(f).as_str(), "count" | "count_big") && f.over.is_none() && f.filter.is_none())
+}
+
+/// The value of an integer literal.
+fn integer(e: &Expr) -> Option<i64> {
+    match strip(e) {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a window's frame clause makes a frame that holds the current row: one that starts at
+/// or before it and ends at or after it, `0 preceding` and `0 following` being the current row.
+/// With no clause the frame is the partition, or with an ORDER BY its rows up to the current row's
+/// last peer, and holds it too.
+fn holds_current_row(frame: &WindowFrame) -> bool {
+    use WindowFrameBound::{CurrentRow, Following, Preceding};
+    let current = |b: &WindowFrameBound| matches!(b, CurrentRow) || matches!(b, Preceding(Some(n)) | Following(Some(n)) if integer(n) == Some(0));
+    (matches!(frame.start_bound, Preceding(_)) || current(&frame.start_bound)) && frame.end_bound.as_ref().is_none_or(|end| matches!(end, Following(_)) || current(end))
+}
+
 /// The functions that are never NULL.
 const NEVER_NULL: &[&str] = &["count", "count_big", "concat", "isnumeric", "getdate", "getutcdate", "sysdatetime", "sysutcdatetime", "sysdatetimeoffset", "current_timestamp", "newid", "newsequentialid"];
 
@@ -189,7 +283,10 @@ const STRICT: &[&str] = &[
 const DATE_PART_FIRST: &[&str] = &["datepart", "datename", "dateadd", "datediff", "datediff_big", "datetrunc"];
 
 /// The aggregates that are not NULL over a group of rows whose argument is never NULL.
-const AGGREGATES: &[&str] = &["sum", "avg", "min", "max", "string_agg"];
+const AGGREGATES: &[&str] = &["sum", "avg", "min", "max", "checksum_agg", "string_agg"];
+
+/// The window functions that return a value of a row of their frame.
+const FRAME_VALUES: &[&str] = &["first_value", "last_value"];
 
 /// A built-in function's name, lowercased. T-SQL calls a user's scalar function by its schema too
 /// (`dbo.upper(…)`), so a name with a schema is none of the built-ins these rules know.
@@ -218,28 +315,28 @@ fn args(f: &Function) -> Vec<&Expr> {
 /// Whether `e` is never NULL, `column` saying it of each column it reads where a rule looks at
 /// one, and `levels` whose each subquery's aggregates are. Every argument a rule reads is asked,
 /// even past one that decides it, so that a probe's plan sees every column.
-fn never_null_by(e: &Expr, g: Grouping, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
+fn never_null_by(e: &Expr, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e),
         Expr::Value(v) => !matches!(v.value, Value::Null),
-        Expr::Nested(inner) => never_null_by(inner, g, levels, column),
-        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_by(expr, g, levels, column),
+        Expr::Nested(inner) => never_null_by(inner, nonempty, levels, column),
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_by(expr, nonempty, levels, column),
         Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat | BinaryOperator::BitwiseAnd | BinaryOperator::BitwiseOr | BinaryOperator::BitwiseXor) => {
-            let (l, r) = (never_null_by(left, g, levels, column), never_null_by(right, g, levels, column));
+            let (l, r) = (never_null_by(left, nonempty, levels, column), never_null_by(right, nonempty, levels, column));
             l && r
         }
-        Expr::Cast { kind: CastKind::Cast, expr, .. } => never_null_by(expr, g, levels, column),
+        Expr::Cast { kind: CastKind::Cast, expr, .. } => never_null_by(expr, nonempty, levels, column),
         Expr::Convert { is_try: false, expr, styles, .. } => {
-            let operand = never_null_by(expr, g, levels, column);
-            let styles: Vec<bool> = styles.iter().map(|s| never_null_by(s, g, levels, column)).collect();
+            let operand = never_null_by(expr, nonempty, levels, column);
+            let styles: Vec<bool> = styles.iter().map(|s| never_null_by(s, nonempty, levels, column)).collect();
             operand && styles.iter().all(|s| *s)
         }
         Expr::Case { conditions, else_result: Some(otherwise), .. } => {
-            let results: Vec<bool> = conditions.iter().map(|c| never_null_by(&c.result, g, levels, column)).collect();
-            let otherwise = never_null_by(otherwise, g, levels, column);
+            let results: Vec<bool> = conditions.iter().map(|c| never_null_by(&c.result, nonempty, levels, column)).collect();
+            let otherwise = never_null_by(otherwise, nonempty, levels, column);
             otherwise && results.iter().all(|r| *r)
         }
-        Expr::Function(f) => function(f, g, levels, column),
+        Expr::Function(f) => function(f, nonempty, levels, column),
         Expr::Subquery(q) => one_count(q, levels),
         _ => false,
     }
@@ -250,13 +347,13 @@ fn never_null_by(e: &Expr, g: Grouping, levels: &Levels, column: &mut dyn FnMut(
 fn one_count(q: &Query, levels: &Levels) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     let count = match s.projection.as_slice() {
-        [SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. }] => matches!(name_of(f).as_str(), "count" | "count_big") && f.over.is_none() && f.filter.is_none(),
+        [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] => counts(e),
         _ => false,
     };
     count && q.for_clause.is_none() && crate::cardinality::on_face(q, s, levels) == Cardinality::One
 }
 
-fn function(f: &Function, g: Grouping, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
+fn function(f: &Function, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
     let name = name_of(f);
     let name = name.as_str();
     if f.filter.is_some() {
@@ -269,7 +366,7 @@ fn function(f: &Function, g: Grouping, levels: &Levels, column: &mut dyn FnMut(&
         return f.over.is_some();
     }
     let args = args(f);
-    let mut each = |from: usize| -> Vec<bool> { args.iter().skip(from).map(|a| never_null_by(a, g, levels, column)).collect() };
+    let mut each = |from: usize| -> Vec<bool> { args.iter().skip(from).map(|a| never_null_by(a, nonempty, levels, column)).collect() };
     match name {
         "isnull" | "coalesce" => {
             let each = each(0);
@@ -287,16 +384,17 @@ fn function(f: &Function, g: Grouping, levels: &Levels, column: &mut dyn FnMut(&
             let each = each(1);
             !each.is_empty() && each.iter().all(|a| *a)
         }
-        _ if AGGREGATES.contains(&name) => {
-            // Over a frame that holds the current row, or a group that holds a row, the aggregate
-            // reads at least one value.
-            let holds_a_row = match &f.over {
-                Some(WindowType::WindowSpec(spec)) => spec.window_frame.is_none() && spec.window_name.is_none(),
+        _ if AGGREGATES.contains(&name) || (FRAME_VALUES.contains(&name) && f.over.is_some()) => {
+            // Over a frame that holds the current row, or a group that holds a row, it reads at
+            // least one value. A window that names another takes its partition, order and frame
+            // from that one's definition, which is not looked up here.
+            let reads_a_row = match &f.over {
+                Some(WindowType::WindowSpec(spec)) => spec.window_name.is_none() && spec.window_frame.as_ref().is_none_or(holds_current_row),
                 Some(WindowType::NamedWindow(_)) => false,
-                None => g == Grouping::Plain && f.within_group.is_empty(),
+                None => nonempty,
             };
             let each = each(0);
-            holds_a_row && !each.is_empty() && each.iter().all(|a| *a)
+            reads_a_row && !each.is_empty() && each.iter().all(|a| *a)
         }
         _ => false,
     }
@@ -317,6 +415,7 @@ mod tests {
         let s = parse("select top 5 upper(p.name) as n, count(*) as c, dateadd(day, 1, c.at) as d, coalesce(c.title, p.name) as t from parent p left join child c on c.parent_id = p.id where p.id > @p_1 group by p.name, c.at, c.title order by n");
         let plan = plan(&s, &Levels::text());
         assert_eq!(plan.refs, ["p.name", "c.at", "c.title"]);
+        assert!(plan.decides);
         let probe = plan.probe.as_deref().unwrap();
         assert!(probe.starts_with("SELECT p.name, c.at, c.title FROM parent"), "{probe}");
         assert!(probe.ends_with("WHERE p.id > @p_1") && !probe.contains("GROUP") && !probe.contains("TOP") && !probe.contains("ORDER"), "{probe}");
@@ -327,6 +426,60 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_decides_only_what_the_where_leaves_open() {
+        let text = Levels::text();
+        for (sql, decides) in [
+            // Columns the list names bare, which the statement's describe says of.
+            ("select id, a.name, b.title as t from parent a left join child b on b.pid = a.id order by a.name", false),
+            ("select top 3 g, n from t group by g, n", false),
+            ("select @p_1 as p, t.n from t", false),
+            // Never NULL, or nullable, whatever the probe says.
+            ("select count(*) as n, count_big(x) as m, row_number() over (order by id) as r, newid() as g, 1 + 2 as c, null as d from t", false),
+            ("select coalesce(alt, N'_') as y, isnull(n, 2) as z, iif(n > 1, 'a', 'b') as i from t", false),
+            ("select try_cast(name as int) as x, nullif(name, 'a') as y, dbo.f(n) as z from t", false),
+            ("select max(qty) as m from t", false),
+            ("select g, sum(n) over (order by g rows between 1 following and 2 following) as f from t", false),
+            ("select id, (select b.title from b where b.pid = t.id for json path) as j, (select count(*) from o where o.t = t.id) as c from t", false),
+            // Never NULL by the WHERE alone.
+            ("select upper(name) as x, n + 1 as y, coalesce(alt, name) as z from t where name is not null and n > @p_1", false),
+            ("select g, max(qty) as m from t where qty in (1, 2) group by g", false),
+            // Never NULL only where the probe says so of a column the WHERE leaves open.
+            ("select upper(name) as x from t", true),
+            ("select id, coalesce(alt, name) as y from t", true),
+            ("select g, max(qty) as m from t group by g", true),
+            ("select alt + name as x from t where name like @p_1", true),
+            ("select n + 1 as y from t where name is not null", true),
+            ("select (name) as y from t", true),
+        ] {
+            let s = parse(sql);
+            let plan = plan(&s, &text);
+            assert_eq!(plan.decides, decides, "{sql}");
+            if decides {
+                continue;
+            }
+            // Whatever the probe answers, every computed column is never NULL where it is with no
+            // answer; a bare one is, by the statement's own describe, which reads it through the
+            // same FROM.
+            let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
+            let count = select.projection.len();
+            let without = never_null(Some(&s), &plan, None, count, &text);
+            for mask in 0..1u32 << plan.refs.len() {
+                let probed: Vec<bool> = (0..plan.refs.len()).map(|i| mask & 1 << i != 0).collect();
+                let with = never_null(Some(&s), &plan, Some(&probed), count, &text);
+                for (i, item) in select.projection.iter().enumerate() {
+                    if !matches!(item_expr(item), Some(Expr::Identifier(_) | Expr::CompoundIdentifier(_))) {
+                        assert_eq!(with[i], without[i], "{sql}: column {i}, the probe answering {probed:?}");
+                    }
+                }
+            }
+        }
+        // Until the server says whose a subquery's count is, it may be one row's.
+        let s = parse("select c.id, (select count(c.code) from orders o where o.cid = c.id) as k from customers c");
+        assert!(plan(&s, &Levels::new(Some(&s), |_| None)).decides);
+        assert!(!plan(&s, &Levels::new(Some(&s), |_| Some(true))).decides);
+    }
+
+    #[test]
     fn a_where_conjunct_keeps_no_null_of_its_column() {
         let s = parse("select c.title + N'!' as t, c.at as a from parent p left join child c on c.parent_id = p.id where c.title like @p_1 and (c.at is not null or p.id = 1)");
         let plan = plan(&s, &Levels::text());
@@ -334,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_under_a_plain_group_by_alone() {
+    fn an_aggregate_reads_a_row_of_a_plain_group_and_of_a_frame_with_the_current_row() {
         let plain = parse("select max(n) as m, sum(n) over (partition by g) as w, sum(n) over (order by g rows between 1 following and 2 following) as f from t group by g, n");
         let plan_plain = plan(&plain, &Levels::text());
         assert_eq!(never_null(Some(&plain), &plan_plain, Some(&[false]), 3, &Levels::text()), [true, true, false]);
@@ -343,6 +496,109 @@ mod tests {
         let rollup = parse("select g, count(*) as c, max(n) as m from t where g = 1 group by rollup(g)");
         assert!(plan(&rollup, &Levels::text()).probe.is_none());
         assert_eq!(never_null(Some(&rollup), &plan(&rollup, &Levels::text()), None, 3, &Levels::text()), [false, true, false]);
+    }
+
+    /// Which columns of `sql` the rules call never NULL, its probe describing the columns `nullable`
+    /// names as nullable and every other as not.
+    fn narrowed(sql: &str, nullable: &[&str]) -> Vec<bool> {
+        let s = parse(sql);
+        let text = Levels::text();
+        let plan = plan(&s, &text);
+        let probed: Vec<bool> = plan.refs.iter().map(|r| nullable.contains(&r.as_str())).collect();
+        let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
+        never_null(Some(&s), &plan, Some(&probed), select.projection.len(), &text)
+    }
+
+    #[test]
+    fn a_group_holds_a_row_by_its_grouping_its_having_or_no_from() {
+        for having in [
+            "count(*) > 0",
+            "0 < count(*)",
+            "COUNT_BIG(*) >= 1",
+            "1 <= count_big(n)",
+            "count(n) = 2",
+            "2 = count(distinct n)",
+            "count(*) <> 0",
+            "0 != count(*)",
+            "(count(*)) > 0 and sum(qty) > 3",
+            "sum(qty) > 3 and count(*) > 0",
+            "count(*) > 0 or count_big(n) >= 1",
+            "(count(*) > 1 or count(n) = 1) and 1 = 0",
+            "count(*) between 1 and 2",
+            "count(n) > 1 or count(*) between 2 and 3",
+        ] {
+            let sql = format!("select sum(qty) as s, avg(qty) as a, min(title) as l, max(qty) as m, string_agg(title, ',') as t, sum(n) as nullable, count(n) as c from sales having {having}");
+            assert_eq!(narrowed(&sql, &["n"]), [true, true, true, true, true, false, true], "{sql}");
+        }
+        // A HAVING that holds for an empty group too, or that the rules do not read.
+        for having in [
+            "count(*) >= 0",
+            "count(*) > -1",
+            "count(*) <> 1",
+            "count(*) < 5",
+            "5 > count(*)",
+            "count(*) > 0 or 1 = 1",
+            "count(*) > 0.5",
+            "count(*) > '0'",
+            "count(*) > @p_1",
+            "dbo.count(qty) > 0",
+            "sum(qty) > 0",
+            "not count(*) = 0",
+            "count(*) between 0 and 2",
+            "count(*) not between 0 and 0",
+            "count(*) between @p_1 and 2",
+            "1 between 0 and count(*)",
+            "max(n) > 0",
+        ] {
+            let sql = format!("select sum(qty) as s, max(title) as m from sales having {having}");
+            assert_eq!(narrowed(&sql, &["n"]), [false, false], "{sql}");
+        }
+        // Nor does a count of the group's rows say anything of a value: a derived table's `n` may
+        // be evaluated again for each aggregate that reads it.
+        assert_eq!(narrowed("select sum(n) as s, max(n) as m from (select case when checksum(newid()) % 2 = 0 then 1 end as n from sales) x having count(n) > 0", &["n"]), [false, false]);
+        assert_eq!(narrowed("select checksum_agg(qty) as c, checksum_agg(n) as d from sales having count(*) > 0", &["n"]), [true, false]);
+        // With no FROM, the one row the SELECT makes, unless a WHERE may drop it.
+        assert_eq!(narrowed("select max(1) as a, sum(2) as b, string_agg('x', ',') as c, max(null) as d", &[]), [true, true, true, false]);
+        assert_eq!(narrowed("select max(1) as a having count(*) = 0", &[]), [true]);
+        assert_eq!(narrowed("select max(1) as a where 1 = 0", &[]), [false]);
+        assert_eq!(narrowed("select max(1) as a where 1 = 1 having count(*) > 0", &[]), [true]);
+        // Grouping sets make groups of no row, whatever the HAVING.
+        for sql in ["select max(qty) as m from sales group by rollup(item) having count(*) > 0", "select max(qty) as m from sales group by cube(item) having count(*) > 0"] {
+            assert_eq!(narrowed(sql, &[]), [false], "{sql}");
+        }
+        // Ordered or not, a string_agg reads a row of each plain group.
+        assert_eq!(narrowed("select item, string_agg(title, ',') within group (order by id) as t, string_agg(note, ',') as u from sales group by item", &["note"]), [true, true, false]);
+        assert_eq!(narrowed("select string_agg(title, ',') within group (order by id) as t from sales", &[]), [false]);
+        assert_eq!(narrowed("select string_agg(title, ',') within group (order by id) as t from sales having count(*) > 0", &[]), [true]);
+    }
+
+    #[test]
+    fn a_window_reads_a_row_where_its_frame_holds_the_current_one() {
+        let holding = ["", "rows unbounded preceding", "rows 3 preceding", "rows current row", "range unbounded preceding", "range current row", "rows between unbounded preceding and current row", "rows between 2 preceding and 1 following", "rows between current row and unbounded following", "range between current row and current row", "rows between 0 preceding and 0 following", "rows between unbounded preceding and 0 preceding", "rows between 0 following and 2 following", "rows between 0 following and 0 preceding"];
+        let missing = ["rows between unbounded preceding and 1 preceding", "rows between 2 preceding and 1 preceding", "rows between 1 following and 2 following", "rows between 1 following and unbounded following", "rows between 1 following and 0 following"];
+        for (frame, holds) in holding.iter().map(|f| (f, true)).chain(missing.iter().map(|f| (f, false))) {
+            let over = format!("over (partition by item order by id {frame})");
+            let sql = format!("select sum(qty) {over} as s, avg(qty) {over} as a, max(title) {over} as m, first_value(qty) {over} as f, last_value(title) {over} as l, sum(n) {over} as nullable, last_value(n) {over} as last_n, count(*) {over} as c from sales");
+            assert_eq!(narrowed(&sql, &["n"]), [holds, holds, holds, holds, holds, false, false, true], "{sql}");
+        }
+        // With no ORDER BY, the frame is the partition.
+        assert_eq!(narrowed("select sum(qty) over () as s, min(qty) over (partition by item) as m from sales", &[]), [true, true]);
+        // A named window's frame is not read.
+        for sql in ["select sum(qty) over w as s from sales window w as (order by id)", "select first_value(qty) over (w) as s from sales window w as (order by id)", "select first_value(qty) over (w rows current row) as s from sales window w as (partition by item order by id)"] {
+            assert_eq!(narrowed(sql, &[]), [false], "{sql}");
+        }
+        // first_value and last_value read the column's nullability, as an aggregate does, through
+        // the probe and the WHERE.
+        let s = parse("select first_value(qty) over (order by id) as f, last_value(n) over (order by id) as l from sales where n is not null");
+        assert_eq!(plan(&s, &Levels::text()).refs, ["qty", "n"]);
+        assert_eq!(narrowed("select first_value(qty) over (order by id) as f, last_value(n) over (order by id) as l from sales where n is not null", &["n"]), [true, true]);
+        // null treatment changes nothing when no value is NULL, and nothing makes a NULL one not.
+        assert_eq!(narrowed("select first_value(qty) ignore nulls over (order by id) as f, last_value(n) ignore nulls over (order by id) as l from sales", &["n"]), [true, false]);
+        // A windowed aggregate of aggregates reads what the group does.
+        assert_eq!(narrowed("select sum(max(qty)) over (order by item) as s, first_value(min(qty)) over (order by item rows current row) as f, sum(max(qty)) over (order by item rows between 1 following and 1 following) as e from sales group by item", &[]), [true, true, false]);
+        assert_eq!(narrowed("select sum(max(qty)) over () as s, sum(count(*)) over () as c from sales", &[]), [false, true]);
+        assert_eq!(narrowed("select sum(max(qty)) over () as s from sales having count(*) > 0", &[]), [true]);
+        assert_eq!(narrowed("select sum(max(qty)) over (order by item) as s from sales group by rollup(item)", &[]), [false]);
     }
 
     #[test]

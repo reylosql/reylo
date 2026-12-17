@@ -10,7 +10,8 @@
 //! - the result always comes where its statement is at the batch's top level, after no `return`;
 //!   elsewhere, in a branch or a loop, it may not come, so a row count of one is at most one;
 //! - its rules read it where no `set` before it turns off an option they rest on (`ansi_warnings`,
-//!   `arithabort`, `concat_null_yields_null`, `ansi_nulls`), and no statement the engine does not
+//!   `arithabort`, `concat_null_yields_null`, `ansi_nulls`, or `ansi_defaults`, which turns the
+//!   first and the last off with it), and no statement the engine does not
 //!   follow comes before it, as a `use` that moves the batch to another database, whose tables the
 //!   rules would not be reading; with every `declare` before it, which the probe of its columns
 //!   needs ([`crate::nulls`]).
@@ -20,14 +21,15 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Statement};
+use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-/// The options whose `set … off` makes an expression NULL where the rules say it is not.
-const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls"];
+/// The options whose `set … off` makes an expression NULL where the rules say it is not:
+/// `ansi_defaults off` turns `ansi_warnings` and `ansi_nulls` off.
+const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls", "ansi_defaults"];
 
 /// The words a T-SQL statement starts with, where one follows a `return`.
 const STATEMENT_WORDS: &[Keyword] = &[
@@ -321,12 +323,15 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
                     }
                 }
             }
-            Statement::Set(_) => {
-                let text = statement.to_string().to_ascii_lowercase();
-                if NARROWING_OPTIONS.iter().any(|o| text.contains(o)) && text.contains("off") {
+            // An option's `set`, read as its names and its value: a variable's `set` changes none,
+            // whatever text it assigns.
+            Statement::Set(Set::SetSessionParam(SetSessionParamKind::Generic(option))) => {
+                let named = |n: &String| NARROWING_OPTIONS.contains(&n.trim_matches(['[', ']', '"']).to_ascii_lowercase().as_str());
+                if option.value.eq_ignore_ascii_case("off") && option.names.iter().any(named) {
                     w.options_off = true;
                 }
             }
+            Statement::Set(_) => {}
             Statement::Return(_) => w.returned = true,
             Statement::Print(_) | Statement::Throw(_) | Statement::RaisError { .. } => {}
             // A write, WITH-led or not, sends rows where its OUTPUT does.
@@ -423,6 +428,11 @@ mod tests {
         assert_eq!(results("if @f = 1 return; select id from orders")[0].1, false);
         // An option the rules rest on, turned off, stops them reading the statement.
         assert_eq!(results("set ansi_warnings off; select n + 1 as m from t")[0].2, false);
+        assert_eq!(results("set ansi_defaults off; select max(n) as m from t where n = @p having count(*) > 0")[0].2, false);
+        assert_eq!(results("set nocount on; set ansi_padding, ANSI_NULLS off; select n from t where n = @p")[0].2, false);
+        // A variable's text names no option, nor does an option turned on.
+        assert_eq!(results("declare @msg nvarchar(100); set @msg = N'set ansi_defaults off'; select n + 1 as m from t")[0].2, true);
+        assert_eq!(results("set ansi_warnings on; set statistics io on; select n + 1 as m from t")[0].2, true);
         // So does a statement the engine does not follow, as a `use` of another database.
         assert_eq!(results("use otherdb; select n + 1 as m from dbo.t where id = @id")[0].2, false);
         assert_eq!(results("select n + 1 as m from dbo.t where id = @id; use otherdb")[0].2, true);

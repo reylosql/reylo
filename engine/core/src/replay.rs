@@ -10,7 +10,7 @@
 //! the cache's bounds keep it. A round reads the cache where a lookup would record its need, so a
 //! statement whose answers are kept settles without a round for each answer it waits on ([`Replay`]).
 
-use crate::api::{Analysis, Answer, Answers, DbError, Need, Response, Scope};
+use crate::api::{Analysis, Answer, Answers, Asks, Columns, DbError, Need, Response, Scope};
 use crate::database::Database;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -168,7 +168,7 @@ const ANSWER: usize = 1 << 10;
 fn weight<D>(answer: &Answer<D>) -> usize {
     let Answer::Rows { rows } = answer else { return 0 };
     let mut values: Vec<&Value> = rows.iter().flatten().collect();
-    let mut weight = std::mem::size_of_val(rows.as_slice());
+    let mut weight = std::mem::size_of_val::<[Vec<Value>]>(rows);
     while let Some(value) = values.pop() {
         weight += std::mem::size_of::<Value>();
         match value {
@@ -400,6 +400,8 @@ enum Round<E> {
 /// for any round's.
 struct Replay<'s, D> {
     sql: &'s str,
+    /// What the statement's request asks of it ([`Asks`]).
+    asks: Asks,
     /// The statement ([`statement`]) that asks the cache.
     asker: u64,
     answers: Answers<D>,
@@ -413,8 +415,8 @@ struct Replay<'s, D> {
 }
 
 impl<'s, D: crate::api::Describe> Replay<'s, D> {
-    fn new(sql: &'s str) -> Self {
-        Replay { sql, asker: statement(sql), answers: Answers::new(), rounds: 0, bound: 0, given: None }
+    fn new(sql: &'s str, asks: Asks) -> Self {
+        Replay { sql, asks, asker: statement(sql), answers: Answers::new(), rounds: 0, bound: 0, given: None }
     }
 
     /// The next round, on the engine's stack ([`crate::api::round`]).
@@ -426,7 +428,7 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
             self.rounds += 1;
             Db::unbundle(&mut self.answers);
             let room = if self.given.is_some() { 0 } else { TAKES.saturating_sub(self.bound + 1) };
-            let (response, taken) = from_cache::<Db>(self.sql, &mut self.answers, cache, self.asker, room);
+            let (response, taken) = from_cache::<Db>(self.sql, self.asks, &mut self.answers, cache, self.asker, room);
             self.bound += 1 + taken;
             match response {
                 Response::Analysis { analysis } if self.bound <= ROUNDS => return Round::Ended(Ok(analysis)),
@@ -461,13 +463,14 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
     }
 }
 
-/// One round over `answers`, where a lookup they miss takes what `cache` holds for it, as
-/// `asker` asks it ([`AnswerCache::get`]), and takes it once, `room` lookups at most taking one
-/// first (a `query_each` counting once): what the round took joins `answers`. With how many
-/// lookups took a cached answer first ([`crate::host::Host`]). The cache is left past its bounds
-/// where what the round took moved answers there, for the caller to trim once every statement
-/// asking with this one has taken its answers, as it trims after a round's needs.
-fn from_cache<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
+/// One round of the request `asks` names over `answers`, where a lookup they miss takes what
+/// `cache` holds for it, as `asker` asks it ([`AnswerCache::get`]), and takes it once, `room`
+/// lookups at most taking one first (a `query_each` counting once): what the round took joins
+/// `answers`. With how many lookups took a cached answer first ([`crate::host::Host`]). The cache
+/// is left past its bounds where what the round took moved answers there, for the caller to trim
+/// once every statement asking with this one has taken its answers, as it trims after a round's
+/// needs.
+fn from_cache<Db: Database>(sql: &str, asks: Asks, answers: &mut Answers<Db::Describe>, cache: &mut AnswerCache<Db::Describe>, asker: u64, room: usize) -> (Response, usize) {
     let mut found = Answers::new();
     let round = {
         let state = Mutex::new((&mut *cache, &mut found));
@@ -484,7 +487,7 @@ fn from_cache<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>, cach
             found.insert(id(need).to_string(), answer.clone());
             Some((answer, true))
         };
-        crate::api::round::<Db>(sql, answers, Some((&take, room)))
+        crate::api::round::<Db>(sql, answers, Some((&take, room)), asks)
     };
     answers.extend(found);
     round
@@ -499,14 +502,14 @@ fn answer<D, E>(answered: Result<Result<D, DbError>, E>) -> Result<Answer<D>, Re
 
 fn rows<D, E>(answered: Result<Result<Vec<Vec<Value>>, DbError>, E>) -> Result<Answer<D>, ReplayError<E>> {
     Ok(match answered.map_err(ReplayError::Host)? {
-        Ok(rows) => Answer::Rows { rows },
+        Ok(rows) => Answer::Rows { rows: rows.into() },
         Err(error) => Answer::Error { error },
     })
 }
 
 /// The analysis of `sql`, each need answered from `cache` or by `answerer`.
 pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut replay = Replay::new(sql);
+    let mut replay = Replay::new(sql, Asks::Analysis);
     loop {
         let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
@@ -539,7 +542,17 @@ pub fn run<Db: Database, A: Answerer<Db::Describe>>(sql: &str, answerer: &mut A,
 
 /// [`run`] for an [`AsyncAnswerer`].
 pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut replay = Replay::new(sql);
+    replay_async::<Db, A>(sql, Asks::Analysis, answerer, cache).await
+}
+
+/// The columns of `sql`'s result alone ([`Asks::Columns`]), as [`run_async`] reads its analysis.
+pub async fn columns_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Columns, ReplayError<A::Error>> {
+    replay_async::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::from)
+}
+
+/// [`run_async`] for the request `asks` names.
+async fn replay_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, asks: Asks, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
+    let mut replay = Replay::new(sql, asks);
     loop {
         let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
@@ -573,7 +586,17 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
 /// [`run_async`] for a [`ConcurrentAnswerer`]: the needs of a round that the cache does not answer
 /// are asked together, and each is kept in the cache as it would be one at a time.
 pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
-    let mut replay = Replay::new(sql);
+    replay_concurrent::<Db, A>(sql, Asks::Analysis, answerer, cache).await
+}
+
+/// The columns of `sql`'s result alone ([`Asks::Columns`]), as [`run_concurrent`] reads its analysis.
+pub async fn columns_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Columns, ReplayError<A::Error>> {
+    replay_concurrent::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::from)
+}
+
+/// [`run_concurrent`] for the request `asks` names.
+async fn replay_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, asks: Asks, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Analysis, ReplayError<A::Error>> {
+    let mut replay = Replay::new(sql, asks);
     loop {
         let needs = match replay.round::<Db, A::Error>(cache) {
             Round::Needs(needs) => needs,
@@ -619,7 +642,7 @@ async fn ask<D, A: ConcurrentAnswerer<D>>(answerer: &A, need: &Need) -> Result<A
 /// another statement's round budget on retries.
 #[doc(hidden)]
 pub async fn run_window<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &[&str], answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Vec<Option<Result<Analysis, ReplayError<A::Error>>>> {
-    let mut replays: Vec<Replay<'_, Db::Describe>> = sql.iter().map(|text| Replay::new(text)).collect();
+    let mut replays: Vec<Replay<'_, Db::Describe>> = sql.iter().map(|text| Replay::new(text, Asks::Analysis)).collect();
     let mut results: Vec<_> = sql.iter().map(|_| None).collect();
     let stops = |error: &ReplayError<A::Error>| matches!(error, ReplayError::Host(host) if answerer.ends_session(host));
     loop {
@@ -1541,7 +1564,7 @@ mod tests {
     fn what_a_round_takes_from_the_cache_reads_the_same_until_the_statement_settles() {
         let mut cache = AnswerCache::until_cleared();
         run::<Toy, _>("select 1", &mut Counting::default(), &mut cache).unwrap();
-        let mut replay = Replay::new("select 2");
+        let mut replay = Replay::new("select 2", Asks::Analysis);
         // The version is the cache's, read from it once for both lookups.
         let clock = cache.clock;
         let Round::<String>::Needs(needs) = replay.round::<Again, String>(&mut cache) else { panic!("the describe is the statement's own") };
@@ -1579,5 +1602,187 @@ mod tests {
         let warm = run::<Prefetch, _>("select 1", &mut host, &mut cache).unwrap();
         assert_eq!(serde_json::to_value(&cold).unwrap(), serde_json::to_value(&warm).unwrap());
         assert_eq!((host.describes, host.queries), asked);
+    }
+
+    /// A database whose analysis types its one column from the describe and prefetches what its
+    /// errors read where the request asks for the whole analysis, and whose errors and capabilities
+    /// each read a query of their own.
+    struct Facts;
+
+    impl Database for Facts {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "facts";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            // What the request asks reaches the engine's stack with it.
+            if host.on_engine_stack(|host| host.asks()) == Asks::Analysis {
+                let _ = host.query("errors", vec![json!(sql)], Scope::Statement);
+            }
+            let described = host.describe(sql)?.unwrap_or_else(|e| e.message);
+            Some(Analysis { columns: vec![crate::api::Column::new(described, Type::integer(32), false)], ..crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()) })
+        }
+
+        fn errors(analysis: &Analysis, host: &Host<'_, String>) -> Lazy<Option<crate::errors::Errors>> {
+            host.query("errors", vec![json!(analysis.rewritten.sql)], Scope::Statement)?.ok()?;
+            let mut errors = crate::errors::Errors::default();
+            errors.add("23505", "constraint", "t_pkey");
+            Some(Some(errors))
+        }
+
+        fn read_only(_analysis: &Analysis, _host: &Host<'_, String>) -> Lazy<bool> {
+            Some(true)
+        }
+
+        fn capabilities(analysis: &Analysis, host: &Host<'_, String>) -> Lazy<Option<crate::types::Capabilities>> {
+            host.query("tables", vec![json!(analysis.rewritten.sql)], Scope::Statement)?.ok()?;
+            Some(Some(serde_json::from_value(json!({"tables": {"public.t": "read"}})).unwrap()))
+        }
+    }
+
+    #[test]
+    fn a_request_for_the_columns_alone_reads_none_of_the_facts_and_changes_no_analysis_beside_it() {
+        let whole = |sql: &str| serde_json::to_value(ready(run_async::<Facts, _>(sql, &mut Counting::default(), &mut AnswerCache::until_cleared())).unwrap()).unwrap();
+        let (probe, statement) = ("select * from t", "select * from t where id = 1");
+        // The columns alone: the describe, and nothing the errors or the capabilities read.
+        let (mut host, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        let columns = ready(columns_async::<Facts, _>(probe, &mut host, &mut cache)).unwrap();
+        assert_eq!(columns.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["described select * from t"]);
+        assert!(columns.diagnostics.is_empty());
+        assert_eq!((host.describes, host.queries), (1, 0));
+        // A statement analyzed after it on the same cache is analyzed whole, as on a cache of its own.
+        let after = serde_json::to_value(ready(run_async::<Facts, _>(statement, &mut host, &mut cache)).unwrap()).unwrap();
+        assert_eq!(after, whole(statement));
+        assert!(after["errors"].is_object() && after["capabilities"].is_object() && after["readOnly"] == true, "{after}");
+        // So is the probe's own text, which the columns asked before.
+        assert_eq!(serde_json::to_value(ready(run_async::<Facts, _>(probe, &mut host, &mut cache)).unwrap()).unwrap(), whole(probe));
+        // The other way: the columns of a statement analyzed whole before, on the same cache, are its
+        // analysis's, read from what the cache keeps, and the analysis after them is unchanged.
+        let (mut host, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        let before = ready(run_async::<Facts, _>(statement, &mut host, &mut cache)).unwrap();
+        let asked = (host.describes, host.queries);
+        let columns = ready(columns_async::<Facts, _>(statement, &mut host, &mut cache)).unwrap();
+        assert_eq!(serde_json::to_value(&columns.columns).unwrap(), serde_json::to_value(&before.columns).unwrap());
+        assert_eq!((host.describes, host.queries), asked);
+        let again = ready(run_async::<Facts, _>(statement, &mut host, &mut cache)).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), whole(statement));
+        // The protocol's request is always for the analysis whole.
+        let answers = r#"{"describe:select 1":{"describe":"x"},"query:errors|[\"select 1\"]":{"rows":[]},"query:tables|[\"select 1\"]":{"rows":[]}}"#;
+        let answered: Value = serde_json::from_str(&crate::api::call::<Facts>(&format!(r#"{{"op":"analyze","sql":"select 1","dialect":"postgres","answers":{answers}}}"#))).unwrap();
+        assert!(answered["analysis"]["errors"].is_object() && answered["analysis"]["capabilities"].is_object(), "{answered}");
+    }
+
+    /// Where the rows [`Shared`] read were held, each time it read them.
+    static READ: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// A database that reads the server's version in every round, and the statement's describe once
+    /// it has the version, so that a statement not yet described reads the version from what each
+    /// round before it was given.
+    struct Shared;
+
+    impl Database for Shared {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "shared";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            let version = host.rows("select version()", vec![], Scope::Session)?;
+            READ.lock().unwrap().push(version.as_ref().unwrap().as_ptr() as usize);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn every_reader_of_an_answer_reads_the_rows_the_cache_keeps() {
+        let kept = |cache: &AnswerCache<String>| {
+            cache.entries.values().flat_map(HashMap::values).find_map(|kept| match &kept.answer {
+                Answer::Rows { rows } => Some(rows.as_ptr() as usize),
+                _ => None,
+            })
+        };
+        let read = || std::mem::take(&mut *READ.lock().unwrap());
+        // Given fresh, carried from round to round, taken from the cache inside a round and at a
+        // round's end, by each replay.
+        let (mut counting, pipelined, mut cache) = (Counting::default(), Pipelined::default(), AnswerCache::until_cleared());
+        run::<Shared, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Shared, _>("select 2", &mut counting, &mut cache).unwrap();
+        ready(run_async::<Shared, _>("select 3", &mut counting, &mut cache)).unwrap();
+        settled(run_concurrent::<Shared, _>("select 4", &pipelined, &mut cache)).unwrap();
+        for result in settled(run_window::<Shared, _>(&["select 5", "select 6"], &pipelined, &mut cache)) {
+            result.unwrap().unwrap();
+        }
+        assert_eq!((counting.queries, pipelined.0.lock().unwrap().queries), (1, 0));
+        let reads = read();
+        assert_eq!(reads.len(), 6 * 2);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&cache)));
+        // Given fresh to each statement of a window that asked for it.
+        let mut fresh = AnswerCache::until_cleared();
+        for result in settled(run_window::<Shared, _>(&["select 7", "select 8"], &pipelined, &mut fresh)) {
+            result.unwrap().unwrap();
+        }
+        let reads = read();
+        assert_eq!(reads.len(), 4);
+        assert!(reads.iter().all(|&at| Some(at) == kept(&fresh)));
+    }
+
+    /// How many readings of a version's rows were made ([`Count`]).
+    static READINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many rows an answer has, counting each reading made.
+    struct Count(usize);
+
+    impl crate::api::Reading for Count {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> Count {
+            READINGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Count(rows.map_or(0, <[_]>::len))
+        }
+    }
+
+    /// Whether an answer has rows, a reading of another type than [`Count`].
+    struct HasRows(bool);
+
+    impl crate::api::Reading for HasRows {
+        fn read(rows: Result<&[Vec<Value>], &DbError>) -> HasRows {
+            HasRows(rows.is_ok())
+        }
+    }
+
+    /// A database that reads how many rows the server's version has, in every round, as [`Shared`]
+    /// reads the rows themselves.
+    struct Reads;
+
+    impl Database for Reads {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "reading";
+        type Describe = String;
+
+        fn analyze(sql: &str, host: &Host<'_, String>) -> Lazy<Analysis> {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session)?.0, 1);
+            host.describe(sql)?.unwrap();
+            Some(crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn a_reading_of_an_answer_is_made_once_for_every_round_and_statement_that_shares_it() {
+        let readings = || READINGS.load(std::sync::atomic::Ordering::SeqCst);
+        let (mut counting, mut cache) = (Counting::default(), AnswerCache::until_cleared());
+        run::<Reads, _>("select 1", &mut counting, &mut cache).unwrap();
+        run::<Reads, _>("select 2", &mut counting, &mut cache).unwrap();
+        assert_eq!(readings(), 1);
+        // An answer asked again is read again.
+        cache.clear();
+        run::<Reads, _>("select 3", &mut counting, &mut cache).unwrap();
+        assert_eq!((readings(), counting.queries), (2, 2));
+        // A refusal reads as itself, and a reading of another type than the one the rows keep as its own.
+        let refused = DbError { message: "permission denied".into(), code: Some("42501".into()), position: None };
+        let answers: Answers<String> = Answers::from([("query:select version()|[]".to_string(), Answer::Error { error: refused }), ("query:show setting|[]".to_string(), Answer::Rows { rows: vec![vec![json!("on")]].into() })]);
+        let host = Host::new(&answers);
+        for _ in 0..2 {
+            assert_eq!(host.read::<Count>("select version()", vec![], Scope::Session).map(|read| read.0), Some(0));
+            assert_eq!(host.read::<Count>("show setting", vec![], Scope::Session).map(|read| read.0), Some(1));
+            assert_eq!(host.read::<HasRows>("show setting", vec![], Scope::Session).map(|read| read.0), Some(true));
+        }
     }
 }

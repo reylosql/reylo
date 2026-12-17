@@ -443,10 +443,14 @@ fn aggregate(name: &str, arity: usize) -> Option<Aggregate> {
 
 /// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
 /// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
-/// non-null operands, and the ones it reads as strict.
+/// non-null operands, the ones it reads as strict, and the JSON shapes' ([`crate::jsonshape::POSTGRES_OPERATORS`]).
 pub fn postgres_operator_names() -> Vec<&'static str> {
     let mut names = POSTGRES_OPERATORS.to_vec();
-    names.extend(POSTGRES_STRICT_OPERATORS.iter().filter(|o| !POSTGRES_OPERATORS.contains(o)));
+    for name in POSTGRES_STRICT_OPERATORS.iter().chain(crate::jsonshape::POSTGRES_OPERATORS) {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
     names
 }
 

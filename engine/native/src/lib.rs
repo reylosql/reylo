@@ -38,7 +38,7 @@
 //! `<program> call` answers the one request on standard input and exits, for a host that must have
 //! an answer before it can go on, as one reading the project file must.
 
-pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Param};
+pub use reylo_engine_core::api::{Analysis, Column, Columns, DbError, Diagnostic, Param};
 pub use reylo_engine_core::database::Database;
 pub use reylo_engine_core::dialect::Dialect;
 pub use reylo_engine_core::replay::{self, AnswerCache, Answerer, AsyncAnswerer, ConcurrentAnswerer, ReplayError};
@@ -69,6 +69,8 @@ pub mod clients;
 pub mod server_errors;
 
 pub mod scans;
+#[cfg(feature = "postgres")]
+pub mod reads;
 
 /// Structured schema descriptor (`SchemaDescriptor`) read from a live database session, with RTD
 /// types on columns, constraints, triggers, policies, named types, and routines.
@@ -372,7 +374,9 @@ pub fn serve<P: Program>(mut program: P, call: bool) {
 /// How many `run` requests of one connection are answered together at most ([`answer_lines`]), and
 /// how many inputs `reylo analyze` and `reylo lint` analyze together: enough that a round's needs
 /// fill a round trip to a distant server, few enough that the first answer waits on little. A SQLite
-/// file's schema, parsed when it is opened, is so parsed once for many statements.
+/// file's schema, parsed when it is opened, is so parsed once for many statements, and the file is
+/// held by one connection for no more: `reylo generate:typescript` reads it through one for as many
+/// statements in a row (`sqlite::Lease`).
 #[doc(hidden)]
 pub const WINDOW: usize = 8;
 

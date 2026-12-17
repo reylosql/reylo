@@ -280,8 +280,9 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         // The narrowest use's parameter, with what any use adds: the comment of a column it is
         // written to, and the cast.
-        // The declaration the server saw belongs to the whole statement, not the narrowest use.
-        let mut taken = Param { ty, bind_length: param.bind_length, ..narrowest.clone() };
+        // The key and the declaration the server saw belong to the whole
+        // statement, not the narrowest use.
+        let mut taken = Param { ty, identity: param.identity.clone(), bind_length: param.bind_length, ..narrowest.clone() };
         taken.nullable = typed.iter().all(|(_, p)| p.nullable);
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());
