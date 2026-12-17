@@ -8,7 +8,7 @@ import { defineQuery, defineSqliteQuery, where } from "../src/index.ts";
 import { syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { lite } from "./descriptors.ts";
 import { whileRunning } from "../src/execute.ts";
-import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, PG_TLS, pgLive } from "./helpers.ts";
+import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, PG_TLS, pgLive, postgresDatabase } from "./helpers.ts";
 
 // What a signal does to a call: an aborted one sends nothing, a driver that takes a signal gets it,
 // a statement it cancels rejects with its reason, and one the database finished first resolves.
@@ -158,15 +158,40 @@ async function cancels(run: (signal: AbortSignal) => Promise<unknown>, after = 1
 
 test("pg: on a Pool, a running statement is cancelled on the server, a write too, and its connection destroyed; on a Client and a PoolClient a signal is checked before the statement is sent", { skip: pgLive || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
   const pg = driver("pg");
-  const pool = new pg.Pool({ connectionString: PG, max: 1 });
-  const client = new pg.Client(PG);
+  const own = await postgresDatabase("reylo_pg_abort", "create table cancelled_write (id int); create table setup_write (id int)");
+  const pool = new pg.Pool({ connectionString: own.url, max: 1 });
+  const client = new pg.Client(own.url);
   await client.connect();
   const warnings: Error[] = [];
   const warned = (w: Error) => warnings.push(w);
   process.on("warning", warned);
+  /** The backend of a pool of one connection: the one its next statement runs on. */
+  const backend = async (p: { query(sql: string): Promise<{ rows: { pid: number }[] }> }) => (await p.query("select pg_backend_pid() as pid")).rows[0]!.pid;
+  /** Once a backend of this test's database runs `text` (`pid`'s, where given): observed, rather than assumed after a delay. */
+  const running = async (text: string, pid?: number) => {
+    const deadline = Date.now() + 5000;
+    while (!(await own.sql`select 1 from pg_stat_activity where datname = current_database() and state = 'active' and query = ${text} and (${pid ?? null}::int is null or pid = ${pid ?? null}::int)`).length) {
+      assert.ok(Date.now() < deadline, `${text} never ran`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  /** A statement `run` sends on the pool's one connection, cancelled once the server runs it, which then rejects with the signal's reason. */
+  const cancelsRunning = async (run: (signal: AbortSignal) => Promise<unknown>, text: string) => {
+    const pid = await backend(pool);
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    const pending = run(controller.signal);
+    pending.catch(() => {});
+    await running(text, pid);
+    controller.abort(reason);
+    const { ms, error } = await timed(() => pending);
+    assert.equal(error, reason, `rejected with ${String(error)}`);
+    assert.ok(ms < 3000, `took ${ms} ms`);
+    assert.equal(listeners(controller.signal), 0);
+  };
   try {
-    await cancels((signal) => sleep.run(pool, { s: 5 }, { signal }));
-    await cancels((signal) => sleep.try(pool, { s: 5 }, { signal }));
+    await cancelsRunning((signal) => sleep.run(pool, { s: 5 }, { signal }), "select pg_sleep($1)::text");
+    await cancelsRunning((signal) => sleep.try(pool, { s: 5 }, { signal }), "select pg_sleep($1)::text");
     // The cancelled statement's connection is destroyed, so a request that lands late stops nothing of the next borrower's.
     assert.equal(pool.totalCount, 0);
     assert.equal(await one.run(pool), 1);
@@ -174,14 +199,9 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     assert.deepEqual(await sleep.run(pool, { s: 0.05 }, { signal: AbortSignal.timeout(2000) }), [""]);
     assert.equal(pool.totalCount, 1);
     // A cancelled write writes nothing.
-    await pool.query("create table if not exists reylo_cancelled_write (id int)");
-    try {
-      const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into reylo_cancelled_write select 1 from pg_sleep(5)", params: [], cardinality: "none" });
-      await cancels((signal) => write.run(pool, {}, { signal }));
-      assert.equal((await pool.query("select count(*)::int as n from reylo_cancelled_write")).rows[0].n, 0);
-    } finally {
-      await pool.query("drop table reylo_cancelled_write");
-    }
+    const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into cancelled_write select 1 from pg_sleep(5)", params: [], cardinality: "none" });
+    await cancelsRunning((signal) => write.run(pool, {}, { signal }), "insert into cancelled_write select 1 from pg_sleep(5)");
+    assert.equal((await own.sql`select count(*)::int as n from cancelled_write`)[0].n, 0);
     // A wait for the pool's one connection ends when the signal aborts, and the connection that comes later goes back unused.
     const held = await pool.connect();
     const { ms, error } = await timed(() => one.run(pool, {}, { signal: AbortSignal.timeout(150) }));
@@ -191,48 +211,54 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     assert.equal(await one.run(pool), 1);
     await assert.rejects(sleep.run(pool, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
     // A connection lost under the statement rejects it, as on pool.query(), and its client goes.
-    const lostSleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: "postgres", sql: "select pg_sleep($1)::text as lost", params: ["s"], value: true });
-    const lost = assert.rejects(lostSleep.run(pool, { s: 5 }, { signal: new AbortController().signal }), { code: "57P01" });
-    await new Promise((r) => setTimeout(r, 100));
-    await client.query("select pg_terminate_backend(pid) from pg_stat_activity where state = 'active' and query = 'select pg_sleep($1)::text as lost'");
+    const pid = await backend(pool);
+    const lost = assert.rejects(sleep.run(pool, { s: 5 }, { signal: new AbortController().signal }), { code: "57P01" });
+    await running("select pg_sleep($1)::text", pid);
+    await own.sql`select pg_terminate_backend(${pid}::int)`;
     await lost;
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(pool.totalCount, 0);
-    // A connect listener's own statement on a new client runs before the cancel can reach anything.
-    const setup = new pg.Pool({ connectionString: PG, max: 1 });
+    // A connect listener's own statements on a new client run before the cancel can reach anything, a second one queued once the first is done included.
+    type Setup = { query(sql: string): Promise<unknown>; once(event: "drain", listener: () => void): void };
     const setupRuns: Promise<unknown>[] = [];
-    // Its second statement, queued once the first is done, runs before Reylo's too.
-    setup.on("connect", (c: { query(sql: string): Promise<unknown>; once(event: "drain", listener: () => void): void }) => {
+    const setup = new pg.Pool({ connectionString: own.url, max: 1 });
+    setup.on("connect", (c: Setup) => {
       setupRuns.push(c.query("select pg_sleep(0.3)"));
       c.once("drain", () => void setupRuns.push(c.query("select pg_sleep(0.2)")));
     });
     try {
-      await assert.rejects(one.run(setup, {}, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
+      const controller = new AbortController();
+      const pending = assert.rejects(one.run(setup, {}, { signal: controller.signal }), { name: "AbortError" });
+      await running("select pg_sleep(0.3)");
+      controller.abort();
+      await pending;
       // Aborted while it was being set up, the client goes back once it is idle.
       assert.equal(setup.idleCount, 0);
       await settled(setupRuns);
       assert.equal(setupRuns.length, 2);
       assert.equal(setup.idleCount, 1);
       assert.equal(await one.run(setup, {}, { signal: new AbortController().signal }), 1);
-      // Aborted while the second runs, setup still finishes, and the write is never sent.
-      setupRuns.length = 0;
-      await client.query("create table reylo_setup_write (id int)");
-      const fresh = new pg.Pool({ connectionString: PG, max: 1 });
-      fresh.on("connect", (c: { query(sql: string): Promise<unknown>; once(event: "drain", listener: () => void): void }) => {
-        setupRuns.push(c.query("select 1"));
-        c.once("drain", () => void setupRuns.push(c.query("select pg_sleep(0.4)")));
-      });
-      try {
-        const write = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into reylo_setup_write values (1)", params: [], cardinality: "none" });
-        await assert.rejects(write.run(fresh, {}, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
-        await settled(setupRuns);
-        assert.equal((await client.query("select count(*)::int as n from reylo_setup_write")).rows[0].n, 0);
-      } finally {
-        await fresh.end();
-        await client.query("drop table reylo_setup_write");
-      }
     } finally {
       await setup.end();
+    }
+    // Aborted while the second runs, setup still finishes, and the write is never sent.
+    setupRuns.length = 0;
+    const fresh = new pg.Pool({ connectionString: own.url, max: 1 });
+    fresh.on("connect", (c: Setup) => {
+      setupRuns.push(c.query("select 1"));
+      c.once("drain", () => void setupRuns.push(c.query("select pg_sleep(0.4)")));
+    });
+    try {
+      const setupWrite = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into setup_write values (1)", params: [], cardinality: "none" });
+      const controller = new AbortController();
+      const pending = assert.rejects(setupWrite.run(fresh, {}, { signal: controller.signal }), { name: "AbortError" });
+      await running("select pg_sleep(0.4)");
+      controller.abort();
+      await pending;
+      await settled(setupRuns);
+      assert.equal((await own.sql`select count(*)::int as n from setup_write`)[0].n, 0);
+    } finally {
+      await fresh.end();
     }
     // A pool whose query() a wrapper replaced runs it, its signal checked before the statement is sent.
     let wrapped = 0;
@@ -243,7 +269,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
         return super.query(...args);
       }
     };
-    const wrapper = new Wrapped({ connectionString: PG, max: 1 });
+    const wrapper = new Wrapped({ connectionString: own.url, max: 1 });
     try {
       assert.deepEqual(await runsToItsEnd((signal) => sleep.run(wrapper as never, { s: 0.3 }, { signal })), [""]);
       assert.equal(wrapped, 1);
@@ -271,6 +297,7 @@ test("pg: on a Pool, a running statement is cancelled on the server, a write too
     process.off("warning", warned);
     await client.end();
     await pool.end();
+    await own.drop();
   }
 });
 
