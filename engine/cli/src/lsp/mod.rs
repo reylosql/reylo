@@ -395,6 +395,23 @@ struct Opened {
     moved: u64,
 }
 
+impl Opened {
+    /// Forgets what the session knew for the statement taken at `turn`, which starts a group where
+    /// one sent after it and before it was taken can join and the database gives a witness. `Err`
+    /// where the witness took too long.
+    fn start(&mut self, runtime: &tokio::runtime::Runtime, turn: Turn, url: &str) -> Result<(), tokio::time::error::Elapsed> {
+        self.session.forget();
+        self.group = None;
+        if turn.newest > turn.sent && turn.sent > self.moved {
+            match runtime.block_on(async { tokio::time::timeout(TIMEOUT, self.session.witness(url)).await })? {
+                Some(witness) => self.group = Some(Group::new(turn, witness)),
+                None => self.moved = turn.newest,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Statements that read what their session learned since the first of them forgot what it knew: the
 /// first, then those sent before it was taken. Each was sent before anything the session now knows
 /// was read, so none reads an answer older than its own text; one sent later, such as an edit made
@@ -404,38 +421,37 @@ struct Opened {
 /// the database's witness stands ([`Session::witness`]), read before the first statement reads
 /// anything: where the one read after a statement's analysis is the same, nothing changed between,
 /// and where it moved, the statement is analyzed again afresh. A database that gives no witness
-/// keeps no group. A statement whose text the group has read starts a group of its own: what the
-/// group read would answer it whole, describe and all, so it would take none of its tables' locks,
-/// and wait for no change under way, as its own describe does.
+/// keeps no group. A statement whose describe the group has read, the same text or one its
+/// placeholders alone tell apart, takes none of its tables' locks until its plan, which waits for a
+/// change under way as its own describe would; one whose diagnostics leave nothing to plan starts
+/// a group of its own.
 struct Group {
     /// The newest place sent when the first was taken ([`Turn::newest`]).
     closed: u64,
     /// The witness read before the first read anything.
     witness: String,
-    /// The texts its statements read, each by its hash.
-    read: HashSet<u64>,
+    /// The texts its statements' analyses described ([`Analysis::rewritten`]), each by its hash.
+    described: HashSet<u64>,
 }
 
 impl Group {
-    /// The group of the statement of `text` taken at `turn`, whose session's witness read `witness`
-    /// before it read anything.
-    fn new(turn: Turn, witness: String, text: &str) -> Group {
-        Group { closed: turn.newest, witness, read: HashSet::from([hashed(text)]) }
+    /// The group of the statement taken at `turn`, whose session's witness read `witness` before it
+    /// read anything.
+    fn new(turn: Turn, witness: String) -> Group {
+        Group { closed: turn.newest, witness, described: HashSet::new() }
     }
 
-    /// Whether the statement of `text` taken at `turn` joins `group`; if not, the group ends.
-    fn join(group: &mut Option<Group>, turn: Turn, text: &str) -> bool {
-        if let Some(joined) = group.as_mut().filter(|g| turn.sent <= g.closed) {
-            if joined.read.insert(hashed(text)) {
-                return true;
-            }
+    /// Whether a statement taken at `turn` joins `group`; if not, the group ends.
+    fn join(group: &mut Option<Group>, turn: Turn) -> bool {
+        if group.as_ref().is_some_and(|g| turn.sent <= g.closed) {
+            return true;
         }
         *group = None;
         false
     }
 }
 
-/// A statement's text as a [`Group`] tells one from another.
+/// A described text as a [`Group`] tells one from another.
 fn hashed(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -518,22 +534,33 @@ impl Analyzer {
         let opened = place.sessions.get_mut(&app).expect("opened above");
         let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: opened.session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
-        let joined = Group::join(&mut opened.group, turn, &text);
-        if !joined {
-            opened.session.forget();
-            // Only a statement sent after this one and before it was taken can join its group.
-            if turn.newest > turn.sent && turn.sent > opened.moved {
-                let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
-                    return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
-                };
-                match witness {
-                    Some(witness) => opened.group = Some(Group::new(turn, witness, &text)),
-                    None => opened.moved = turn.newest,
-                }
-            }
+        let unanswered = || format!("the database took more than {} seconds to answer", TIMEOUT.as_secs());
+        let mut joined = Group::join(&mut opened.group, turn);
+        if !joined && opened.start(runtime, turn, &url).is_err() {
+            return self.unavailable(&key, uri, epoch, unanswered(), false);
         }
         let project = place.project.as_deref();
-        let mut outcome = read(runtime, &mut opened.session, &text, name, &version, project);
+        let analyzed = |session: &mut Session| runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
+        // Whether the group has yet to read the describe of the statement `result` analyzed, which
+        // it now has.
+        let unread = |group: &mut Option<Group>, result: &Result<Result<Analysis, Failure>, tokio::time::error::Elapsed>| match (result, group) {
+            (Ok(Ok(analysis)), Some(group)) => group.described.insert(hashed(&analysis.rewritten.sql)),
+            _ => true,
+        };
+        let result = analyzed(&mut opened.session);
+        let repeated = !unread(&mut opened.group, &result);
+        let mut outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
+        // One whose describe the group had read, which nothing planned, starts a group of its own
+        // ([`Group`]).
+        if joined && repeated && matches!(outcome, Read::Found(_, _, Plan::Skipped)) {
+            joined = false;
+            if opened.start(runtime, turn, &url).is_err() {
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
+            }
+            let result = analyzed(&mut opened.session);
+            unread(&mut opened.group, &result);
+            outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
+        }
         // A statement that read what its group learned stands only where nothing changed while it
         // read, its plan's wait for its tables' locks included, so the witness is read after the
         // plan. A plan that gave up on a lock met a change under way, which the next analysis reads
@@ -545,20 +572,21 @@ impl Analyzer {
                 return self.unavailable(&key, uri, epoch, message, true);
             }
             if matches!(outcome, Read::Found(_, _, Plan::Cut)) {
-                return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
             }
             let Ok(witness) = runtime.block_on(async { tokio::time::timeout(TIMEOUT, opened.session.witness(&url)).await }) else {
-                return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
+                return self.unavailable(&key, uri, epoch, unanswered(), false);
             };
             if witness.is_none() || witness.as_deref() != opened.group.as_ref().map(|g| g.witness.as_str()) {
                 opened.group = None;
                 opened.moved = turn.newest;
                 opened.session.forget();
-                outcome = read(runtime, &mut opened.session, &text, name, &version, project);
+                let result = analyzed(&mut opened.session);
+                outcome = read(runtime, &mut opened.session, &text, result, name, &version, project);
             }
         }
         // What a statement that didn't finish reading read is left to no other statement.
-        if !matches!(outcome, Read::Found(Some(_), _, Plan::Done)) {
+        if !matches!(outcome, Read::Found(Some(_), _, Plan::Done | Plan::Skipped)) {
             opened.group = None;
         }
         match outcome {
@@ -577,8 +605,10 @@ impl Analyzer {
 
 /// How a statement's plan ended ([`read`]).
 enum Plan {
-    /// It ran, or the statement's diagnostics left nothing to plan.
+    /// It ran.
     Done,
+    /// The statement's diagnostics left nothing to plan.
+    Skipped,
     /// The database refused it, or a lock it waited for was given up on.
     Failed(Failure),
     /// It ran out of time part way.
@@ -593,18 +623,18 @@ enum Read {
     Unavailable(String, bool),
 }
 
-/// Analyzes `text` on `session`, for its diagnostics and, where it has none, a warning on each
-/// table it reads whole where an index could narrow the read. A plan that fails or runs out of time
-/// says nothing.
-fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, name: Engine, version: &reylo_engine_core::types::DialectVersion, project: Option<&Project>) -> Read {
-    let result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(text)).await });
+/// What the analysis of `text` on `session`, `result`, finds: its diagnostics and, where it has
+/// none, a warning on each table it reads whole where an index could narrow the read. A plan that
+/// fails or runs out of time says nothing.
+fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, result: Result<Result<Analysis, Failure>, tokio::time::error::Elapsed>, name: Engine, version: &reylo_engine_core::types::DialectVersion, project: Option<&Project>) -> Read {
     let lines = Lines::new(text);
     match result {
         Ok(Ok(analysis)) => {
             let diagnostics = crate::analyze::descriptor(text, &analysis, version.clone(), name, project).diagnostics;
             let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(text, &lines, byte_of(text, d.start), byte_of(text, d.end), &d.message, d.code.as_deref())).collect();
-            let mut plan = Plan::Done;
+            let mut plan = Plan::Skipped;
             if found.is_empty() {
+                plan = Plan::Done;
                 match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis)).await }) {
                     Ok(Ok(planned)) => {
                         for scan in &planned.scans {
@@ -623,7 +653,7 @@ fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, na
         // A wait for another session's lock, given up on, says nothing of the statement: the
         // session stays, and the next analysis asks again.
         Ok(Err(Failure::Locked(message))) => Read::Unavailable(message, true),
-        Ok(Err(Failure::Error(message))) => Read::Found(None, vec![diagnostic(text, &lines, 0, text.len(), &message, None)], Plan::Done),
+        Ok(Err(Failure::Error(message))) => Read::Found(None, vec![diagnostic(text, &lines, 0, text.len(), &message, None)], Plan::Skipped),
         Ok(Err(failure)) => Read::Unavailable(failure.to_string(), false),
         Err(_) => Read::Unavailable(format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
     }
@@ -1962,16 +1992,12 @@ mod tests {
 
     #[test]
     fn a_group_takes_only_statements_sent_before_its_first_was_taken() {
-        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new(), "select 1"));
+        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new()));
         for sent in 2..=9 {
-            assert!(Group::join(&mut group, Turn { sent, newest: 12 }, &format!("select {sent}")));
+            assert!(Group::join(&mut group, Turn { sent, newest: 12 }));
         }
         // One sent after the group's first was taken reads afresh, an edit made since among them.
-        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }, "select 10") && group.is_none());
-        // So does one whose text the group has read.
-        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new(), "select 1"));
-        assert!(Group::join(&mut group, Turn { sent: 2, newest: 9 }, "select 2"));
-        assert!(!Group::join(&mut group, Turn { sent: 3, newest: 9 }, "select 1") && group.is_none());
+        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }) && group.is_none());
     }
 
     #[test]
