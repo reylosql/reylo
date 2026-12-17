@@ -1189,10 +1189,19 @@ struct Engine<'a> {
     written_rows: RefCell<Option<WrittenRows>>,
 }
 
+struct WrittenColumn {
+    param: i32,
+    relation: u32,
+    attribute: i32,
+    /// For a bare assignment, the operation whose rules could redirect it.
+    event: u32,
+}
+
 /// The relations a write returns rows of that need not be as the relations hold them
 /// ([`Engine::written_through`]).
 struct WrittenRows {
-    targets: HashSet<u32>,
+    /// The events that redirect writes to each such relation.
+    targets: HashMap<u32, u32>,
     /// Whether an INSTEAD rule puts its own RETURNING list in place of every reference to the
     /// statement's target.
     taken_over: bool,
@@ -1204,8 +1213,9 @@ impl WrittenRows {
     /// every one but a column of another relation, which reads no reference to the target.
     fn mark(&self, raw: &RawDescribe, described: &mut DescribedStatement, own: bool) {
         for (col, raw) in described.columns.iter_mut().zip(&raw.columns) {
-            let others = raw.table != 0 && !self.targets.contains(&raw.table);
-            if (self.taken_over && (own || !others)) || (raw.attnum > 0 && self.targets.contains(&raw.table)) {
+            let target = self.targets.contains_key(&raw.table);
+            let others = raw.table != 0 && !target;
+            if (self.taken_over && (own || !others)) || (raw.attnum > 0 && target) {
                 *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
             }
         }
@@ -1246,8 +1256,8 @@ impl<'a> Engine<'a> {
         let marked: HashSet<i32> = rewritten.order.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| k as i32 + 1).collect();
         crate::errors::prefetch(&rewritten.sql, self.host);
         crate::capabilities::prefetch(&rewritten.sql, self.host);
-        let (parsed, parts) = match analyze::with_parts(&rewritten.sql) {
-            Ok((p, parts)) => (Some(p), parts),
+        let (parsed, writes) = match analyze::with_writes(&rewritten.sql) {
+            Ok((p, writes)) => (Some(p), writes),
             // A statement of a kind the analysis does not read (DDL, a session setting, EXPLAIN)
             // is a command, typed from the describe alone. A file of several statements, which
             // the server would refuse to describe, says what a typed file holds and how to leave
@@ -1262,9 +1272,9 @@ impl<'a> Engine<'a> {
             // alone, which fails nothing, since its types are still sound, but is said on the hover.
             Err(analyze::AnalyzeError::TooDeep) => {
                 notes.push(analyze::too_deep_note());
-                (None, Vec::new())
+                (None, analyze::Writes::default())
             }
-            Err(_) => (None, Vec::new()),
+            Err(_) => (None, analyze::Writes::default()),
         };
         // A parameter as a whole sort or group key is an error the parse alone finds, reported
         // beside whatever the server says of the statement.
@@ -1277,7 +1287,7 @@ impl<'a> Engine<'a> {
         let relations = relations_of(parsed.as_ref());
         // A parameter's TypeScript type carries null only where the statement lets the caller
         // pass one (see `nullable_params`); every other parameter is a non-null value.
-        let nullable = self.nullable_params(parsed.as_ref(), &parts, &relations, &marked);
+        let nullable = self.nullable_params(parsed.as_ref(), &writes.parts, &relations, &marked);
         // A parameter cast to `nullable(…)` and written whole to a column that refuses null would
         // be refused at run time for the null its type allows: an error at the parameter.
         for (n, relation, column) in nullable.iter().flat_map(|n| &n.refused) {
@@ -1295,11 +1305,11 @@ impl<'a> Engine<'a> {
             trust
         });
         let operators = self.session.operators(self.host);
-        let written = self.written_columns(parsed.as_ref(), &relations);
+        let written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.filled, &relations, None));
         // Each parameter written whole and bare, the SELECT that feeds an INSERT included, with its column.
-        let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations));
+        let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations, Some(&writes.events)));
         let described = match &written {
-            Some(written) => self.described(&rewritten.sql, parsed.as_ref(), &relations, trust.as_ref(), &written.iter().map(|(_, rel, att)| (*rel, *att)).collect::<Vec<_>>()),
+            Some(written) => self.described(&rewritten.sql, parsed.as_ref(), &relations, trust.as_ref(), &written.iter().map(|w| (w.relation, w.attribute)).collect::<Vec<_>>()),
             None => None,
         };
         let functions: &[String] = parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]);
@@ -1411,11 +1421,11 @@ impl<'a> Engine<'a> {
         }
         // Each parameter's columns by its number, gathered once: those it is written to, and those
         // it is written to whole and bare.
-        let by_number = |list: &[(i32, u32, i32)]| {
+        let by_number = |list: &[WrittenColumn]| {
             let mut out: Vec<Vec<(u32, i32)>> = vec![Vec::new(); lexed.params.len()];
-            for &(n, rel, att) in list {
-                if let Some(columns) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|k| out.get_mut(k)) {
-                    columns.push((rel, att));
+            for w in list {
+                if let Some(columns) = usize::try_from(w.param).ok().and_then(|n| n.checked_sub(1)).and_then(|k| out.get_mut(k)) {
+                    columns.push((w.relation, w.attribute));
                 }
             }
             out
@@ -1739,7 +1749,7 @@ impl<'a> Engine<'a> {
     /// must point directly to the same key in the statement's own scope.
     fn identify(
         &self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust,
-        columns: &Columns, bare_written: &[(i32, u32, i32)], places: &[Option<std::ops::Range<usize>>],
+        columns: &Columns, bare_written: &[WrittenColumn], places: &[Option<std::ops::Range<usize>>],
     ) -> Option<()> {
         use crate::levels::{Level, Withs};
         use crate::resolution::{Kind, Operand};
@@ -1824,9 +1834,9 @@ impl<'a> Engine<'a> {
         // An INSTEAD rule can redirect a bare assignment and substitute an
         // expression for RETURNING even when Describe names the original key.
         let written = self.written_rows.borrow();
-        for &(number, rel, att) in bare_written {
-            if !written.as_ref().is_some_and(|rows| rows.targets.contains(&rel)) {
-                record(number, (rel, att), None);
+        for w in bare_written {
+            if !written.as_ref().and_then(|rows| rows.targets.get(&w.relation)).is_some_and(|events| events & w.event != 0) {
+                record(w.param, (w.relation, w.attribute), None);
             }
         }
         let mut counts = HashMap::new();
@@ -2043,15 +2053,9 @@ impl<'a> Engine<'a> {
         Some(out)
     }
 
-    /// Each parameter written whole to a column, as `(parameter, relation, attribute)`: the
-    /// columns whose CHECKs may type it ([`Engine::checks`]).
-    fn written_columns(&self, parsed: Option<&Parsed>, relations: &[String]) -> Lazy<Vec<(i32, u32, i32)>> {
-        parsed.map_or(Some(Vec::new()), |p| self.columns_of(&p.filled, relations))
-    }
-
-    /// The columns each of `filled`'s parameters is written to, as `(parameter, relation,
-    /// attribute)`: the relation as the statement names it, and the column by name or place.
-    fn columns_of(&self, filled: &[(i32, String, analyze::Filled)], relations: &[String]) -> Lazy<Vec<(i32, u32, i32)>> {
+    /// Resolve a parameter's destination by name or place. Keep its event with it
+    /// even when some other assignment's column cannot be resolved.
+    fn columns_of(&self, filled: &[(i32, String, analyze::Filled)], relations: &[String], events: Option<&[u32]>) -> Lazy<Vec<WrittenColumn>> {
         if filled.is_empty() {
             return Some(Vec::new());
         }
@@ -2059,14 +2063,14 @@ impl<'a> Engine<'a> {
         let columns = self.columns_by_name.borrow();
         let oids = self.oids_by_name.borrow();
         let mut out = Vec::new();
-        for (n, relation, column) in filled {
+        for (i, (n, relation, column)) in filled.iter().enumerate() {
             let (Some(known), Some(oid)) = (columns.get(relation), oids.get(relation)) else { continue };
             let attnum = match column {
                 analyze::Filled::Name(name) => known.iter().find(|(_, (c, _))| c == name).map(|(a, _)| *a),
                 analyze::Filled::Position(i) => known.keys().nth(*i).copied(),
             };
             if let Some(attnum) = attnum {
-                out.push((*n, *oid, attnum));
+                out.push(WrittenColumn { param: *n, relation: *oid, attribute: attnum, event: events.map_or(0, |events| events[i]) });
             }
         }
         Some(out)
@@ -2763,12 +2767,17 @@ impl<'a> Engine<'a> {
         // A host that answers without the INSTEAD rules' column is read by the rules' one, and
         // one without that reports none: every write is then taken as one a rule may take over,
         // and so is every write where the catalog did not answer.
-        let ruled = |name: &str, events: u32| match &rules {
-            Ok(rows) => rows.iter().any(|row| row.first().and_then(as_str) == Some(name) && row.get(5).or(row.get(2)).map_or(Some(events), as_u32).unwrap_or(0) & events != 0),
-            Err(_) => true,
+        let redirected = |name: &str| match &rules {
+            Ok(rows) => rows.iter().filter(|row| row.first().and_then(as_str) == Some(name))
+                .fold(0, |mask, row| mask | row.get(5).or(row.get(2)).map_or(Some(events), as_u32).unwrap_or(0)),
+            Err(_) => events,
         };
         let (oids, views) = (self.oids_by_name.borrow(), self.views.borrow());
-        let targets: HashSet<u32> = parsed.write_set.iter().filter_map(|name| Some((name, *oids.get(name)?))).filter(|(name, oid)| (views.contains_key(oid) && !plain_delete) || ruled(name.as_str(), events)).map(|(_, oid)| oid).collect();
+        let targets = parsed.write_set.iter().filter_map(|name| {
+            let oid = *oids.get(name)?;
+            let mask = if views.contains_key(&oid) && !plain_delete { events } else { redirected(name) & events };
+            (mask != 0).then_some((oid, mask))
+        }).collect();
         // The statement's own target, under an INSTEAD rule on the statement's own event.
         let own = match parsed.statement {
             "insert" => cardinality::TRIGGER_ROW_INSERT,
@@ -2776,7 +2785,7 @@ impl<'a> Engine<'a> {
             "delete" => cardinality::TRIGGER_ROW_DELETE,
             _ => 0,
         } as u32;
-        let taken_over = own != 0 && returning::target(sql).is_some_and(|name| ruled(&name, own));
+        let taken_over = own != 0 && returning::target(sql).is_some_and(|name| redirected(&name) & own != 0);
         Some(Some(WrittenRows { targets, taken_over }))
     }
 

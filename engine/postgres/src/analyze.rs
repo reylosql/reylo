@@ -23,6 +23,14 @@ pub enum Filled {
     Position(usize),
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Writes {
+    pub parts: Vec<PartialWrite>,
+    /// The rewrite event of each assignment in Analysis::bare, in the same order.
+    /// A WITH query can write the same table as the outer statement, by another event.
+    pub events: Vec<u32>,
+}
+
 /// A bare parameter assigned to part of a column. Only the destination
 /// part's nullability applies, never the column's key or value constraints.
 #[derive(Debug, Clone)]
@@ -190,12 +198,12 @@ pub fn too_deep_note() -> String {
 
 /// Analyze one rewritten statement (placeholders already `$n`).
 pub fn analyze(sql: &str) -> Result<Analysis, AnalyzeError> {
-    with_parts(sql).map(|(analysis, _)| analysis)
+    with_writes(sql).map(|(analysis, _)| analysis)
 }
 
-type Parsed = (Analysis, Vec<PartialWrite>);
+type Parsed = (Analysis, Writes);
 
-pub(crate) fn with_parts(sql: &str) -> Result<Parsed, AnalyzeError> {
+pub(crate) fn with_writes(sql: &str) -> Result<Parsed, AnalyzeError> {
     crate::stack::kept(&ANALYZED, sql, || crate::stack::run(|| analyze_here(sql)))
 }
 
@@ -257,7 +265,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
     let mut changes_keys = false;
     let mut filled: Vec<(i32, String, Filled)> = Vec::new();
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
-    let mut parts = Vec::new();
+    let mut assignments = Writes::default();
     let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
     let mut written_at: Vec<usize> = Vec::new();
@@ -366,7 +374,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
                         let Some(name) = rt.get("name").and_then(Value::as_str) else { return };
                         if let Some(items) = rt.get("indirection").and_then(Value::as_array).filter(|items| !items.is_empty()) {
                             if bare_param_number(val).is_some() {
-                                parts.push(PartialWrite { param: n, relation: relation.to_string(), column: name.to_string(), path: part_path(items), reach });
+                                assignments.parts.push(PartialWrite { param: n, relation: relation.to_string(), column: name.to_string(), path: part_path(items), reach });
                             }
                             return;
                         }
@@ -376,6 +384,10 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
                 let entry = (n, relation.to_string(), column);
                 if bare_param_number(val).is_some() {
                     bare.push(entry.clone());
+                    assignments.events.push(match kind {
+                        Write::Update => crate::cardinality::TRIGGER_ROW_UPDATE,
+                        Write::Insert | Write::Select => crate::cardinality::TRIGGER_ROW_INSERT,
+                    } as u32);
                 }
                 if reach == Reach::All {
                     inherited_fills.push(entry.clone());
@@ -625,7 +637,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
         has_set_op,
         has_grouping_sets,
         nested_writes: writes > usize::from(statement != "select"),
-    }, parts))
+    }, assignments))
 }
 
 impl Analysis {
@@ -1212,14 +1224,14 @@ mod tests {
             "INSERT INTO t DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET doc['key'] = $1, pair.x = $2",
             "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET doc['key'] = $1 WHEN NOT MATCHED THEN INSERT (pair.x) VALUES ($2)",
         ] {
-            let (a, parts) = with_parts(sql).unwrap();
+            let (a, Writes { parts, .. }) = with_writes(sql).unwrap();
             assert!(a.filled.is_empty() && a.bare.is_empty() && a.selected.is_empty() && a.inherited_fills.is_empty(), "{sql}");
             assert_eq!(parts.len(), 2, "{sql}");
             assert_eq!(parts[0].path, [Part::Element], "{sql}");
             assert_eq!(parts[1].path, [Part::Field("x".into())], "{sql}");
             assert_eq!(converted_at(sql).unwrap(), sql.match_indices('$').map(|(i, _)| i).collect::<Vec<_>>(), "{sql}");
         }
-        let (_, parts) = with_parts("UPDATE t SET points[1][2].x = $1, a[1:2] = $2, b[1] = $3::text").unwrap();
+        let (_, Writes { parts, .. }) = with_writes("UPDATE t SET points[1][2].x = $1, a[1:2] = $2, b[1] = $3::text").unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].path, [Part::Element, Part::Field("x".into())]);
         assert_eq!(parts[1].path, [Part::Other]);

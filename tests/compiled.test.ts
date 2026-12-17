@@ -171,6 +171,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     create table events(id integer primary key) partition by range(id);
     create table recent partition of events default;
     create table follows(id smallint not null references authors);
+    create rule keep_follow as on delete to follows do instead nothing;
     create table handles(id text primary key);
     create table tags(id varchar(20) primary key);
     create table subscriptions(handle varchar(8) not null references handles, tag text not null references tags);
@@ -193,6 +194,10 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "through_view.sql": "insert into names(id) values (:id) returning id",
       "redirect.sql": "insert into redirected(id) values (:id) returning *",
       "not_redirected.sql": "delete from redirected where id=:id returning id",
+      "redirect_inner.sql": "with sent as (insert into redirected values (:sent)) update redirected set id=:kept returning id",
+      "redirect_outer.sql": "with edited as (update only redirected set id=:kept) insert into redirected select :sent returning id",
+      "redirect_shared.sql": "with sent as (insert into redirected values (:id)) update redirected set id=:id",
+      "follow_cte.sql": "with logged as (insert into copies values (5)) update follows set id=:id returning id",
       "multiple.sql": "select x from links where x=:x",
       "pending.sql": "select x from pending where x=:x",
       "shared.sql": "select id from shared where id=:x",
@@ -302,6 +307,11 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       assert.ok(text.includes("export type Params = { id: number };"), text);
       assert.ok(text.includes("export type Row = { id: number | null };"), text);
     }
+    const redirected = 'Id<number, "public.redirected.id">';
+    assert.ok(files["redirect_inner.sql"]!.includes(`export type Params = { sent: number; kept: ${redirected} };`), files["redirect_inner.sql"]!);
+    assert.ok(files["redirect_outer.sql"]!.includes(`export type Params = { kept: ${redirected}; sent: number };`), files["redirect_outer.sql"]!);
+    assert.ok(files["redirect_shared.sql"]!.includes("export type Params = { id: number };"), files["redirect_shared.sql"]!);
+    assert.ok(files["follow_cte.sql"]!.includes(`export type Params = { id: ${author} };`), files["follow_cte.sql"]!);
     for (const file of ["mixed", "cast", "view", "multiple", "pending", "shared", "derived", "expand", "conflict", "shadow", "merged", "hidden", "shift", "recent", "inherited", "source", "converted", "codes"]) {
       assert.doesNotMatch(files[file + ".sql"]!, /Id</, file);
     }
@@ -309,7 +319,7 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     for (const [file, id] of Object.entries({
       qualified: post, with: post, beside: post, using: post, on: post, nested: post, schemas: post,
       archive: 'Id<number, "archive.posts.id">', path: post, target: post, separate: post,
-      not_redirected: 'Id<number, "public.redirected.id">',
+      not_redirected: redirected,
       events: event, attendees: event, follows: author, star: author,
       varchar: handle, text: tag, tags: tag,
     })) {
