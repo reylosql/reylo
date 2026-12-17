@@ -1,0 +1,850 @@
+# MySQL
+
+> How Reylo infers types from SQL queries on MySQL. Each column's type in TypeScript, null values, row counts, parameters, drivers and limits.
+
+[Reylo](https://reylo.dev/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+
+| | |
+| --- | --- |
+| MySQL versions | 8.0.38 or later; tested on 8.0.38 and 8.4 |
+| Connection | A `mysql://` URL in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
+| Drivers | `mysql2`, `mariadb`, PlanetScale and `Bun.sql`, Drizzle over `mysql2` or PlanetScale, Knex over `mysql2` or `mariadb`, and Effect over `@effect/sql-mysql2` ([Drivers](https://reylo.dev/docs/mysql#drivers)) |
+| Type checking | Reylo's engine connects to MySQL itself, so your project needs no driver for it |
+| Migrations | Declarative `schema.sql` diffing, lock and table-copy guards, shadow-DB dry runs, and programmatic `migrate(pool)` ([MySQL migrations](https://reylo.dev/docs/migrate/mysql)) |
+
+```sql
+create table users (
+  id int auto_increment primary key,
+  name varchar(100) not null,
+  email varchar(255) unique,
+  role enum('admin', 'member') not null default 'member',
+  active boolean not null default true,
+  created_at datetime(3) not null default (utc_timestamp(3))
+);
+
+create table orders (
+  id bigint auto_increment primary key,
+  user_id int not null,
+  total decimal(12, 2) not null,
+  placed_at datetime(6) not null default (utc_timestamp(6)),
+  ships_on date,
+  receipt blob,
+  foreign key (user_id) references users (id)
+);
+
+create table events (
+  id int auto_increment primary key,
+  kind varchar(10) not null,
+  payload json not null check (json_schema_valid('{
+    "type": "object",
+    "properties": {
+      "x": { "type": "integer" },
+      "code": { "type": "string" }
+    },
+    "required": ["x"]
+  }', payload))
+);
+```
+
+## Where types come from
+
+Reylo types each query from MySQL's own analysis of it.
+
+Reylo sends each query to your live database [prepared](https://dev.mysql.com/doc/refman/8.4/en/sql-prepared-statements.html) to read MySQL's parameter and column types. It then infers parameter nullability, row counts and built JSON shapes.
+
+## Data types
+
+Each MySQL type has one TypeScript type.
+
+**TypeScript**
+
+In TypeScript, `.run()` returns the same value for a type on every driver. The exceptions are a [`FLOAT`'s last digits](https://reylo.dev/docs/mysql#decimals) and what [`Bun.sql` loses](https://reylo.dev/docs/mysql#drivers):
+
+| SQL type | TypeScript | The value `.run()` returns |
+| --- | --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` | `2026` |
+| `BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)` | `bigint` | `9007199254740993n` |
+| `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `boolean` | `true` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` | `false` |
+| `DECIMAL`, `SUM(…)`, `AVG(…)`, `/` | `string` | `"12.50"` |
+| `FLOAT`, `DOUBLE` | `number`, but not `NaN` or an infinity | `1.1` |
+| `CHAR`, `VARCHAR`, `TEXT` | `string` | `"Ada"` |
+| `ENUM` | the union of its labels | `"member"` |
+| `SET` | a `Set` of its labels, its members in the order the column declares them | `new Set(["a", "c"])` |
+| `DATE` | `string` | `"2026-10-20"` |
+| `DATETIME`, `TIMESTAMP` | `string` | `"2026-10-20T10:00:00.123"` |
+| `TIME` | `string` | `"10:00:00"` |
+| `JSON` | `Json` | `{ a: 1 }` |
+| `JSON` a JSON Schema `CHECK` holds | what the schema admits | `{ x: 10 }` |
+| `json_object(…)`, `json_array(…)`, `json_arrayagg(…)` | the object, tuple, or array it builds | `{ total: 12.5 }` |
+| `BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1 | `Uint8Array` | `Uint8Array.of(1, 2, 255)` |
+| `GEOMETRY` | `unknown` | its bytes, a `Uint8Array` |
+| `VECTOR` | `number[]` | `[1, 2.5, -3]` |
+
+In TypeScript, each example below pairs a SQL value with the value `.run()` returns for it: `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
+
+### Integers
+
+A `BIGINT`, signed or unsigned, comes back as a JavaScript `bigint`. So do `COUNT(*)` and most integer expressions, such as `id + 1` and `length(name)`, since MySQL computes them as `BIGINT`. To get a `number`, cast to `double`:
+
+`main.ts`:
+
+```ts
+import countOrders from "./my_count_orders.sql";
+
+const counts = await countOrders.run(db);
+//    ^? const counts: {
+//           total: bigint;
+//           total_number: number;
+//       }
+```
+
+`my_count_orders.sql`:
+
+```sql
+select count(*) as total, cast(count(*) as double) as total_number
+from orders
+```
+
+When an expression's type depends on the value you pass, it's typed as every type it could be. For example, MySQL may compute `:n + 1` as a `BIGINT`, a `DOUBLE` or a `DECIMAL`, so it's `bigint | number | string`.
+
+- `CAST(1 AS SIGNED) + 1` → `2n`
+- `CAST(1.5 AS DOUBLE) + 1` → `2.5`
+- `CAST(1.5 AS DECIMAL(2,1)) + 1` → `"2.5"`
+
+### Decimals
+
+A `DECIMAL` comes back as its exact text, keeping the column's scale. So do `SUM(…)`, `AVG(…)` and division, since MySQL computes them as `DECIMAL`: `sum(total)` returns `"19.75"`, and `id / 2` returns `"0.5000"`.
+
+A `FLOAT` is a 32-bit float. On `mysql2` and `mariadb` 3 it comes back as its exact value. PlanetScale, `Bun.sql` and `mariadb` 2 may round it to its shorter text, such as `1.1`, and so does any driver through Hyperdrive. A `DOUBLE` is the same on every driver.
+
+- `CAST(1.1 AS FLOAT)` → `1.100000023841858`
+- `CAST(1.1 AS DOUBLE)` → `1.1`
+
+### Dates and times
+
+No value comes back as a `Date`. Each is the text MySQL writes, with a `T` between the date and the time:
+
+`main.ts`:
+
+```ts
+import orderDates from "./my_order_dates.sql";
+
+const order = await orderDates.run(db, { id: 1 });
+//    ^? const order: {
+//           placed_at: string;
+//           ships_on: string | null;
+//       } | null
+```
+
+`my_order_dates.sql`:
+
+```sql
+select placed_at, ships_on from orders where id = :id
+```
+
+If your runtime has `Temporal`, read the value with `Temporal.PlainDateTime.from()`.
+
+**Fractions of a second**
+
+A value has as many fraction digits as its type. A `DATETIME(3)` always has three, and a `DATETIME` has none.
+
+- `CAST('2026-10-20 10:00:00.123456' AS DATETIME(6))` → `"2026-10-20T10:00:00.123456"`
+- `CAST('2026-10-20 10:00:00' AS DATETIME(3))` → `"2026-10-20T10:00:00.000"`
+- `CAST('2026-10-20 10:00:00' AS DATETIME)` → `"2026-10-20T10:00:00"`
+
+- **A `TIMESTAMP`'s zone.** MySQL returns a `TIMESTAMP` in the session's `time_zone`, which Reylo can't know, so the text has no zone. To read UTC, run `set time_zone = '+00:00'` on the connection. Or store UTC in a `DATETIME` with `utc_timestamp()`, as the schema above does.
+- **Year 0000.** MySQL's default `sql_mode` refuses `0000-00-00`, but stores a date in year 0000, and date arithmetic reaches one: `last_day('0000-02-01')` is `"0000-02-28"`. So a `DATE`'s and a `DATETIME`'s [type descriptors](https://reylo.dev/docs/typedefs) start at 0000-01-01.
+
+### Truth values
+
+MySQL has no boolean type: a `BOOLEAN` column is a `TINYINT(1)`, and a comparison returns 1 or 0. Reylo types `TINYINT(1)` and `BIT(1)` columns as `boolean`, and every comparison your query makes:
+
+`main.ts`:
+
+```ts
+import userFlags from "./my_user_flags.sql";
+
+const rows = await userFlags.run(db);
+//    ^? const rows: {
+//           id: number;
+//           active: boolean;
+//           is_admin: boolean;
+//       }[]
+```
+
+`my_user_flags.sql`:
+
+```sql
+select id, active, role = 'admin' as is_admin from users
+```
+
+How MySQL counts a boolean:
+
+**What counts**
+
+Comparisons and logical operators are typed `boolean`:
+
+```sql
+= <> < > in between like regexp exists
+is not and or xor || true false
+-- and a case, if, coalesce, ifnull, nullif or subquery of them
+```
+
+The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONCAT`.
+
+- `'Ada' LIKE 'B%'` → `false`
+- `IF(1 = 1, TRUE, FALSE)` → `true`
+
+**Where MySQL hides the column**
+
+A boolean column stays `boolean` through a subquery in `from` or a `with` query. It becomes a number where MySQL hides the column, such as through a view or in `max(active)`.
+
+- `TRUE + 0` → `1n`
+- `max(1 = 1)` → `1n`
+- `(SELECT b FROM (SELECT 1 = 1 AS b) d)` → `1n`
+
+- **Values other than 0 and 1.** A `TINYINT(1)` can hold any number from −128 to 127. Reylo reads 0 and 1 as `false` and `true`, and throws an error naming the column for any other value. Store only 0 or 1, or read the number with `active + 0`.
+
+### JSON
+
+A `JSON` column is typed `Json`, any JSON value. A `JSON_SCHEMA_VALID` check narrows it, and so does JSON your query builds. Reylo exports the type:
+
+```ts
+type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
+```
+
+A constrained column gets its schema's type:
+
+`main.ts`:
+
+```ts
+import events from "./my_events.sql";
+
+const rows = await events.run(db);
+//    ^? const rows: {
+//           kind: string;
+//           payload: {
+//               x: number;
+//               code?: string;
+//           };
+//       }[]
+```
+
+`my_events.sql`:
+
+```sql
+select kind, payload from events
+```
+
+JSON your query builds with `json_object`, `json_array`, and `json_arrayagg` is typed from what you put in it:
+
+`main.ts`:
+
+```ts
+import orderSummaries from "./my_order_summaries.sql";
+
+const rows = await orderSummaries.run(db);
+//    ^? const rows: {
+//           name: string;
+//           summary: {
+//               total: string;
+//               placed_at: string;
+//           };
+//       }[]
+```
+
+`my_order_summaries.sql`:
+
+```sql
+select u.name,
+  json_object('total', o.total, 'placed_at', o.placed_at) as summary
+from orders o
+join users u on u.id = o.user_id
+```
+
+Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `group by 1` or by an alias gives such an object `Json` values. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
+
+A schema's type carries through `json_arrayagg`:
+
+`main.ts`:
+
+```ts
+import eventsByKind from "./my_events_by_kind.sql";
+
+const groups = await eventsByKind.run(db);
+//    ^? const groups: {
+//           kind: string;
+//           payloads: {
+//               x: number;
+//               code?: string;
+//           }[];
+//       }[]
+```
+
+`my_events_by_kind.sql`:
+
+```sql
+select kind, json_arrayagg(payload) as payloads
+from events
+group by kind
+```
+
+What changes inside JSON:
+
+**Values inside a document**
+
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+
+- `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
+- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
+- `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
+- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
+- `json_object('b', 1 = 1)` → `{ b: true }`
+- `json_object('b', max(1 = 1))` → `{ b: 1 }`
+
+MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
+
+| Value | Inside JSON |
+| --- | --- |
+| `TIME` of 32 hours or more | hours modulo 32 before MySQL 9.5.0, including 8.0 and 8.4; use `CAST(t AS CHAR)` |
+| `AVG()` of exact values | 9 truncated fraction digits instead of the column's scale, as `/` was before 9.3.0 |
+| `GEOMETRY` | GeoJSON with no SRID before 9.5.0; from 9.5.0, a `crs` member such as `"urn:ogc:def:crs:EPSG::3857"` |
+
+What MySQL 8.4 returns for `TIME` and `AVG()`:
+
+- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
+- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
+
+**UTF-16 and UTF-32 text**
+
+MySQL writes text in `utf16`, `utf16le`, `utf32`, or `ucs2` into JSON as its bytes. Reylo refuses such text inside built JSON wherever it comes from: a `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, or `SET` column, a view, or an expression. The error names the column that holds the document and suggests converting it to `utf8mb4`:
+
+- `json_object('k', CONVERT(CONVERT('Ada' USING utf16) USING utf8mb4))` → `{ k: "Ada" }`
+
+**Where a schema's type applies**
+
+A schema's type reaches the column when you select it straight from its table, and inside `json_object`, `json_array`, or `json_arrayagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
+
+MySQL:
+
+```sql
+select json_object('p', payload) as wrapped,
+  json_extract(payload, '$.x') as x
+from events
+```
+
+```ts
+// Params
+void
+// Returns
+{ wrapped: { p: { x: number; code?: string } }; x: Json }[]
+```
+
+**An empty array as a default**
+
+Over no rows, `json_arrayagg` returns `NULL`. A default of an empty array keeps the array's type:
+
+MySQL:
+
+```sql
+select coalesce(json_arrayagg(id), json_array()) as ids
+from orders
+where user_id = :user_id
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+{ ids: number[] }
+```
+
+MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`, `if`, `prefixItems` and `contains` don't narrow the type.
+
+### Enums and sets
+
+An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them.
+
+MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
+
+- `'c,a,a'` in a `SET('a', 'b', 'c')` column → `new Set([ "a", "c" ])`
+- `''` in the same column → `new Set()`
+
+MySQL stores `''` in an `ENUM` for a value it doesn't list, under `INSERT IGNORE` or outside strict mode. Calling `.run()` on such a row throws, naming the column. Select `nullif(column, '')` to read it.
+
+### Vectors
+
+A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vector parameter takes a `number[]`, and rejects `NaN` and infinities before the query runs.
+
+- `STRING_TO_VECTOR('[1, 2.5, 0.1]')` → `[1, 2.5, 0.10000000149011612]`
+
+## Nullability
+
+Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs/inference#left-joins). On MySQL:
+
+- **The server's flags.** Reylo starts from whether MySQL reports each column `NOT NULL`. MySQL is cautious with string and date functions, most casts and division, which stay nullable even over a `NOT NULL` column: `length(name)` is never null, and `upper(name)` can be.
+- **Tests through `coalesce`, `ifnull` and `<=>`** don't make their column non-null, and neither does a test under an `or` that tests another column.
+- **`bit_and`, `bit_or` and `bit_xor`** are never null, even over no rows. Neither are `json_arrayagg` and `json_objectagg` over a window.
+- **Aggregates over non-empty groups.** Outside `with rollup`, `json_arrayagg` and `json_objectagg` infer non-null whenever every group holds a row. So do `sum`, `avg`, `min`, and `max` when their argument is non-null, as columns or inside built JSON. That holds under a plain `group by`, with no `where` over no `from` (or `from dual`), or under a `having` requiring a row (such as `having count(*) > 0` or `having max(x) > 0`). When `having` requires a non-null value for a column expression, `sum`, `avg`, `min`, and `max` infer non-null even on a nullable column: `select store, sum(amt) as total from sales group by store having count(amt) > 0` infers a non-null `total`.
+- **`WITH ROLLUP`** adds summary rows whose grouped columns are `NULL`, so their types include `null`. So does every JSON value the query builds outside an aggregate, and a window reads those rows too, as in `json_arrayagg(id) over ()`.
+- **An aggregate in a subquery that reads only the outer query's columns** aggregates the outer query. An example is `count(u.name)` in `(select count(u.name) from posts)`. The outer query then returns one row even where it reads none.
+- **Testing a computed column from a derived table, `with` query, or view that MySQL merges** makes the outer-joined table non-null only if the expression is `NULL` whenever one of the table's own columns is. Otherwise it can keep its value on unmatched rows in `where` or an inner join's `on`. An example is `where p.m is not null` over `left join (select user_id, 1 + 1 as m from posts) p`. Expressions like `user_id + 1` and `length(title)` count, while `1 + 1`, `id is null`, and `coalesce(at, '2020-01-01')` don't. MySQL materializes tables with `distinct`, `group by`, an aggregate, or `limit`, so tests on them still apply.
+- **Testing a merged column that uses a subquery or `@variable`.** MySQL evaluates a merged column wherever it's read. So `where d.m is not null` or `having count(d.m) > 0` makes it non-null only if both reads return the same value. A test doesn't narrow a column using a scalar, `exists`, or `in` subquery that calls `rand()` or a non-built-in function. The same holds if that subquery reads a merged column that doesn't narrow, or a varying `with` query or view. A column reading `@x` stays nullable after a test, since the statement can change a user variable between reads. Ordinary correlated subqueries still narrow: `(select title from posts p where p.user_id = u.id order by p.id desc limit 1) as latest` is non-null after `where d.latest is not null`.
+
+To say a value is never null, write `coalesce(x, …)` or `ifnull(x, …)`. Outside the cases above, `where x is not null` works too.
+
+## Cardinality
+
+Reylo infers [how many rows](https://reylo.dev/docs/inference#unique-keys) a query returns. On MySQL:
+
+- **A write returns nothing.** MySQL has no `returning`, so every write is `void`, as is `select … into @variable`.
+- **`values row(…)`** of one row returns that row.
+- **A key matches exactly or not at all.** It doesn't count where MySQL compares loosely:
+  - under a collation it picks, as beside a `cast(… as char)`
+  - as doubles, such as a string beside a number, or a `float` or number MySQL computes as a double (`'1' + 0`, `cast(… as double)`) beside a `bigint`, a `decimal` over 15 digits or a `bit` over 53 bits
+  - in an outer join's `on`, or a subquery in `from` that MySQL merges onto its nullable side, for a placeholder or a literal like `1e0` beside a `bigint` or a `decimal` over 15 digits
+  - on a `bit` over 53 bits, or a key a subquery in `from` computes (`coalesce(parent_id, id)`), beside a placeholder
+  - on a `datetime(2)` to `datetime(6)` beside a number
+  - on a `TIMESTAMP`, which two instants share when clocks go back
+  - on a spatial or `JSON` column, which MySQL doesn't convert a value to
+  - after a `union`, `intersect` or `except` converts it to the other side's type or collation
+  - under `WITH ROLLUP`
+- **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: MySQL names the column by that text, which a driver that writes values into the statement fills in. Name it with `as`.
+
+To read a new row's id, select `last_insert_id()` on the connection that ran the insert:
+
+`main.ts`:
+
+```ts
+import mysql from "mysql2/promise";
+import lastInsertId from "./my_last_insert_id.sql";
+
+const db = mysql.createPool(process.env.DATABASE_URL!);
+const conn = await db.getConnection();
+// … run an insert on conn, then:
+const { id } = await lastInsertId.run(conn);
+//      ^? const id: bigint
+conn.release();
+```
+
+`my_last_insert_id.sql`:
+
+```sql
+select last_insert_id() as id
+```
+
+## Parameters
+
+Parameters are non-null by default and bound to the types inferred from how the query uses them.
+
+### Placeholders
+
+Write parameters as `:name`, and pass `.run()` an object with those names. You can use MySQL's `?` instead, but not both in one query. Then `.run()` takes an object keyed by number, `{ 1: 42 }`.
+
+### What a parameter takes
+
+A parameter accepts the same values `.run()` returns for its type. You can pass a row straight into the next query:
+
+| SQL type | A parameter takes |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` |
+| A `BIGINT` column | `number`, `bigint` or a string of digits |
+| A `TINYINT(1)` or `BIT(1)` column | `boolean` or `number` |
+| `DECIMAL` | `string` |
+| `FLOAT`, `DOUBLE` | `number` |
+| `CHAR`, `VARCHAR`, `TEXT` | `string` |
+| An `ENUM` column | the union of its labels |
+| A `SET` column | a `Set` of its labels |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` | `string` |
+| `JSON` | any value `JSON.stringify` writes, such as a `Date` inside an object, but no `NaN` or infinity |
+| `BINARY`, `VARBINARY`, `BLOB` | `Uint8Array` |
+| `VECTOR` | `number[]` |
+
+How each type comes back:
+
+**Integers**
+
+MySQL reports every integer parameter other than `YEAR` as a `BIGINT`. So Reylo types it from the column it's compared with or written to, and types a `YEAR` parameter as `YEAR` (`number` in TypeScript). Elsewhere it uses MySQL's type, as for `limit`:
+
+MySQL:
+
+```sql
+select name
+from users
+where id > :after
+limit :n
+```
+
+```ts
+// Params
+{ after: number; n: number }
+// Returns
+{ name: string }[]
+```
+
+**Dates and times**
+
+A date or time parameter takes the text, never a `Date`, since drivers convert a `Date` in different time zones:
+
+`main.ts`:
+
+```ts
+import ordersSince from "./my_orders_since.sql";
+
+await ordersSince.run(db, { since: "2026-10-12 19:06:48" });
+```
+
+`my_orders_since.sql`:
+
+```sql
+select id from orders where placed_at > :since
+```
+
+A `BINARY`, `VARBINARY` or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.
+
+- A JSON parameter is sent as JSON, so a string is stored as a JSON string: `'{"a":1}'` becomes `"{\"a\":1}"`.
+- MySQL reads JSON as a document only when written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. So the query is a type error until you cast the parameter: `:name::json`.
+- Where the query takes no null for a JSON parameter, `null` is JSON's `null`. To keep `doc` for `null`, write `coalesce(:doc::nullable(json), doc)`.
+
+### Parameters that may be null
+
+A parameter accepts `null` in two places. Such a parameter is optional in `.run()`, and leaving it out passes `null`.
+
+**Cast to `nullable(…)`**
+
+A cast to `nullable(type)` makes the parameter that type or `null`.
+
+MySQL:
+
+```sql
+select id, name
+from users
+where role = coalesce(:role::nullable(text), role)
+```
+
+```ts
+// Params
+{ role?: string | null }
+// Returns
+{ id: number; name: string }[]
+```
+
+**Written to a nullable column**
+
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL` or a `check (… is not null)` covers it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
+
+MySQL:
+
+```sql
+insert into orders (user_id, total, ships_on)
+values (:user_id, :total, :ships_on)
+```
+
+```ts
+// Params
+{ user_id: number; total: string; ships_on?: string | null }
+// Returns
+void
+```
+
+Any other cast sets the parameter's whole type, so `:email::text` never accepts `null`. Neither `coalesce` nor a null test makes a parameter nullable. A `nullable(…)` parameter written to a column that refuses `null` is an error.
+
+### Casts
+
+MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also checks your value against the type before the query runs. MySQL's `CAST` would silently turn a bad value into 0 or `NULL`. MySQL's own `cast(:p as …)` works too.
+
+| You write | MySQL runs |
+| --- | --- |
+| `::int`, `::bigint`, `::smallint` | `CAST(? AS SIGNED)` |
+| `::int unsigned` | `CAST(? AS UNSIGNED)` |
+| `::numeric(10,2)`, `::decimal(10,2)` | `CAST(? AS DECIMAL(10,2))` |
+| `::real`, `::double precision` | `CAST(? AS FLOAT)`, `CAST(? AS DOUBLE)` |
+| `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
+| `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(? AS TIME)`, `CAST(? AS DATETIME(6))` |
+| `::json` | `CAST(? AS JSON)` |
+| `::bytea`, `::blob` | `CAST(? AS BINARY)` |
+| `::int` in `limit` or `offset` | `?`, since MySQL takes only a bare value there |
+| `::timestamptz`, `::boolean` | An error: MySQL has neither type |
+
+The check rejects an integer out of range, a decimal with too many digits, and a date that doesn't exist.
+
+A `json_table` text column takes the connection's collation, and each driver sets its own. Unless a statement only returns, inserts or counts its values, or puts them in JSON, name its collation:
+
+```sql
+select u.id from users u
+join json_table(:names::json, '$[*]' columns (
+  name varchar(40) collate utf8mb4_0900_ai_ci path '$'
+)) as j on j.name = u.name
+```
+
+Without one, the type check refuses the statement. An `enum` or `set` column always names one, since its labels are matched in that collation.
+
+A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
+
+## Database errors
+
+With [`.try()`](https://reylo.dev/docs/typescript#try), an error MySQL raised comes back as `{ error }`, with the same fields on every driver:
+
+| Field | What it holds |
+| --- | --- |
+| `errno` | The error's number, as `1062` |
+| `sqlState` | The SQLSTATE, as `"23000"` |
+| `message` | The server's message |
+| `key` | On a duplicate entry, the key as the message names it, as `users.email` |
+| `constraint` | On a foreign key or a check the row fails, the constraint |
+| `table` | On a foreign key the row fails, the table it belongs to |
+| `column` | On a null, a missing value, or a value too long or out of range, the column |
+
+An error's name is `mysqlErrors[errno]`, imported from `reylo`, from MySQL's own list. MySQL names a key, a constraint or a column only in its message. Reylo reads it in English, so with another `lc_messages` language those fields are `undefined`.
+
+When the query fires no trigger and calls only MySQL's own functions, its error type is narrowed. A duplicate entry names only the unique keys of the tables it writes. Other errors name only their constraints and columns. A value too long or out of range may still name any column.
+
+## Drivers
+
+Reylo decodes its query results itself, so your client's options don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
+
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). MySQL drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript#cancellation) before sending only; running queries finish normally.
+
+Each example below runs this query:
+
+```sql
+select id, name, email from users where id = :id
+```
+
+### `mysql2`
+
+Pass a pool or a connection, from either API. A connection taken from a pool can run a transaction:
+
+`main.ts`:
+
+```ts
+import mysql from "mysql2/promise";
+import mysqlCallbacks from "mysql2";
+import getUser from "./my_get_user.sql";
+
+const db = mysql.createPool(process.env.DATABASE_URL!);
+const user = await getUser.run(db, { id: 1 });
+
+const conn = await db.getConnection();
+await conn.beginTransaction();
+await getUser.run(conn, { id: 1 });
+await conn.commit();
+conn.release();
+
+const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL!);
+await getUser.run(callbackPool, { id: 1 });
+```
+
+Reylo runs each query through `mysql2`'s `execute()`, which prepares it first. Where the server refuses prepared statements, as Hyperdrive does, Reylo writes the values into the statement and uses `query()`:
+
+- A `FLOAT` column comes back with the 6 significant digits MySQL sends as text, so `1.100000023841858` reads as `1.1`.
+- A custom `queryFormat` is refused there, since it would rewrite each statement. So is a non-ASCII value where the connection or the session reads text in a charset other than UTF-8, as after `SET NAMES`.
+
+Before `mysql2` 3.23.4, a `TIME` fraction loses its leading zeros, so `12:00:00.05` comes back as `12:00:00.500000`. Use 3.23.4 or later.
+
+Over `execute()`, `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends such a value as text, MySQL can't read it into a `BIT` accurately. For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
+
+### `mariadb`
+
+The `mariadb` driver works with a MySQL server. The type check refuses a MariaDB server. It takes only a `mariadb://` URL, which Reylo reads as MySQL. Pass a pool or a connection, from either API. A connection taken from a pool can run a transaction:
+
+`main.ts`:
+
+```ts
+import mariadb from "mariadb";
+import mariadbCallbacks from "mariadb/callback";
+import getUser from "./my_get_user.sql";
+
+const db = mariadb.createPool(process.env.DATABASE_URL!);
+const user = await getUser.run(db, { id: 1 });
+
+const conn = await db.getConnection();
+await conn.beginTransaction();
+await getUser.run(conn, { id: 1 });
+await conn.commit();
+await conn.release();
+
+const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL!);
+await getUser.run(callbackPool, { id: 1 });
+```
+
+Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. The driver may send the statement a round trip after `.run()` is called, so await `.run()` before the connection's own `commit()` or `rollback()`.
+
+It also works through Cloudflare Hyperdrive, in a Worker with Node's APIs. Hyperdrive refuses prepared statements, so Reylo uses `query()` there. Connect it with the fields of the binding:
+
+`worker.ts`:
+
+```ts
+import mariadb from "mariadb";
+import getUser from "./my_get_user.sql";
+
+export default {
+  async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }) {
+    const { host, port, user, password, database } = env.HYPERDRIVE;
+    const conn = await mariadb.createConnection({ host, port, user, password, database });
+    const row = await getUser.run(conn, { id: 1 });
+    await conn.end();
+    return Response.json(row);
+  },
+};
+```
+
+Through `query()`, as there and on `mariadb` 2, Reylo writes each value into the statement itself and hands the finished SQL to the driver. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
+
+- A non-ASCII value where the driver or the session uses a charset other than UTF-8.
+- An array, or a hand-written query without `marks`.
+
+### PlanetScale
+
+Pass a connection, or the transaction it hands its callback:
+
+`main.ts`:
+
+```ts
+import { connect } from "@planetscale/database";
+import getUser from "./my_get_user.sql";
+
+const db = connect({ url: process.env.DATABASE_URL! });
+const user = await getUser.run(db, { id: 1 });
+
+await db.transaction((tx) => getUser.run(tx, { id: 1 }));
+```
+
+Use `@planetscale/database` 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
+
+The driver finds the placeholders itself. So a statement whose strings `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` read otherwise is refused where the server Reylo read it on has either. So is an array, which the driver writes as a list of values.
+
+### `Bun.sql`
+
+Pass the client, or a transaction, savepoint or reserved connection taken from it:
+
+`main.ts`:
+
+```ts
+import { SQL } from "bun";
+import getUser from "./my_get_user.sql";
+
+const db = new SQL(process.env.DATABASE_URL!);
+const user = await getUser.run(db, { id: 1 });
+
+await db.begin(async (tx) => {
+  await getUser.run(tx, { id: 1 });
+  await tx.savepoint((sp) => getUser.run(sp, { id: 1 }));
+});
+
+const reserved = await db.reserve();
+await getUser.run(reserved, { id: 1 });
+reserved.release();
+```
+
+Bun loses the microseconds of a `DATETIME` before Reylo sees them. Before Bun 1.4.4, it also drops all-zero and `TIME` fractions, and can return a `DECIMAL` as a `bigint`. Bun 1.4 can't read a `VECTOR` at all, so select `vector_to_string(v)` instead. Bun also parses JSON before Reylo sees it, so a `DECIMAL` inside JSON throws unless cast to text.
+
+### Drizzle
+
+Pass a Drizzle connection made over `mysql2` or PlanetScale, or a transaction or savepoint taken from it:
+
+`main.ts`:
+
+```ts
+import { drizzle } from "drizzle-orm/mysql2";
+import getUser from "./my_get_user.sql";
+
+const db = drizzle(process.env.DATABASE_URL!);
+const user = await getUser.run(db, { id: 1 });
+
+await db.transaction(async (tx) => {
+  await getUser.run(tx, { id: 1 });
+  await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
+});
+```
+
+### Knex
+
+Pass a Knex instance over `mysql2` or `mariadb`, or a transaction or savepoint taken from it. Each query runs on a connection from the instance's pool, or on the transaction's own:
+
+`main.ts`:
+
+```ts
+import knex from "knex";
+import getUser from "./my_get_user.sql";
+
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
+const user = await getUser.run(db, { id: 1 });
+
+await db.transaction(async (trx) => {
+  await getUser.run(trx, { id: 1 });
+  await trx.transaction((sp) => getUser.run(sp, { id: 1 }));
+});
+```
+
+An abort with `{ signal }` also stops waiting for a connection from Knex's pool.
+
+### Effect (preview)
+
+Run a query inside an Effect with `effect(query, params)` from `reylo/effect` and `@effect/sql-mysql2`. It reads the `SqlClient` from context, and runs on the active transaction inside `sql.withTransaction()`:
+
+`main.ts`:
+
+```ts
+import { Effect, Redacted } from "effect";
+import { MysqlClient } from "@effect/sql-mysql2";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import getUser from "./my_get_user.sql";
+
+const db = MysqlClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(effect(getUser, { id: 1 }));
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+Requires Effect 4.1.6 or later. Passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+
+## Migrations
+
+Model your MySQL schema in `reylo/schema.sql`, catch table-copying `ALTER` statements early, and deploy from the CLI or `mysql2`:
+
+```terminal
+$ reylo migrate init
+$ reylo migrate new add_bio
+$ reylo migrate deploy --dry-run
+```
+
+Reylo Migrate diffs MySQL schemas, flags table-copying `ALTER` statements, and deploys in strict mode ([MySQL migrations](https://reylo.dev/docs/migrate/mysql)).
+
+## Limits
+
+What Reylo can't type on MySQL, and what to do instead:
+
+| Limit | Instead |
+| --- | --- |
+| A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest` or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22, and Reylo types it `tinyint` as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
+| A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
+| The labels of an `ENUM` or a `SET` a query reads through an expression or a recursive `WITH` query, of an `ENUM` through a `UNION` with a side of another type, and of a `SET` through any `UNION`: it is typed `string`, or `Set<string>` | Select the column itself where you need the union |
+| Where in a query an error is, which MySQL doesn't say | None: the type check marks the whole query |
+| An `if` or a `case` that returns a `BIT` column, which MySQL sends as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one: it is typed `unknown` | Make the column a number first: `if(n > 0, enabled + 0, 0)` |
+| A `coalesce`, `ifnull`, `greatest`, `least` or `any_value` of `BIT` columns alone, which MySQL sends as the number's decimal digits under a `BIT` type, in a column or inside JSON: it is typed `unknown` | Make the column a number first: `coalesce(mask + 0, 0)` |
+| A `BIT` that a view, a derived table or a `WITH` query computes, which MySQL sends as bytes or as decimal digits by what computes it: read as a column, it is typed `unknown` | Make it a number where it is computed: `max(mask) + 0` |
+| A call of `md5`, `sha` or `sha1` on MySQL 9.6 and later, which moved them out of the server: a component or a function of yours answers it, so Reylo keeps MySQL's types for it | Use `sha2`, which MySQL keeps |
+| Two tables, aliases or `WITH` queries whose names differ only in case, as `t A` beside `t a`, which MySQL tells apart on Linux and not on macOS or Windows: their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
+| An integer parameter compared with a column and passed a fractional number such as `5.5`: MySQL then reads it as a `DOUBLE` in later runs of the same prepared statement, rounding values past 2^53 so a query, `update`, or `delete` can match or change the wrong row | Pass whole numbers only. For a threshold that may take a fractional value, write `> cast(:min as decimal(40, 20))` (takes a `string`) |
+| An `ENUM` or `SET` member of a `rows(…)` or `row(…)` in a `from`, whose labels differ only in case or accents, such as `enum('m', 'M')`: MySQL reads `M` as `m` when the database's collation holds them equal | Write `character set utf8mb4 binary` after the type: `enum('m', 'M') character set utf8mb4 binary` |
+| A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote, which MySQL would read from another key in some `sql_mode`s: it's an error | Rename the member, and for an insert its column |
+| A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
+| A constant column (a literal, `NULL`, a parameter, or an expression of constants) from a derived table, view, or `WITH` query, selected twice under two aliases with `DISTINCT` or `SQL_BUFFER_RESULT` (as `select distinct d.kind as a, d.kind as b from (select 'x' as kind from t) as d`). MySQL before 26.10.0 (bug 120918) names both columns `b`, so the row holds only `b` while Reylo types both | Select the column once and copy it in your code |
+| A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |
+| A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
+| A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
+| A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
+| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs/inference#bulk-inserts) |
+| A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |
+| A statement other than a query, such as `create index` or `show tables` | None: it returns nothing, or rows whose columns are all nullable, as MySQL reports |
+| `explain` and `call`, whose rows MySQL describes only once they run | None: each is an error |
+| A file of several statements, such as a migration | Put each statement in a file of its own |
+| A change to any database the type check's account can see, since a query can read another database: Reylo analyzes your queries again | Grant that account only the databases your queries read |

@@ -1,11 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pageMarkdown } from 'darjeeling/remark-sections';
-import { expandCompare } from '@/lib/compare';
-import { allPageItems, docsUrl, siteUrl } from '@/lib/layout.shared';
+import { blockId, pageMarkdown } from 'darjeeling/remark-sections';
 import { builtContent } from '@/lib/built-content';
+import { expandCompare } from '@/lib/compare';
 import { expandInferenceCards } from '@/lib/inference-card-markdown';
+import { allPageItems, docsUrl, siteUrl } from '@/lib/layout.shared';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
 import { previewInMarkdown } from '@/lib/preview-headings';
 import { expandErrors } from '@/lib/sql-errors';
@@ -75,6 +75,88 @@ function expandTypeDefs(text: string): string {
   return out;
 }
 
+const QUERY_CACHE_DIR = path.resolve('node_modules/.cache/darjeeling/queries');
+const FENCE = /^([ \t]*)```[^\n]*\n[\s\S]*?^\1```$/gm;
+const TWOSLASH_QUERY = /^([ \t]*\/\/[ \t]*)\^\?[ \t]*$/;
+
+/** Format a Twoslash `// ^?` query answer identically to Darjeeling's `remark-sections`. */
+function formatTwoslashAnswer(lead: string, shown: [string, string][]): string {
+  const indent = lead.match(/^[ \t]*/)?.[0] ?? '';
+  const under = `${indent}//${' '.repeat(lead.length - indent.length + 1)}`;
+  const lines = shown.flatMap(([variant, text]) => (shown.length > 1 && variant ? `${variant}: ${text}` : text).split('\n'));
+  return [`${lead}^? ${lines[0]}`, ...lines.slice(1).map((line) => `${under}${line}`)].join('\n');
+}
+
+/**
+ * Fill recorded Twoslash `// ^?` query results into `ts`/`tsx twoslash` blocks on the pre-expansion
+ * `builtContent` source, where `blockId()` matches what Darjeeling's `remarkQueryBlocks` recorded
+ * during `vite build`. Running after `expandInferenceCards` / `expandErrors` / `previewInMarkdown`
+ * changes the file body and misses the cache for every file that uses those components.
+ */
+function expandTwoslashQueries(text: string, sourceFile: string): string {
+  if (!text.includes('^?')) return text;
+  return text.replace(FENCE, (full, indent: string, offset: number) => {
+    const block = full.slice(indent.length);
+    if (!/^```tsx?\b[^\n]*\btwoslash\b/.test(block)) return full;
+    const unindented = indent ? block.replaceAll(`\n${indent}`, '\n') : block;
+    const newline = unindented.indexOf('\n');
+    const close = unindented.lastIndexOf('```');
+    if (newline < 0 || close <= newline) return full;
+
+    const open = unindented.slice(0, newline + 1);
+    const body = unindented.slice(newline + 1, close);
+    const cutStart = /^[\s\S]*?^\/\/ ---cut(?:-before)?---\n/m.exec(body);
+    const visibleStart = cutStart ? cutStart[0].length : 0;
+    const afterCut = body.slice(visibleStart);
+    const cutEnd = /^\/\/ ---cut-after---\n[\s\S]*$/m.exec(afterCut);
+    const visible = cutEnd ? afterCut.slice(0, cutEnd.index) : afterCut;
+    const visibleLines = visible.split('\n');
+    const queryCount = visibleLines.filter((line) => TWOSLASH_QUERY.test(line)).length;
+    if (!queryCount) return full;
+
+    const id = blockId(text, offset + indent.length, block);
+    const cacheFile = path.join(QUERY_CACHE_DIR, `${id}.json`);
+    if (!existsSync(cacheFile)) {
+      if (import.meta.env.PROD) {
+        throw new Error(`markdown: missing Twoslash query results for ${sourceFile} (block ${id})`);
+      }
+      return full;
+    }
+    const recorded = JSON.parse(readFileSync(cacheFile, 'utf8')) as Record<string, string[]>;
+    const results = Object.entries(recorded);
+    if (!results.length || !results.every(([, texts]) => texts.length === queryCount)) {
+      if (import.meta.env.PROD) {
+        throw new Error(`markdown: Twoslash query count mismatch for ${sourceFile} (block ${id}, expected ${queryCount})`);
+      }
+      return full;
+    }
+
+    let index = 0;
+    const expandedVisible = visibleLines
+      .map((line) => {
+        const lead = line.match(TWOSLASH_QUERY)?.[1];
+        if (lead === undefined) return line;
+        const i = index++;
+        const shown = new Map<string, string[]>();
+        for (const [variant, texts] of results) shown.set(texts[i]!, [...(shown.get(texts[i]!) ?? []), variant]);
+        return formatTwoslashAnswer(
+          lead,
+          [...shown].map(([ans, variants]) => [variants.filter(Boolean).join(', '), ans]),
+        );
+      })
+      .join('\n');
+
+    const suffix = cutEnd ? body.slice(visibleStart + cutEnd.index) : '';
+    const rebuilt = `${open}${body.slice(0, visibleStart)}${expandedVisible}${suffix}\`\`\``;
+    return indent
+      ? rebuilt
+          .split('\n')
+          .map((line) => (line ? indent + line : line))
+          .join('\n')
+      : rebuilt;
+  });
+}
+
 /**
  * A page of content/docs as Markdown, by its slug ('' for the main page): its files in order (a
  * page's sections are lib/page-sections.ts'), read as each heading's copy button reads its section, under
@@ -86,9 +168,10 @@ function expandTypeDefs(text: string): string {
 export async function markdownOf(slug: string): Promise<string> {
   const own = `${slug || 'index'}.mdx`;
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
-  // Each inference card with the types the page shows for it (lib/inference-card-markdown.ts), and each
-  // error example with its errors (lib/sql-errors.ts), and the comparison's marks as a table (lib/compare.ts).
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text)))))))))));
+  // Expand Twoslash `^?` answers on the pre-expansion `builtContent` text first (while `blockId()`
+  // matches Darjeeling's cache), then expand inference cards, error examples, comparison tables,
+  // and TypeDefs cards.
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text, i) => previewInMarkdown(expandTypeDefs(expandLinkCards(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(expandTwoslashQueries(builtContent(text), path.relative(process.cwd(), files[i]!))))))))))));
   const page = docsUrl(slug ? `/${slug}` : '/');
   // A preview page, whose title carries its pill on the page, says so in its title here.
   const entry = allPageItems().find((item) => item.href === page);
@@ -99,8 +182,9 @@ export async function markdownOf(slug: string): Promise<string> {
 
 /** A blog post of content/blog as Markdown, at /blog/<slug>.md, with its date and release link. */
 export async function blogMarkdownOf(slug: string, meta?: { date: string; release?: { tag: string; url: string } }): Promise<string> {
-  const raw = await readFile(path.resolve('content/blog', `${slug}.mdx`), 'utf8');
-  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(builtContent(raw)))));
+  const file = path.resolve('content/blog', `${slug}.mdx`);
+  const raw = await readFile(file, 'utf8');
+  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(expandTwoslashQueries(builtContent(raw), path.relative(process.cwd(), file))))));
   const rendered = (await pageMarkdown([expanded], { site: siteUrl, page: `/blog/${slug}` }))
     .replace(/^# "([^"\n]+)"$/m, '# $1')
     .replace(/^> "([^"\n]+)"$/m, '> $1');

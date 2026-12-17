@@ -187,6 +187,17 @@ The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [mig
 dir: db
 ```
 
+## `js.brand_ids`
+
+By default, TypeScript distinguishes [Postgres IDs](/docs/postgres#ids) by their primary key.
+
+To use plain types for both parameters and results:
+
+```yaml title=".reylo.yaml"
+js:
+  brand_ids: false
+```
+
 ## `js.drivers` [preview]
 
 The JavaScript drivers kept in bundled queries and generated files, in place of the ones Reylo detects. On SQLite, it also sets which drivers the type check prepares statements on:

@@ -1808,21 +1808,16 @@ pub(crate) fn select_text(version: i32, items: &[Node], from: &[Node], filter: O
 }
 
 /// Per target of `sql`'s select list, or of a write's RETURNING list ([`top_context`]), that is a
-/// `*`, `x.*` or `(row).*` ([`crate::infer::spreads`]): the statement selecting it alone over the
-/// statement's FROM, whose describe has as many columns as it expands to. `None` for every other
-/// target, and for one that reads a placeholder. A RETURNING list's old and new rows are read as
-/// the target relation's.
+/// `*`, `x.*` or `(row).*` ([`crate::infer::spreads`]): the statement returning it alone, whose
+/// describe has as many columns as it expands to. `None` for every other target, and for one that
+/// reads a placeholder.
 pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
     crate::stack::run(|| {
         let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
-        let version = parsed.protobuf.version;
-        let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
+        let [stmt] = parsed.protobuf.stmts.as_slice() else { return Vec::new() };
+        let Some(top) = stmt.stmt.as_deref().and_then(|n| n.node.as_ref()) else { return Vec::new() };
         let Some((targets, from, with)) = top_context(top) else { return Vec::new() };
-        // A write whose target goes by a WITH query's name: the probe would read the query.
-        if target_named_by_with(top, with) {
-            return Vec::new();
-        }
-        let rows = Rows::of(top);
+        let mut write = None;
         targets
             .iter()
             .map(|target| {
@@ -1830,8 +1825,21 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
                 // A placeholder the probe writes as an untyped NULL may resolve another overload of
                 // a call, of another width (`(f($1)).*`): such a `*`'s width is left unknown.
                 let val = rt.val.as_deref().filter(|v| crate::infer::spreads(v) && !contains_param(*v))?;
-                let val = rows.as_ref().map_or_else(|| val.clone(), |rows| rows.returned(val).0);
-                select_text(version, &[val], &from, None, with)
+                if matches!(top, NodeEnum::SelectStmt(_)) {
+                    return select_text(parsed.protobuf.version, std::slice::from_ref(val), &from, None, with);
+                }
+                // Keep a write a write: in a SELECT its target could read a WITH query of the
+                // same name instead. Describe never executes it, and keeps OLD and NEW in scope.
+                let write = write.get_or_insert_with(|| parsed.protobuf.clone());
+                let clause = match write.stmts[0].stmt.as_mut()?.node.as_mut()? {
+                    NodeEnum::InsertStmt(s) => &mut s.returning_clause,
+                    NodeEnum::UpdateStmt(s) => &mut s.returning_clause,
+                    NodeEnum::DeleteStmt(s) => &mut s.returning_clause,
+                    NodeEnum::MergeStmt(s) => &mut s.returning_clause,
+                    _ => return None,
+                };
+                clause.as_mut()?.exprs = vec![target.clone()];
+                crate::stack::deparse(write).ok()
             })
             .collect()
     })
@@ -3277,6 +3285,20 @@ mod tests {
     fn a_star_is_probed_alone_over_the_statements_from_unless_it_reads_a_placeholder() {
         let probes = star_probes("SELECT $1::int AS seed, (f($1)).*, t.*, jsonb_build_object('x', 1) AS j FROM t WHERE t.id = $2");
         assert_eq!(probes, [None, None, Some("SELECT t.* FROM t".to_string()), None]);
+    }
+
+    #[test]
+    fn returning_stars_keep_the_write_target_and_the_names_of_both_rows() {
+        for write in [
+            "INSERT INTO t SELECT id FROM t",
+            "UPDATE t SET id = $1",
+            "DELETE FROM t",
+            "MERGE INTO t d USING t s ON d.id = s.id WHEN MATCHED THEN DELETE",
+        ] {
+            let sql = |list: &str| format!("WITH t AS (SELECT 1 AS id) {write} RETURNING WITH (OLD AS o, NEW AS n) {list}");
+            let alone = |star| Some(crate::stack::deparse(&crate::stack::parse(&sql(star)).unwrap().protobuf).unwrap());
+            assert_eq!(star_probes(&sql("o.*, 1, n.*")), [alone("o.*"), None, alone("n.*")], "{write}");
+        }
     }
 
     #[test]

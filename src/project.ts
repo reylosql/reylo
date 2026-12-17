@@ -39,7 +39,7 @@ export type ProjectFile = {
   sqlcommenter?: boolean;
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
-  js?: { codecs?: Codecs; drivers?: string[] };
+  js?: { codecs?: Codecs; drivers?: string[]; brand_ids?: boolean };
   /** Reylo Migrate's settings, which its own code reads. */
   migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
   /** Third-party code generators run by `reylo generate`. */
@@ -62,6 +62,8 @@ export type ResolvedProject = {
   strictParams: boolean;
   /** Whether a Postgres array column may hold nested arrays, typed at any depth and with nothing refused, as a parameter of its type takes them: false unless the file says `allow_nested_arrays: true`. */
   allowNestedArrays: boolean;
+  /** Whether TypeScript distinguishes Postgres IDs by their primary key. */
+  brandIds: boolean;
   /** Whether each statement carries a sqlcommenter comment naming its file (src/sqlcommenter.ts): true unless the file says `sqlcommenter: false`. */
   sqlcommenter: boolean;
   /** The type `.run()` gives each family of values where the file's `js.codecs` names one (src/codecs.ts). */
@@ -770,7 +772,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     };
     error ??= driversProblem(drivers, dialect!, at);
   }
-  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
+  return { file, root, package: own ?? root, cache, markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */

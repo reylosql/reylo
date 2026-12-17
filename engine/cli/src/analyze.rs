@@ -482,7 +482,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             }
             Format::TypeScript => {
                 let printed = match &analyzed {
-                    Some(analysis) => crate::typescript::printed(analysis, dialect, &serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null), project.config.allow_nested_arrays.unwrap_or(false)),
+                    Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),
                     None => crate::typescript::Printed::unknown(),
                 };
                 if gap {

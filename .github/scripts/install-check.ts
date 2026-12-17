@@ -117,6 +117,9 @@ try {
   if (descriptor.file !== undefined || descriptor.result?.columns.map((c) => c.name).join() !== "id,name" || descriptor.result?.cardinality !== "at_most_one") throw new Error("reylo analyze did not type user.sql");
   // The playground's server, which the launcher runs in JavaScript.
   if (!run(command, ["play", "--help"], { cwd: project }).startsWith("Usage: reylo play")) throw new Error("reylo play --help printed no usage");
+  // The bundled offline docs and skills, which the binary carries.
+  if (!run(command, ["agent", "docs", "--list"], { cwd: project }).includes("/docs/postgres — Postgres")) throw new Error("reylo agent docs --list missed /docs/postgres");
+  if (!run(command, ["agent", "skill", "reylo"], { cwd: project }).includes("name: reylo")) throw new Error("reylo agent skill reylo did not print the skill");
   const ran = run(process.execPath, ["--import", "reylo/register", "main.ts"], { cwd: project, env }).trim();
   console.log(ran);
   if (ran !== `{"id":1,"name":"ada"}`) throw new Error(`the preload's run printed ${ran}`);

@@ -149,7 +149,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
   try {
     const declared = await declarations(root, { "stage.sql": stage, "insert.sql": insert, "keep.sql": keep });
     assert.deepEqual(types(declared["stage.sql"]!), [WITH_BOTH, "export type Params = { stage: JsonInput };", "export type Row = { stage: Json; a: Json };"]);
-    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: number };"]);
+    assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = { id: Id<number, \"public.events.id\"> };"]);
     assert.deepEqual(types(declared["keep.sql"]!), [WITH_BOTH, "export type Params = { doc: JsonInput; keep?: JsonInput };", "export type Row = { doc: Json; keep: Json };"]);
     await closeSessions();
     const write = await built(root, "insert", insert);
@@ -190,7 +190,7 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
   try {
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
-    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
+    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: Id<number, "public.prices.id">; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
     assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
     // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
@@ -235,7 +235,7 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
   await client.connect();
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const expected = [

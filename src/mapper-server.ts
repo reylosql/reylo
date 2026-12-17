@@ -10,7 +10,6 @@ import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
 import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
 import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
 import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, MANIFESTS, OWN_CONFIG, packageDir, packageLocator, projectRoot, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
-import type { Codecs } from "./codecs.ts";
 import { ignoreCache, Session, writeCache } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
@@ -29,10 +28,6 @@ type Project = {
   settings: unknown[];
   /** The files a change to which changes the project (`ResolvedProject.watched`). */
   watched: string[];
-  strictParams: boolean;
-  /** The project file's `js.codecs` (src/codecs.ts). */
-  codecs: Codecs;
-  allowNestedArrays: boolean;
   /** The project file as its messages name it: from the tsconfig's directory. */
   projectFile: string;
   resolved: ResolvedProject;
@@ -167,7 +162,7 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
       let shared = tsconfig.projects.get(key);
       if (!shared) {
         const sessionKey = resolved.file && resolved.dialect !== "sqlite" && !resolved.error
-          ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.strictParams, resolved.allowNestedArrays, resolved.sqlcommenter, resolved.codecs, resolved.drivers])
+          ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.sqlcommenter, resolved.codecs, resolved.drivers])
           : key;
         let session = tsconfig.sessions.get(sessionKey);
         const reused = session !== undefined;
@@ -175,7 +170,7 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
         const currentSession = session;
         tsconfig.projects.set(key, (shared = (async () => {
           if (reused && tsconfig.answered) await currentSession.then((s) => s.retryOffline());
-          return { key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
+          return { key, settings: settings(resolved), watched: resolved.watched, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
         })()));
       }
       return shared;
@@ -212,7 +207,7 @@ function placeOf(resolved: ResolvedProject): unknown[] {
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
 function settings(resolved: ResolvedProject): unknown[] {
-  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.strictParams, resolved.allowNestedArrays, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.error ?? null];
+  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.error ?? null];
 }
 
 /** A diagnostic of the file, its range kept inside the file's `size` bytes (`withinFile`). */
@@ -432,22 +427,23 @@ export function mapperHandlers(): MapperHandlers {
       const { analysis } = outcome;
       // The types, the diagnostics the analysis gives and the untyped parameters' are one function
       // the docs site's playground shares (src/module-types.ts).
-      const types = moduleTypes(sql, analysis, dialect, lexed, project.strictParams, project.projectFile, project.codecs, project.allowNestedArrays && dialect === "postgres");
+      const types = moduleTypes(sql, analysis, dialect, lexed, project.resolved, project.projectFile);
       diagnostics.push(...types.diagnostics.map((d) => diag(size, d.message, d.start, d.length, d.code)));
       // A decimal library the declared types name is the app's install beside the file, which the
       // project file can name before the app installs it.
-      const library = project.codecs.decimal;
+      const { codecs } = project.resolved;
+      const library = codecs.decimal;
       if (library !== undefined && library !== "string" && library !== "number" && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("${library}")`))) {
-        const missing = decimalLibraryProblem(project.codecs, dirname(p.fileName));
+        const missing = decimalLibraryProblem(codecs, dirname(p.fileName));
         if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
       }
       // So is ip-address, a network address's.
-      if (project.codecs.inet === "ip-address" && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("ip-address")`))) {
+      if (codecs.inet === "ip-address" && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("ip-address")`))) {
         const missing = libraryProblem("ip-address", dirname(p.fileName));
         if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
       }
       // So is the GeoJSON a geometry's type names, which @types/geojson holds.
-      if (project.codecs.geometry !== undefined && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("geojson")`))) {
+      if (codecs.geometry !== undefined && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("geojson")`))) {
         const missing = geojsonTypesProblem(dirname(p.fileName));
         if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
       }

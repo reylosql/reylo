@@ -449,3 +449,64 @@ GET  /api/analyze?q=<sql>               a query's Params, Returns and diagnostic
 POST /api/analyze  {"sql": "<sql>"}     the same
 GET  /api/schema                        the tables, their columns, functions and types
 ```
+
+## `reylo agent`
+
+Reads bundled docs and agent skills offline for the installed `reylo` version.
+
+No network request is made. List the bundled docs, or pass `--list` or `--toc` for the table of contents alone:
+
+```sh
+reylo agent docs
+reylo agent docs --list
+```
+
+Pass `--page` to print one page as Markdown, matching `reylo.dev/docs/*.md`:
+
+```sh
+reylo agent docs --page /docs/postgres
+reylo agent docs --page migrate/usage
+```
+
+The `--page` flag also accepts `.md` paths and full `reylo.dev` URLs like `https://reylo.dev/docs/postgres`. Any `#fragment` is stripped.
+
+List the bundled skills and reference files, or pass `--list` or `--toc` for the list alone:
+
+```terminal tab="default"
+$ reylo agent skill
+Usage: reylo agent skill [<name> | --list | --toc]
+
+Print bundled agent skills and references offline (e.g. reylo, reylo-migrate,
+or reylo/references/running.md).
+
+Flags:
+  --list, --toc  Print only the available skills and references
+  -h, --help     Print this help
+
+Skills:
+  reylo
+    reylo/references/prisma.md
+    reylo/references/running.md
+    reylo/references/writing.md
+  reylo-migrate
+```
+
+```terminal tab="--list"
+$ reylo agent skill --list
+Skills:
+  reylo
+    reylo/references/prisma.md
+    reylo/references/running.md
+    reylo/references/writing.md
+  reylo-migrate
+```
+
+Pass a skill or reference path to print its full Markdown:
+
+```sh
+reylo agent skill reylo
+reylo agent skill reylo-migrate
+reylo agent skill reylo/references/running.md
+```
+
+The `reylo/` prefix is optional for references (`reylo agent skill references/running.md`).
