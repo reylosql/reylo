@@ -23,7 +23,7 @@ grouped_beside_edits.sql: many () -> { doc: jsonb { qty: int64?, kept: { b: stri
 grouping_sets.sql: many () -> { bucket: varchar(≤20, ¬NUL)?, doc: jsonb { b: string?, n: int64? }? }
 grouping_sets_row.sql: many () -> { doc: jsonb? }
 in_aggregate.sql: one () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[]? }
-in_array.sql: many () -> { doc: jsonb [any, number(decimal) | 'NaN'] }
+in_array.sql: many () -> { doc: jsonb [{ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] }
 in_filtered_aggregate.sql: one () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[]? }
 in_grouped_aggregate.sql: many () -> { bucket: varchar(≤20, ¬NUL), docs: jsonb ({ id: int32, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any })[] } key (bucket)
 in_window.sql: many () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[] }

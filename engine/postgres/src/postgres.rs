@@ -2131,8 +2131,8 @@ impl<'a> Engine<'a> {
     /// settles it ([`Shaped`]): the JSON its own constructors build, the fields of a whole row of no
     /// type the catalog has or of an array of rows, the JSON or the rows it reads straight from a
     /// WITH query or a derived table, and a WITH query's SEARCH or CYCLE column of rows. `None`
-    /// where the describe's type stands. A column is read with the edits of objects the statement
-    /// holds where it then keeps every type it has without them ([`jsonshape::holds_edit`]).
+    /// where the describe's type stands. Where the statement edits objects, the second reading
+    /// fills in what the first could not type ([`jsonshape::holds_edit`]).
     fn shaped_columns(&self, sql: &str, described: &[DescribedColumn], trust: &Trust, columns: &Columns, params: &[u32]) -> Lazy<(Vec<Option<Shaped>>, TargetPlaces)> {
         let first = self.read_columns(sql, described, trust, columns, params);
         if !jsonshape::holds_edit(sql) {
@@ -2142,12 +2142,15 @@ impl<'a> Engine<'a> {
         let edited = self.read_columns(sql, described, trust, columns, params);
         self.edited.set(false);
         let ((first, places), (edited, _)) = (first?, edited?);
-        // The second reading where it says more and keeps all the first says: elsewhere the column is
-        // exactly what it is without the edits.
-        let gains = |was: &Type, now: &Type| jsonshape::keeps(was, now) && !jsonshape::keeps(now, was);
         let shaped = described.iter().zip(first).zip(edited).map(|((col, was), now)| match (was, now) {
-            (Some(was), Some(now)) if gains(&was.ty, &now.ty) => Some(Shaped { nullable: was.nullable && now.nullable, ..now }),
-            (None, Some(now)) if gains(&Type::json(), &now.ty) => Some(Shaped { nullable: col.nullable && now.nullable, ..now }),
+            (Some(mut was), Some(now)) => {
+                if jsonshape::refine(&mut was.ty, &now.ty) {
+                    was.nullable &= now.nullable;
+                    was.unresolved = now.unresolved;
+                }
+                Some(was)
+            }
+            (None, Some(now)) if !jsonshape::untyped(&now.ty) => Some(Shaped { nullable: col.nullable && now.nullable, ..now }),
             (was, _) => was,
         });
         // The places are the first reading's, which the edits do not move.

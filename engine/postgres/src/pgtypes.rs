@@ -627,6 +627,7 @@ impl TypeRegistry {
             let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
             let kind = match ty.kind {
                 Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
+                Kind::Tuple(t) => Kind::Tuple(crate::types::TupleType { elements: t.elements.into_iter().map(slot).collect(), ..t }),
                 Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
                 Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
                 Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),

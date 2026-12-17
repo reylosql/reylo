@@ -5,6 +5,7 @@ derived.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }? }
 derived_fallback.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, cast_twice: jsonb { *: number(decimal) | 'NaN' } }
 distinct_keys.sql: one () -> { buckets: jsonb { *: string }? }
 duplicates.sql: one () -> { every_key: json { *: string }?, last_key: jsonb { *: string }? }
+edited_tuples.sql: one () -> { doc: jsonb { by_tag: ({ *: [{ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] })?, total: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } } }
 edited_values.sql: one () -> { m: jsonb { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? } }?, merged: json { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: int32 } }? }
 fallback_cast.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
 fallback_literal.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }

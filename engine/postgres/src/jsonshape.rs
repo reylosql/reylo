@@ -30,7 +30,7 @@ use crate::literals::as_written;
 use crate::pgtypes::{oid, TypeRegistry};
 use crate::resolution::{self, Operand};
 use crate::returning::Rows;
-use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, Type};
+use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, TupleType, Type};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef, Node, ParseResult, RawStmt, ResTarget, SelectStmt};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -147,7 +147,7 @@ pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edite
 /// Whether `sql` may hold an edit of an object ([`edits`]), which reads its shapes twice: without the
 /// edits and then with them. An edit's operands take probes the statement's other JSON may need, and a
 /// value of theirs may fail the probe it shares, so the second reading only adds to the first, where
-/// [`keeps`] says it does.
+/// [`refine`] says it does.
 pub fn holds_edit(sql: &str) -> bool {
     use crate::analyze::{last_sval, visit};
     let named = |node: &Value, names: &str, known: &[&str]| last_sval(node.get(names)).is_some_and(|n| known.contains(&n));
@@ -166,24 +166,58 @@ pub fn holds_edit(sql: &str) -> bool {
     })
 }
 
-/// Whether `now`, a column's type with the statement's edits read, keeps all that `was`, its type
-/// without them, says: they are one type, but where `was` is JSON of any kind, as it is for an edit.
-pub fn keeps(was: &Type, now: &Type) -> bool {
-    let slot = |was: &Slot, now: &Slot| (was.nullable || !now.nullable) && keeps(&was.ty, &now.ty);
-    match (&was.kind, &now.kind) {
-        (Kind::Unknown | Kind::Json(JsonType { content: None, schema: None }), _) => true,
-        (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
-        (Kind::Array(was), Kind::Array(now)) => (&was.size, was.distinct) == (&now.size, now.distinct) && slot(&was.element, &now.element),
-        (Kind::Struct(was), Kind::Struct(now)) => {
-            let field = |(was, now): (&Field, &Field)| was.name == now.name && was.optional == now.optional && (was.nullable || !now.nullable) && keeps(&was.ty, &now.ty);
-            // An object of any keys keeps its values as an array keeps its elements.
-            let extra = match (&was.extra, &now.extra) {
-                (Some(was), Some(now)) => slot(&**was, &**now),
-                (was, now) => was == now,
-            };
-            was.fields.len() == now.fields.len() && was.patterns == now.patterns && extra && was.fields.iter().zip(&now.fields).all(field)
+/// An unknown value or JSON with no shape or schema of its own.
+pub fn untyped(ty: &Type) -> bool {
+    matches!(ty.kind, Kind::Unknown | Kind::Json(JsonType { content: None, schema: None }))
+}
+
+/// Fill the parts of the first reading that were any JSON (an edit) or unknown. An edit's
+/// probe can lose a type another probe found, so keep the first reading at that place alone,
+/// not throughout the column. Returns whether the second reading added anything.
+pub fn refine(was: &mut Type, now: &Type) -> bool {
+    fn part(was: &mut Type, nullable: &mut bool, now: &Type, may_null: bool) -> bool {
+        if !*nullable && may_null {
+            return false;
         }
-        _ => was == now,
+        let gained = refine(was, now);
+        if *nullable && !may_null && (gained || was == now) {
+            *nullable = false;
+            return true;
+        }
+        gained
+    }
+    let slot = |was: &mut Slot, now: &Slot| part(&mut was.ty, &mut was.nullable, &now.ty, now.nullable);
+    if untyped(now) {
+        return false;
+    }
+    if untyped(was) {
+        *was = now.clone();
+        return true;
+    }
+    match (&mut was.kind, &now.kind) {
+        (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
+        (Kind::Array(was), Kind::Array(now)) if was.size == now.size && was.distinct == now.distinct => slot(&mut was.element, &now.element),
+        (Kind::Tuple(was), Kind::Tuple(now)) if was.elements.len() == now.elements.len() => {
+            let mut gained = false;
+            for (a, b) in was.elements.iter_mut().zip(&now.elements) {
+                gained |= slot(a, b);
+            }
+            gained
+        }
+        (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() && was.patterns == now.patterns && was.extra.is_some() == now.extra.is_some() => {
+            if !was.fields.iter().zip(&now.fields).all(|(a, b)| a.name == b.name && a.optional == b.optional) {
+                return false;
+            }
+            let mut gained = false;
+            for (a, b) in was.fields.iter_mut().zip(&now.fields) {
+                gained |= part(&mut a.ty, &mut a.nullable, &b.ty, b.nullable);
+            }
+            if let (Some(a), Some(b)) = (&mut was.extra, &now.extra) {
+                gained |= slot(a, b);
+            }
+            gained
+        }
+        _ => false,
     }
 }
 
@@ -321,7 +355,7 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
 /// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
 /// field, two of one name included, which the result's naming rules refuse
 /// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
-/// and to each item of a tuple, whose JSON Schema is written from it.
+/// and to each item of an array whose positions may shift.
 fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
@@ -347,6 +381,7 @@ fn json_null_slots(ty: &mut Type) {
             }
         }
         Kind::Array(array) => slot(&mut array.element.nullable, &mut array.element.ty),
+        Kind::Tuple(tuple) => tuple.elements.iter_mut().for_each(|s| slot(&mut s.nullable, &mut s.ty)),
         Kind::Map(map) => slot(&mut map.value.nullable, &mut map.value.ty),
         Kind::Json(JsonType { content: Some(content), .. }) => slot(&mut content.nullable, &mut content.ty),
         _ => {}
@@ -2263,41 +2298,29 @@ impl ResolveCtx<'_> {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
                 (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct), *non_null)
             }
-            // A tuple is the JSON Schema of an array of exactly its items, each as the database
-            // writes it inside a document. Where NULL items are left out and one may be NULL,
-            // the places shift: an array of any of the items, as many at most.
+            // Keep fixed positions as slots until the edits have been read, like an object's
+            // fields. Where NULL items are left out and one may be NULL, the places shift:
+            // an array of any of the items, as many at most.
             Shape::Tuple { items, non_null, skips_nulls } => {
-                use reylo_engine_core::schema::{nullable, SchemaOptions};
-                // A domain is written as its base type, whose name the schema's rules key on.
-                let items: Vec<(Type, bool)> = items
-                    .iter()
-                    .map(|item| {
-                        let (ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
-                        let ty = as_json_holds(ty, self.registry);
-                        let bases = self.registry.domain_bases(&ty.names());
-                        (ty.renamed(&|name| bases.get(name).cloned()), non_null)
-                    })
-                    .collect();
-                let schema = if *skips_nulls && items.iter().any(|(_, non_null)| !non_null) {
-                    let mut members: Vec<Value> = Vec::new();
-                    for (ty, _) in &items {
-                        let member = ty.json_schema(SchemaOptions::in_json(reylo_engine_core::dialect::Dialect::Postgres));
-                        if !members.contains(&member) {
-                            members.push(member);
-                        }
+                use reylo_engine_core::schema::SchemaOptions;
+                let elements: Vec<_> = items.iter().map(|item| {
+                    let (ty, present) = self.node(item, &join(path, "[]"), unresolved);
+                    Slot::new(ty, !present)
+                }).collect();
+                if !*skips_nulls || !elements.iter().any(|s| s.nullable) {
+                    return (Type::new(Kind::Tuple(TupleType { elements, ..TupleType::default() })), *non_null);
+                }
+                let mut members = Vec::new();
+                for item in elements {
+                    let ty = as_json_holds(item.ty, self.registry);
+                    let bases = self.registry.domain_bases(&ty.names());
+                    let member = ty.renamed(&|name| bases.get(name).cloned()).json_schema(SchemaOptions::in_json(Dialect::Postgres));
+                    if !members.contains(&member) {
+                        members.push(member);
                     }
-                    let one = if members.len() == 1 { members.remove(0) } else { serde_json::json!({ "anyOf": members }) };
-                    serde_json::json!({ "type": "array", "items": one, "maxItems": items.len() })
-                } else if items.is_empty() {
-                    // JSON Schema 2020-12 refuses an empty `prefixItems`, so no items is `items: false` alone.
-                    serde_json::json!({ "type": "array", "items": false })
-                } else {
-                    let prefix: Vec<Value> = items.iter().map(|(ty, non_null)| {
-                        let schema = ty.json_schema(SchemaOptions::in_json(reylo_engine_core::dialect::Dialect::Postgres));
-                        if *non_null { schema } else { nullable(schema) }
-                    }).collect();
-                    serde_json::json!({ "type": "array", "prefixItems": prefix, "items": false, "minItems": items.len() })
-                };
+                }
+                let one = if members.len() == 1 { members.remove(0) } else { serde_json::json!({ "anyOf": members }) };
+                let schema = serde_json::json!({ "type": "array", "items": one, "maxItems": items.len() });
                 (Type::json_schema_of(schema), *non_null)
             }
             Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref)))) {
@@ -3871,33 +3894,47 @@ mod tests {
     }
 
     #[test]
-    fn a_column_takes_its_edited_type_where_that_keeps_the_types_it_has() {
+    fn an_edit_fills_only_the_parts_the_first_reading_could_not_type() {
         let structure = |fields: &[(&str, Type, bool)]| Type::structure(fields.iter().map(|(name, ty, nullable)| Field::new(*name, ty.clone(), *nullable)).collect());
         let registry = TypeRegistry::with_builtins();
         let (int, text) = (registry.render(oid::INT4), registry.render(oid::TEXT));
         let built = |ty: &Type| document(ty.clone());
         let was = structure(&[("edit", Type::json(), true), ("id", int.clone(), false), ("name", text.clone(), true)]);
         let now = structure(&[("edit", structure(&[("n", int.clone(), false)]), false), ("id", int.clone(), false), ("name", text.clone(), false)]);
+        let refined = |was: &Type, now: &Type| {
+            let mut out = was.clone();
+            assert_eq!(refine(&mut out, now), &out != was);
+            out
+        };
         // JSON of any kind is now an object, and a field is NULL where it was or never.
-        // An object of any keys keeps its values as an array keeps its elements.
-        let record = |values: Slot| reylo_engine_core::shape::record(values);
+        let record = reylo_engine_core::shape::record;
         let (was_values, now_values) = (record(Slot::nullable(was.clone())), record(Slot::non_null(now.clone())));
         for (was, now) in [(&was, &now), (&built(&was), &built(&now)), (&Type::array(Slot::nullable(was.clone())), &Type::array(Slot::non_null(now.clone()))), (&was_values, &now_values), (&Type::json(), &built(&now)), (&Type::unknown(), &int)] {
-            assert!(keeps(was, now) && keeps(now, now), "{was:?} {now:?}");
-            assert!(*was == Type::unknown() || !keeps(now, was), "{was:?} {now:?}");
+            assert_eq!(&refined(was, now), now);
+            assert_eq!(&refined(now, was), now);
+            assert_eq!(&refined(now, now), now);
         }
-        // Any other type, name, or count of fields is a type the edit cost it.
+        // A lost or changed type beside the edit stays as it was, without costing the edit its type.
+        let filled = structure(&[("edit", int.clone(), false), ("id", int.clone(), false), ("name", text.clone(), true)]);
         for now in [
             structure(&[("edit", int.clone(), false), ("id", text.clone(), false), ("name", text.clone(), true)]),
             structure(&[("edit", int.clone(), false), ("id", Type::json(), false), ("name", text.clone(), true)]),
             structure(&[("edit", int.clone(), false), ("id", int.clone(), true), ("name", text.clone(), true)]),
+        ] {
+            assert_eq!(refined(&was, &now), filled);
+        }
+        // Only match fields of the same object.
+        for now in [
             structure(&[("edit", int.clone(), false), ("key", int.clone(), false), ("name", text.clone(), true)]),
             structure(&[("edit", int.clone(), false), ("id", int.clone(), false)]),
             Type::json(),
         ] {
-            assert!(!keeps(&was, &now), "{now:?}");
+            assert_eq!(refined(&was, &now), was);
         }
-        assert!(!keeps(&record(Slot::non_null(int.clone())), &record(Slot::non_null(text.clone()))));
+        let known = record(Slot::non_null(int.clone()));
+        assert_eq!(refined(&known, &record(Slot::non_null(text))), known);
+        let tuple = |a, b| Type::new(Kind::Tuple(TupleType { elements: vec![Slot::non_null(a), Slot::non_null(b)], ..TupleType::default() }));
+        assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
     }
 
     #[test]
