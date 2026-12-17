@@ -1,1 +1,0 @@
-select o.id, p.pid from orders o left join lateral (select id, customer_id, display_name from people where customer_id = o.customer_id) as p(pid, cid, dname) on p.pid > 100 where p.pg_typeof is not null
