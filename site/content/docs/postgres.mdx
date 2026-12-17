@@ -348,7 +348,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice is an error. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice in one object is an error, or `Json` under an edit that keeps it. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
