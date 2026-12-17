@@ -2,9 +2,10 @@
 
 import { Link } from 'darjeeling/components';
 import { useEffect, useRef, useState } from 'react';
+import type { DocsProduct } from '@/lib/layout.shared';
 import { wordmark } from './wordmark';
 
-export type DocsProduct = 'reylo' | 'migrate';
+export type { DocsProduct };
 
 const PRODUCTS: readonly { id: DocsProduct; name: string; subtitle: string; href: string }[] = [
   { id: 'reylo', name: 'Reylo', subtitle: 'Typed SQL queries', href: '/docs' },

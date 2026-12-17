@@ -380,6 +380,18 @@ test("reylo play is the playground's server, in JavaScript", () => {
   assert.match(help.out, /^Usage: reylo play \[--port <n>\] \[--no-open\]/);
 });
 
+test("reylo agent serves bundled docs and skills offline", () => {
+  const list = reylo(project(), ["agent", "docs", "--list"]);
+  assert.equal(list.status, 0, list.err);
+  assert.match(list.out, /\/docs\/postgres — Postgres/);
+  const page = reylo(project(), ["agent", "docs", "--page", "/docs/reylo/cli"]);
+  assert.equal(page.status, 0, page.err);
+  assert.match(page.out, /## `reylo agent`/);
+  const skill = reylo(project(), ["agent", "skill", "reylo"]);
+  assert.equal(skill.status, 0, skill.err);
+  assert.match(skill.out, /^---\nname: reylo\n/);
+});
+
 test("the reylo command names a binary it cannot find", () => {
   const missing = reylo(project(), ["--version"], { env: { REYLO_ENGINE_PATH: join(tmpdir(), "no-such-reylo") } });
   assert.equal(missing.status, 1);

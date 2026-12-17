@@ -24,6 +24,7 @@
 //! With `reylo = "run -q -p tools --"` under `[alias]` in `.cargo/config.toml`, `cargo reylo db push`
 //! runs it.
 
+mod agent;
 mod analyze;
 mod compact_json;
 mod generators;
@@ -81,6 +82,7 @@ Commands:
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
+  agent <command>          Browse bundled docs and agent skills offline
 
 Flags:
   -h, --help               Print this help
@@ -1012,6 +1014,7 @@ fn command(args: &[String]) -> i32 {
             0
         }
         Some("analyze") => analyze::run(&args[1..]),
+        Some("agent") => agent::run(&args[1..]),
         Some("lint") => lint::run(&args[1..]),
         Some("lsp") => lsp::run(&args[1..]),
         Some("engine") => engine_command(&args[1..]),
@@ -1046,7 +1049,7 @@ mod tests {
 
     #[test]
     fn every_help_fits_80_columns() {
-        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::ts_generate::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE] {
+        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::ts_generate::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
             for line in help.lines() {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }

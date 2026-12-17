@@ -7,7 +7,7 @@ description: "Use in a Rust crate that depends on reylo or a project that import
 
 Reylo lets TypeScript import a `.sql` file as a typed query. The types come from the database itself: the parameters, the columns and their nullability, nested JSON and how many rows the query returns. Nothing is declared by hand, so a type is changed by changing the SQL or the schema, never by an annotation.
 
-This file and its `references/` cover what a project needs. The docs are https://reylo.dev/docs, with a page per database, https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, and https://reylo.dev/docs/sqlserver (ClickHouse and SQL Server are in preview), all served as Markdown at https://reylo.dev/llms.txt: read them for what this file and its references don't cover.
+This file and its `references/` cover what a project needs. The docs are https://reylo.dev/docs, with a page per database, https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, and https://reylo.dev/docs/sqlserver (ClickHouse and SQL Server are in preview), all served as Markdown at https://reylo.dev/llms.txt: read them for what this file and its references don't cover. Offline (or to match the installed version), run `reylo agent docs` to list bundled pages and `reylo agent docs --page <path>` to read one.
 
 ## The whole loop
 
