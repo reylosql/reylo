@@ -1578,6 +1578,103 @@
     "ts": "({ v: number | null } | { v: number | \"NaN\" | \"Infinity\" | \"-Infinity\" })[]"
   },
   {
+    "name": "a 64-bit integer and a float",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "format": "int64"
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "format": "double"
+                },
+                {
+                  "enum": [
+                    "NaN",
+                    "Infinity",
+                    "-Infinity"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "(number | number | \"NaN\" | \"Infinity\" | \"-Infinity\" | null)[]"
+  },
+  {
+    "name": "a 64-bit integer and a float on MySQL",
+    "dialect": "mysql",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "format": "int64"
+            },
+            {
+              "type": "number",
+              "format": "double"
+            }
+          ]
+        }
+      }
+    },
+    "plan": null,
+    "ts": "number[]"
+  },
+  {
+    "name": "a 64-bit integer and a float on SQLite",
+    "dialect": "sqlite",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "format": "int64"
+            },
+            {
+              "type": "number",
+              "format": "double"
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": "integer"
+    },
+    "ts": "number[]"
+  },
+  {
     "name": "a decimal and NaN's text under one key, through a codec",
     "dialect": "postgres",
     "codecs": {
