@@ -2,8 +2,8 @@
 // generated from its JSON Schema, spec/typedefs.schema.json, which is the source of truth; the
 // schema as reylo.dev publishes it, site/public/typedefs/<name>.json, the name its `$id` gives it;
 // and spec/examples.json, the examples of spec/examples.ts as JSON, which the engine's own tests read
-// (engine/core/src/types.rs). Until 1.0.0 the format is a preview, published as preview.json and
-// rewritten in place. From 1.0.0 a version's published file stays as the newest release tag holds
+// (engine/core/src/types.rs). The draft is rewritten in place at preview.json, independently of
+// Reylo's version. A numbered schema's published file stays as the newest release tag holds
 // it, so a descriptor of a released version still validates against its own: a schema that would
 // change it is refused, whether writing or checking, and needs a new version. A version no tag
 // carries is free to change. With `--check`, nothing is written, and a file that differs from what

@@ -785,8 +785,8 @@ pub struct Param {
 // ---------------------------------------------------------------------------------------------
 
 /// The URL of the JSON Schema of the format this crate writes, which every [`StatementDescriptor`]
-/// names in `$schema`: the `$id` of `spec/typedefs.schema.json`. Until 1.0.0 the format is a
-/// preview with no version number, which changes in place.
+/// names in `$schema`: the `$id` of `spec/typedefs.schema.json`. The internal draft changes
+/// in place, independently of the crate version.
 pub const SCHEMA: &str = "https://reylo.dev/typedefs/preview.json";
 
 /// A column a table's rows are sorted on.

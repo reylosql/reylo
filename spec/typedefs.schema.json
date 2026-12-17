@@ -1402,7 +1402,7 @@
       "type": "object",
       "properties": {
         "$schema": {
-          "description": "The format the descriptor is written in, as the URL of its JSON Schema, which a validator or an editor reads. Until 1.0.0 the format is a preview, which changes in place and has no version number; from 1.0.0 the URL names the version.",
+          "description": "The JSON Schema URL for this descriptor's format, read by validators and editors. Reylo Type Defs is an internal draft, so fields may change between releases.",
           "const": "https://reylo.dev/typedefs/preview.json"
         },
         "dialect": {

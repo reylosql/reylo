@@ -183,7 +183,7 @@ Each field of the result:
 
 Statement descriptors follow [Reylo Type Defs](https://reylo.dev/docs/typedefs), and stream rules are documented in [Protocol](https://reylo.dev/docs/protocol#reylo-analyze).
 
-> **Preview.** [Reylo Type Defs](https://reylo.dev/docs/typedefs) and the [Protocol](https://reylo.dev/docs/protocol) are in preview until 1.0.0, so fields may still change.
+> **Preview.** [Reylo Type Defs](https://reylo.dev/docs/typedefs) is an internal draft, and the [Protocol](https://reylo.dev/docs/protocol) is in preview. Descriptor and output fields may change between releases.
 
 Pass files, directories, or globs. Use `-` for standard input, or `--sql` for one statement:
 

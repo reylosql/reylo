@@ -70,8 +70,8 @@ export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";
  * It runs on Node and Bun, at build time or in a script, and the bundle of an app that does not call
  * it holds none of it.
  *
- * @preview Reylo Type Defs is a preview until 1.0.0, and a new release may change anything in
- * it. Each descriptor names the format in `$schema`.
+ * @preview Reylo Type Defs is an internal draft exposed for tooling, and
+ * descriptor fields may change between releases. Each descriptor names its schema URL in `$schema`.
  */
 export async function analyze(input: AnalyzeInput): Promise<StatementDescriptor> {
   return buildTime().analyze(input);

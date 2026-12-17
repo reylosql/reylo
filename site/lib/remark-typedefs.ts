@@ -102,7 +102,7 @@ function renderAnalyzed(card: AnalyzedCard, json: string) {
   card.node.children = [code('sql', card.query, `title="${card.file}"`), between, code('terminal', `$ ${command}\n${shown}`)];
 }
 
-/** The format's version, from its JSON Schema's `$id` (none while it is a preview, before 1.0.0), and the path reylo.dev serves that schema at. */
+/** The format's version, from its JSON Schema's `$id` (none for the draft), and the path reylo.dev serves that schema at. */
 function version(): { version: string | undefined; href: string } {
   const id = String(JSON.parse(readFileSync(path.join(SPEC, 'typedefs.schema.json'), 'utf8')).$id);
   const m = /^https:\/\/reylo\.dev(\/typedefs\/(preview|\d+\.\d+\.\d+)\.json)$/.exec(id);

@@ -2,7 +2,9 @@
 
 > A format for types, which says what values a column, a parameter or a field can hold.
 
-Reylo writes the type of every parameter and column it [analyzes](https://reylo.dev/docs#inference) in it. A type says which values a slot can hold. That's enough to pick a representation in any language. The `reylo generate` JSON-RPC protocol, `SchemaDescriptor`, and `reylo analyze` CLI output live in [Protocol](https://reylo.dev/docs/protocol).
+Reylo Type Defs is Reylo's internal draft format for the parameter and column types it [analyzes](https://reylo.dev/docs#inference).
+
+Each descriptor says which values a slot can hold, and fields may change between releases. The generator protocol and CLI output built on it live in [Protocol](https://reylo.dev/docs/protocol).
 
 ## Types
 

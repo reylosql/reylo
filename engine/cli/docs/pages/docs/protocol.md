@@ -4,7 +4,7 @@
 
 Reylo emits query analyses, database schemas, and code-generator payloads as structured JSON built on [Reylo Type Defs](https://reylo.dev/docs/typedefs).
 
-> **Preview.** This protocol is in preview until 1.0.0, so fields may still change. Statement descriptors, value types, and slots are defined by [Reylo Type Defs](https://reylo.dev/docs/typedefs#specification).
+> **Preview.** This protocol is in preview, so payload fields may change between releases. The request's `version` field carries the Reylo package version rather than guaranteeing a stable descriptor shape. Statement descriptors, value types and slots follow [Reylo Type Defs](https://reylo.dev/docs/typedefs#specification), an internal draft.
 
 ## `reylo generate` protocol
 
