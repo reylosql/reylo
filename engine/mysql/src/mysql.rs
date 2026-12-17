@@ -5930,10 +5930,11 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let describe = |sql: &str| {
             asked.borrow_mut().push(sql.to_string());
-            let list = sql.trim_start_matches("SELECT ").split(" FROM ").next().unwrap_or_default();
+            let text = sql.to_lowercase();
+            let list = text.trim_start_matches("select ").split(" from ").next().unwrap_or_default();
             let column = |name: &str, code: u8, not_null: bool| json!({ "name": name, "type": code, "flags": u8::from(not_null) });
             let columns: Vec<Value> = if list.starts_with("json_object") {
-                std::iter::once(column("doc", 245, false)).chain(list.ends_with(" AS top").then(|| column("top", 3, false))).collect()
+                std::iter::once(column("doc", 245, false)).chain(list.ends_with(" as top").then(|| column("top", 3, false))).collect()
             } else {
                 list.split(", ").map(|item| column(item, 3, item == "qty")).collect()
             };
