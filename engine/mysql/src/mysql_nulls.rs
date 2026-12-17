@@ -867,7 +867,8 @@ fn one_value(e: &Expr) -> bool {
         Expr::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => one_value(inner),
         Expr::BinaryOp { left, right, .. } => one_value(left) && one_value(right),
-        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
+        Expr::Like { expr, pattern, escape_char, .. } => one_value(expr) && one_value(pattern) && escape_char.as_deref().is_none_or(one_value),
+        Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
         Expr::InList { expr, list, .. } => one_value(expr) && list.iter().all(one_value),
         Expr::Between { expr, low, high, .. } => one_value(expr) && one_value(low) && one_value(high),
         Expr::Case { operand, conditions, else_result, .. } => {
@@ -1801,6 +1802,13 @@ mod tests {
         let unread = Views::over(&v);
         assert_eq!(reduce(&query(&sql), &unread), None);
         assert!(reduce(&query(&format!("select p.m {join} posts p on p.user_id = u.id where p.m is not null")), &unread).is_some());
+    }
+
+    #[test]
+    fn an_expression_with_a_parameter_anywhere_is_no_one_value() {
+        // Every placeholder reads `?`, so `escape ?` in the select list and in the WHERE look alike.
+        assert_eq!(tested(&query("select case when title like 'a%' escape ? then 1 end as n from posts where case when title like 'a%' escape ? then 1 end is not null")), Vec::<usize>::new());
+        assert_eq!(tested(&query("select case when title like 'a%' escape '!' then 1 end as n from posts where case when title like 'a%' escape '!' then 1 end is not null")), vec![0]);
     }
 
     #[test]
