@@ -55,6 +55,8 @@ use tokio_postgres::Client;
 /// What the seeding of one case found.
 #[derive(Default)]
 pub struct Report {
+    /// How many statements the analysis calls read-only a run held to the database's refusal of a write.
+    pub held: usize,
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
     pub notes: Vec<String>,
@@ -197,7 +199,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only, ran_whole, cut_off }
+    Report { held, problems, notes, unchecked, empty_only, ran_whole, cut_off }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -748,7 +750,9 @@ pub(crate) async fn refused_write(client: &Client, e: &tokio_postgres::Error) ->
     let Some(db) = e.as_db_error().filter(|db| *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION) else { return Ok(None) };
     let names: Vec<&str> = db.where_().unwrap_or_default().lines().filter_map(|frame| named_function(frame)).collect();
     if !names.is_empty() {
-        let labelled = client.query_one("SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1) AND provolatile <> 'v')", &[&names]).await?;
+        // The context names a function without its arguments, so a name excuses the write only
+        // where every function of it is labelled.
+        let labelled = client.query_one("SELECT EXISTS (SELECT FROM pg_catalog.pg_proc WHERE proname::text = ANY ($1) GROUP BY proname HAVING bool_and(provolatile <> 'v'))", &[&names]).await?;
         if labelled.get::<_, bool>(0) {
             return Ok(None);
         }

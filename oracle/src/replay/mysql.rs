@@ -106,7 +106,9 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
             }
             // The setting makes the next transaction read-only: the statement's own, where it runs in none the script opened and opens none that outlives it.
             let read_only = crate::seed::read_only(&analysis) && matches!(conn.query_first::<u8, _>(ALONE_QUERY).await, Ok(Some(1)));
-            if read_only {
+            // A script that turned the setting on itself keeps it on.
+            let turned = read_only && matches!(conn.query_first::<u8, _>("select @@session.transaction_read_only").await, Ok(Some(0)));
+            if turned {
                 let _ = conn.query_drop("SET SESSION transaction_read_only = 1").await;
             }
             let outcome = tokio::time::timeout(timeout, returned(&mut conn, &sql)).await;
@@ -119,7 +121,7 @@ async fn replay(server: &Owned, paths: &[PathBuf], timeout_ms: u64) -> Result<bo
                     t.held_read_only(&name, &sql, refusal);
                 }
                 // A run the timeout stopped has its session replaced below.
-                if outcome.is_ok() {
+                if turned && outcome.is_ok() {
                     let _ = conn.query_drop("SET SESSION transaction_read_only = 0").await;
                 }
             }

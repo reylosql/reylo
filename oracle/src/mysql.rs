@@ -1439,6 +1439,8 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
     }
     state.begin_seeded(Scenario::Plain).await?;
     state.conn.query_drop("COMMIT").await.map_err(|e| e.to_string())?;
+    // What an earlier run left on the session is none of these statements'.
+    state.conn.query_drop("DO release_all_locks()").await.map_err(|e| e.to_string())?;
     state.conn.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| e.to_string())?;
     for k in reads {
         let (file, sql, analysis) = &statements[k];

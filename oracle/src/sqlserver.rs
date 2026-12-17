@@ -853,6 +853,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                 exec(&mut conn, "save transaction q").await?;
                 let before = if read_only(analysis) { logged(&mut conn).await? } else { None };
                 let outcome = run_one(&mut conn, &run_text(rewritten, decls, &values), timeout_ms).await;
+                let succeeded = matches!(outcome, Outcome::Rows(..));
                 match outcome {
                     Outcome::TimedOut => {
                         tallies[k].timed_out += 1;
@@ -917,8 +918,8 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                 // SQL Server has no read-only transaction, so its log says whether the run wrote. An
                 // error may have ended the transaction, and its log with it.
                 if n > 0 && read_only(analysis) && before.is_some() {
-                    tallies[k].held = true;
                     let after = logged(&mut conn).await?;
+                    tallies[k].held |= succeeded || before != after;
                     if before != after {
                         problems.push(not_read_only(file, &format!("the transaction's log went from {} to {} records", before.as_deref().unwrap_or("no"), after.as_deref().unwrap_or("no")), &shown));
                     }

@@ -83,7 +83,9 @@ fn run_script(file: &Path, text: &str, path: &Path, timeout_ms: u64, t: &mut Tal
                 continue;
             }
             let read_only = crate::seed::read_only(&analysis);
-            if read_only {
+            // A script that turned the setting on itself keeps it on.
+            let turned = read_only && db.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0)).ok() == Some(0);
+            if turned {
                 let _ = db.execute_batch("PRAGMA query_only = on");
             }
             let outcome = crate::seed::with_deadline(&db, timeout_ms, || returned(&db, &sql));
@@ -92,7 +94,9 @@ fn run_script(file: &Path, text: &str, path: &Path, timeout_ms: u64, t: &mut Tal
                 if outcome.is_ok() || refusal.is_some() {
                     t.held_read_only(&name, &sql, refusal);
                 }
-                let _ = db.execute_batch("PRAGMA query_only = off");
+                if turned {
+                    let _ = db.execute_batch("PRAGMA query_only = off");
+                }
             }
             match outcome {
                 Ok(r) => t.judge(&name, &sql, &analysis, &r),

@@ -74,5 +74,6 @@
   { "check": "a write called read-only, on MySQL", "statement": "mysql_with_writes/delete_in.sql", "pointer": "/readOnly", "value": true, "problem": "Cannot execute statement in a READ ONLY transaction" },
   { "check": "a write called read-only, on SQLite", "statement": "sqlite_keyed_writes/delete_key_filter_correlated.sql", "pointer": "/readOnly", "value": true, "problem": "attempt to write a readonly database" },
   { "check": "a write called read-only, on ClickHouse", "statement": "clickhouse_writes/alter_delete.sql", "pointer": "/readOnly", "value": true, "problem": "read-only by the analysis, and the database says otherwise" },
-  { "check": "a write called read-only, on SQL Server", "statement": "sqlserver_writes/delete_top.sql", "pointer": "/readOnly", "value": true, "problem": "the transaction's log went from" }
+  { "check": "a write called read-only, on SQL Server", "statement": "sqlserver_writes/delete_top.sql", "pointer": "/readOnly", "value": true, "problem": "the transaction's log went from" },
+  { "check": "a locking read called read-only, on MySQL", "statement": "mysql_statements/select_for_share.sql", "pointer": "/readOnly", "value": true, "problem": "lock(s) on tables and rows" }
 ]
