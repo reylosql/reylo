@@ -17,7 +17,7 @@ ordered_string_agg.sql: many () -> { customer_id: int, statuses: varchar(≤8000
 rollup.sql: many () -> { customer_id: int?, status: varchar(≤10 bytes, windows-1252)?, total: decimal(38,2)? }
 string_agg.sql: many () -> { customer_id: int, statuses: varchar(≤8000 bytes, windows-1252) }
 totals.sql: one () -> { n: int, named: int, credit: money(19,4, -922337203685477.5808..922337203685477.5807)?, average: money(19,4, -922337203685477.5808..922337203685477.5807)?, first: datetime2?, last: nvarchar(≤200 units, UTF-16, ill-formed)? }
-window_frames.sql: many () -> { id: bigint, running: decimal(38,2), nearby: decimal(38,6), highest: decimal(12,2), ahead: decimal(38,2)?, behind: decimal(38,2)? }
+window_frames.sql: many () -> { id: bigint, running: decimal(38,2), nearby: decimal(38,6), highest: decimal(12,2), from_here: decimal(38,2), lowest_yet: decimal(12,2), ahead: decimal(38,2)?, behind: decimal(38,2)? }
 window_of_groups.sql: many () -> { customer_id: int, running: decimal(38,2), first_last: datetimeoffset(offset), next_total: decimal(38,2)? }
 window_values.sql: many () -> { id: bigint, first_status: varchar(≤10 bytes, windows-1252), last_total: decimal(12,2), next_total: decimal(12,2)?, shipped: date? }
 windows.sql: many () -> { id: bigint, rn: bigint, rk: bigint, previous: decimal(12,2)?, customer_total: decimal(38,2), n: int }
