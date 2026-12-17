@@ -635,7 +635,7 @@ fn read(runtime: &tokio::runtime::Runtime, session: &mut Session, text: &str, re
             let mut plan = Plan::Skipped;
             if found.is_empty() {
                 plan = Plan::Done;
-                match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis)).await }) {
+                match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(text, &analysis, &mut crate::analyze::Lease::default())).await }) {
                     Ok(Ok(planned)) => {
                         for scan in &planned.scans {
                             let (start, end) = crate::scans::located(crate::scans::grammar(name), text, scan);

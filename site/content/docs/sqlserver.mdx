@@ -147,7 +147,9 @@ Each column can be null unless Reylo can tell it never is ([Inference](/docs/inf
 - **The server's description.** Reylo starts from whether SQL Server describes each column as nullable. SQL Server marks most computed expressions nullable, such as `upper(name)`.
 - **Expressions over columns that are never null** are never null, such as `upper(u.name)` or `total * 2`. That holds with `ANSI_WARNINGS` on, as `mssql` sets it. An overflow then fails instead of giving `NULL`.
 - **A `where` test** makes its column non-null, even across a `left join`: `where o.total > @min` rules out a missing order.
-- **Counts and rankings** are never null: `count(*)`, `row_number()`, and `rank()`. In a group, neither is a `max` or `min` of a column that is never null.
+- **Counts and rankings** are never null: `count(*)`, `count_big(*)`, `row_number()`, and `rank()`.
+- **Aggregates over non-empty groups.** With a non-null argument, `sum`, `avg`, `min`, `max`, and `string_agg` infer non-null when every group holds a row. That includes `string_agg` with `within group (order by …)`. It holds for a plain `group by`, a positive-count `having`, or a `select` with no `from` and no `where`. Groupings with `rollup`, `cube`, `grouping sets`, or `group by all` leave them nullable. For example, `select max(total) as largest from orders having count(*) > 0` infers a non-null `largest`. Calling `.run()` still returns a row or `null`.
+- **Window functions.** Over a window, `sum`, `avg`, `min`, `max`, `first_value`, and `last_value` infer non-null when their argument is non-null. That requires no frame clause, or a frame spanning the current row such as `rows between 1 preceding and 1 following`. Named windows like `over w` and frames that can be empty, such as `rows between 1 following and 2 following`, leave them nullable.
 
 Compare non-null expressions with columns from a `left join`:
 

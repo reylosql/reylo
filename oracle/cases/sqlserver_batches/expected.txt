@@ -1,3 +1,4 @@
+ansi_defaults_off.sql: many () -> { note: nvarchar(≤50 units, UTF-16, ill-formed)? }
 assign_then_set.sql: one (min: decimal(38,19)) -> { n: int? }
 block.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
 branch.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
@@ -6,6 +7,7 @@ declare_list.sql: many (min: decimal(10,2)) -> { id: int, total: decimal(10,2) }
 declare_select.sql: many (days: int) -> { id: int, total: decimal(10,2), shout: nvarchar(≤50 units, UTF-16, ill-formed)? }
 exec_proc.sql: many (min: decimal(10,2)) -> { id: int, total: decimal(10,2) }
 insert_identity.sql: one (total: decimal(10,2)) -> { id: int? }
+option_text.sql: many () -> { doubled: decimal(12,2), msg: nvarchar(≤100 units, UTF-16, ill-formed)? }
 options_off.sql: many () -> { doubled: decimal(12,2)? }
 return_early.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
 table_variable.sql: many (min: decimal(38,19)) -> { id: int, total: decimal(10,2) }

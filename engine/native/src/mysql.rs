@@ -11,7 +11,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 use crate::clients::mysql_async::{self as answers, Describe, Results};
 use crate::{AnswerCache, HostErrorKind, ReplayError};
-use reylo_engine_core::api::Analysis;
+use reylo_engine_core::api::{Analysis, Columns};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -294,15 +294,26 @@ impl Connection {
     /// dropped it, and closed after where the analysis spent it ([`answers::analyze_holding`]); a
     /// failure is the answer the program gives for it.
     async fn analyze(&mut self, sql: &str) -> Result<Analysis, Value> {
+        self.settle(async |conn, results, answers| answers::analyze_holding(conn, results, sql, answers).await).await
+    }
+
+    /// The columns of one statement's result alone over the connection, as [`Connection::analyze`]
+    /// reads its analysis ([`answers::columns_holding`]).
+    async fn columns(&mut self, sql: &str) -> Result<Columns, Value> {
+        self.settle(async |conn, results, answers| answers::columns_holding(conn, results, sql, answers).await).await
+    }
+
+    /// What `holding` settles over the connection, as [`Connection::analyze`] says.
+    async fn settle<T>(&mut self, holding: impl AsyncFn(&mut Conn, &mut Results, &mut AnswerCache<Describe>) -> (Result<T, ReplayError<crate::HostError>>, bool)) -> Result<T, Value> {
         self.fresh().await?;
-        let unanswered = |result: &Result<Analysis, ReplayError<crate::HostError>>| matches!(result, Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Unanswered);
-        let (mut result, mut spent) = answers::analyze_holding(self.conn.as_mut().expect(OPEN), &mut self.results, sql, &mut self.answers).await;
+        let unanswered = |result: &Result<T, ReplayError<crate::HostError>>| matches!(result, Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Unanswered);
+        let (mut result, mut spent) = holding(self.conn.as_mut().expect(OPEN), &mut self.results, &mut self.answers).await;
         if !unanswered(&result) && matches!(result, Err(ReplayError::Host(_))) && self.lost().await {
             self.reopen().await?;
-            (result, spent) = answers::analyze_holding(self.conn.as_mut().expect(OPEN), &mut self.results, sql, &mut self.answers).await;
+            (result, spent) = holding(self.conn.as_mut().expect(OPEN), &mut self.results, &mut self.answers).await;
         }
         let answer = match result {
-            Ok(analysis) => Ok(analysis),
+            Ok(settled) => Ok(settled),
             Err(e) if matches!(&e, ReplayError::Host(h) if h.kind == HostErrorKind::Unanswered) => Err(crate::failed(&e, false)),
             // Another session's lock: the database answers, and the next analysis asks again. A
             // connection that went while the engine asked: the database cannot be reached.
@@ -433,6 +444,13 @@ impl Session {
 
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
+    }
+
+    /// The columns of a statement's result alone, for a reader of the schema that never runs the
+    /// statement: what only the rest of its analysis reads is never asked
+    /// ([`reylo_engine_core::api::Asks::Columns`]).
+    pub async fn columns(&mut self, sql: &str) -> Result<Columns, Failure> {
+        self.connection.columns(sql).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// Runs a catalog query on this session and returns its rows as JSON values.
@@ -1117,6 +1135,59 @@ mod tests {
                 let planned = connection.scans(&analysis).await.expect("planned");
                 assert_eq!(planned.scans.iter().map(|scan| scan.message("MySQL")).collect::<Vec<_>>(), [format!("MySQL reads every row of café: no index serves its filter on {column}")], "{sql}");
                 assert_eq!(planned, plan(&mut plain, &analysis, connection.fold == Some(true)).await.expect("planned"), "{sql}");
+            }
+            admin.query_drop(format!("drop database {name}")).await.unwrap();
+        });
+    }
+
+    /// A request for a table's or a view's columns alone, asked on a session before and after
+    /// statements analyzed whole there, changes no analysis, what a write may raise included, and
+    /// answers the columns a whole analysis of it gives; a view whose own query calls `from_days`
+    /// holds NULL where the server flags NOT NULL either way.
+    #[test]
+    fn a_request_for_the_columns_alone_changes_no_analysis_beside_it_on_a_session() {
+        live(|base| async move {
+            let name = format!("reylo_columns_{}", std::process::id());
+            let url = format!("{}/{name}", base.trim_end_matches('/'));
+            let (mut admin, _) = open(&base).await.expect("the test server");
+            for sql in [
+                format!("drop database if exists {name}"),
+                format!("create database {name}"),
+                format!("create table {name}.users (id int primary key, email varchar(80) not null unique comment 'Where to write', parent int, n int not null, foreign key (parent) references {name}.users (id))"),
+                format!("create view {name}.days as select id, from_days(n) as d from {name}.users"),
+            ] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            fn read(value: impl serde::Serialize) -> Value {
+                serde_json::to_value(value).unwrap()
+            }
+            let probes = ["select `id`, `email`, `parent`, `n` from `users`", "select `id`, `d` from `days`"];
+            let statements = ["select id, email from users where id = :id", "insert into users (id, email, n) values (:id, :email, 1)", "delete from users where id = :id", probes[0]];
+            let mut fresh = Vec::new();
+            for sql in probes.iter().chain(&statements) {
+                fresh.push(read(Session::open(&url).await.expect("the test server").analyze(sql).await.expect("analyzed")));
+            }
+            let (fresh_probes, fresh_statements) = fresh.split_at(probes.len());
+            assert_eq!(fresh_probes[1]["columns"][1]["nullable"], true, "{}", fresh_probes[1]);
+            for columns_first in [true, false] {
+                let mut session = Session::open(&url).await.expect("the test server");
+                let mut columns = Vec::new();
+                if columns_first {
+                    for probe in probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for (sql, fresh) in statements.iter().zip(fresh_statements) {
+                    assert_eq!(&read(session.analyze(sql).await.expect("analyzed")), fresh, "{sql}");
+                }
+                if !columns_first {
+                    for probe in probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for ((probe, columns), fresh) in probes.iter().zip(columns).zip(fresh_probes) {
+                    assert_eq!((read(&columns.columns), read(&columns.diagnostics)), (fresh["columns"].clone(), fresh["diagnostics"].clone()), "{probe}");
+                }
             }
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });

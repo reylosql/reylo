@@ -1112,7 +1112,7 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
     // a WITH query's or a function's, which a statement holding one leaves unknown.
     if args.iter().any(|a| a.bare.is_some()) {
         let relations = analyze::analyze(sql).map(|a| a.read_set).unwrap_or_default();
-        let rows = host.query_each(cardinality::COLUMNS_QUERY, relations.iter().map(|r| vec![json!([r]), json!(1)]), Scope::Statement)?;
+        let rows = cardinality::by_relation(host, cardinality::COLUMNS_QUERY, &relations)?;
         let columns: Vec<String> = rows.unwrap_or_default().iter().filter_map(|r| r.get(1).and_then(as_strings)).flatten().collect();
         let parsed = crate::stack::view(sql).ok();
         let statement = parsed.as_deref().and_then(|parsed| parsed.json().ok());

@@ -66,7 +66,9 @@
 //! own syntax — `LIMIT 5, 0`, `[bracketed]` names — does not parse there, which proves nothing.
 
 use crate::analysis::KeyClause;
+use crate::api::{DbError, Scope};
 use crate::dialect::Dialect;
+use crate::host::{Host, Lazy};
 use crate::infer::{self, group_keys, Trust};
 use crate::resolution::{Kind, Operand};
 use crate::jsonshape::last_string;
@@ -338,6 +340,59 @@ macro_rules! names {
 }
 pub(crate) use names;
 
+/// The relation a [`RelationQuery`] reads, `$1` its name as the statement writes it, as a `FROM`
+/// item of one row in the column `name`. The planner sees the one row, where a list of one read
+/// through [`names!`] has it plan for the thousand `generate_series` stands for.
+macro_rules! relation {
+    () => {
+        "(SELECT $1::pg_catalog.text AS name)"
+    };
+    ($alias:literal) => {
+        concat!($crate::cardinality::relation!(), " AS ", $alias)
+    };
+}
+pub(crate) use relation;
+
+/// A catalog query asked of one relation at a time, through [`by_relation`] alone, which binds the
+/// relation's name as `$1`: its text reads that from [`relation!`] and takes no other parameter,
+/// which [`RelationQuery::new`] checks as it compiles.
+#[derive(Clone, Copy, Debug)]
+pub struct RelationQuery(&'static str);
+
+impl RelationQuery {
+    pub(crate) const fn new(sql: &'static str) -> RelationQuery {
+        assert!(holds(sql, relation!()) && !holds(sql, "$2"), "a catalog query of one relation reads its name from relation! and takes no other parameter");
+        RelationQuery(sql)
+    }
+
+    pub const fn sql(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Whether `text` holds `part`, as a constant can ask.
+const fn holds(text: &str, part: &str) -> bool {
+    let (text, part) = (text.as_bytes(), part.as_bytes());
+    let mut at = 0;
+    while at + part.len() <= text.len() {
+        let mut i = 0;
+        while i < part.len() && text[at + i] == part[i] {
+            i += 1;
+        }
+        if i == part.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// `query` asked of each of `relations` on its own, so that a later statement naming one reads no
+/// more ([`Host::query_each`]).
+pub(crate) fn by_relation(host: &Host, query: RelationQuery, relations: &[impl AsRef<str>]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
+    host.query_each(query.0, relations.iter().map(|r| vec![Value::from(r.as_ref())]), Scope::Statement)
+}
+
 /// The key parts of index `i`, `k` from 0 (`indkey` and `indcollation` count from 0), each with
 /// its `pg_attribute` row `a`: the index's own for an expression part, else the table's column.
 /// The parts are counted off the index's own columns, `n` from 1, so the planner expects a few
@@ -374,8 +429,8 @@ pub const TRIGGER_ROW_INSERT: i32 = 4;
 pub const TRIGGER_ROW_DELETE: i32 = 8;
 pub const TRIGGER_ROW_UPDATE: i32 = 16;
 
-/// `$1` is `text[]` of relation names as the statement writes them, `$2` how many: one row per relation a write
-/// to which may return no row or many, `(the name, the events that may skip the row, the events a
+/// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): its row where a write to it
+/// may return no row or many, `(the name, the events that may skip the row, the events a
 /// rule rewrites, per BEFORE row trigger written in PL/pgSQL the events it fires on and its
 /// function's body, in two arrays, and the events a rule runs its actions INSTEAD of the
 /// statement for, whose RETURNING is then the rule's own)`, each event as tgtype bits. An event may skip the row where the
@@ -386,9 +441,9 @@ pub const TRIGGER_ROW_UPDATE: i32 = 16;
 /// (`pg_rewrite`) on the relation rewrites its event, and so does a view every event it has no
 /// INSTEAD OF trigger for, since a write through it reaches a table whose triggers and rules these
 /// rows do not cover; an INSTEAD OF trigger returns its own row or none.
-pub const TRIGGERS_QUERY: &str = concat!(
+pub const TRIGGERS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "WITH RECURSIVE rels AS (SELECT c.oid AS root, c.relkind, x.name FROM ",
-    names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "x"),
+    relation!("x"),
     " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     "), \
@@ -423,7 +478,7 @@ pub const TRIGGERS_QUERY: &str = concat!(
       FROM rels r) \
     SELECT f.name, f.skipping, f.rewritten, f.events, f.bodies, f.instead FROM found f \
     WHERE f.skipping OPERATOR(pg_catalog.<>) 0 OR f.rewritten OPERATOR(pg_catalog.<>) 0 OR EXISTS (SELECT 1 FROM readable x WHERE x.root OPERATOR(pg_catalog.=) f.root)"
-);
+));
 
 /// Whether a BEFORE row trigger written in PL/pgSQL, with the body `body` and firing on `events`,
 /// keeps every row: only a RETURN of NULL skips one, and a body that ends without a RETURN raises.
@@ -460,7 +515,7 @@ macro_rules! domain_collation {
     };
 }
 
-/// `$1` is `text[]` of relation names as the statement writes them (`users`, `archive.users`), `$2` how many:
+/// `$1` is a relation's name as the statement writes it (`users`, `archive.users`; [`RelationQuery`]):
 /// one row per unique index that bounds what a scan of that relation reads, `(the name, key
 /// parts, the type oid of each part that is an expression, the predicate of a partial index,
 /// how each part's collation is known, whether `IS NULL` pins its parts, and per part the
@@ -501,7 +556,7 @@ macro_rules! domain_collation {
 /// compares under the domain's own collation, where that is the index's ([`cast_column`]). A partial
 /// index's predicate is the proof's to check. A name resolves as the server resolves it, through
 /// the search path when unqualified.
-pub const UNIQUE_KEYS_QUERY: &str = concat!(
+pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, \
       ARRAY(SELECT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 \
           THEN ('('::pg_catalog.text OPERATOR(pg_catalog.||) pg_catalog.pg_get_indexdef(i.indexrelid, k OPERATOR(pg_catalog.+) 1, true)) OPERATOR(pg_catalog.||) ')'::pg_catalog.text \
@@ -527,9 +582,9 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
             AND i.indkey[k] OPERATOR(pg_catalog.<>) 0 AND q.conkey OPERATOR(pg_catalog.=) ARRAY[a.attnum]), '[]'::pg_catalog.text) ",
     key_parts!(),
     " ORDER BY k) \
-    FROM (SELECT DISTINCT n.name FROM ",
-    names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
-    ") AS x \
+    FROM ",
+    relation!("x"),
+    " \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     " JOIN pg_catalog.pg_index i ON i.indrelid OPERATOR(pg_catalog.=) c.oid \
@@ -570,15 +625,15 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
         coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) i.indcollation[k]), true) \
         AND coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)) END) \
     ORDER BY x.name, i.indisprimary DESC, i.indexrelid"
-);
+));
 
-/// `$1` is `text[]` of relation names as the statement writes them, `$2` how many: every column of each, `(the
+/// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): every column of it, `(the
 /// name, column names, their type oids, whether each one's collation is deterministic, whether the
 /// relation is a sequence, their declared type oids)`, a domain's column by its base type, whose
 /// equality it uses, and then by the domain. What the other side of an equality is when it is a
 /// column (`u.id = p.author_id`), which relation a bare column belongs to, whether a column's
 /// equality is identity, and whether the relation holds exactly one row.
-pub const COLUMNS_QUERY: &str = concat!(
+pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, ",
     relation_columns!("a.attname::pg_catalog.text"),
     ", ",
@@ -587,13 +642,13 @@ pub const COLUMNS_QUERY: &str = concat!(
     relation_columns!("coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)"),
     ", c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\", ",
     relation_columns!("a.atttypid::pg_catalog.int8"),
-    " FROM (SELECT DISTINCT n.name FROM ",
-    names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
-    ") AS x \
+    " FROM ",
+    relation!("x"),
+    " \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
     relation_named!("x.name"),
     " WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped)"
-);
+));
 
 /// `$1` is `text[]` of function names: `(proname, has a set-returning overload, has a volatile
 /// overload, has a user's or an extension's `language sql` overload not labelled volatile, has an
@@ -4624,6 +4679,25 @@ mod tests {
         pub(super) static EXACT_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// How many statements the proofs [`answered`] keeps were proved anew.
         pub(super) static PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_catalog_query_of_one_relation_asks_each_by_its_name_alone() {
+        // Each relation named is its own question, its name as the statement writes it the one
+        // parameter, asked once however often the statement names it.
+        let answers = crate::api::Answers::default();
+        let host = crate::host::Host::new(&answers);
+        let relations = ["users", "app.\"Users\"", "users"];
+        assert!(super::by_relation(&host, super::UNIQUE_KEYS_QUERY, &relations).is_none());
+        let asked: Vec<Vec<serde_json::Value>> = host
+            .needs()
+            .into_iter()
+            .map(|need| match need {
+                crate::api::Need::Query { sql, params, .. } if sql == super::UNIQUE_KEYS_QUERY.sql() => params,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(asked, [vec![serde_json::json!("users")], vec![serde_json::json!("app.\"Users\"")]]);
     }
 
     #[test]

@@ -1,0 +1,3 @@
+bump.sql: one () -> { n: int4? }
+dotted.sql: one () -> { n: int4 }
+get_id.sql: one () -> { n: int4? }

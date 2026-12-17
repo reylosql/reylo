@@ -10,7 +10,7 @@ use crate::tls::{self, Check};
 use crate::{Failure, Program};
 use crate::clients::tokio_postgres::{self as answers, Describe, Prepared};
 use crate::{AnswerCache, HostError, HostErrorKind as Kind, ReplayError};
-use reylo_engine_core::api::Analysis;
+use reylo_engine_core::api::{Analysis, Column, Columns, Diagnostic};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -43,6 +43,34 @@ const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_
 /// lock held for a moment (autovacuum's truncation of a table's empty end, which it gives up for any
 /// waiter) stops no plan.
 const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
+
+/// What is asked behind a plan where the command line keeps a window's catalog
+/// ([`Connection::scan`]): the snapshot of the server's transactions, which moves as any of them
+/// ends, a schema change's included, with the backend and the server's start, so that a session
+/// opened again, or another server, is not taken for the same. A standby, whose snapshot leaves out
+/// the transactions it replays, gives none.
+const WITNESS: &str = "select case when pg_catalog.pg_is_in_recovery() then null else pg_catalog.concat_ws(' ', pg_catalog.txid_current_snapshot(), pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time()) end";
+
+/// The outputs of two futures polled together, so that the requests each sends go out together.
+async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut first, mut second) = (None, None);
+    std::future::poll_fn(|cx| {
+        if first.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(a.as_mut(), cx) {
+                first = Some(output);
+            }
+        }
+        if second.is_none() {
+            if let std::task::Poll::Ready(output) = std::future::Future::poll(b.as_mut(), cx) {
+                second = Some(output);
+            }
+        }
+        if first.is_some() && second.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    (first.expect("settled"), second.expect("settled"))
+}
 
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
@@ -112,12 +140,25 @@ impl Driven {
             Some(prepared) => answers::analyze_prepared(self, prepared, sql, cache).await,
             None => answers::analyze(self, sql, cache).await,
         };
-        let mut analysis = analyzed.map_err(|e| match e {
+        let mut analysis = analyzed.map_err(|e| self.met_replay(e))?;
+        held_to_iso(&analysis.columns, &mut analysis.diagnostics, sql, &self.date_style);
+        Ok(analysis)
+    }
+
+    /// The columns of `sql`'s result alone over the session ([`reylo_engine_core::api::Asks::Columns`]),
+    /// as [`Driven::analyze`] reads its analysis with `prepared`.
+    pub async fn columns(&self, prepared: &Prepared, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Columns, ReplayError<HostError>> {
+        let mut columns = answers::columns_prepared(self, prepared, sql, cache).await.map_err(|e| self.met_replay(e))?;
+        held_to_iso(&columns.columns, &mut columns.diagnostics, sql, &self.date_style);
+        Ok(columns)
+    }
+
+    /// A replay's failure, met as [`Driven::met`] meets a round's.
+    fn met_replay(&self, e: ReplayError<HostError>) -> ReplayError<HostError> {
+        match e {
             ReplayError::Host(e) => ReplayError::Host(self.met(e)),
             other => other,
-        })?;
-        held_to_iso(&mut analysis, sql, &self.date_style);
-        Ok(analysis)
+        }
     }
 
     /// The schema's fingerprint over the session ([`schema`]).
@@ -170,7 +211,11 @@ impl Driven {
     /// bound; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
     /// DSQL, which waits on no lock, plans without one.
-    async fn plan(&self, analysis: &Analysis, bounded: bool) -> Result<Plan, HostError> {
+    ///
+    /// With `witness`, on a server `bounded`, what shows that a catalog read before the plan still
+    /// holds ([`WITNESS`]) is asked right behind the batch, a request of its own in the same round
+    /// trip: a server that can't give one plans as ever, with none.
+    async fn plan(&self, analysis: &Analysis, bounded: bool, witness: bool) -> Result<(Plan, Option<String>), HostError> {
         let client = &self.client;
         let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
         // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
@@ -180,7 +225,10 @@ impl Driven {
         let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
         let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
-        let rows = match client.simple_query(&batch).await {
+        let asked = async { if bounded && witness { client.query_typed(WITNESS, &[]).await.ok() } else { None } };
+        let (rows, witness) = both(client.simple_query(&batch), asked).await;
+        let witness = witness.as_ref().and_then(|rows| rows.first()?.try_get::<_, Option<String>>(0).ok().flatten());
+        let rows = match rows {
             Ok(rows) => rows,
             Err(e) => {
                 let failed = self.session_error(&e);
@@ -192,7 +240,7 @@ impl Driven {
                 }
                 return match failed {
                     Some(e) => Err(e),
-                    None => Ok(Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None })),
+                    None => Ok((Plan::Unread(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))), reads: None }), None)),
                 };
             }
         };
@@ -201,7 +249,7 @@ impl Driven {
             tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
             _ => None,
         });
-        Ok(plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read))
+        Ok((plan.map_or_else(|| Plan::Unread(Default::default()), Plan::Read), witness))
     }
 
     /// The catalog's word on the relations plans read ([`scan_catalog`]), or the server's reason
@@ -246,6 +294,19 @@ struct Connection {
     prepared: Prepared,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
+}
+
+/// The catalog the command line's plans in one window read ([`Connection::scan`]), which the plans
+/// after them in the window take what they need of rather than read it again, while the witness
+/// each plan reads ([`WITNESS`]) shows that nothing has committed since it was read.
+#[derive(Default)]
+pub struct Known {
+    catalog: crate::scans::PgCatalog,
+    read: Vec<(String, String)>,
+    witness: Option<String>,
+    /// Whether a plan was read with no witness beside it: the server gives none, so the rest of
+    /// the window asks for none.
+    unwitnessed: bool,
 }
 
 impl Connection {
@@ -306,6 +367,11 @@ impl Connection {
         self.round(async |client, prepared, answers| client.analyze(Some(prepared), sql, answers).await).await
     }
 
+    /// The columns of one statement's result alone over the connection ([`Driven::columns`]).
+    async fn columns(&mut self, sql: &str) -> Result<Columns, Value> {
+        self.round(async |client, prepared, answers| client.columns(prepared, sql, answers).await).await
+    }
+
     /// A query's rows over the connection ([`Driven::query`]); the statement's error is an answer too.
     async fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, Value> {
         self.round(async |client, prepared, _| client.query(prepared, sql, params).await.map_err(ReplayError::Host)).await?.map_err(|e| refused(&e))
@@ -331,7 +397,7 @@ impl Connection {
         let bounded = self.setup.is_some();
         let mut plans = Vec::with_capacity(statements.len());
         for (_, analysis) in statements {
-            plans.push(self.round(async |client, _, _| client.plan(analysis, bounded).await.map_err(ReplayError::Host)).await);
+            plans.push(self.round(async |client, _, _| client.plan(analysis, bounded, false).await.map(|(plan, _)| plan).map_err(ReplayError::Host)).await);
         }
         let mut relations = Vec::new();
         for plan in &plans {
@@ -363,6 +429,40 @@ impl Connection {
             .collect()
     }
 
+    /// The tables the statement `sql` reads every row of where an index could narrow the read, and
+    /// each read its plan makes ([`crate::reads`]): its plan ([`Driven::plan`]), then the catalog of
+    /// each relation it reads that `known` doesn't hold yet ([`Driven::plan_catalog`]), read before
+    /// anything else is sent, as when each statement is planned alone, and kept in `known` for the
+    /// statements after it.
+    async fn scan(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Value> {
+        let bounded = self.setup.is_some();
+        // Aurora DSQL's transactions are its own, so its snapshot shows nothing of another's.
+        let asking = !known.unwitnessed && dsql_region_of(&self.url).is_none();
+        let (plan, witness) = self.round(async |client, _, _| client.plan(analysis, bounded, asking).await.map_err(ReplayError::Host)).await?;
+        let plan = match plan {
+            Plan::Read(plan) => plan,
+            Plan::Unread(planned) => return Ok(planned),
+        };
+        // Something committed since the catalog was read, a schema change perhaps, or the session is
+        // another's, or the server gives no witness: the plan reads all of its own.
+        if witness.is_none() || witness != known.witness {
+            *known = Known { unwitnessed: known.unwitnessed || witness.is_none(), witness, ..Known::default() };
+        }
+        let missing: Vec<_> = crate::scans::postgres_relations(&plan).into_iter().filter(|relation| !known.read.contains(relation)).collect();
+        // With no relation to read, no round.
+        if !missing.is_empty() {
+            match self.round(async |client, _, _| client.plan_catalog(&missing).await.map_err(ReplayError::Host)).await? {
+                Ok(catalog) => {
+                    known.catalog.extend(catalog);
+                    known.read.extend(missing);
+                }
+                Err(unread) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {unread}")), reads: None }),
+            }
+        }
+        let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &placeholders, &known.catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, &known.catalog) })
+    }
+
     /// Statements analyzed over the connection with their needs asked together
     /// ([`crate::replay::run_window`]), in their order. A slot is `None` where the window stopped
     /// before the statement's analysis finished, as at a session that ended under it: its caller
@@ -383,7 +483,7 @@ impl Connection {
         for ((slot, result), text) in window.iter_mut().zip(results).zip(sql) {
             *slot = match result {
                 Some(Ok(mut analysis)) => {
-                    held_to_iso(&mut analysis, text, &client.date_style);
+                    held_to_iso(&analysis.columns, &mut analysis.diagnostics, text, &client.date_style);
                     Some(Ok(analysis))
                 }
                 // Retry only interrupted statements, never a settled cancellation or refusal.
@@ -536,17 +636,17 @@ pub const DATE_STYLE: u32 = 24;
 /// fingerprint, which the session's DateStyle is part of
 /// ([`crate::engines::postgres::schema_fingerprint`]), so the error goes when the style does. A Rust build keeps the same entry and reads past the error, since sqlx reads
 /// every value in the binary format, which no DateStyle changes (rust/reylo-build/src/analysis.rs).
-fn held_to_iso(analysis: &mut Analysis, sql: &str, date_style: &str) {
+fn held_to_iso(columns: &[Column], diagnostics: &mut Vec<Diagnostic>, sql: &str, date_style: &str) {
     let style = date_style.split(',').next().unwrap_or_default().trim();
-    if style.is_empty() || style.eq_ignore_ascii_case("iso") || !analysis.diagnostics.is_empty() {
+    if style.is_empty() || style.eq_ignore_ascii_case("iso") || !diagnostics.is_empty() {
         return;
     }
-    let Some(column) = analysis.columns.iter().find(|c| writes_dates(&c.ty)) else { return };
+    let Some(column) = columns.iter().find(|c| writes_dates(&c.ty)) else { return };
     let message = format!(
         "Column \"{}\" holds a date or a time, which this database writes in the {style} style (its DateStyle is {date_style}, set on the role, the database or the server) and .run() reads in the ISO style alone: set it to ISO, as in alter database … set datestyle = 'ISO', or on every connection, the application's too, as options=-c%20datestyle%3DISO in a URL. A connection keeps the style it started with, so an editor's type check sees the change once its TypeScript server restarts.",
         column.name
     );
-    analysis.diagnostics.push(reylo_engine_core::api::Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: DATE_STYLE, server_code: None });
+    diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: DATE_STYLE, server_code: None });
 }
 
 /// Whether a value of the type holds a date, a timestamp or a timestamptz as the server's text: in
@@ -672,6 +772,13 @@ impl Session {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
 
+    /// The columns of a statement's result alone, for a reader of the schema that never runs the
+    /// statement: what only the rest of its analysis reads is never asked
+    /// ([`reylo_engine_core::api::Asks::Columns`]).
+    pub async fn columns(&mut self, sql: &str) -> Result<Columns, Failure> {
+        self.connection.columns(sql).await.map_err(|answer| Failure::of(&answer))
+    }
+
     /// Internal to the CLI. No plan runs until every request here has settled or the connection
     /// has been retired. The ordinary single-statement path takes any unfinished slot in order.
     #[doc(hidden)]
@@ -688,6 +795,13 @@ impl Session {
     /// each read its plan makes ([`Connection::scans`]).
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(&[(sql, analysis)], true).await.pop().expect("a plan for the statement").map_err(|answer| Failure::of(&answer))
+    }
+
+    /// [`Session::scans`], the catalog `known` holds read only where the plan reads a relation it
+    /// lacks, and what is read kept in it ([`Connection::scan`]). Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scan(sql, analysis, known).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// The schema's fingerprint ([`Connection::schema`]).
@@ -1331,6 +1445,65 @@ mod tests {
         assert_eq!(super::failure(&error)["status"], "unreachable");
     }
 
+    /// On the server `REYLO_TEST_PG` names: a request for a table's columns alone, asked on a session
+    /// before and after statements analyzed whole there, changes no analysis, a write's errors and
+    /// what it may do included, and answers the columns a whole analysis of it gives.
+    #[test]
+    fn a_request_for_the_columns_alone_changes_no_analysis_beside_it_on_a_session() {
+        let Ok(base) = std::env::var("REYLO_TEST_PG") else {
+            eprintln!("skipped: REYLO_TEST_PG is not set");
+            return;
+        };
+        let t = format!("reylo_columns_{}", std::process::id());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (setup, _) = super::open(&base).await.expect("the test server");
+            setup
+                .batch_execute(&format!(
+                    "drop view if exists {t}_v; drop table if exists {t}; \
+                     create table {t} (id int primary key, email text not null unique, parent int references {t}(id), placed date); \
+                     comment on column {t}.email is 'Where to write'; \
+                     create function {t}_touch() returns trigger language plpgsql as $$ begin return new; end $$; \
+                     create trigger {t}_touch before insert on {t} for each row execute function {t}_touch(); \
+                     create view {t}_v as select t.id, p.email from {t} t left join {t} p on p.id = t.parent"
+                ))
+                .await
+                .unwrap();
+            let probes = [format!("select * from public.{t}"), format!("select * from public.{t}_v"), "select null::pg_catalog.int4 as v".to_string()];
+            let statements = [format!("select id, email from {t} where id = $1"), format!("insert into {t} (id, email) values ($1, $2) returning id"), format!("delete from {t} where id = $1"), probes[0].clone()];
+            fn read(value: impl serde::Serialize) -> serde_json::Value {
+                serde_json::to_value(value).unwrap()
+            }
+            let mut fresh = Vec::new();
+            for sql in probes.iter().chain(&statements) {
+                fresh.push(read(&super::Session::open(&base).await.expect("the test server").analyze(sql).await.expect("analyzed")));
+            }
+            let (fresh_probes, fresh_statements) = fresh.split_at(probes.len());
+            // The columns alone first, then the statements; and the statements first, then the columns.
+            for columns_first in [true, false] {
+                let mut session = super::Session::open(&base).await.expect("the test server");
+                let mut columns = Vec::new();
+                if columns_first {
+                    for probe in &probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for (sql, fresh) in statements.iter().zip(fresh_statements) {
+                    assert_eq!(&read(&session.analyze(sql).await.expect("analyzed")), fresh, "{sql}");
+                }
+                if !columns_first {
+                    for probe in &probes {
+                        columns.push(session.columns(probe).await.expect("the columns"));
+                    }
+                }
+                for ((probe, columns), fresh) in probes.iter().zip(columns).zip(fresh_probes) {
+                    assert_eq!((read(&columns.columns), read(&columns.diagnostics)), (fresh["columns"].clone(), fresh["diagnostics"].clone()), "{probe}");
+                }
+            }
+            setup.batch_execute(&format!("drop view {t}_v; drop table {t}; drop function {t}_touch()")).await.unwrap();
+        });
+    }
+
     /// The DateStyle error ([`super::held_to_iso`]) turns on the session's style, which the schema's
     /// fingerprint reads, so an entry that holds the error goes when the style does.
     #[test]
@@ -1491,7 +1664,7 @@ mod tests {
             let sql = "select placed_at, n from orders";
             let mut a = reylo_engine_core::analysis::bare_of(sql, reylo_engine_core::dialect::Dialect::Postgres, Vec::new());
             a.columns = columns.into_iter().enumerate().map(|(i, ty)| Column::new(format!("c{i}"), ty, false)).collect();
-            held_to_iso(&mut a, sql, style);
+            held_to_iso(&a.columns, &mut a.diagnostics, sql, style);
             a.diagnostics.iter().map(|d| (d.code, d.start, d.length, d.message.clone())).collect::<Vec<_>>()
         };
         // The ISO style, whatever the order of its fields, and a session that reported none.

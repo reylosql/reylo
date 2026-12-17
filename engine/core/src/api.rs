@@ -18,7 +18,9 @@ use crate::types::{self, Cardinality, DialectVersion, ResultRows, StatementDescr
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", bound(deserialize = "D: DeserializeOwned"))]
@@ -36,6 +38,39 @@ pub enum Request<D> {
     },
 }
 
+/// What a request asks of its statement: its whole analysis, as every request of a type check, a
+/// build or a command does; or the columns of its result alone, for a host that reads the schema
+/// through a statement it never runs, as a relation's `SELECT *` or a type's `SELECT NULL::t`. Such
+/// a request types the columns as the whole analysis does, and leaves out the reads only the
+/// analysis's other facts turn on: the errors the statement may raise, whether it writes nothing,
+/// its capabilities, and the keys its row count and result keys are read from. It is answered with
+/// [`Columns`], never an analysis. Only a native host's replay asks for it
+/// ([`crate::replay::columns_async`], [`crate::replay::columns_concurrent`]); a request of the
+/// protocol ([`call`]) always asks for the whole analysis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Asks {
+    #[default]
+    Analysis,
+    Columns,
+}
+
+/// What a request for the columns alone ([`Asks::Columns`]) is answered with: the result's columns
+/// as the whole analysis types them, the diagnostics that keep the statement from being typed, and
+/// what it does beside its rows as its parse reads it ([`Analysis::does`]), which a host that
+/// prepares statements on a session it keeps reads to know whether the prepare left anything there.
+#[derive(Debug, Clone)]
+pub struct Columns {
+    pub columns: Vec<Column>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub does: Option<crate::errors::Does>,
+}
+
+impl From<Analysis> for Columns {
+    fn from(analysis: Analysis) -> Columns {
+        Columns { columns: analysis.columns, diagnostics: analysis.diagnostics, does: analysis.does }
+    }
+}
+
 /// What a database's `describe` need is answered with ([`Database::Describe`]).
 pub trait Describe: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static {}
 impl<T: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static> Describe for T {}
@@ -50,12 +85,66 @@ pub enum Answer<D> {
         #[serde(alias = "mysql")]
         describe: D,
     },
-    Rows { rows: Vec<Vec<Value>> },
+    Rows { rows: Rows },
     Error { error: DbError },
 }
 
 /// The answers of a request, by need id.
 pub type Answers<D> = HashMap<String, Answer<D>>;
+
+/// A catalog query's rows, each an array of its values in column order. They never change once
+/// answered, so the cache and each statement's answers hold one copy between them, which a reader
+/// that takes them with [`Host::rows`] shares too, and what an engine reads from them ([`Reading`])
+/// is read once for all of those ([`Host::read`]).
+#[derive(Clone, Default, Deserialize)]
+#[serde(from = "Vec<Vec<Value>>")]
+pub struct Rows(Arc<Answered>);
+
+#[derive(Default)]
+struct Answered {
+    rows: Vec<Vec<Value>>,
+    /// The first reading made of them ([`Rows::reading`]).
+    reading: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+/// What an engine makes of a catalog query's rows, made once for every holder of the same rows
+/// ([`Host::read`]). The type says how it is read, so whichever round or statement reads an answer
+/// first, the reading is the same; it reads the rows alone. The rows keep one reading, the first
+/// made, for as long as they live, and a cache that keeps them weighs the rows alone
+/// ([`crate::replay::AnswerCache`]).
+pub trait Reading: Send + Sync + 'static {
+    /// The reading of `rows`, or of the database's refusal of the query.
+    fn read(rows: Result<&[Vec<Value>], &DbError>) -> Self;
+}
+
+impl Rows {
+    /// The rows' reading as `T`: the one they keep, made now if none is, else made again for a
+    /// reading of another type than the one they keep.
+    pub(crate) fn reading<T: Reading>(&self) -> Arc<T> {
+        let kept = self.0.reading.get_or_init(|| -> Arc<dyn Any + Send + Sync> { Arc::new(T::read(Ok(&self.0.rows))) });
+        Arc::clone(kept).downcast().unwrap_or_else(|_| Arc::new(T::read(Ok(&self.0.rows))))
+    }
+}
+
+impl From<Vec<Vec<Value>>> for Rows {
+    fn from(rows: Vec<Vec<Value>>) -> Rows {
+        Rows(Arc::new(Answered { rows, reading: OnceLock::new() }))
+    }
+}
+
+impl std::ops::Deref for Rows {
+    type Target = [Vec<Value>];
+
+    fn deref(&self) -> &[Vec<Value>] {
+        &self.0.rows
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.rows.fmt(f)
+    }
+}
 
 /// The payload of a database that never asks for a describe: SQLite prepares inside the engine.
 /// No describe answer reads as one.
@@ -409,8 +498,8 @@ impl Analysis {
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
 /// none, before the database's own round. A replay hands over what its cache holds as `held`, with
 /// how many lookups may take from it, and gets back with the response how many took a held answer
-/// first ([`Host::taken`]).
-pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>) -> (Response, usize) {
+/// first ([`Host::taken`]), for a request that asks what `asks` asks ([`Asks`]).
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>, asks: Asks) -> (Response, usize) {
     crate::stack::run(|| {
         let sql = unmarked(sql);
         let sql = sql.as_ref();
@@ -419,7 +508,7 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held
             finish(&mut analysis, sql, D::DIALECT);
             return (Response::Analysis { analysis }, 0);
         }
-        let host = Host::holding(answers, held);
+        let host = Host::holding(answers, held, asks);
         let response = match D::round(sql, &host) {
             Response::Analysis { mut analysis } => {
                 finish(&mut analysis, sql, D::DIALECT);
@@ -554,7 +643,7 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                round::<D>(&sql, &answers, None).0
+                round::<D>(&sql, &answers, None, Asks::Analysis).0
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },

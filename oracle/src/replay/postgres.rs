@@ -99,7 +99,28 @@ pub async fn run(url: &str, regress: &Path, timeout_ms: u64) -> Result<bool, Str
                         t.with_params += 1;
                         continue;
                     }
-                    match tokio::time::timeout(timeout, client.simple_query(&sql)).await {
+                    // A statement called read-only runs in a read-only transaction first, of its own or, inside a block the script opened, under a savepoint; then as the script runs it. In a block that failed the savepoint fails too, and so does the run.
+                    if crate::seed::read_only(&analysis) {
+                        let inside = match client.batch_execute("SAVEPOINT reylo_held").await {
+                            Ok(()) => Some(true),
+                            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION) => Some(false),
+                            Err(_) => None,
+                        };
+                        if let Some(inside) = inside {
+                            let _ = client.batch_execute(if inside { "SET LOCAL transaction_read_only = on" } else { "BEGIN READ ONLY" }).await;
+                            let held = tokio::time::timeout(timeout, client.simple_query(&sql)).await;
+                            let _ = client.batch_execute(if inside { "ROLLBACK TO SAVEPOINT reylo_held; RELEASE SAVEPOINT reylo_held" } else { "ROLLBACK" }).await;
+                            let refusal = match &held {
+                                Ok(Err(e)) => crate::seed::refused_write(&client, e).await,
+                                _ => None,
+                            };
+                            if matches!(held, Ok(Ok(_))) || refusal.is_some() {
+                                t.held_read_only(&format!("{name}.sql"), &sql, refusal);
+                            }
+                        }
+                    }
+                    let outcome = tokio::time::timeout(timeout, client.simple_query(&sql)).await;
+                    match outcome {
                         Ok(Ok(messages)) => t.judge(&format!("{name}.sql"), &sql, &analysis, &returned(&messages)),
                         _ => t.failed += 1,
                     }

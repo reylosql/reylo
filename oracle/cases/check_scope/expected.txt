@@ -1,0 +1,7 @@
+child.sql: many () -> { kind: text(¬NUL, 'p' | 'q')?, tag: text(¬NUL)?, extra: text(¬NUL, 'e')? }
+lonely.sql: many () -> { tag: text(¬NUL, 't')? }
+moved.sql: at_most_one (id: int4) -> { kept: text(¬NUL)?, code: text(¬NUL, 'a' | 'b')? }
+neighbour.sql: at_most_one (id: int4) -> { status: text(¬NUL, 'x' | 'y')?, m: text(¬NUL, 'red' | 'blue')?, z: text(¬NUL, 'n')? }
+own.sql: at_most_one (id: int4) -> { status: text(¬NUL, 'active' | 'banned')?, m: text(¬NUL, 'ok' | 'sad')?, s: text(¬NUL, 's' | 'm')?, d: text(¬NUL)?, plain: text(¬NUL)? }
+parent.sql: many () -> { kind: text(¬NUL, 'p' | 'q')?, tag: text(¬NUL)? }
+written.sql: at_most_one (id: int4, status: text(¬NUL, 'active' | 'banned')?) -> { status: text(¬NUL, 'active' | 'banned')?, m: text(¬NUL, 'ok' | 'sad')?, s: text(¬NUL, 's' | 'm')? }
