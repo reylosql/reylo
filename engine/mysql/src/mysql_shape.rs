@@ -1050,7 +1050,7 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (self.in_aggregate == 0 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
+        let nulled = rolled || (self.reads_grouped_rows() && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
@@ -1491,6 +1491,12 @@ mod tests {
         // Under a GROUP BY every group has a row; a window function is no aggregate.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name"), pairs(&[("name", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', id, 'r', row_number() over ()) as o from users"), pairs(&[("id", false), ("r", false)]));
+        // A window reads that row too, where an aggregate's argument reads rows that are there.
+        let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
+            Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(items("select json_object('w', json_arrayagg(any_value(name)) over (), 'a', json_arrayagg(name), 'n', count(*)) as o from users"), [true, false]);
         // A super-aggregate row nulls what it groups by, in the row a subquery reads too.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name with rollup"), pairs(&[("name", true), ("n", true)]));
         let sub = plan(&query("select (select json_object('k', u.id, 'c', count(*)) from posts p group by p.user_id limit 1) as o from users u group by u.id with rollup"), &Columns::new());
