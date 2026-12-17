@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const ANALYSES: u32 = 3;
+/// The checks running at which a database's witness may move before it is no longer read.
+const WITNESS_MOVES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
@@ -132,6 +134,8 @@ struct Runner {
     sessions: HashMap<(Dialect, String, PathBuf, PathBuf), Result<Session, Failure>>,
     /// Cached live schema fingerprint + stamp per `(dialect, url, base)`, trusted for `SCHEMA_TTL`.
     schemas: HashMap<(Dialect, String, PathBuf, PathBuf), (Option<reylo_engine::Schema>, SystemTime)>,
+    /// What is known of each database's witness, once one analysis was checked with a read of its schema.
+    witnesses: HashMap<(Dialect, String, PathBuf, PathBuf), Witness>,
     warned_unverified: HashSet<String>,
 }
 
@@ -140,7 +144,7 @@ impl Runner {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), witnesses: HashMap::new(), warned_unverified: HashSet::new() }
     }
 }
 
@@ -390,9 +394,28 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                             let now_schema = if dialect == Dialect::Clickhouse {
                                                 after.map(|fp| reylo_engine::Schema { fingerprint: fp, stamp: None }).or_else(|| live_schema.clone())
                                             } else if live_schema.is_some() {
-                                                match session.schema().await {
-                                                    Ok(s) => Some(s),
-                                                    Err(_) => None,
+                                                let known = runner.witnesses.get(&session_key).cloned();
+                                                // A database's first analysis is checked by a read alone: a witness pays from the second on.
+                                                let seen = if matches!(known, Some(Witness::Wanted | Witness::Read(..))) { witness(session, &url).await } else { None };
+                                                match (&seen, &known) {
+                                                    // The witness read just before a read of the schema is unchanged: that schema holds.
+                                                    (Some(seen), Some(Witness::Read(kept, _))) if seen == kept => {
+                                                        runner.witnesses.insert(session_key.clone(), Witness::Read(seen.clone(), 0));
+                                                        live_schema.clone()
+                                                    }
+                                                    _ => {
+                                                        let read = session.schema().await.ok();
+                                                        let next = match (seen, &read, known) {
+                                                            (_, _, Some(Witness::None)) | (None, _, Some(_)) => Witness::None,
+                                                            // One that moves at every check, as on a busy server, costs a round trip for nothing.
+                                                            (Some(_), Some(_), Some(Witness::Read(_, moved))) if moved + 1 >= WITNESS_MOVES => Witness::None,
+                                                            (Some(seen), Some(_), Some(Witness::Read(_, moved))) => Witness::Read(seen, moved + 1),
+                                                            (Some(seen), Some(_), _) => Witness::Read(seen, 0),
+                                                            _ => Witness::Wanted,
+                                                        };
+                                                        runner.witnesses.insert(session_key.clone(), next);
+                                                        read
+                                                    }
                                                 }
                                             } else {
                                                 None
@@ -590,6 +613,39 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         libraries: libs,
         geojson,
     })
+}
+
+/// What is known of a database's witness ([`witness`]).
+#[derive(Clone)]
+enum Witness {
+    /// None read yet: the next check of an analysis reads one before its read of the schema.
+    Wanted,
+    /// The witness read just before the last read of the schema, and at how many checks running it
+    /// had moved.
+    Read(String, u32),
+    /// The database gives none, and is not asked again.
+    None,
+}
+
+/// What shows that the schema read just after it still holds, where the database gives one. On
+/// Postgres it is one row: the transaction snapshot, which changes as any transaction ends, a schema
+/// change's included; and the backend and its start, the server's start and the session's last read
+/// of its configuration, without a change to which the session settings the schema's fingerprint
+/// holds (the search path, the date style, the server's version) stay as they were. A standby, whose
+/// snapshot leaves out the transactions it replays, gives none, and nor does Aurora DSQL, whose
+/// transactions are its own.
+async fn witness(session: &mut Session, url: &str) -> Option<String> {
+    const WITNESS: &str = "select pg_catalog.pg_is_in_recovery(), pg_catalog.pg_current_snapshot()::pg_catalog.text, pg_catalog.pg_backend_pid()::pg_catalog.text, (select a.backend_start::pg_catalog.text from pg_catalog.pg_stat_activity a where a.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()), pg_catalog.pg_postmaster_start_time()::pg_catalog.text, pg_catalog.pg_conf_load_time()::pg_catalog.text";
+    let Session::Postgres(pg) = session else { return None };
+    if reylo_engine::postgres::dsql_region_of(url).is_some() {
+        return None;
+    }
+    let rows = pg.query(WITNESS).await.ok()?;
+    let (recovering, rest) = rows.first()?.split_first()?;
+    if recovering.as_bool()? {
+        return None;
+    }
+    rest.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join(" "))
 }
 
 fn indent(ty: &str) -> String {
@@ -852,6 +908,7 @@ fn format_utc_date(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reylo_migrate::db::Db;
 
     #[test]
     fn usage_lines_fit_80_columns() {
@@ -880,5 +937,92 @@ mod tests {
             assert_eq!(write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap(), true);
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The databases the cache's tests run on: a SQLite file always, and a database of its own on
+    /// each server `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, with the server's URL to drop it by.
+    async fn test_databases(root: &Path) -> Vec<(String, Option<String>)> {
+        std::fs::write(root.join("test.db"), b"").unwrap();
+        let mut databases = vec![(format!("file:{}", root.join("test.db").display()), None)];
+        let name = format!("reylo_generate_{}", std::process::id());
+        for var in ["REYLO_TEST_PG", "REYLO_TEST_MYSQL"] {
+            let Ok(server) = std::env::var(var) else { continue };
+            let host = server.find("://").map_or(0, |at| at + 3);
+            let authority = &server[..server[host..].find('/').map_or(server.len(), |at| host + at)];
+            let mut admin = Db::connect(&server, root).await.unwrap();
+            admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+            admin.exec(&format!("create database {name}")).await.unwrap();
+            databases.push((format!("{authority}/{name}"), Some(server)));
+        }
+        databases
+    }
+
+    /// A project of its own under `root`, whose `q/` holds `s<n>.sql` for each of `statements`.
+    fn test_project(root: &Path, label: &str, statements: &[&str]) -> PathBuf {
+        let dir = root.join(label);
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "{}\n").unwrap();
+        for (n, sql) in statements.iter().enumerate() {
+            std::fs::write(dir.join("q").join(format!("s{n}.sql")), sql).unwrap();
+        }
+        dir
+    }
+
+    /// An analysis is kept only under the schema it read, however the schema changes between one
+    /// statement and the next: a table made after one statement, read by the next, and dropped
+    /// before a third leaves the second's entry under the schema with the table, never under the
+    /// schema before and after it, and a later run that finds the table gone refuses the second
+    /// statement, as a run with no cache does.
+    #[test]
+    fn an_analysis_is_kept_under_the_schema_it_read_whatever_changes_between_statements() {
+        let root = std::env::temp_dir().join(format!("reylo-between-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for (url, server) in test_databases(&root).await {
+                let url = named_url(&url, &root).unwrap();
+                let dialect = project::dialect_of(&url).unwrap();
+                let mut db = Db::connect(&url, &root).await.unwrap();
+                db.exec("create table t (id integer primary key, name varchar(40) not null)").await.unwrap();
+                let statements = ["select * from t where id > 0", "select * from x", "select * from t where id > 1"];
+                let file = |dir: &Path, n: usize| dir.join("q").join(format!("s{n}.sql"));
+                let dir = test_project(&root, &format!("{}-between", dialect.name()), &statements);
+                let out = dir.join("query.ts");
+                let mut runner = Runner::new(dir.clone(), Some(url.clone()));
+                let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().as_mut().unwrap().schema().await.unwrap().fingerprint;
+                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir, &out).await.is_ok(), "{dialect:?}");
+                let before = fingerprint(&mut runner).await;
+                db.exec("create table x (b integer)").await.unwrap();
+                let with_x = fingerprint(&mut runner).await;
+                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir, &out).await;
+                assert!(read.is_ok(), "{dialect:?}: {:?}", read.err());
+                db.exec("drop table x").await.unwrap();
+                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
+                // Postgres's analyses were confirmed by its witness where nothing had committed.
+                assert_eq!(matches!(runner.witnesses.values().next(), Some(Witness::Read(..))), dialect == Dialect::Postgres, "{dialect:?}");
+                let entries: Vec<Value> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().flatten().filter_map(|e| read_entry(&e.path())).collect();
+                let of_x: Vec<&str> = entries.iter().filter(|e| items(&e["analysis"]["columns"]).iter().any(|c| c["name"] == "b")).map(|e| e["schema"].as_str().unwrap()).collect();
+                assert_eq!(of_x, [with_x.as_str()], "{dialect:?}: the analysis that read x is kept under the schema with x alone");
+                // A later run, with that cache and with none, finds x gone.
+                let clean = test_project(&root, &format!("{}-between-clean", dialect.name()), &statements);
+                let mut results = Vec::new();
+                for project in [&dir, &clean] {
+                    let mut later = Runner::new(project.clone(), Some(url.clone()));
+                    results.push(query_of(&mut later, "s1", &file(project, 1), project, &project.join("query.ts")).await.map(|q| q.text).map_err(|e| e.join("\n")));
+                }
+                assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
+                assert_eq!(results[0], results[1], "{dialect:?}");
+                drop((runner, db));
+                if let Some(server) = server {
+                    let name = url.rsplit('/').next().unwrap().to_string();
+                    let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
+                    Db::connect(&server, &root).await.unwrap().exec(&format!("drop database if exists {name}{force}")).await.unwrap();
+                }
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
