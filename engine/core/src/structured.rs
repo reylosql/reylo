@@ -314,7 +314,8 @@ fn plain_type_at(sql: &str, i: usize) -> Option<(String, usize)> {
     if b.get(paren) == Some(&b'(') {
         let close = paren + b[paren..].iter().position(|&c| c == b')')?;
         if sql[paren + 1..close].chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace()) {
-            written.push_str(&format!("({})", sql[paren + 1..close].chars().filter(|c| !c.is_whitespace()).collect::<String>()));
+            // Spaces around each modifier go, and spaces inside one stay, so `float(2 5)` is no `float(25)`.
+            written.push_str(&format!("({})", sql[paren + 1..close].split(',').map(str::trim).collect::<Vec<_>>().join(",")));
             j = close + 1;
         }
     }
@@ -2693,7 +2694,7 @@ mod tests {
         // SQLite has one floating-point type, REAL, of 53 bits.
         assert_eq!(expanded("select :a::float(24)", Dialect::Sqlite), "select CAST(:a AS REAL)");
         for dialect in [Dialect::Mysql, Dialect::Sqlserver, Dialect::Sqlite] {
-            for written in ["float(0)", "float(54)", "float(24,2)", "float()"] {
+            for written in ["float(0)", "float(54)", "float(24,2)", "float()", "float(2 5)"] {
                 assert!(err(&format!("select :p::{written}"), dialect).contains("precision is 1 to 53 bits"), "{written}");
             }
         }
