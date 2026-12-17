@@ -1140,10 +1140,11 @@ impl Builder<'_> {
         // of the probe holds, so the value is read apart from them.
         wanted.home = inline.as_ref().and_then(|_| draft(named)).filter(|home| !home.shares(&wanted)).map(Box::new);
         // A value of both an aggregate and a column is valid only under its GROUP BY, which no probe can
-        // carry where it may name a column of the select list ([`names_output`]), and under which the
-        // server takes no column of a query around. There it has a probe of its own, so that it costs
-        // no other value its type; anywhere else its probe carries the GROUP BY.
-        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (!self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx)) || self.may_read_around(expr, depth)) {
+        // carry where it may name a column of the select list ([`names_output`]), nor where the probe
+        // may read the FROMs around its query too ([`Draft::wider`]), whose names the GROUP BY may then
+        // read otherwise, or which the value may read a column of. There it has a probe of its own, so
+        // that it costs no other value its type; anywhere else its probe carries the GROUP BY.
+        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (wanted.wider.is_some() || !self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx))) {
             wanted.ctx = self.apart(wanted.ctx);
         }
         // A RETURNING's old and new rows are no relation a probe can select from: the expression
@@ -1167,12 +1168,6 @@ impl Builder<'_> {
         } else {
             shape
         }
-    }
-
-    /// Whether `expr`, read in the query at `depth`, may read a column of a query around it: a read its
-    /// FROM doesn't show for certain, or one inside a subquery of it ([`Level::owns_every_read`]).
-    fn may_read_around(&self, expr: &Node, depth: usize) -> bool {
-        depth > 0 && !Level::of(&self.stack[depth].from, self.withs.last().unwrap_or(&Withs::default()), self.columns).owns_every_read(expr)
     }
 
     /// A context id of its own over what `ctx` reads, whose probe carries the query's GROUP BY where a
@@ -2787,6 +2782,10 @@ mod tests {
             probes("SELECT jsonb_agg(count(*) + (SELECT p.id)) OVER () AS a, jsonb_agg(count(*) + p.id) OVER () AS b FROM posts p GROUP BY p.id"),
             ["SELECT count(*) + (SELECT p.id) AS a0, count(*) + p.id AS a1 FROM posts p GROUP BY p.id"]
         );
+        // A correlated subquery's probe may be read over the FROMs around it too, where its GROUP BY may
+        // name another column, so a mixed value there has a probe of its own.
+        let p = shapes("SELECT s.doc FROM users u CROSS JOIN LATERAL (SELECT jsonb_build_object('top', jsonb_agg(max(p.id)) OVER (), 'counts', jsonb_object_agg(p.title, count(*) + p.id) OVER ()) AS doc FROM posts p WHERE p.author_id = u.id GROUP BY id, title) s");
+        assert!(p.probes.iter().any(|q| q.sql == "SELECT max(p.id) AS a0 FROM posts p WHERE p.author_id = u.id"), "{:?}", p.probes);
         // In a subquery it may read a column of the query around, which the subquery's GROUP BY does not
         // hold, so it has a probe of its own there too.
         let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");

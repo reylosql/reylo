@@ -444,20 +444,6 @@ impl Level {
         }
     }
 
-    /// Whether every column `expr` reads outside its subqueries is one of this FROM's for certain: a
-    /// bare name an item shows, or one qualified by an item's name. A subquery's reads, which may reach
-    /// a query around this one, count as none of its own.
-    pub fn owns_every_read(&self, expr: &Node) -> bool {
-        let Ok(tree) = serde_json::to_value(expr) else { return false };
-        let mut reads = Vec::new();
-        !references(&tree, &mut reads)
-            && reads.iter().all(|fields| match fields.as_slice() {
-                [Some(column)] => self.items.iter().any(|i| i.shown.has(column)),
-                [Some(item), _] => self.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())),
-                _ => false,
-            })
-    }
-
     /// Whether a call that reads these columns outside its subqueries, and holds a subquery or
     /// not, is this query's ([`Level::owns`]).
     /// Whether a call, as its JSON holds it, may read a column of this FROM, which an aggregate
