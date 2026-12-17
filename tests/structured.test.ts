@@ -905,20 +905,22 @@ test("MySQL: an insert's ENUM and SET members store the label a bound value does
   const my = await mysqlDatabase("reylo_rows_labels");
   const name = new URL(my.url).pathname.slice(1);
   const root = project("mysql2");
-  const types = `e enum('m','M') not null, a enum('resume','résumé') not null, q enum('a"b','A"b') not null, s set('m','M') not null, c enum('new','done') not null`;
-  const given = [{ e: "m", a: "resume", q: 'a"b', s: "m", c: "new" }, { e: "M", a: "résumé", q: 'A"b', s: "M", c: "done" }, { e: "M", a: "resume", q: 'A"b', s: "M,m", c: "new" }].map((r, i) => ({ id: i + 1, ...r }));
-  const stored = given.map((r) => (r.s === "M,m" ? { ...r, s: "m,M" } : r));
+  const types = `e enum('m','M') not null, a enum('resume','résumé') not null, q enum('a"b','A"b') not null, s set('m','M') not null, b enum('m','M') not null, bs set('m','M') not null, c enum('new','done') not null`;
+  const given = [{ e: "m", a: "resume", q: 'a"b', s: "m", c: "new" }, { e: "M", a: "résumé", q: 'A"b', s: "M", c: "done" }, { e: "M", a: "resume", q: 'A"b', s: "M,m", c: "new" }].map((r, i) => ({ id: i + 1, ...r, b: r.e, bs: r.s }));
+  const stored = given.map((r) => (r.s === "M,m" ? { ...r, s: "m,M", bs: "m,M" } : r));
+  // Two columns of the binary character set, which the catalog gives no name for.
+  const binary = (columns: string) => columns.replace(/\b(bs? (?:enum|set)\('m','M'\)) collate utf8mb4_bin/g, "$1 character set binary");
   try {
-    await my.db.query(`create table kept (id int primary key, ${types.replace(/(M|é|A"b)'\) not null/g, "$1') collate utf8mb4_bin not null")}, at int, done int, same int)`);
-    const all = async (columns = "id, cast(e as char) as e, cast(a as char) as a, cast(q as char) as q, cast(s as char) as s, cast(c as char) as c") => plain((await my.db.query(`select ${columns} from kept order by id`))[0]);
+    await my.db.query(`create table kept (id int primary key, ${binary(types.replace(/(M|é|A"b)'\) not null/g, "$1') collate utf8mb4_bin not null"))}, at int, done int, same int)`);
+    const all = async (columns = "id, cast(e as char) as e, cast(a as char) as a, cast(q as char) as q, cast(s as char) as s, cast(c as char) as c, cast(b as char) as b, cast(bs as char) as bs") => plain((await my.db.query(`select ${columns} from kept order by id`))[0]);
     for (const database of ["utf8mb4_0900_ai_ci", "utf8mb4_bin"]) {
       await my.db.query(`alter database ${name} character set utf8mb4 collate ${database}`);
       const row = await built(root, my.url, `row_${database}`, `insert into kept :r::row(id int not null, ${types})`);
       const rows = await built(root, my.url, `rows_${database}`, `insert into kept :r::rows(id int not null, ${types})`);
-      const upsert = await built(root, my.url, `upsert_${database}`, `insert into kept :r::rows(id int not null, ${types}) as new on duplicate key update same = new.c = kept.c, done = new.c = 'DONE', at = new.e + 0, e = new.e, a = new.a, q = new.q, s = new.s, c = new.c`);
+      const upsert = await built(root, my.url, `upsert_${database}`, `insert into kept :r::rows(id int not null, ${types}) as new on duplicate key update same = new.c = kept.c, done = new.c = 'DONE', at = new.e + 0, e = new.e, a = new.a, q = new.q, s = new.s, b = new.b, bs = new.bs, c = new.c`);
       // A read, stored in no one column, tells its labels apart where its type says so.
       const typed = types.replace(/(M|é|A"b)'\) not null/g, "$1') character set utf8mb4 binary not null");
-      const select = await built(root, my.url, `select_${database}`, `insert into kept (id, e, a, q, s, c) select r.id, r.e, r.a, r.q, r.s, r.c from :r::rows(id int not null, ${typed}) r`);
+      const select = await built(root, my.url, `select_${database}`, `insert into kept (id, e, a, q, s, b, bs, c) select r.id, r.e, r.a, r.q, r.s, r.b, r.bs, r.c from :r::rows(id int not null, ${typed}) r`);
       for (const connection of ["utf8mb4_unicode_ci", "utf8mb4_bin"]) {
         await my.db.query(`set collation_connection = ${connection}`);
         const where = `in a ${database} database over a ${connection} connection`;
@@ -931,7 +933,7 @@ test("MySQL: an insert's ENUM and SET members store the label a bound value does
           assert.deepEqual(await all(), stored, `${how} ${where}`);
         }
         await my.db.query("delete from kept");
-        await my.db.query(`insert into kept (id, e, a, q, s, c) values (1, 'M', 'résumé', 'A"b', 'M', 'new'), (2, 'm', 'resume', 'a"b', 'm', 'new')`);
+        await my.db.query(`insert into kept (id, e, a, q, s, b, bs, c) values (1, 'M', 'résumé', 'A"b', 'M', 'M', 'M', 'new'), (2, 'm', 'resume', 'a"b', 'm', 'm', 'm', 'new')`);
         await upsert.run(my.db, { r: given });
         assert.deepEqual(await all(), stored, `upsert ${where}`);
         // A label keeps its position, and compares as its column does, the column itself included.
