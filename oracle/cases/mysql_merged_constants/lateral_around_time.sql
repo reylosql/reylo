@@ -1,0 +1,1 @@
+select u.id, x.m from users u left join (select user_id, ifnull(nullif(title, 'b'), '2020-01-01') as day from posts) s on s.user_id = u.id join lateral (select s.day as m from users where id = 1) x on true where year(x.m) = 2020

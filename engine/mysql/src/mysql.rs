@@ -32,8 +32,89 @@ pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
 /// named at random and dropped by the one check that made it, so no statement names one, and which
 /// the schema's fingerprint leaves out; the session's own counts, as a dry run's is. Asked once for
 /// a session, by a SELECT, which reads each one materialized ([`crate::mysql_derived`]), and by a
-/// statement that returns an integer column of a table or a view ([`settle`]).
-pub(crate) const VIEWS_QUERY: &str = "select table_name from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
+/// statement that returns an integer column of a table or a view ([`settle`]). Each row is a view's
+/// schema and name, then the session's database and how the server compares names ([`Views`]).
+pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(), @@lower_case_table_names from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
+
+/// The views [`VIEWS_QUERY`] answered with, each by its schema and name as `information_schema`
+/// writes them, and the tables the statement reads. A name is a view's only in its own schema, so a
+/// table the statement reads is no view for a view of its name in another database, as `sys` has
+/// `metrics` and `session` on every server.
+#[derive(Debug, Default)]
+pub(crate) struct Views {
+    of: Vec<(String, String)>,
+    /// The session's database and how the server compares names: none where no view answered, or
+    /// no database is in use.
+    own: Option<crate::mysql_names::Current>,
+    /// The tables the statement reads, each with the schema it names, `None` for the session's
+    /// database ([`crate::mysql_params::sources`]).
+    read: Vec<(Option<String>, String)>,
+}
+
+impl Views {
+    /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
+    pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<(Option<String>, String)>) -> Views {
+        Views {
+            of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
+            own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
+            read,
+        }
+    }
+
+    /// The session's views, asked once for a session, for a statement that reads `read`; `None`
+    /// where the server refused the query.
+    fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
+        let read = read.map(crate::mysql_params::sources).unwrap_or_default();
+        Some(host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| Views::from_rows(&rows, read)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
+    /// Whether two names of databases or tables are one object's as the server is sure to compare
+    /// them ([`crate::mysql_names::Current::same`]): spelled the same where its rules are not known.
+    pub(crate) fn same(&self, a: &str, b: &str) -> bool {
+        self.own.as_ref().map_or(a == b, |own| own.same(a, b))
+    }
+
+    /// Whether two names may be one object's: spelled the same, or the same in lower case on a
+    /// server that folds names or one whose folding is not known.
+    fn one(&self, a: &str, b: &str) -> bool {
+        a == b || self.own.as_ref().is_none_or(crate::mysql_names::Current::folds) && a.to_lowercase() == b.to_lowercase()
+    }
+
+    /// Whether a view of `table`'s name is in `schema`, or in any schema where it is `None`.
+    fn viewed(&self, schema: Option<&str>, table: &str) -> bool {
+        self.of.iter().any(|(s, t)| self.one(t, table) && schema.is_none_or(|schema| self.one(s, schema)))
+    }
+
+    /// Whether a table a statement names is a view: one of its name in the schema the name gives,
+    /// or the session's database where it gives none.
+    pub(crate) fn names(&self, name: &ast::ObjectName) -> bool {
+        let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
+        match parts.as_deref() {
+            Some([table]) => self.viewed(self.own.as_ref().map(crate::mysql_names::Current::name), table),
+            Some([.., schema, table]) => self.viewed(Some(*schema), table),
+            _ => false,
+        }
+    }
+
+    /// Whether a result column may be a view's: a view has the name of the table the prepare
+    /// names, unless the statement reads a table of that schema and name, which has no view of it.
+    /// Through a derived table or a WITH query the prepare may name a view another view reads beside
+    /// the outer view's schema, so a table is trusted only where the statement itself reads it,
+    /// matched only as the server is sure to compare names ([`crate::mysql_names::Current::same`]).
+    pub(crate) fn holds(&self, c: &crate::api::MysqlColumn) -> bool {
+        let Some(table) = c.org_table.as_deref().filter(|table| !table.is_empty()) else { return false };
+        let schema = c.schema.as_deref().filter(|schema| !schema.is_empty());
+        let same = |a: &str, b: &str| self.own.as_ref().map_or(a == b, |own| own.same(a, b));
+        let read = schema.is_some_and(|schema| {
+            self.read.iter().any(|(s, t)| same(t, table) && s.as_deref().map_or_else(|| self.own.as_ref().is_some_and(|own| own.is(schema)), |s| same(s, schema)))
+        });
+        self.viewed(if read { schema } else { None }, table)
+    }
+}
 
 /// The built-ins MySQL moved out of the server from the version given: 9.6 moved `md5`, `sha` and
 /// `sha1` into the classic_hashing component, which is not installed by default. There a call of
@@ -112,7 +193,7 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // MySQL types each `?` on its own.
     crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
-        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &crate::mysql_types::member_type, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
     })
 }
 
@@ -121,7 +202,7 @@ pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
 fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let read = |text| lex::lex_mysql(sql, lex::Named::Dialect, text);
     let first = read(MysqlText::default());
-    let alike = MysqlText::ALL.iter().all(|&text| read(text) == first);
+    let alike = !MysqlText::may_differ(sql) || MysqlText::ALL.iter().all(|&text| text == MysqlText::default() || read(text) == first);
     let quoted = first.as_ref().is_ok_and(|l| {
         l.opaque.iter().any(|&(start, end)| {
             let span = &sql[start..end];
@@ -135,6 +216,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
         rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(MysqlText::of_mode))
     };
     let lexed = match text {
+        Some(text) if text == MysqlText::default() => first,
         Some(text) => read(text),
         None if alike => first,
         None => {
@@ -206,6 +288,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
+    // Each name's first `?`, which carries the server's type for it. Each placeholder is a `?` of
+    // its own, in text order, so it is also the name's first placeholder.
+    let places = lex::first_places(rewritten.order.iter().map(String::as_str));
+    let first_use = |name: &str| places.get(name).map(|&k| &lexed.placeholders[k]);
     // A parameter alone as a sort key inside an aggregate or a parenthesized query refuses the
     // statement before the prepare, which may send no definition for it ([`unprepared_keys`]). It is
     // the error any parameter as a whole sort key is ([`constant_keys`]), with nothing typed.
@@ -270,7 +356,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
         let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
-        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
+        crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), crate::mysql_params::by_their_schema(statement).as_deref(), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
     let (raw, (misread, ignore_space), pipes, server, _) = (raw?, misread?, pipes?, server?, current?);
     let misread = misread.or_else(|| pipes.clone().err());
@@ -282,6 +368,24 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     } else {
         (dialect, read, past_bounds)
     };
+    // What the statement does beside its rows, off the tree as the session reads it, where the engine
+    // reads the statement as the server does, and through the views it reads, whatever schema each is
+    // of: nothing where it can't be read, as a command's isn't here. Every read after the analysis (its
+    // errors, whether it writes nothing, its capabilities) and the host take it from here, the host
+    // for a statement refused below too: MySQL folds a comparison before it resolves the names after
+    // it, so a prepare it refuses may have run some of the statement.
+    let read_does = read.as_ref().filter(|_| misread.is_none() && !matches!(statement, lex::Statement::Command(_))).and_then(|_| crate::does::read(&reading, dialect.options()));
+    // From the tree as the session reads the statement, also where it reads some part of it
+    // otherwise than the parser (a spaced `count (`): which tables a FROM names does not turn on that.
+    let tables = read.as_ref().map(crate::mysql_params::tables);
+    let does = match (&read_does, &read, &tables) {
+        (Some(read_does), Some(statement), Some(tables)) => match crate::mysql_params::by_their_schema(statement) {
+            Some(others) => crate::errors::through_views(read_does.does(kind(Some(statement))), tables, &others, host)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let refusal = |diagnostic: Diagnostic| Some(Analysis { does: does.clone(), ..crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![diagnostic]) });
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
     let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
@@ -311,7 +415,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         };
         let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
         // Refused as the database refuses a statement: it fails the build, and nothing is typed.
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
+        return refusal(Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None });
     }
     let raw = match raw {
         Ok(r) => r,
@@ -323,7 +427,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() });
         }
     };
     // Where the engine's lexer and the server part text from code differently, a placeholder of
@@ -335,7 +439,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             raw.params.len(),
             rewritten.order.len()
         );
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None }]));
+        return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 1, server_code: None });
     }
     // A command (DDL, a session setting, SHOW, EXPLAIN) has no tree to read: the prepare says what
     // it takes and returns, and nothing says where a column comes from, so each may be NULL. One
@@ -343,7 +447,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let lex::Statement::Command(kind) = statement {
         if raw.columns.is_empty() && MAY_RETURN_ROWS.contains(&kind.as_str()) {
             let message = format!("MySQL does not describe the rows of {} before it runs, so they cannot be typed", kind.to_ascii_uppercase());
-            return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None }]));
+            return refusal(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 10, server_code: None });
         }
         let columns: Vec<Column> = raw
             .columns
@@ -356,7 +460,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             .params
             .iter()
             .map(|name| {
-                let ty = match rewritten.order.iter().position(|n| n == name).and_then(|i| raw.params.get(i)) {
+                let ty = match places.get(name.as_str()).and_then(|&i| raw.params.get(i)) {
                     Some(p) => param_type(p.r#type, p.charset),
                     None => Type::unknown(),
                 };
@@ -411,7 +515,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A parameter cast to `nullable(…)` and written whole to a column that refuses null would be
     // refused at run time for the null its type allows: an error at the parameter.
     for (name, table, column) in &nullable.refused {
-        let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+        let Some(at) = first_use(name) else { continue };
         let written = &sql[at.start..at.end];
         let message = format!("The parameter {written} is cast to nullable(…), but it is written to {table}.{column}, which refuses null: cast it to its type alone.");
         diagnostics.push(Diagnostic { message, start: at.start, length: at.end - at.start, code: crate::structured::CODE, server_code: None });
@@ -432,7 +536,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             if raw.params.get(i).is_none_or(|p| p.r#type != JSON) || whole.contains(name) || cast_to_json(&rewritten.sql, &sent, start, end) {
                 continue;
             }
-            let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+            let Some(at) = first_use(name) else { continue };
             if document_argument(sql, &lexed.opaque, at.start, at.end) {
                 continue;
             }
@@ -489,7 +593,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => {
             // The views of every schema, which the copy reads through derived tables of their
             // own; asked once for a session.
-            let views: HashSet<String> = host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_ascii_lowercase).collect()).unwrap_or_default();
+            let views = Views::asked(host, read.as_ref())?.unwrap_or_default();
             prove(q, Some(&raw), &views, host, &dialect, 0)?
         }
         // An unread query claims no column non-null: the server flags a column of a derived table,
@@ -510,9 +614,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     }
     // A column of a view may be an expression, which the prepare does not tell from a table's:
     // the views are asked for wherever a column names its table.
-    let views: Option<HashSet<String>> = match raw.columns.iter().any(|c| c.org_table.as_ref().is_some_and(|t| !t.is_empty())) {
-        true => host.query(VIEWS_QUERY, Vec::new(), Scope::Session)?.ok().map(|rows| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_ascii_lowercase).collect()),
-        false => Some(HashSet::new()),
+    let views: Option<Views> = match raw.columns.iter().any(|c| c.org_table.as_ref().is_some_and(|t| !t.is_empty())) {
+        true => Views::asked(host, read.as_ref())?,
+        false => Some(Views::default()),
     };
     let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &raw, views.as_ref());
     // An IF or a CASE that returns a BIT's bytes under another type ([`bit_results`]).
@@ -598,8 +702,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let written = written_types(&typed, host)?;
     let by_null = by_null?;
     for name in &lexed.params {
-        let Some(i) = rewritten.order.iter().position(|n| n == name) else { continue };
-        let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+        let Some(&i) = places.get(name.as_str()) else { continue };
+        let Some(at) = first_use(name) else { continue };
         if !by_null.contains(&i) {
             continue;
         }
@@ -613,7 +717,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         .params
         .iter()
         .map(|name| {
-            let index = rewritten.order.iter().position(|n| n == name);
+            let index = places.get(name.as_str()).copied();
             let described = index.and_then(|i| raw.params.get(i));
             let ty = described.map_or_else(Type::unknown, |p| param_type(p.r#type, p.charset));
             // Only an integer or a BIT context is narrowed: those are the ones the prepare describes alike for every column. So are
@@ -657,14 +761,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => (Cardinality::Many, Some(misread.unwrap_or_else(|| "the engine could not parse the statement, so nothing bounds its rows".into()))),
     };
     let targets = read.as_ref().and_then(result_targets);
-    // What it does beside its rows, off the tree as the session reads it, where the engine reads
-    // the statement as the server does: its errors, whether it writes nothing and its capabilities
-    // read it.
-    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
     // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
     // them; a statement whose locks the reading could not give takes no clauses.
     let locks = read_does.as_ref().map(|read| read.locks);
-    let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -693,10 +792,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         capabilities: read.as_ref().filter(|r| crate::mysql_params::reads_by_schema(r)).map(|_| crate::capabilities::by_schema()),
         read_only: false,
         notes,
-        // From the tree as the session reads the statement, also where it reads some part of it
-        // otherwise than the parser (a spaced `count (`): which tables a FROM names does not
-        // turn on that.
-        tables: read.as_ref().map(crate::mysql_params::tables),
+        tables,
         domains: Default::default(),
         does,
         places: Default::default(),
@@ -904,7 +1000,7 @@ impl Proven {
 /// proves beyond them: what the WHERE proves (`mysql_nulls`), the JSON shapes and the scalar
 /// subqueries (`mysql_shape`), and its derived tables' and WITH queries' own columns
 /// ([`through_derived`]). `depth` is how many derived tables the query is inside.
-fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
+fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
     let written = q;
     let mut pending = false;
     let mut materialized = crate::mysql_derived::materialized(q, views);
@@ -913,7 +1009,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     // through the view's schema (`app.v.x`): the copy without that still materializes the derived
     // tables and WITH queries.
     if matches!(outcome, Some(Some(Err(_)))) && !views.is_empty() {
-        let without = crate::mysql_derived::materialized(q, &HashSet::new());
+        let without = crate::mysql_derived::materialized(q, &Views::default());
         if without.as_ref().map(Query::to_string) != materialized.as_ref().map(Query::to_string) {
             outcome = without.as_ref().map(|m| host.describe(&m.to_string()));
             materialized = without;
@@ -940,10 +1036,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     };
     let count = described.as_ref().map(|d| d.columns.len());
     let q_read = materialized.as_ref().unwrap_or(q);
+    // The views' own queries, which say whether a test of a view's column proves its row
+    // (`mysql_nulls::tracks`): asked where the query reads a view, before anything turns on them.
+    let mut definitions = crate::mysql_nulls::Views::over(views);
+    if crate::mysql_keys::tables_anywhere(q, None).into_iter().any(|t| views.names(&ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new(t))]))) {
+        let keys = catalog(host, q)?;
+        definitions.columns = keys.columns.iter().filter(|(table, _)| keys.views.contains_key(*table)).map(|(table, columns)| (table.clone(), columns.iter().map(|(column, _)| column.clone()).collect())).collect();
+        definitions.schema = keys.schema.clone();
+        definitions.definitions = keys.views;
+    }
     // What the WHERE proves (`mysql_nulls`): the columns it tests, and the statement with the outer
     // joins inner whose null-extended rows it rejects, which every probe below reads in its place.
-    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q);
-    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read);
+    let mut not_null: Vec<usize> = crate::mysql_nulls::tested(q, &definitions);
+    let reduced: Option<Query> = crate::mysql_nulls::reduce(q_read, &definitions);
     let q: &Query = reduced.as_ref().unwrap_or(q_read);
     // JSON shapes: the constructors' value expressions, prepared as columns of their own statements.
     // Whose an aggregate in a scalar subquery is can turn on the columns of the subquery's
@@ -958,6 +1063,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     let mut outcomes: Vec<Option<MysqlDescribe>> = Vec::with_capacity(plan.probes.len());
     // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
     let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
+    let mut texts: Vec<&str> = Vec::with_capacity(plan.probes.len());
     for probe in &plan.probes {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
@@ -965,6 +1071,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
             described = wider;
             outcome = host.describe(wider);
         }
+        texts.push(described);
         match outcome {
             Some(Ok(d)) => {
                 let read = parse(dialect, described).ok().and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
@@ -996,13 +1103,13 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
             None => pending = true,
         }
     }
-    // An aggregate under a plain GROUP BY: the argument's flag over the rows it aggregates.
-    match grouped_flags(q, host) {
+    // An aggregate whose every group holds a row: the argument's flag over the rows it aggregates.
+    match grouped_flags(q, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
     // A window aggregate over a frame that holds the current row: the argument's flag there.
-    match window_flags(q, count, host) {
+    match window_flags(q, count, &definitions, host) {
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
@@ -1039,8 +1146,9 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
         return None;
     }
     let described = described.expect("a query described when nothing is pending");
-    // What may reach each leaf: a placeholder in a document is the value it is given too.
-    let flows: Vec<Vec<u8>> = plan.probes.iter().zip(&outcomes).map(|(probe, outcome)| outcome.as_ref().map(|d| probe_flow(&probe.sql, d, dialect)).unwrap_or_default()).collect();
+    // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
+    // off the text the server prepared, whose tables a placeholder may reach a leaf through.
+    let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
     // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
     let widths: Vec<Option<usize>> = match q.body.as_ref() {
         SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
@@ -1087,7 +1195,7 @@ fn rowless(q: &Query, width: usize, columns: &crate::mysql_shape::Columns, hidde
     (s.projection.iter().enumerate().filter(|(_, i)| item_expr(i).is_some_and(reads)).map(|(i, _)| i).collect(), flagged)
 }
 
-fn item_expr(item: &SelectItem) -> Option<&Expr> {
+pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
@@ -1193,7 +1301,7 @@ fn rowless_tables(q: &Query) -> Vec<String> {
 }
 
 /// A call's arguments that are expressions, and whether every argument is one.
-fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
+pub(crate) fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
     match &f.args {
         ast::FunctionArguments::None => (Vec::new(), true),
         ast::FunctionArguments::List(list) => {
@@ -1214,8 +1322,8 @@ fn call_args(f: &ast::Function) -> (Vec<&Expr>, bool) {
 
 /// Whether an expression calls an aggregate that is its query's: one at this level, not under
 /// OVER, or one in the WHERE of a subquery, which can only be an outer query's. An aggregate in a
-/// subquery's own select list is taken for the subquery's. A part the walk does not read counts by
-/// its text, an aggregate's name anywhere in it.
+/// subquery's own select list is taken for the subquery's. Every form MySQL writes is walked; a
+/// part the walk does not read counts by its text, an aggregate's name anywhere in it.
 pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     let hidden = |q: &Query| match q.body.as_ref() {
         SetExpr::Select(s) => s.selection.as_ref().is_some_and(calls_aggregate),
@@ -1229,15 +1337,75 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
                 || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
                 || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
-        Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(calls_aggregate) || conditions.iter().any(|c| calls_aggregate(&c.condition) || calls_aggregate(&c.result)) || else_result.as_deref().is_some_and(calls_aggregate)
-        }
+        Expr::MatchAgainst { .. } => false,
         Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => hidden(q),
         Expr::InSubquery { expr, subquery, .. } => calls_aggregate(expr) || hidden(subquery),
-        _ => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        _ => match operands(e) {
+            Some(operands) => operands.into_iter().any(calls_aggregate),
+            None => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+        },
     }
+}
+
+/// Whether an expression surely calls an aggregate that is its own query block's: one in a form
+/// [`operands`] reads, outside a subquery. A form it does not read counts as none, where
+/// [`calls_aggregate`] counts its text.
+pub(crate) fn calls_aggregate_surely(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str())) || call_args(f).0.into_iter().any(calls_aggregate_surely),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_aggregate_surely)),
+    }
+}
+
+/// Whether an expression calls a window function anywhere in its own query block.
+pub(crate) fn calls_window_anywhere(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.over.is_some() || call_args(f).0.into_iter().any(calls_window_anywhere),
+        _ => operands(e).is_some_and(|operands| operands.into_iter().any(calls_window_anywhere)),
+    }
+}
+
+/// The expressions an expression computes its value from in its own query block, a subquery's
+/// own select list aside, for every form that has some but a call, a subquery and CASE's
+/// arms: `None` for a form this does not read. Every walk of a query block's expressions reads
+/// them here, so that none misses a form another reads.
+pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
+    Some(match e {
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::Convert { expr: x, .. }
+        | Expr::Extract { expr: x, .. }
+        | Expr::Ceil { expr: x, .. }
+        | Expr::Floor { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x)
+        | Expr::IsTrue(x)
+        | Expr::IsNotTrue(x)
+        | Expr::IsFalse(x)
+        | Expr::IsNotFalse(x)
+        | Expr::IsUnknown(x)
+        | Expr::IsNotUnknown(x)
+        | Expr::Prefixed { value: x, .. } => vec![x],
+        Expr::Interval(i) => vec![&i.value],
+        Expr::BinaryOp { left, right, .. } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => vec![left, right],
+        Expr::Position { expr, r#in } => vec![expr, r#in],
+        Expr::AtTimeZone { timestamp, time_zone } => vec![timestamp, time_zone],
+        Expr::Like { expr, pattern, escape_char, .. } => [&**expr, &**pattern].into_iter().chain(escape_char.as_deref()).collect(),
+        Expr::RLike { expr, pattern, .. } => vec![expr, pattern],
+        Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+        Expr::Between { expr, low, high, .. } => vec![expr, low, high],
+        Expr::Substring { expr, substring_from, substring_for, .. } => std::iter::once(&**expr).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect(),
+        Expr::Trim { expr, trim_what, trim_characters, .. } => std::iter::once(&**expr).chain(trim_what.as_deref()).chain(trim_characters.iter().flatten()).collect(),
+        Expr::MemberOf(m) => vec![&m.value, &m.array],
+        Expr::Tuple(items) => items.iter().collect(),
+        // A subquery's own block is its own: the value tested against one is this block's.
+        Expr::InSubquery { expr, .. } => vec![expr],
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => Vec::new(),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()).collect(),
+        _ => return None,
+    })
 }
 
 /// Whether a SELECT with no GROUP BY is an aggregate by a call written in a query nested in its
@@ -1674,7 +1842,7 @@ fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
 /// name or through a wildcard: it holds the BIT's bytes (`max`) or its digits (`coalesce`) by what
 /// computes it there, which the prepare does not say. The prepare names no schema for it, where it
 /// names the table's for a table's own column read the same way.
-fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&HashSet<String>>, host: &Host) -> Lazy<Vec<usize>> {
+fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
     /// Whether `e` reads a column and computes nothing.
     fn reads_column(e: &Expr) -> bool {
@@ -1825,15 +1993,15 @@ fn branches(sql: &str, lexed: &Lexed) -> bool {
 /// aggregate, and one that follows its argument where the copy of the statement that selects the
 /// argument in its place flags it NOT NULL or the WHERE proves it. The server flags every such
 /// call nullable but the bit functions. `count` is how many columns the query has.
-fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>> {
+fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
     let Some((probe, follows, mut found)) = crate::mysql_nulls::window_probe(q) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
-                let tested = crate::mysql_nulls::tested(&probe);
-                // An argument that is an aggregate of a plain GROUP BY (`sum(max(x)) over ()`)
+                let tested = crate::mysql_nulls::tested(&probe, views);
+                // An argument that is an aggregate whose every group holds a row (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
-                let grouped = grouped_flags(&probe, host)?;
+                let grouped = grouped_flags(&probe, views, host)?;
                 found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
             }
         }
@@ -1841,17 +2009,18 @@ fn window_flags(q: &Query, count: Option<usize>, host: &Host) -> Lazy<Vec<usize>
     Some(found)
 }
 
-/// The positions of the columns that are an aggregate under a plain GROUP BY
-/// ([`crate::mysql_nulls::grouped_aggregate`]) and are never NULL: a JSON aggregate, and one that
-/// follows its argument where the statement that selects the arguments from the same FROM and
-/// WHERE flags that argument NOT NULL or the WHERE proves it. The server flags every such call
-/// nullable but the bit functions and `count`.
-fn grouped_flags(q: &Query, host: &Host) -> Lazy<Vec<usize>> {
-    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q) else { return Some(Vec::new()) };
+/// The positions of the columns that are an aggregate ([`crate::mysql_nulls::grouped_aggregate`])
+/// whose every group holds a row ([`crate::mysql_nulls::input`]) and are never NULL: a JSON
+/// aggregate, one that follows an argument the HAVING holds a value of, and one that follows its
+/// argument where the statement that selects the arguments from the same FROM and WHERE flags that
+/// argument NOT NULL or the WHERE proves it. The server flags every such call nullable but the bit
+/// functions and `count`.
+fn grouped_flags(q: &Query, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
+    let Some((probe, follows, mut found)) = crate::mysql_nulls::grouped_probe(q, views) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if d.columns.len() == follows.len() {
-                let tested = crate::mysql_nulls::tested(&probe);
+                let tested = crate::mysql_nulls::tested(&probe, views);
                 found.extend(follows.into_iter().enumerate().filter(|&(j, _)| d.columns[j].flags & 1 != 0 || tested.contains(&j)).map(|(_, i)| i));
             }
         }
@@ -1875,7 +2044,7 @@ fn outer_flags(q: &Query, host: &Host) -> Lazy<Vec<usize>> {
 /// sees it too ([`crate::mysql_derived::wrapper`]). The server then carries the proof through
 /// whatever reads the table, which an outer join, a ROLLUP or an aggregate over no rows may still
 /// make NULL. `count` is how many columns the query has.
-fn through_derived(q: &Query, count: Option<usize>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
+fn through_derived(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     use crate::mysql_derived::{each_target, filler, standalone, wrapper};
     if depth >= MAX_DERIVED_DEPTH || !crate::mysql_derived::is_materialized(q) || crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(Vec::new());
@@ -1960,7 +2129,7 @@ fn through_derived(q: &Query, count: Option<usize>, views: &HashSet<String>, hos
 /// anchors' rows through [`crate::mysql_derived::hypothesis`]. A column some member fails for is
 /// dropped and the members are proven again, until every one holds. `count` is how many columns
 /// the query has.
-fn through_recursive(q: &Query, count: Option<usize>, views: &HashSet<String>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
+fn through_recursive(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     use crate::mysql_derived::{filler, hypothesis, members, read_through, reads_through};
     let Some(with) = q.with.as_ref().filter(|w| w.recursive) else { return Some(Vec::new()) };
     // Each WITH query is proven by statements of its own, which may prove those it reads again.
@@ -2411,11 +2580,8 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     // Each `?` of the rewritten text by where the parser finds it (lines and characters from 1),
     // with its place in the author's text.
     let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
-    for &(start, end, rs, _) in &rewritten.spans {
-        let before = &rewritten.sql[..rs.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
-        at.insert((line, column), (start, end));
+    for (&(start, end, _, _), place) in rewritten.spans.iter().zip(crate::mysql_params::line_columns(rewritten)) {
+        at.insert(place, (start, end));
     }
     let mut out: Vec<Diagnostic> = found.into_iter().filter_map(|(p, clause, alone)| at.get(&p).map(|&(start, end)| crate::analysis::constant_key(sql, start, end, clause, alone))).collect();
     out.sort_by_key(|d| d.start);
@@ -2454,6 +2620,13 @@ impl Flow<'_> {
             carried |= any(self.query(&cte.query, carried));
         }
         self.body(&q.body, carried)
+    }
+
+    /// What the WITH queries of `q` and the tables of `from` carry.
+    fn tables(&self, q: &Query, from: &[TableWithJoins]) -> u8 {
+        let any = |items: Vec<Item>| items.iter().fold(0, |all, item| all | match item { Item::One(k) | Item::Star(k) => *k });
+        let with = q.with.iter().flat_map(|w| &w.cte_tables).fold(0, |all, cte| all | any(self.query(&cte.query, all)));
+        from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).fold(with, |all, factor| all | self.factor(factor, all))
     }
 
     fn body(&self, body: &SetExpr, mut carried: u8) -> Vec<Item> {
@@ -2607,7 +2780,7 @@ impl Flow<'_> {
 /// group by u.id`, and so does the subquery `(select u.id from posts p where p.user_id = u.id group
 /// by p.title with rollup limit 1)`, though the prepare names `users` for both; 8.4.11 answers the
 /// first as an INT.
-fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&Statement>, raw: &MysqlDescribe, views: Option<&HashSet<String>>) -> Vec<Option<Type>> {
+fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&Statement>, raw: &MysqlDescribe, views: Option<&Views>) -> Vec<Option<Type>> {
     let kind = placeholder_kind;
     // The text outside strings, names and comments.
     let mut code = String::with_capacity(sql.len());
@@ -2622,11 +2795,8 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
     let all = raw.params.iter().fold(if variables { ANY } else { 0 }, |all, p| all | kind(p.r#type));
     // Where each `?` of the rewritten text stands, as the parser counts: lines and characters from 1.
     let mut kinds: HashMap<(u64, u64), u8> = HashMap::new();
-    for (i, &(_, _, start, _)) in rewritten.spans.iter().enumerate() {
-        let before = &rewritten.sql[..start.min(rewritten.sql.len())];
-        let line = before.matches('\n').count() as u64 + 1;
-        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u64 + 1;
-        kinds.insert((line, column), raw.params.get(i).map_or(all, |p| kind(p.r#type)));
+    for (i, place) in crate::mysql_params::line_columns(rewritten).into_iter().enumerate() {
+        kinds.insert(place, raw.params.get(i).map_or(all, |p| kind(p.r#type)));
     }
     let flow = Flow { kinds: &kinds, all };
     // What may reach each column, by position: the items before a wildcard count from the
@@ -2652,7 +2822,7 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
         _ => vec![all; width],
     };
     let rolled = rolls_up_within(&code);
-    let own = |c: &crate::api::MysqlColumn| c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.contains(&table.to_ascii_lowercase())));
+    let own = |c: &crate::api::MysqlColumn| c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c)));
     raw.columns
         .iter()
         .zip(&reached)
@@ -2721,11 +2891,16 @@ fn opens_without_result_sets(sql: &str) -> bool {
 
 /// Whether a query's rows go into variables or a file (`select … into @n`), so it returns none.
 fn assigns(q: &ast::Query) -> bool {
-    match q.body.as_ref() {
-        SetExpr::Select(s) => s.into.is_some(),
-        SetExpr::Query(q) => assigns(q),
-        _ => false,
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => body(&q.body),
+            // A set operation's INTO is its last SELECT's, which takes the rows of the whole.
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
     }
+    body(&q.body)
 }
 
 /// What about a query a query written around it would undo or could not take
@@ -2814,7 +2989,22 @@ fn probe_flow(sql: &str, described: &MysqlDescribe, dialect: &SessionDialect) ->
     let (Some(Statement::Query(q)), None) = (statements.pop(), statements.pop()) else { return unread };
     let kinds = HashMap::new();
     let flow = Flow { kinds: &kinds, all };
-    flow.query(&q, 0).iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+    let items = match probed_items(&q) {
+        Some((before, inner)) => flow.query(inner, flow.tables(&q, before)),
+        None => flow.query(&q, 0),
+    };
+    items.iter().map(|item| match item { Item::One(k) | Item::Star(k) => *k }).collect()
+}
+
+/// The derived table a probe reads its items through where it needs one ([`crate::mysql_shape`]), whose
+/// select list is the items, with the tables before it.
+fn probed_items(q: &Query) -> Option<(&[TableWithJoins], &Query)> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return None };
+    let (last, before) = select.from.split_last()?;
+    match &last.relation {
+        TableFactor::Derived { subquery, alias: Some(alias), .. } if alias.name.value == crate::mysql_shape::WRAPPED => Some((before, subquery)),
+        _ => None,
+    }
 }
 
 /// The kind of a placeholder the server typed with this protocol type.
@@ -2852,14 +3042,14 @@ fn flag_width(c: &crate::api::MysqlColumn) -> bool {
 /// table's, of the type its definition says. An expression names no table, and a view's column
 /// may be an expression whose width says nothing, so neither is one; nor is any column where the
 /// views are not known.
-fn table_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn table_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     let named = |s: &Option<String>| s.as_ref().is_some_and(|s| !s.is_empty());
-    named(&c.org_name) && c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.contains(&table.to_ascii_lowercase())))
+    named(&c.org_name) && c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c)))
 }
 
 /// Whether a result column is a table's own TINYINT(1) or BIT(1) column ([`table_column`]): what
 /// an application stores a truth value in.
-fn flag_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn flag_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     flag_width(c) && table_column(c, views)
 }
 
@@ -2880,7 +3070,7 @@ fn written_types(typed: &crate::mysql_params::Typed, host: &Host) -> Lazy<HashMa
         columns.sort_unstable();
     }
     let ident = |name: &str| format!("`{}`", name.replace('`', "``"));
-    let no_views = HashSet::new();
+    let no_views = Views::default();
     let mut read: HashMap<(&str, &str), Type> = HashMap::new();
     let mut pending = false;
     for (table, columns) in &tables {
@@ -2913,13 +3103,13 @@ fn column_type(c: &crate::api::MysqlColumn) -> Type {
 /// own views does (`TABLES.TABLE_COMMENT`) and JSON_TABLE's do. [`VIEWS_QUERY`] does not list those
 /// views, and the columns of them that do name the schema are read from the data dictionary, so the
 /// reported length of neither is known to bound its values.
-fn stored_column(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>) -> bool {
+fn stored_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     table_column(c, views) && c.schema.as_deref().is_some_and(|schema| !schema.is_empty() && !schema.eq_ignore_ascii_case("information_schema"))
 }
 
 /// A result column's type, narrowed by its definition where its values are stored under it
 /// ([`stored_column`], [`crate::mysql_types::declared`]), in the character set its column stores.
-fn defined_type(c: &crate::api::MysqlColumn, views: Option<&HashSet<String>>, charset: Option<&str>) -> Type {
+fn defined_type(c: &crate::api::MysqlColumn, views: Option<&Views>, charset: Option<&str>) -> Type {
     let ty = column_type(c);
     if stored_column(c, views) { crate::mysql_types::declared(ty, c, charset) } else { ty }
 }
@@ -3130,12 +3320,14 @@ fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Opti
 
 /// A parameter's type from the server's context guess. Every integer context comes back as
 /// LONGLONG, whatever the column's width, so an integer parameter is a plain number (the run
-/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A BIT
-/// context comes back as BIT with the length 64, whatever the column's, and a BIT(1) column is a
-/// truth value where a row holds it, so the parameter is either.
+/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A YEAR
+/// context stays a YEAR, which reads the number 0 as 0000 and its text as 2000, so the run time
+/// binds it as a number. A BIT context comes back as BIT with the length 64, whatever the
+/// column's, and a BIT(1) column is a truth value where a row holds it, so the parameter is either.
 fn param_type(code: u32, charset: u32) -> Type {
     match code {
-        1 | 2 | 3 | 8 | 9 | 13 => Type::integer(32),
+        13 => crate::mysql_types::of(13, 0, charset, None),
+        1 | 2 | 3 | 8 | 9 => Type::integer(32),
         16 => Type::union(vec![Type::boolean(), crate::mysql_types::bits(None)]),
         _ => crate::mysql_types::of(code, 0, charset, None),
     }
@@ -3147,7 +3339,7 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// MySQL writes into a document as its bytes is marked so ([`crate::mysql_types::in_encoding`]).
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
+fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
     match shape {
         Shape::Object { fields, non_null } => {
             let fields = fields
@@ -3206,6 +3398,24 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             }
             None => (Type::unknown(), false),
         },
+        // The constructor's document where MySQL keeps the guard JSON, or a cast to JSON parses its
+        // text; a text a document holds is a string. A `?` that reaches the guard may be sent as one,
+        // and bytes are written as a string whose form turns on the server's version.
+        Shape::Guarded { shape, probe, index, parsed } => {
+            let column = outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index));
+            let placed = flows.get(*probe).and_then(|f| f.get(*index)).is_none_or(|reached| reached & (ANY | PLACEHOLDERS) != 0);
+            let (ty, non_null) = resolve(shape, outcomes, plan, flows, documents, views, inside);
+            match column {
+                Some(_) if placed => (Type::unknown(), false),
+                Some(c) if c.r#type == 245 => (ty, non_null),
+                Some(c) if matches!(crate::mysql_types::of(c.r#type, c.flags, c.charset, c.length).kind, TyKind::String(_)) => match crate::mysql_types::unconverted_in_json(c.charset) {
+                    _ if *parsed => (ty, non_null),
+                    Some(encoding) => (crate::mysql_types::in_encoding(Type::string(), encoding), non_null),
+                    None => (Type::string(), non_null),
+                },
+                _ => (Type::unknown(), false),
+            }
+        }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
         Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
         _ => (Type::unknown(), false),
@@ -3252,28 +3462,38 @@ pub(crate) struct Keys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Class {
     Text,
-    /// An integer or a decimal, which compare exactly: as a column, a TINYINT to an INT or a YEAR,
-    /// each of whose values a double holds as well.
+    /// An integer or a decimal, which compare exactly: as a column, a TINYINT to an INT, a YEAR, a
+    /// DECIMAL of 15 digits or fewer or a BIT of 53 bits or fewer, each of whose values a double
+    /// holds as well.
     Number,
-    /// A BIGINT, a DECIMAL or a BIT column: exact, but past 2^53 two of its values are one double.
+    /// A BIGINT or a DECIMAL of more than 15 digits: exact, but two of its values may be one
+    /// double, past 2^53 or past a double's 15 digits (`1` and `1.00000000000000000001`).
     Wide,
-    /// A number the statement computes from a placeholder (`? + 0`, `-?`, `abs(?)`), which is a
-    /// DOUBLE where the driver binds the placeholder as one, as mysql2's `execute()` binds every
-    /// number that is no integer of the placeholder's type. A key compares with it as a double,
-    /// which tells a narrow number's values apart and not a wide one's.
+    /// A BIT of more than 53 bits: exact beside an exact number, but the run time binds a
+    /// placeholder beside it as bytes, which a driver that writes values into the statement sends
+    /// as a string, and the server compares a BIT with a string or a double as a double, where two
+    /// of its values past 2^53 are one.
+    Bits,
+    /// A number that may be a DOUBLE, exact by no form ([`exact`]): computed from a placeholder
+    /// (`? + 0`, `-?`, `abs(?)`), which the driver may bind as one, as mysql2's `execute()` binds
+    /// every number that is no integer of the placeholder's type, or computed as one (`cast(1 as
+    /// double)`, `'1' + 0`, `abs('1')`, `1e0`). A key compares with it as a double, which tells a
+    /// narrow number's values apart and not a wide one's. A date or time converts a constant one to
+    /// its own type first, where it is a valid one.
     Computed,
     /// A FLOAT or a DOUBLE column, or a value read from a placeholder through one. An exact
     /// number compared with one compares as a double, where two integers past 2^53 are one value,
-    /// so it pins no exact key. A constant of the kind is converted to the key's own type first,
-    /// and is a number here.
+    /// so it pins no exact key.
     Real,
     /// A date or time, which a constant is converted to, or a value of another class, as a constant
     /// is. A double holds each of its values apart, to a tenth of a second.
     Other,
     /// A DATETIME to a hundredth of a second or finer: a date and time, which a constant is
-    /// converted to, but whose values a double holds apart only to about 0.004 seconds, or 0.016
-    /// past the year 7036, so that `.000001` and `.000002` are one double. A number may be read from
-    /// a placeholder (`cast(? as decimal(20, 6))`), which it is compared with as a double.
+    /// converted to where it is a valid one, but whose values a double holds apart only to about
+    /// 0.004 seconds, or 0.016 past the year 7036, so that `.000001` and `.000002` are one double.
+    /// A number the server cannot convert (`20240229235960`, a second past the minute, or a double
+    /// that rounds there) or reads from a placeholder (`cast(? as decimal(20, 6))`) is compared with
+    /// it as a double.
     Fine,
     /// A JSON, spatial or other column a value is compared with as it is, a string or a double,
     /// unconverted: `g = 0` compares a GEOMETRY's bytes as a double, every one of them 0. No
@@ -3289,7 +3509,7 @@ pub(crate) enum Class {
 impl Class {
     /// Whether a column of this class is an exact number, which another compares with exactly.
     pub(crate) fn exact(self) -> bool {
-        matches!(self, Class::Number | Class::Wide)
+        matches!(self, Class::Number | Class::Wide | Class::Bits)
     }
 }
 
@@ -3760,14 +3980,18 @@ impl Keys {
 fn class_of(column_type: &str) -> Class {
     let lower = column_type.to_ascii_lowercase();
     let data_type = lower.split(['(', ' ']).next().unwrap_or_default();
-    let digits = lower.split_once('(').and_then(|(_, rest)| rest.split_once(')')).and_then(|(n, _)| n.parse::<u32>().ok());
+    // The first number in parentheses: a DATETIME's fractional digits, a DECIMAL's precision, a BIT's width.
+    let digits = lower.split_once('(').and_then(|(_, rest)| rest.split([',', ')']).next()).and_then(|n| n.trim().parse::<u32>().ok());
     if data_type == "datetime" && digits.is_some_and(|fsp| fsp >= 2) {
         return Class::Fine;
     }
     match data_type {
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" | "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Class::Text,
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "year" => Class::Number,
-        "bigint" | "decimal" | "numeric" | "bit" => Class::Wide,
+        "decimal" | "numeric" if digits.is_some_and(|precision| precision <= 15) => Class::Number,
+        "bit" if digits.is_some_and(|bits| bits <= 53) => Class::Number,
+        "bit" => Class::Bits,
+        "bigint" | "decimal" | "numeric" => Class::Wide,
         "float" | "double" | "real" => Class::Real,
         "timestamp" => Class::Instant,
         "date" | "datetime" | "time" => Class::Other,
@@ -3917,31 +4141,48 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 
 /// Whether a key column of this class compared with a value of this one compares the column as
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
-/// class. A date or time column converts a constant to its own type. A FLOAT or DOUBLE key compared
-/// with an exact number converts the number, and its own values stay apart, and so do a narrow
-/// number's beside a number computed from a placeholder, which may be a double; a DATETIME's
-/// hundredths are lost in one. A key column whose class the engine cannot tell, as a derived table's
-/// computed one, compares as it is with a placeholder alone: a wide number's with a double, or a
-/// string's with a number, would not.
+/// class, or a placeholder, which [`crate::mysql_keys`] takes beside a BIGINT or a wide DECIMAL only
+/// where the server folds the comparison. A date or time column converts a constant to its own
+/// type where it is a valid one; a
+/// DATETIME to a hundredth of a second compares any other number as a double, which
+/// [`crate::mysql_keys`] refuses where it reads the value. A BIT of more than 53 bits compares
+/// exactly with an exact number alone. A FLOAT or DOUBLE key
+/// compared with an exact number converts the number, and its own values stay apart, and so do a
+/// narrow number's beside a number that may be a double. A key column whose class the engine cannot
+/// tell, as a derived table's computed one (`coalesce(parent_id, id)`), compares as it is with
+/// nothing: the server converts a value to a column's own type, and not to an expression's, so a
+/// placeholder a driver writes into the statement as a string, or binds as a double, compares with
+/// a BIGINT expression as a double.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
-        (Some(Class::Instant | Class::Opaque), _) => false,
+        (None | Some(Class::Instant | Class::Opaque), _) => false,
+        (Some(Class::Bits), value) => value == Some(Class::Number),
         (_, None) => true,
-        (None, _) => false,
-        // A DATETIME(6) compared with a number read from a placeholder compares as a double, which
-        // its microseconds are lost in: `20200101000000.000001` and `.000002` are one. A constant
-        // number is converted to a DATETIME first.
-        (Some(Class::Fine), Some(Class::Computed | Class::Real)) => false,
         (Some(Class::Other | Class::Fine), _) => true,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
         (Some(k), Some(v)) => k == v,
     }
 }
 
+/// The numeric built-ins a compared value is read through, and of them the ones that answer the
+/// kind of number their first argument is, a double for a double; a length is an integer. The
+/// parser makes `FLOOR(x)` and `CEIL(x)` nodes of their own, which no rule reads.
+const NUMBER: &[&str] = &["abs", "round", "ceiling", "length", "char_length", "character_length"];
+const FOLLOWS: &[&str] = &["abs", "round", "ceiling"];
+
+/// The casts to an exact number, which make any value one.
+const EXACT_CASTS: &[&str] = &["signed", "unsigned", "decimal"];
+
+/// Whether a cast's target type is one of `types`, by its name.
+fn casts_to(data_type: &ast::DataType, types: &[&str]) -> bool {
+    let target = data_type.to_string().to_ascii_lowercase();
+    types.iter().any(|t| target.starts_with(t))
+}
+
 /// What a compared value compares as, where the build can tell; `None` for a placeholder. A value
 /// that reads a placeholder through a FLOAT or DOUBLE (`cast(? as double)`, `? + 0e0`) is a double
-/// the server compares an exact key with as a double; a constant one it converts to the key's type
-/// first.
+/// the server compares an exact key with as a double. Any other number is exact where its form
+/// says so ([`exact`]), and may be a double otherwise.
 pub(crate) fn value_class(e: &Expr) -> Option<Class> {
     if approximate(e) && has_placeholder(e) {
         return Some(Class::Real);
@@ -3956,52 +4197,68 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
         "lower", "upper", "lcase", "ucase", "trim", "ltrim", "rtrim", "concat", "concat_ws", "substring", "substr", "replace", "left", "right", "lpad", "rpad",
         "md5", "sha", "sha1", "sha2", "hex", "to_base64", "from_base64", "date_format", "bin_to_uuid",
     ];
-    const NUMBER: &[&str] = &["abs", "round", "floor", "ceil", "ceiling", "length", "char_length", "character_length"];
-    // Of those, the ones that answer a double for a double.
-    const FOLLOWS: &[&str] = &["abs", "round", "floor", "ceil", "ceiling"];
     use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus, StringConcat};
+    let number = || if exact(e) { Class::Number } else { Class::Computed };
     Some(match e {
         Expr::Value(v) => match &v.value {
             ast::Value::Placeholder(_) => return None,
-            ast::Value::Number(..) | ast::Value::Boolean(_) => Class::Number,
+            ast::Value::Number(..) | ast::Value::Boolean(_) => number(),
             ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_) | ast::Value::NationalStringLiteral(_) | ast::Value::HexStringLiteral(_) => Class::Text,
             _ => Class::Other,
         },
         Expr::Nested(inner) => return value_class(inner),
-        // `-x`, `NOT x` and `~x` are numbers, and `-x` of a placeholder's value the value itself,
-        // a double where it is bound as one.
-        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } if bound_number(expr) => Class::Computed,
-        Expr::UnaryOp { .. } => Class::Number,
-        // DIV answers a BIGINT whatever its operands.
-        Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. } if bound_number(e) => Class::Computed,
-        Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide, .. } => Class::Number,
+        Expr::UnaryOp { .. } | Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide, .. } => number(),
         // `a || b` where it joins strings (PIPES_AS_CONCAT; elsewhere it is OR).
         Expr::BinaryOp { op: StringConcat, .. } => Class::Text,
         Expr::Function(f) => {
             let name = builtin(f);
             if TEXT.contains(&name.as_str()) {
                 Class::Text
-            } else if FOLLOWS.contains(&name.as_str()) && bound_number(e) {
-                Class::Computed
             } else if NUMBER.contains(&name.as_str()) {
-                Class::Number
+                number()
             } else {
                 Class::Other
             }
         }
-        Expr::Cast { data_type, .. } => {
-            let target = data_type.to_string().to_ascii_lowercase();
-            let starts = |prefixes: &[&str]| prefixes.iter().any(|p| target.starts_with(p));
-            if starts(&["char", "nchar", "varchar", "binary", "text"]) {
-                Class::Text
-            } else if starts(&["signed", "unsigned", "int", "bigint", "decimal", "double", "float", "real", "numeric"]) {
-                Class::Number
-            } else {
-                Class::Other
-            }
-        }
+        Expr::Cast { data_type, .. } if casts_to(data_type, &["char", "nchar", "varchar", "binary", "text"]) => Class::Text,
+        Expr::Cast { data_type, .. } if casts_to(data_type, EXACT_CASTS) || casts_to(data_type, &["double", "float", "real"]) => number(),
         _ => Class::Other,
     })
+}
+
+/// Whether a number is exact by its form, an integer or a DECIMAL, which the server compares an
+/// exact key with exactly: a literal with no exponent, `TRUE` and `FALSE`, `NOT x`, a cast to an
+/// integer or a DECIMAL, `DIV`, arithmetic over exact numbers, the negation or a rounding built-in
+/// of one, and a length. Anything else may be a DOUBLE: a literal with an exponent, a string in
+/// arithmetic (`'1' + 0`), a cast to a FLOAT or DOUBLE, a placeholder a driver binds as one, a
+/// built-in not listed. The server converts such a value to a key's type only in part: a literal
+/// (`1e0`) or a placeholder to a BIGINT's or a DECIMAL's where it folds the comparison, in a WHERE
+/// and not in an outer join's ON, which [`crate::mysql_keys`] reads, any constant to a BIGINT's
+/// within its range, and nothing to a BIT's.
+fn exact(e: &Expr) -> bool {
+    use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus};
+    use ast::UnaryOperator as Unary;
+    match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) => !n.contains(['e', 'E']),
+            value => matches!(value, ast::Value::Boolean(_)),
+        },
+        // `~x` is a binary string where `x` is one (`~unhex('ce')`), so it is exact where `x` is.
+        Expr::Nested(inner) | Expr::UnaryOp { op: Unary::Minus | Unary::Plus | Unary::BitwiseNot, expr: inner } => exact(inner),
+        // `NOT x` is an INT and `x DIV y` a BIGINT, whatever `x` is.
+        Expr::UnaryOp { op: Unary::Not | Unary::BangNot, .. } | Expr::BinaryOp { op: MyIntegerDivide, .. } => true,
+        Expr::BinaryOp { left, op: Plus | Minus | Multiply | Divide | Modulo, right } => exact(left) && exact(right),
+        Expr::Cast { data_type, .. } => casts_to(data_type, EXACT_CASTS),
+        Expr::Function(f) => {
+            let name = builtin(f);
+            if FOLLOWS.contains(&name.as_str()) {
+                matches!(&f.args, ast::FunctionArguments::List(list) if matches!(list.args.first(), Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) if exact(x)))
+            } else {
+                NUMBER.contains(&name.as_str())
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Whether an expression is, or reads through the functions and operators that keep its
@@ -4038,22 +4295,6 @@ fn approximate(e: &Expr) -> bool {
         // A numeric built-in returns a double for a double argument.
         Expr::Function(f) if ["abs", "round", "floor", "ceil", "ceiling", "truncate", "sign", "mod", "greatest", "least"].contains(&builtin(f).as_str()) => match &f.args {
             ast::FunctionArguments::List(list) => list.args.iter().any(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if approximate(x))),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Whether an expression reads a placeholder other than through a cast to an exact number, which
-/// makes any value an exact number: a value a driver may bind as a DOUBLE.
-fn bound_number(e: &Expr) -> bool {
-    match e {
-        Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
-        Expr::Cast { data_type, .. } if ["signed", "unsigned", "int", "bigint", "decimal", "numeric"].iter().any(|t| data_type.to_string().to_ascii_lowercase().starts_with(t)) => false,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } => bound_number(inner),
-        Expr::BinaryOp { left, right, .. } => bound_number(left) || bound_number(right),
-        Expr::Function(f) => match &f.args {
-            ast::FunctionArguments::List(list) => list.args.iter().any(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) if bound_number(x))),
             _ => false,
         },
         _ => false,
@@ -4340,8 +4581,11 @@ mod tests {
             // A distinct row of an INT and a BIGINT is a BIGINT, which a double does not pin.
             "select * from (select small from posts union select id from posts) s where s.small = ? + 1",
             "select * from (select distinct x from (select small as x from posts union select id from posts) d) u where u.x = ? + 1",
-            // Of a key whose type the engine cannot tell, only a placeholder pins it.
+            // A key whose type the engine cannot tell is an expression, which the server converts
+            // no value to, so nothing pins it: a placeholder bound as a string or a double beside a
+            // BIGINT expression compares as a double.
             "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ? + 1",
+            "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ?",
             "select * from (select distinct x from (select concat(code, '') as x from codes) d) u where u.x = 5",
             "select * from (select code from codes union select label from codes) s where s.code = 'a'",
             // A `*` reads no INVISIBLE column, so the key `k` meets the DOUBLE `y`.
@@ -4592,6 +4836,126 @@ mod tests {
         assert_eq!(card("select id from users where email = @n"), "many");
         assert_eq!(card("select id from users where email = @`n`"), "many");
         assert_eq!(card("select id from users where email = concat(@`n`, '')"), "many");
+    }
+
+    #[test]
+    fn a_wide_key_compares_exactly_only_with_a_number_exact_by_its_form() {
+        let k = keys_of(
+            [("money", "amount", "amount", "decimal(30,20)"), ("posts", "PRIMARY", "id", "bigint"), ("flags", "bits", "bits", "bit(64)"), ("users", "PRIMARY", "id", "int"), ("events", "at", "at", "datetime(6)"), ("scores", "rate", "rate", "double")]
+                .into_iter()
+                .map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)])
+                .collect(),
+        );
+        let rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        // A DECIMAL or a BIT compares a value that may be a DOUBLE as a double, and so does a
+        // BIGINT one past its range, where two of their values are one: `1` and
+        // `1.00000000000000000001`. The server converts only a bare literal, and only where it folds
+        // the comparison, so a literal with an exponent may be a double too.
+        let doubles = [
+            "cast(1 as double)", "cast('1' as float)", "1 + 0e0", "'1' + 0", "-'1'", "abs('1')", "round(1e0)", "abs(cast(1 as real))", "abs(concat('1', ''))",
+            "cast(1 as decimal(30, 20)) * '1'", "1.0 * '1'", "-(-1e0)", "~unhex('ce') + 0",
+        ];
+        for value in doubles {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select amount from (select amount from money group by amount) q where amount = ({value})"),
+                format!("select amount from (select amount from money union select amount from money) q where ({value}) = amount"),
+                format!("select amount from money where amount in ({value})"),
+                format!("select amount from money where (amount, 1) = (({value}), 1)"),
+                format!("select m.amount from users u join money m on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select amount, count(*) as n from money where amount = {value} group by amount"),
+                format!("select id from posts where id = {value}"),
+                format!("select bits from flags where bits = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+            // An INT's values are each a double of their own, and so are a DOUBLE's.
+            for sql in [format!("select id from users where id = {value}"), format!("select rate from scores where rate = {value}")] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // An integer or a DECIMAL compares exactly with any exact key, through casts to one,
+        // `DIV`, `NOT`, a length and arithmetic or rounding over exact numbers.
+        for value in ["1", "-1", "1.5", "true", "cast('1' as decimal(30, 20))", "cast(1e0 as signed)", "1 div 1", "1e0 div 1", "1 / 3", "abs(-1)", "round(1, 1e0)", "round(1.5) + 1", "length('a')", "(not '1')", "(-(1))"] {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select id from posts where id = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // Where it folds the comparison, in a WHERE or an inner join's ON, the server converts a
+        // placeholder or a literal to a BIGINT's or a DECIMAL's type; in an outer join's ON, or in a
+        // join inside one, it compares one bound or written as a double as a double.
+        for value in ["?", "1e0", "-1e0", "(+1e0)"] {
+            for sql in [
+                format!("select amount from money where amount = {value}"),
+                format!("select amount from (select distinct amount from money) q where amount = {value}"),
+                format!("select amount, count(*) as n from money where amount = {value} group by amount"),
+                format!("select m.amount from users u join money m on m.amount = {value} where u.id = 1"),
+                format!("select id from posts where id in ({value})"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+            for sql in [
+                format!("select m.amount from users u left join money m on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from money m right join users u on m.amount = {value} where u.id = 1"),
+                format!("select m.amount from users u left join (users v join money m on m.amount = {value}) on v.id = u.id where u.id = 1"),
+                format!("select bits from flags where bits = {value}"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+        }
+        // A derived table or a WITH query merged onto an outer join's nullable side has its WHERE
+        // moved into that join's ON, where the server folds nothing; one it computes on its own, or
+        // merges anywhere else, keeps its WHERE where it folds it.
+        for value in ["?", "1e0"] {
+            for sql in [
+                format!("select r.amount from users u left join (select amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("select r.amount from users u left join (select all amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from users u left join c on true where u.id = 1"),
+                format!("select r.amount from users u left join (users v join (select amount from money where amount = {value}) r on true) on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "many", "{sql}");
+            }
+            for sql in [
+                format!("select r.amount from users u left join (select distinct amount from money where amount = {value}) r on true where u.id = 1"),
+                format!("with c as (select amount from money where amount = {value}) select c.amount from c"),
+                format!("select r.amount from users u join (select amount from money where amount = {value}) r on true where u.id = 1"),
+            ] {
+                assert_eq!(rows(&sql), "at_most_one", "{sql}");
+            }
+        }
+        // A BIT of 64 bits compares the bytes the run time binds as a string, so as a double.
+        assert_eq!(rows("select bits from flags where bits = ?"), "many");
+        assert_eq!(rows("select bits from flags where bits = 9007199254740993"), "at_most_one");
+        // A DECIMAL of 15 digits or fewer and a BIT of 53 bits or fewer hold each value as a double of
+        // its own, so a double pins them.
+        let narrow = keys_of([("prices", "amount", "amount", "decimal(15,2) unsigned"), ("masks", "bits", "bits", "bit(53)"), ("costs", "amount", "amount", "decimal(16,2)")].into_iter().map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)]).collect());
+        let narrow_rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &narrow).0.as_str()
+        };
+        assert_eq!(narrow_rows("select amount from prices where amount = cast(1.5 as double)"), "at_most_one");
+        assert_eq!(narrow_rows("select bits from masks where bits = '5' + 0"), "at_most_one");
+        assert_eq!(narrow_rows("select amount from costs where amount = cast(1.5 as double)"), "many");
+        // A DATETIME(6) converts a string or a date, and compares a number it cannot convert, or
+        // reads from a placeholder, as a double.
+        for value in ["?", "'2024-02-29 23:59:59.999'", "cast('2024-02-29 23:59:59.999' as datetime(6))", "timestamp '2024-02-29 23:59:59.999'", "cast(? as char)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "at_most_one", "{value}");
+        }
+        for value in ["20240229235960", "20240229235959.9999e0", "cast(20240229235959 as double)", "coalesce(20240229235960, 0)", "? + 0e0", "abs(?)"] {
+            assert_eq!(rows(&format!("select at from events where at = {value}")), "many", "{value}");
+        }
     }
 
     #[test]
@@ -5266,13 +5630,58 @@ mod tests {
             for need in host.needs() {
                 let (id, answer) = match need {
                     crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": described })),
-                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["recent"]] })),
+                    crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                     crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                 };
                 answers.insert(id, serde_json::from_value(answer).unwrap());
             }
         }
         panic!("the analysis never settled")
+    }
+
+    #[test]
+    fn a_tables_column_is_no_views_for_a_view_of_its_name_in_another_schema() {
+        // The session's database is `app`, whose `metrics` is a table; `sys` has a view `metrics` on
+        // every server, and `other` a view `scores`. Each column as the prepare on 8.4.11 reports it.
+        let column = |name: &str, ty: u32, length: u32, schema: &str, table: &str| json!({ "name": name, "type": ty, "flags": 1, "length": length, "schema": schema, "org_table": table, "org_name": name });
+        let types = |sql: &str, columns: Vec<Value>, views: Value| {
+            let mut answers: HashMap<String, crate::api::Answer> = HashMap::new();
+            for _ in 0..8 {
+                let host = Host::new(&answers);
+                if let Some(analysis) = analyze_text(sql, &host) {
+                    return analysis.columns.iter().map(|c| c.ty.short()).collect::<Vec<_>>().join(", ");
+                }
+                for need in host.needs() {
+                    let (id, answer) = match need {
+                        crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": columns.clone(), "params": [] } })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": views.clone() })),
+                        crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
+                    };
+                    answers.insert(id, serde_json::from_value(answer).unwrap());
+                }
+            }
+            panic!("the analysis never settled")
+        };
+        let others = json!([["sys", "metrics", "app", 0], ["sys", "session", "app", 0], ["other", "scores", "app", 0], ["other", "客户", "app", 0]]);
+        let own = |table: &str| vec![column("id", 3, 11, "app", table), column("ok", 1, 1, "app", table)];
+        assert_eq!(types("select id, ok from metrics", own("metrics"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from metrics", own("metrics"), json!([["app", "metrics", "app", 0]])), "int | bigint, tinyint", "the session's own view");
+        assert_eq!(types("select id from scores where rate = '1' + 0", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
+        // A table whose name differs from a view's elsewhere in case alone, or only past ASCII.
+        assert_eq!(types("select id, ok from `Session`", own("Session"), others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select id, ok from 订单", own("订单"), others.clone()), "int, tinyint(1)");
+        // A table read by its schema, beside a view of its name elsewhere, its schema's or the session's.
+        assert_eq!(types("select id, ok from warehouse.metrics", vec![column("id", 3, 11, "warehouse", "metrics"), column("ok", 1, 1, "warehouse", "metrics")], others.clone()), "int, tinyint(1)");
+        assert_eq!(types("select s.id from app.scores s join other.scores v on v.id = s.id", vec![column("id", 3, 11, "app", "scores")], others.clone()), "int");
+        // Read by its schema, the other database's view is one.
+        assert_eq!(types("select id, ok from sys.metrics", vec![column("id", 3, 11, "sys", "metrics"), column("ok", 1, 1, "sys", "metrics")], others), "int | bigint, tinyint");
+        // Through a derived table, a view `app.report` that reads `other.summary` names `other`'s
+        // view beside its own schema; the statement reads no table `summary`, whatever `app` holds.
+        let chained = json!([["other", "summary", "app", 0], ["app", "report", "app", 0]]);
+        assert_eq!(types("select d.id, d.ok from (select id, ok from report) d", own("summary"), chained), "int | bigint, tinyint");
+        // A server that compares names by case keeps a table apart from a view whose name differs in case alone.
+        assert_eq!(types("select id from scores, Scores", vec![column("id", 3, 11, "app", "scores")], json!([["app", "Scores", "app", 0]])), "int");
+        assert_eq!(types("select id from Scores", vec![column("id", 3, 11, "app", "Scores")], json!([["app", "Scores", "app", 0]])), "int | bigint");
     }
 
     #[test]
@@ -5289,7 +5698,7 @@ mod tests {
                 for need in host.needs() {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, .. } => (id, json!({ "mysql": { "columns": columns.clone(), "params": [] } })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["recent"]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "recent", "app", 0]] })),
                         crate::api::Need::Query { id, sql, .. } if sql == crate::mysql_params::TYPES_QUERY => (id, json!({ "rows": [["users", "body", "text", "text", "", "", "utf8mb4"], ["users", "legacy", "text", "text", "", "", "latin1"]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
@@ -5364,7 +5773,7 @@ mod tests {
         let types = |columns: Value, views: &[&str]| {
             let lexed = lex::lex("select 1", Dialect::Mysql).unwrap();
             let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": columns, "params": [] })).unwrap();
-            let views: HashSet<String> = views.iter().map(|v| v.to_string()).collect();
+            let views = Views::from_rows(&views.iter().map(|v| vec![json!("app"), json!(v), json!("app"), json!(2)]).collect::<Vec<_>>(), Vec::new());
             let settled = settle("select 1", &lexed, &lex::rewrite("select 1", &lexed, Target::Question), None, &raw, Some(&views));
             settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" ")
         };
@@ -5389,7 +5798,7 @@ mod tests {
             let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
             let column = |ty: u32, length: u32| json!({ "name": "c", "type": ty, "flags": 0, "length": length, "org_table": "users" });
             let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": [column(3, 11), column(8, 20), column(253, 80)], "params": [] })).unwrap();
-            let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&HashSet::new()));
+            let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&Views::default()));
             settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(types("select u.id, (select json_object('k', u.id, 'c', count(*)) from posts p where p.user_id = u.id group by p.title with rollup limit 1) from users u group by u.id"), "int | bigint None None");
@@ -5403,7 +5812,7 @@ mod tests {
         let lexed = lex::lex(sql, Dialect::Mysql).unwrap();
         let column = |ty: u32, length: u32| json!({ "name": "c", "type": ty, "flags": 0, "length": length, "org_table": "users" });
         let raw: MysqlDescribe = serde_json::from_value(json!({ "columns": [column(3, 11), column(8, 20), column(253, 80)], "params": [{ "type": 5 }] })).unwrap();
-        let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&HashSet::new()));
+        let settled = settle(sql, &lexed, &lex::rewrite(sql, &lexed, Target::Question), None, &raw, Some(&Views::default()));
         assert_eq!(settled.iter().map(|ty| ty.as_ref().map_or("None".to_string(), Type::short)).collect::<Vec<_>>().join(" "), "int | bigint None None");
     }
 
@@ -5489,6 +5898,23 @@ mod tests {
         assert!(nullable("select json_arrayagg(title) as titles from posts"));
         assert!(nullable("select json_arrayagg(title) as titles from posts group by user_id with rollup"));
         assert!(nullable("select json_arrayagg(title) over (rows between 1 following and 1 following) as titles from posts group by title"));
+        // Every group holds a row where the HAVING keeps only such groups, and over no FROM and
+        // no WHERE; a HAVING a group with no row passes keeps none.
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) > 0",
+            "select json_arrayagg(title) as titles from posts having max(id) > 0 and sum(id) < 9",
+            "select json_arrayagg(1) as titles",
+        ] {
+            assert!(!nullable(sql), "{sql}");
+        }
+        for sql in [
+            "select json_arrayagg(title) as titles from posts having count(*) >= 0",
+            "select json_arrayagg(title) as titles from posts having count(*) = 0 or max(id) > 0",
+            "select json_arrayagg(title) as titles from posts group by user_id with rollup having count(*) > 0",
+            "select json_arrayagg(1) as titles where false",
+        ] {
+            assert!(nullable(sql), "{sql}");
+        }
     }
 
     #[test]
@@ -5550,7 +5976,7 @@ mod tests {
                     let (id, answer) = match need {
                         crate::api::Need::Describe { id, sql } => (id, describe(&sql)),
                         crate::api::Need::Query { id, sql, .. } if sql == SQL_MODE_QUERY => (id, json!({ "rows": [["ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]] })),
-                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["v"]] })),
+                        crate::api::Need::Query { id, sql, .. } if sql == VIEWS_QUERY => (id, json!({ "rows": [["app", "v", "app", 0]] })),
                         crate::api::Need::Query { id, .. } => (id, json!({ "rows": [] })),
                     };
                     answers.insert(id, serde_json::from_value(answer).unwrap());

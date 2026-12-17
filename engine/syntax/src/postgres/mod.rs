@@ -221,36 +221,40 @@ impl Reader {
     pub fn colon(&self, name: &str, after: &str) -> Option<Colon> {
         let states = self.states.as_ref()?;
         let tables = tables();
-        let separator = generated::CHAR_TOKENS[b':' as usize];
-        let name: Vec<u16> = scan::lexemes(name).ok()?.0.iter().map(|l| l.sym).collect();
-        // `after` may be cut short inside a token: read what the scanner read before it stopped.
-        let after = match scan::lexemes(after) {
-            Ok((lexemes, _)) => lexemes,
-            Err(e) => e.read.0,
-        };
-        // A later placeholder is a colon too, which this reading can't yet say: read up to it.
-        let after: Vec<u16> = after.iter().map(|l| l.sym).take_while(|&s| s != separator).collect();
+        let colon = generated::CHAR_TOKENS[b':' as usize];
+        let name = scan::lexemes(name).ok()?.0;
         // The parameter is read as `CAST($1 AS t)`, which stands wherever a parameter does in
         // Postgres's own grammar. A bare `$1` would also be read as a typed literal's text after a
         // name (`interval $1`, `k $1`), which libpg_query's patches to the grammar take, for the
         // normalized statements pg_query reads, and Postgres refuses.
         let paren = |c: u8| generated::CHAR_TOKENS[c as usize];
         let parameter = [generated::tok::CAST, paren(b'('), generated::tok::PARAM, generated::tok::AS, generated::tok::IDENT, paren(b')')];
-        let as_placeholder: Vec<u16> = parameter.iter().copied().chain(after.iter().copied()).collect();
-        let as_separator: Vec<u16> = std::iter::once(separator).chain(name.iter().copied()).chain(after.iter().copied()).collect();
         // A reading counts only once the grammar has read its own tokens, the parameter's or the
-        // colon and the name; then the one that reads further into `after` wins.
-        let placeholder = tables.reads_from(states, &as_placeholder) as isize - parameter.len() as isize;
-        let separator = tables.reads_from(states, &as_separator) as isize - 1 - name.len() as isize;
-        match (placeholder >= 0, separator >= 0) {
-            (false, false) => None,
+        // colon and the name; then the one that reads further into `after` wins, so the two read
+        // it side by side, a token at a time, until one is refused.
+        let (mut placeholder, mut separator) = (states.clone(), states.clone());
+        let mut reads = (
+            parameter.into_iter().all(|sym| tables.read_on(&mut placeholder, sym)),
+            std::iter::once(colon).chain(name.iter().map(|l| l.sym)).all(|sym| tables.read_on(&mut separator, sym)),
+        );
+        if reads == (true, true) {
+            // `after` may be cut short inside a token: read what the scanner read before it stopped.
+            let after = match scan::lexemes(after) {
+                Ok((lexemes, _)) => lexemes,
+                Err(e) => e.read.0,
+            };
+            // A later placeholder is a colon too, which this reading can't yet say: read up to it.
+            for sym in after.iter().map(|l| l.sym).take_while(|&s| s != colon) {
+                reads = (tables.read_on(&mut placeholder, sym), tables.read_on(&mut separator, sym));
+                if reads != (true, true) {
+                    break;
+                }
+            }
+        }
+        match reads {
             (true, false) => Some(Colon::Placeholder),
             (false, true) => Some(Colon::Separator),
-            (true, true) => match placeholder.cmp(&separator) {
-                std::cmp::Ordering::Greater => Some(Colon::Placeholder),
-                std::cmp::Ordering::Less => Some(Colon::Separator),
-                std::cmp::Ordering::Equal => None,
-            },
+            _ => None,
         }
     }
 }
@@ -547,5 +551,31 @@ mod colon_tests {
         assert_eq!(colon("select ) json_object(k ", "v", ")"), None);
         assert_eq!(colon("set statement_timeout = ", "ms", ""), None);
         assert_eq!(colon("select k ", "v", " from t"), None);
+    }
+
+    #[test]
+    fn both_readings_read_on_until_one_is_refused() {
+        // Both readings take a subscript's `[`. The one that reads further wins: `n(1)` is a call
+        // and `n 'x'` a typed literal, which a parameter can't be, and `case` needs a `when`.
+        assert_eq!(colon("select tags[", "n", "(1)] from t"), Some(Colon::Separator));
+        assert_eq!(colon("select tags[", "n", " 'x'] from t"), Some(Colon::Separator));
+        assert_eq!(colon("select tags[", "case", " - 1] from t"), Some(Colon::Placeholder));
+        assert_eq!(colon("select tags[", "case", " - 1 when 1 then 2 end] from t"), Some(Colon::Separator));
+        // It wins even where the grammar refuses it later.
+        assert_eq!(colon("select tags[", "n", "(1)) from t"), Some(Colon::Separator));
+        // Neither wins where both are refused at the same token, or both read up to the next colon.
+        assert_eq!(colon("select tags[", "n", ") from t"), None);
+        assert_eq!(colon("select tags[", "case", ":x] from t"), None);
+        // Text cut short inside a token is read up to where the scanner stopped.
+        assert_eq!(colon("select tags[", "n", " 'x"), None);
+        assert_eq!(colon("select tags[", "n", "(1)] from t where s = 'x"), Some(Colon::Separator));
+    }
+
+    #[test]
+    fn a_reading_refused_at_its_own_tokens_settles_it_whatever_follows() {
+        assert_eq!(colon("select ", "v", " 'x"), Some(Colon::Placeholder));
+        assert_eq!(colon("select json_object(k ", "v", " 'x"), Some(Colon::Separator));
+        // A name the scanner refuses says nothing, whatever the readings would make of it.
+        assert_eq!(colon("select ", "'v", " from t"), None);
     }
 }

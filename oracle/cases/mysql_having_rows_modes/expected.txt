@@ -1,0 +1,5 @@
+count_star.sql: many () -> { total: decimal, ids: json int32[] }
+high_not.sql: many () -> { total: decimal?, ids: json? }
+pipes.sql: many () -> { total: decimal?, ids: json int32[]? }
+pipes_value.sql: many () -> { store: int, best: decimal? }
+quoted_column.sql: many () -> { store: int, best: decimal }

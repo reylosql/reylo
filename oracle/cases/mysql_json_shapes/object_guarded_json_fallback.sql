@@ -1,0 +1,1 @@
+select json_object('c', coalesce(json_object('id', u.id), u.doc), 'e', coalesce(json_object('id', u.id), json_extract(u.doc, '$.a')), 'n', coalesce(json_object('id', u.id), null), 'v', coalesce(json_object('id', u.id), convert('{}', json))) as o from users u

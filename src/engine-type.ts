@@ -65,6 +65,11 @@ export function isMysqlSet(t: Type): boolean {
   return t.kind === "array" && t.distinct === true && t.label === "set";
 }
 
+/** Whether a type is a MySQL `BIT` of more than one bit (a `BIT(1)` is a truth value): a string of bits, which `.run()` returns as their bytes. */
+export function isMysqlBits(t: Type): boolean {
+  return t.kind === "array" && t.label === "bit" && t.size?.exact !== 1;
+}
+
 /** The members of a union, or the type alone. */
 export function membersOf(t: Type): readonly Type[] {
   return t.kind === "union" ? t.members : [t];

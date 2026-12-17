@@ -1,0 +1,1 @@
+select json_objectagg(tag, coalesce(json_object('id', id), '{}')) as as_text, json_objectagg(tag, coalesce(json_object('id', id), json_object())) as as_object, json_objectagg(tag, cast(coalesce(json_object('id', id), '{}') as json)) as parsed from items

@@ -24,6 +24,7 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::types::{IntegerType, Kind, StringType, Type};
+use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
 pub const CODE: u32 = 3;
@@ -46,6 +47,10 @@ pub enum Typing<'a> {
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typing: Typing, analyze: &dyn Fn(&str) -> Lazy<Analysis>) -> Lazy<Analysis> {
     let Some(text) = crate::structured::reading(sql, dialect, host)? else { return analyze(sql) };
     let Ok(lexed) = crate::structured::read_as(sql, dialect, text) else { return analyze(sql) };
+    // A statement that writes each parameter once has no uses to compare.
+    if lexed.params.len() == lexed.placeholders.len() {
+        return analyze(sql);
+    }
     // The uses typed on their own, in text order: every use where the database types each apart,
     // and where it types them as one, those whose place converts the value. The others stay one
     // parameter in the statement apart too, which keeps it the statement the database prepares.
@@ -54,7 +59,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typ
         Typing::Shared(at) => {
             let rewritten = crate::lex::rewrite(sql, &lexed, dialect.binds());
             match at(&rewritten.sql) {
-                Some(at) => rewritten.spans.iter().map(|&(_, _, start, _)| at.contains(&start)).collect(),
+                Some(at) => {
+                    let at: HashSet<usize> = at.into_iter().collect();
+                    rewritten.spans.iter().map(|&(_, _, start, _)| at.contains(&start)).collect()
+                }
                 None => vec![true; lexed.placeholders.len()],
             }
         }
@@ -96,7 +104,11 @@ impl Apart {
             return None;
         }
         let positional = lexed.style == Style::Positional;
-        let mut taken: Vec<String> = lexed.params.clone();
+        // The suffix each name took last. A renamed use takes the next one that no name the
+        // author wrote has: the digits after the last `_` end the name they follow, so one name's
+        // suffixes are never another's, and the next is the least that is free.
+        let authored: HashSet<&str> = lexed.params.iter().map(String::as_str).collect();
+        let mut suffixes: HashMap<&str, usize> = HashMap::new();
         let mut next = lexed.params.iter().filter_map(|n| n.parse::<usize>().ok()).max().unwrap_or(0) + 1;
         let (mut out, mut names, mut spans, mut last) = (String::with_capacity(sql.len() + 16), Vec::new(), Vec::new(), 0);
         for (k, p) in lexed.placeholders.iter().enumerate() {
@@ -108,9 +120,17 @@ impl Apart {
                     next += 1;
                     n.to_string()
                 }
-                (true, false) => (2..).map(|k| format!("{}_{k}", p.name)).find(|n| !taken.contains(n)).expect("a free name"),
+                (true, false) => {
+                    let suffix = suffixes.entry(p.name.as_str()).or_insert(1);
+                    loop {
+                        *suffix += 1;
+                        let name = format!("{}_{suffix}", p.name);
+                        if !authored.contains(name.as_str()) {
+                            break name;
+                        }
+                    }
+                }
             };
-            taken.push(name.clone());
             let text = if positional {
                 format!("{}{name}", &written[..1])
             } else {
@@ -200,11 +220,14 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             return bare(sql, lexed, dialect, vec![diag(message, p.start, p.end - p.start, CODE)]);
         }
     }
-    let own = |k: usize| each.params.iter().find(|p| p.name == apart.names[k]);
+    let owns = crate::lex::first_places(each.params.iter().map(|p| p.name.as_str()));
+    let own = |k: usize| owns.get(apart.names[k].as_str()).map(|&i| &each.params[i]);
+    let places = crate::lex::first_places(whole.params.iter().map(|p| p.name.as_str()));
     let mut differ = Vec::new();
     let mut params = whole.params.clone();
     for (name, uses) in grouped(lexed) {
-        let Some(param) = params.iter_mut().find(|p| &p.name == name) else { continue };
+        let Some(&i) = places.get(name.as_str()) else { continue };
+        let param = &mut params[i];
         // Each use as a parameter written there once would be: its type, whether it takes null,
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
         // others takes their one type, and no null.
@@ -333,14 +356,17 @@ fn fix(written: &str, ty: &Type, there: &Type) -> String {
     }
 }
 
-/// Each parameter written more than once, with its uses' indexes in [`Lexed::placeholders`].
+/// Each parameter written more than once, with its uses' indexes in [`Lexed::placeholders`], in
+/// the order of their first uses.
 fn grouped(lexed: &Lexed) -> Vec<(&String, Vec<usize>)> {
-    let mut out: Vec<(&String, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::with_capacity(lexed.params.len());
+    let mut out: Vec<(&String, Vec<usize>)> = Vec::with_capacity(lexed.params.len());
     for (k, p) in lexed.placeholders.iter().enumerate() {
-        match out.iter_mut().find(|(name, _)| *name == &p.name) {
-            Some((_, uses)) => uses.push(k),
-            None => out.push((&p.name, vec![k])),
-        }
+        let i = *at.entry(p.name.as_str()).or_insert_with(|| {
+            out.push((&p.name, Vec::new()));
+            out.len() - 1
+        });
+        out[i].1.push(k);
     }
     out.retain(|(_, uses)| uses.len() > 1);
     out
@@ -473,6 +499,42 @@ mod tests {
         assert_eq!(Apart::of(sql, &lexed, &[false, true, false, false]).unwrap().sql, "select :a, :a_2::int, :b, :a");
         assert_eq!(Apart::of(sql, &lexed, &[true, true, false, false]).unwrap().sql, "select :a_2, :a_3::int, :b, :a");
         assert_eq!(Apart::of(sql, &lexed, &[false, false, true, false]), None);
+    }
+
+    #[test]
+    fn a_renamed_use_takes_the_least_suffix_no_other_name_has() {
+        // The least suffix from 2 that neither the author nor an earlier use took, searched for.
+        fn searched(lexed: &Lexed) -> Vec<String> {
+            let mut taken = lexed.params.clone();
+            let mut seen: Vec<&String> = Vec::new();
+            let mut out = Vec::new();
+            for p in &lexed.placeholders {
+                let name = if seen.contains(&&p.name) { (2..).map(|k| format!("{}_{k}", p.name)).find(|n| !taken.contains(n)).unwrap() } else { p.name.clone() };
+                seen.push(&p.name);
+                taken.push(name.clone());
+                out.push(name);
+            }
+            out
+        }
+        let names = ["k", "k_2", "k_3", "k_3_2", "k_2_3", "k_2_2", "k_007", "k_0", "k_45", "k_x_3", "j", "j_2", "k_2_2_2"];
+        let mut seed = 7u64;
+        for n in [2, 3, 5, 8, 17, 40, 90] {
+            for _ in 0..40 {
+                let uses: Vec<&str> = (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        names[(seed >> 33) as usize % names.len()]
+                    })
+                    .collect();
+                let sql = format!("select {}", uses.iter().map(|u| format!(":{u}")).collect::<Vec<_>>().join(", "));
+                let lexed = lex::lex(&sql, Dialect::Postgres).unwrap();
+                let expected = searched(&lexed);
+                match apart(&sql, Dialect::Postgres) {
+                    Some(a) => assert_eq!(a.names, expected, "{sql}"),
+                    None => assert_eq!(expected, lexed.placeholders.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "{sql}"),
+                }
+            }
+        }
     }
 
     #[test]

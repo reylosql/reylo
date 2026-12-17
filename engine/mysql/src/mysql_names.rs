@@ -166,7 +166,23 @@ impl Current {
     /// That is narrower than the server's folding, which only leaves a name it misses read as
     /// another database's.
     pub(crate) fn is(&self, database: &str) -> bool {
-        database == self.name || self.folds && database.eq_ignore_ascii_case(&self.name)
+        self.same(database, &self.name)
+    }
+
+    /// Whether two names of databases or tables are one on this server: spelled the same, or the
+    /// same but for the case of ASCII letters where it compares names without regard to case.
+    pub(crate) fn same(&self, a: &str, b: &str) -> bool {
+        a == b || self.folds && a.eq_ignore_ascii_case(b)
+    }
+
+    /// The session's database, as the server names it.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the server compares names without regard to case.
+    pub(crate) fn folds(&self) -> bool {
+        self.folds
     }
 }
 
