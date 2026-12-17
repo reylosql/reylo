@@ -828,12 +828,12 @@ fn queued_statements_read_one_schema_and_an_edit_sent_after_them_reads_afresh() 
     run_in(&project.0, &format!("drop table {gate}, {held}, {table}"));
 }
 
-/// A statement queued behind the same text reads that one's describe from its group, so its plan is
-/// the first of its reads to wait for its table's lock: a change that holds the lock and commits
-/// while the plan waits sends it back to read afresh, as its own describe would have waited for the
-/// change. On the server `REYLO_TEST_PG` names. Skipped without one.
+/// A statement queued behind the same text waits for a change under way on its table, as it does
+/// read alone, rather than take what the first read before the change: the group's answers would
+/// answer it whole, taking none of its table's locks. On the server `REYLO_TEST_PG` names. Skipped
+/// without one.
 #[test]
-fn the_same_statement_queued_twice_reads_a_change_its_plan_waited_for() {
+fn the_same_statement_queued_twice_waits_for_a_change_under_way() {
     let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
     let project = server_project("grouped-twice", &url);
     std::fs::write(project.0.join(".reylo.yaml"), "{}\n").unwrap();
@@ -872,7 +872,7 @@ fn the_same_statement_queued_twice_reads_a_change_its_plan_waited_for() {
     }
     assert_eq!(waiting(&project.0, &between), middle_wait, "the statement between them gave up on its lock");
     release(&project.0, &between, between_holder);
-    // `again`, whose describe is `first`'s, plans while the change holds the table.
+    // `again` waits for the change, which then commits.
     wait_for_describe(&project.0, &table);
     run_in(&project.0, &format!("select pg_terminate_backend(pid) {advisory}"));
     let _ = commit_gate.wait();

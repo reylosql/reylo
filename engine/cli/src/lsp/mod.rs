@@ -404,29 +404,43 @@ struct Opened {
 /// the database's witness stands ([`Session::witness`]), read before the first statement reads
 /// anything: where the one read after a statement's analysis is the same, nothing changed between,
 /// and where it moved, the statement is analyzed again afresh. A database that gives no witness
-/// keeps no group.
+/// keeps no group. A statement whose text the group has read starts a group of its own: what the
+/// group read would answer it whole, describe and all, so it would take none of its tables' locks,
+/// and wait for no change under way, as its own describe does.
 struct Group {
     /// The newest place sent when the first was taken ([`Turn::newest`]).
     closed: u64,
     /// The witness read before the first read anything.
     witness: String,
+    /// The texts its statements read, each by its hash.
+    read: HashSet<u64>,
 }
 
 impl Group {
-    /// The group of the statement taken at `turn`, whose session's witness read `witness` before it
-    /// read anything.
-    fn new(turn: Turn, witness: String) -> Group {
-        Group { closed: turn.newest, witness }
+    /// The group of the statement of `text` taken at `turn`, whose session's witness read `witness`
+    /// before it read anything.
+    fn new(turn: Turn, witness: String, text: &str) -> Group {
+        Group { closed: turn.newest, witness, read: HashSet::from([hashed(text)]) }
     }
 
-    /// Whether a statement taken at `turn` joins `group`; if not, the group ends.
-    fn join(group: &mut Option<Group>, turn: Turn) -> bool {
-        if group.as_ref().is_some_and(|g| turn.sent <= g.closed) {
-            return true;
+    /// Whether the statement of `text` taken at `turn` joins `group`; if not, the group ends.
+    fn join(group: &mut Option<Group>, turn: Turn, text: &str) -> bool {
+        if let Some(joined) = group.as_mut().filter(|g| turn.sent <= g.closed) {
+            if joined.read.insert(hashed(text)) {
+                return true;
+            }
         }
         *group = None;
         false
     }
+}
+
+/// A statement's text as a [`Group`] tells one from another.
+fn hashed(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Analyzer {
@@ -504,7 +518,7 @@ impl Analyzer {
         let opened = place.sessions.get_mut(&app).expect("opened above");
         let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: opened.session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
-        let joined = Group::join(&mut opened.group, turn);
+        let joined = Group::join(&mut opened.group, turn, &text);
         if !joined {
             opened.session.forget();
             // Only a statement sent after this one and before it was taken can join its group.
@@ -513,7 +527,7 @@ impl Analyzer {
                     return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
                 };
                 match witness {
-                    Some(witness) => opened.group = Some(Group::new(turn, witness)),
+                    Some(witness) => opened.group = Some(Group::new(turn, witness, &text)),
                     None => opened.moved = turn.newest,
                 }
             }
@@ -521,11 +535,15 @@ impl Analyzer {
         let project = place.project.as_deref();
         let mut outcome = read(runtime, &mut opened.session, &text, name, &version, project);
         // A statement that read what its group learned stands only where nothing changed while it
-        // read. Where its describe was the group's, its plan was the first of its reads to take its
-        // tables' locks, so the witness is read after the plan, and a lock the plan gave up on is a
-        // change under way that its own describe would have waited for, which the next analysis
-        // reads once it ends.
+        // read, its plan's wait for its tables' locks included, so the witness is read after the
+        // plan. A plan that gave up on a lock met a change under way, which the next analysis reads
+        // once it ends, and one cut off part way leaves the session to be given up on.
         if joined && !matches!(outcome, Read::Unavailable(..)) {
+            if let Read::Found(_, _, Plan::Failed(Failure::Locked(message))) = &outcome {
+                let message = message.clone();
+                opened.group = None;
+                return self.unavailable(&key, uri, epoch, message, true);
+            }
             if matches!(outcome, Read::Found(_, _, Plan::Cut)) {
                 return self.unavailable(&key, uri, epoch, format!("the database took more than {} seconds to answer", TIMEOUT.as_secs()), false);
             }
@@ -537,10 +555,6 @@ impl Analyzer {
                 opened.moved = turn.newest;
                 opened.session.forget();
                 outcome = read(runtime, &mut opened.session, &text, name, &version, project);
-            } else if let Read::Found(_, _, Plan::Failed(Failure::Locked(message))) = &outcome {
-                let message = message.clone();
-                opened.group = None;
-                return self.unavailable(&key, uri, epoch, message, true);
             }
         }
         // What a statement that didn't finish reading read is left to no other statement.
@@ -1948,12 +1962,16 @@ mod tests {
 
     #[test]
     fn a_group_takes_only_statements_sent_before_its_first_was_taken() {
-        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new()));
+        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new(), "select 1"));
         for sent in 2..=9 {
-            assert!(Group::join(&mut group, Turn { sent, newest: 12 }));
+            assert!(Group::join(&mut group, Turn { sent, newest: 12 }, &format!("select {sent}")));
         }
         // One sent after the group's first was taken reads afresh, an edit made since among them.
-        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }) && group.is_none());
+        assert!(!Group::join(&mut group, Turn { sent: 10, newest: 12 }, "select 10") && group.is_none());
+        // So does one whose text the group has read.
+        let mut group = Some(Group::new(Turn { sent: 1, newest: 9 }, String::new(), "select 1"));
+        assert!(Group::join(&mut group, Turn { sent: 2, newest: 9 }, "select 2"));
+        assert!(!Group::join(&mut group, Turn { sent: 3, newest: 9 }, "select 1") && group.is_none());
     }
 
     #[test]
