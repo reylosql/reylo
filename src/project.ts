@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
 import type { Response } from "./engine-core.ts";
 import { nativeBinary } from "./native.ts";
+import { canonical } from "./file-stamp.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 import { driverNames } from "./installed-drivers.ts";
 import { observe, type BuildInputs } from "./build-inputs.ts";
@@ -804,15 +805,64 @@ export function sqliteUrlProblem(url: string): string | undefined {
  * in-memory database (`sqlite_path` in engine/core/src/url.rs; both are held to
  * sqlite-url-cases.json): the query and the fragment are no part of the path, which is
  * percent-decoded, and `:memory:` under any scheme, or a `mode=memory` option, is the in-memory database.
+ * A `..` stays as written, for the system to resolve: it follows a link before the `..` after it, so
+ * that the file is the one the app's own driver, the binary and the migrations open.
  */
 export function sqlitePath(url: string, baseDir: string): string {
+  const raw = writtenPath(url);
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  // Windows takes a `..` from the text itself, as `resolve` does, which also reads a path that names a drive alone (`C:app.db`).
+  return process.platform === "win32" ? resolve(baseDir, raw) : under(resolve(baseDir), segments(raw));
+}
+
+/**
+ * The name a SQLite URL's database keeps its entries in `reylo/.cache/` by (`sqlite_name` in
+ * engine/core/src/url.rs; both are held to sqlite-name-cases.json): `root`'s real directory, since the
+ * type check and a bundler may spell it two ways (through a link, by a Windows short name, in another
+ * drive-letter case) and a bundler watches the entry of the name it reads, and the URL's path from
+ * there without its `.` segments and repeated separators. A link below the root stays as written, so
+ * that a database keeps its name where the link is pointed elsewhere or leads nowhere. An absolute
+ * path is as the URL writes it.
+ *
+ * A `..` is taken in the order the system takes it, so that two files opened never share a name.
+ * Where a link is followed first, it stays as written after the real directory. Windows takes it from
+ * the path's text first (`textual`), so that one out of a linked root leads beside the link: it is
+ * taken from the text here too, and the directory it leads to is the one named by its real path.
+ */
+export function sqliteName(url: string, root: string, textual = process.platform === "win32"): string {
+  const raw = writtenPath(url);
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  let dir = resolve(root);
+  const below: string[] = [];
+  for (const part of segments(raw)) {
+    if (part !== ".." || !textual) below.push(part);
+    else if (below.pop() === undefined) dir = dirname(dir);
+  }
+  return under(canonical(dir), below);
+}
+
+/** The path a SQLite URL writes, decoded, or `:memory:`. */
+function writtenPath(url: string): string {
   const [written, query] = queryOf(url);
   if (query.split("&").includes("mode=memory")) return ":memory:";
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
-  const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
-  if (raw === ":memory:") return raw;
-  return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+  if (!/^file:\/\//i.test(url)) return percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  // A URL's parser takes the `.` and `..` segments from the text, so each of their dots is given to it
+  // behind a NUL, and a NUL the URL writes behind another, which keeps a path no file has from naming one.
+  const dots = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi;
+  const kept = url.replace(/%00|\0/g, "%00%00").replace(dots, (segment) => segment.replace(/\.|%2e/gi, "%00."));
+  return fileURLToPath(kept).replace(/\0([\0.])/g, "$1");
+}
+
+/** A path's segments, without its `.` ones and repeated separators. */
+function segments(path: string): string[] {
+  return path.split(sep === "\\" ? /[\\/]/ : "/").filter((part) => part !== "" && part !== ".");
+}
+
+/** `parts` below `dir`, each `..` among them kept, which `join` would take from the text. */
+function under(dir: string, parts: string[]): string {
+  return parts.reduce((path, part) => `${path.endsWith(sep) ? path : path + sep}${part}`, dir);
 }
 
 /**

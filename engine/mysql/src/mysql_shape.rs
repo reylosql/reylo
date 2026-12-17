@@ -22,6 +22,7 @@
 
 use crate::shape::{Probe, Shape};
 use syntax::mysql::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// The columns of the tables a statement names, by the table's name as the statement writes it,
@@ -49,10 +50,37 @@ pub struct Plan {
     /// The leaves whose expression calls one of [`crate::mysql::BIT_DIGITS`], which over BITs alone
     /// writes the digits of the BIT's number as a BIT's bytes.
     pub digits: Vec<(usize, usize)>,
+    /// The leaves that are an aggregate of the statement's own, as NULL as its argument where every
+    /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
+    /// server flags it nullable all the same ([`Plan::asking`]).
+    pub aggregates: Vec<((usize, usize), Expr)>,
+    /// The leaves found never NULL, whatever the server flags them.
+    pub never_null: HashSet<(usize, usize)>,
     /// The tables whose columns the plan needed and `columns` did not have: with them it may
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
     /// depend on the answer.
     pub wanted: Vec<String>,
+}
+
+impl Plan {
+    /// The statement with the aggregates of the JSON it builds selected beside its own columns, so
+    /// that what is asked of those says the same of them, and how many columns come before them:
+    /// none where a wildcard hides their places, which nothing is asked of then. The statement
+    /// itself where its JSON has no such aggregate.
+    pub fn asking<'q>(&self, q: &'q Query) -> (Cow<'q, Query>, usize) {
+        let own = q.body.as_select().map_or(0, |s| s.projection.len());
+        if self.aggregates.is_empty() {
+            return (Cow::Borrowed(q), own);
+        }
+        let mut asking = q.clone();
+        let SetExpr::Select(select) = asking.body.as_mut() else { return (Cow::Borrowed(q), own) };
+        if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+            select.projection.clear();
+        }
+        let own = select.projection.len();
+        select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
+        (Cow::Owned(asking), own)
+    }
 }
 
 /// Read one statement's JSON constructors; the probes come back as text for the build to prepare.
@@ -66,7 +94,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -97,7 +125,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, group(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
-    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, wanted: b.wanted }
+    Plan { columns, probes, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted }
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -428,6 +456,7 @@ struct Builder<'a> {
     booleans: Vec<(usize, usize)>,
     either: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
+    aggregates: Vec<((usize, usize), Expr)>,
     /// How the function that writes the value now walked reads a truth value.
     reads: Reads,
     /// Whether every group the statement's own aggregates read holds a row
@@ -952,10 +981,12 @@ impl Builder<'_> {
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
         let nulled = rolled || (self.in_aggregate == 0 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
         if nulled {
-            Shape::Nullable(Box::new(Shape::Column { probe, index }))
-        } else {
-            Shape::Column { probe, index }
+            return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
+        if self.stack.len() == 1 && self.has_rows && self.reads_grouped_rows() && matches!(crate::mysql_nulls::grouped_aggregate(e), Some(crate::mysql_nulls::Windowed::Follows(_))) {
+            self.aggregates.push(((probe, index), e.clone()));
+        }
+        Shape::Column { probe, index }
     }
 
     /// `e` as an item of the probe for where the walk stands, the one that carries its query's GROUP BY

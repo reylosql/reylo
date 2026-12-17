@@ -1103,9 +1103,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
             None => pending = true,
         }
     }
-    // An aggregate whose every group holds a row: the argument's flag over the rows it aggregates.
-    match grouped_flags(q, &definitions, host) {
-        Some(found) => not_null.extend(found),
+    // An aggregate whose every group holds a row, a column or a value in the JSON the statement
+    // builds: the argument's flag over the rows it aggregates.
+    let (asking, own) = plan.asking(q);
+    match grouped_flags(&asking, &definitions, host) {
+        Some(found) => {
+            for i in found {
+                if i < own {
+                    not_null.push(i);
+                } else {
+                    plan.never_null.insert(plan.aggregates[i - own].0);
+                }
+            }
+        }
         None => pending = true,
     }
     // A window aggregate over a frame that holds the current row: the argument's flag there.
@@ -3340,6 +3350,8 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
 fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
+    // The server's flag, or what the statement's groups say of an aggregate.
+    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
     match shape {
         Shape::Object { fields, non_null } => {
             let fields = fields
@@ -3356,9 +3368,9 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             (Type::array(Slot::new(ty, !nn)), *non_null)
         }
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
-            Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), c.flags & 1 != 0),
+            Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
-            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), c.flags & 1 != 0),
+            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
                 let ty = defined_type(c, Some(views), None);
@@ -3384,7 +3396,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 // JSON the statement did not build may be JSON's null (`'null'` in a NOT NULL JSON
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
-                let non_null = c.flags & 1 != 0 && !(inside && may_be_json_null(&ty));
+                let non_null = flagged(c) && !(inside && may_be_json_null(&ty));
                 if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {
@@ -5910,6 +5922,45 @@ mod tests {
         ] {
             assert!(nullable(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn an_aggregate_in_json_is_as_null_as_its_argument_where_every_group_holds_a_row() {
+        // As 8.4 flags them: a column by its definition, an aggregate nullable.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let describe = |sql: &str| {
+            asked.borrow_mut().push(sql.to_string());
+            let text = sql.to_lowercase();
+            let list = text.trim_start_matches("select ").split(" from ").next().unwrap_or_default();
+            let column = |name: &str, code: u8, not_null: bool| json!({ "name": name, "type": code, "flags": u8::from(not_null) });
+            let columns: Vec<Value> = if list.starts_with("json_object") {
+                std::iter::once(column("doc", 245, false)).chain(list.ends_with(" as top").then(|| column("top", 3, false))).collect()
+            } else {
+                list.split(", ").map(|item| column(item, 3, item == "qty")).collect()
+            };
+            json!({ "columns": columns, "params": [] })
+        };
+        let fields = |sql: &str| {
+            asked.borrow_mut().clear();
+            analyzed_by(sql, &describe).columns[0].ty.short()
+        };
+        for (sql, qty, amt) in [
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales group by store", true, false),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales having count(amt) > 0", true, true),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales", false, false),
+            ("select json_object('q', sum(qty), 'a', max(amt)) as doc from sales group by store with rollup", false, false),
+            ("select json_object('q', min(qty) + 1, 'a', group_concat(qty)) as doc from sales group by store", false, false),
+        ] {
+            let read = fields(sql);
+            let nullable = |field: &str| read.split(", ").find(|f| f.contains(&format!("{field}: "))).is_some_and(|f| f.contains('?') || f.contains("any"));
+            assert_eq!((!nullable("q"), !nullable("a")), (qty, amt), "{sql}: {read}");
+        }
+        // One prepare answers for the plain columns and the document, and none is made for an
+        // argument the HAVING holds a value of.
+        fields("select json_object('q', sum(qty)) as doc, max(qty) as top from sales group by store");
+        assert_eq!(asked.borrow().iter().filter(|sql| !sql.contains('(')).collect::<HashSet<_>>().len(), 1);
+        fields("select json_object('a', sum(amt)) as doc from sales group by store having max(amt) > 0");
+        assert!(asked.borrow().iter().all(|sql| sql.contains('(')), "{:?}", asked.borrow());
     }
 
     #[test]

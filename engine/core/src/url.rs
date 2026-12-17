@@ -1,6 +1,6 @@
 //! What a database URL names, where every frontend must read it alike: a SQLite URL's file.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// The file a SQLite URL names, a relative one resolved against `root`, or `:memory:` for the
 /// in-memory database (`sqlitePath` in src/project.ts; both are held to sqlite-url-cases.json).
@@ -8,8 +8,72 @@ use std::path::Path;
 /// read as SQLite reads a URI and sqlx a `sqlite:` URL: the query and the fragment are no part of the
 /// path, which is percent-decoded (`a%3Fb.db` is `a?b.db`), and `:memory:` under any scheme, or a
 /// `mode=memory` option, is the in-memory database. A `file://` URL is read as Node's
-/// `fileURLToPath` reads it, or refused where it refuses it, with why (`sqliteUrlProblem`).
+/// `fileURLToPath` reads it, but for a `..`, which stays as written, or refused where it refuses it,
+/// with why (`sqliteUrlProblem`).
 pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
+    let raw = written_path(url)?;
+    let path = Path::new(&raw);
+    Ok(if raw == ":memory:" || path.is_absolute() { raw } else { root.join(path).to_string_lossy().into_owned() })
+}
+
+/// The name a SQLite URL's database keeps its entries in `reylo/.cache/` by (`#server` in
+/// src/analyze.ts; both are held to sqlite-name-cases.json): `root`'s real directory, since the
+/// processes that share an entry may spell it two ways (through a link, by a Windows short name, in
+/// another drive-letter case), and the URL's path from there without its `.` segments and repeated
+/// separators. A link below the root stays as written, so that a database keeps its name where the
+/// link is pointed elsewhere or leads nowhere. An absolute path is as the URL writes it. The name is
+/// a path to the file itself, which `--url` writes out in full.
+///
+/// A `..` is taken in the order the system takes it, so that two files opened never share a name.
+/// Where a link is followed first, it stays as written after the real directory. Windows takes it
+/// from the path's text first, so that one out of a linked root leads beside the link: it is taken
+/// from the text here too, and the directory it leads to is the one named by its real path.
+pub fn sqlite_name(url: &str, root: &Path) -> Result<String, String> {
+    name_in(url, root, cfg!(windows))
+}
+
+/// [`sqlite_name`] where a `..` is taken from the text first (`textual`), as on Windows, or not.
+fn name_in(url: &str, root: &Path, textual: bool) -> Result<String, String> {
+    let raw = written_path(url)?;
+    if raw == ":memory:" || Path::new(&raw).has_root() {
+        return Ok(raw);
+    }
+    let mut dir = PathBuf::new();
+    for part in root.components() {
+        match part {
+            Component::ParentDir if textual => {
+                dir.pop();
+            }
+            part => dir.push(part),
+        }
+    }
+    let mut below: Vec<&str> = Vec::new();
+    for part in raw.split(std::path::is_separator).filter(|part| !part.is_empty() && *part != ".") {
+        if part != ".." || !textual {
+            below.push(part);
+        } else if below.pop().is_none() {
+            dir.pop();
+        }
+    }
+    let mut name = real_dir(&dir);
+    name.extend(below);
+    Ok(name.to_string_lossy().into_owned())
+}
+
+/// A directory as the system spells it, as Node's `realpathSync.native` writes it: on Windows without
+/// the `\\?\` that `canonicalize` puts before a path. As given where the system cannot say.
+fn real_dir(dir: &Path) -> PathBuf {
+    let Ok(real) = std::fs::canonicalize(dir) else { return dir.to_path_buf() };
+    let text = real.to_string_lossy();
+    match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (None, Some(path)) => PathBuf::from(path),
+        (None, None) => real.clone(),
+    }
+}
+
+/// The path a SQLite URL writes, decoded, or `:memory:`.
+fn written_path(url: &str) -> Result<String, String> {
     let (written, query) = query_of(url);
     if query.split('&').any(|option| option == "mode=memory") {
         return Ok(":memory:".into());
@@ -21,11 +85,7 @@ pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
         let rest = if scheme("sqlite:") { &written[7..] } else if scheme("file:") { &written[5..] } else { written };
         percent_decode(rest.strip_prefix("//").unwrap_or(rest))
     };
-    if raw == ":memory:" {
-        return Ok(raw);
-    }
-    let path = Path::new(&raw);
-    Ok(if path.is_absolute() { raw } else { root.join(path).to_string_lossy().into_owned() })
+    Ok(raw)
 }
 
 /// What an analysis opens for a SQLite URL (`sqliteTarget` in src/project.ts): the file
@@ -151,6 +211,31 @@ mod tests {
                 assert_eq!(components(&sqlite_path(target, Path::new("/elsewhere")).unwrap()), components(case["path"].as_str().unwrap()), "{url}");
             }
         }
+    }
+
+    /// Each case is a URL read from a project's real directory or through a link to it, and the name
+    /// its entries are kept by, `windows` being Windows' where it is another; the type check is held
+    /// to the same cases (tests/project.test.ts), which says what the directories hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_sqlite_database_is_named_from_its_projects_real_directory() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("reylo-sqlite-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for dir in ["a", "b/proj/data", "elsewhere/v1"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for (at, to) in [("a/link", "b/proj"), ("b/proj/current", "elsewhere/v1"), ("b/proj/dangling", "nowhere"), ("b/proj/linked.db", "elsewhere/v1/app.db")] {
+            std::os::unix::fs::symlink(base.join(to), base.join(at)).unwrap();
+        }
+        let path = |text: &str| text.replace("<real>", "<base>/b/proj").replace("<link>", "<base>/a/link").replace("<base>", &base.to_string_lossy());
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("sqlite-name-cases.json")).unwrap();
+        for case in &cases {
+            let [root, url, name] = ["root", "url", "name"].map(|key| case[key].as_str().unwrap());
+            assert_eq!(name_in(&path(url), Path::new(&path(root)), false).unwrap(), path(name), "{url} from {root}");
+            let windows = case["windows"].as_str().unwrap_or(name);
+            assert_eq!(name_in(&path(url), Path::new(&path(root)), true).unwrap(), path(windows), "{url} from {root}, as Windows names it");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
