@@ -917,7 +917,7 @@ test("MySQL: an insert's ENUM and SET members store the label a bound value does
       const rows = await built(root, my.url, `rows_${database}`, `insert into kept :r::rows(id int not null, ${types})`);
       const upsert = await built(root, my.url, `upsert_${database}`, `insert into kept :r::rows(id int not null, ${types}) as new on duplicate key update e = new.e, a = new.a, s = new.s, c = new.c, at = new.e + 0, done = new.c = 'DONE'`);
       // A read, stored in no one column, tells its labels apart where its type says so.
-      const typed = types.replace(/(M|é)'\) not null/g, "$1') binary not null");
+      const typed = types.replace(/(M|é)'\) not null/g, "$1') character set utf8mb4 binary not null");
       const select = await built(root, my.url, `select_${database}`, `insert into kept (id, e, a, s, c) select r.id, r.e, r.a, r.s, r.c from :r::rows(id int not null, ${typed}) r`);
       for (const connection of ["utf8mb4_unicode_ci", "utf8mb4_bin"]) {
         await my.db.query(`set collation_connection = ${connection}`);
