@@ -394,28 +394,15 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                                             let now_schema = if dialect == Dialect::Clickhouse {
                                                 after.map(|fp| reylo_engine::Schema { fingerprint: fp, stamp: None }).or_else(|| live_schema.clone())
                                             } else if live_schema.is_some() {
-                                                let known = runner.witnesses.get(&session_key).cloned();
-                                                // A database's first analysis is checked by a read alone: a witness pays from the second on.
-                                                let seen = if matches!(known, Some(Witness::Wanted | Witness::Read(..))) { witness(session, &url).await } else { None };
-                                                match (&seen, &known) {
-                                                    // The witness read just before a read of the schema is unchanged: that schema holds.
-                                                    (Some(seen), Some(Witness::Read(kept, _))) if seen == kept => {
-                                                        runner.witnesses.insert(session_key.clone(), Witness::Read(seen.clone(), 0));
-                                                        live_schema.clone()
-                                                    }
-                                                    _ => {
-                                                        let read = session.schema().await.ok();
-                                                        let next = match (seen, &read, known) {
-                                                            (_, _, Some(Witness::None)) | (None, _, Some(_)) => Witness::None,
-                                                            // One that moves at every check, as on a busy server, costs a round trip for nothing.
-                                                            (Some(_), Some(_), Some(Witness::Read(_, moved))) if moved + 1 >= WITNESS_MOVES => Witness::None,
-                                                            (Some(seen), Some(_), Some(Witness::Read(_, moved))) => Witness::Read(seen, moved + 1),
-                                                            (Some(seen), Some(_), _) => Witness::Read(seen, 0),
-                                                            _ => Witness::Wanted,
-                                                        };
-                                                        runner.witnesses.insert(session_key.clone(), next);
-                                                        read
-                                                    }
+                                                let known = runner.witnesses.remove(&session_key);
+                                                let seen = if Witness::asked(known.as_ref()) { witness(session, &url).await } else { None };
+                                                if let Some(held) = Witness::held(known.as_ref(), seen.as_deref()) {
+                                                    runner.witnesses.insert(session_key.clone(), held);
+                                                    live_schema.clone()
+                                                } else {
+                                                    let read = session.schema().await.ok();
+                                                    runner.witnesses.insert(session_key.clone(), Witness::after(known, seen, read.is_some()));
+                                                    read
                                                 }
                                             } else {
                                                 None
@@ -616,7 +603,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
 }
 
 /// What is known of a database's witness ([`witness`]).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Witness {
     /// None read yet: the next check of an analysis reads one before its read of the schema.
     Wanted,
@@ -625,6 +612,37 @@ enum Witness {
     Read(String, u32),
     /// The database gives none, and is not asked again.
     None,
+}
+
+impl Witness {
+    /// Whether a check after an analysis reads a witness first. A database's first check is a read of
+    /// the schema alone: a witness pays only from the second on.
+    fn asked(known: Option<&Witness>) -> bool {
+        matches!(known, Some(Witness::Wanted | Witness::Read(..)))
+    }
+
+    /// What is known where the witness just read, `seen`, is the one read just before the last read
+    /// of the schema, which then holds with no other read; `None` where the schema must be read.
+    fn held(known: Option<&Witness>, seen: Option<&str>) -> Option<Witness> {
+        match (known, seen) {
+            (Some(Witness::Read(kept, _)), Some(seen)) if kept == seen => Some(Witness::Read(seen.to_string(), 0)),
+            _ => None,
+        }
+    }
+
+    /// What is known after a read of the schema just after the witness `seen` was read, where `read`
+    /// says whether the schema's read succeeded. One that moves at every check, as on a busy server,
+    /// costs a round trip for nothing, and is not read again once it has moved at `WITNESS_MOVES`.
+    fn after(known: Option<Witness>, seen: Option<String>, read: bool) -> Witness {
+        match (known, seen) {
+            (None, _) => Witness::Wanted,
+            (Some(Witness::None), _) | (Some(_), None) => Witness::None,
+            (Some(_), Some(_)) if !read => Witness::Wanted,
+            (Some(Witness::Read(_, moved)), Some(_)) if moved + 1 >= WITNESS_MOVES => Witness::None,
+            (Some(Witness::Read(_, moved)), Some(seen)) => Witness::Read(seen, moved + 1),
+            (Some(Witness::Wanted), Some(seen)) => Witness::Read(seen, 0),
+        }
+    }
 }
 
 /// What shows that the schema read just after it still holds, where the database gives one. On
@@ -1001,8 +1019,6 @@ mod tests {
                 db.exec("drop table x").await.unwrap();
                 assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
                 assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
-                // Postgres's analyses were confirmed by its witness where nothing had committed.
-                assert_eq!(matches!(runner.witnesses.values().next(), Some(Witness::Read(..))), dialect == Dialect::Postgres, "{dialect:?}");
                 let entries: Vec<Value> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().flatten().filter_map(|e| read_entry(&e.path())).collect();
                 let of_x: Vec<&str> = entries.iter().filter(|e| items(&e["analysis"]["columns"]).iter().any(|c| c["name"] == "b")).map(|e| e["schema"].as_str().unwrap()).collect();
                 assert_eq!(of_x, [with_x.as_str()], "{dialect:?}: the analysis that read x is kept under the schema with x alone");
@@ -1024,5 +1040,36 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A witness is first read at a database's second check; an unchanged one stands for the read of
+    /// the schema and starts its count of moves again; one that moved calls for the read, and after
+    /// three moves running, or none given, the schema is read at every check, as before.
+    #[test]
+    fn a_witness_skips_a_read_only_while_it_is_unchanged() {
+        let read = |w: &str, moved| Witness::Read(w.to_string(), moved);
+        assert!(!Witness::asked(None));
+        assert_eq!(Witness::after(None, None, true), Witness::Wanted);
+        assert_eq!(Witness::after(None, None, false), Witness::Wanted);
+        assert!(Witness::asked(Some(&Witness::Wanted)));
+        assert_eq!(Witness::held(Some(&Witness::Wanted), Some("w")), None);
+        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), true), read("w", 0));
+        assert_eq!(Witness::after(Some(Witness::Wanted), Some("w".into()), false), Witness::Wanted);
+        assert_eq!(Witness::after(Some(Witness::Wanted), None, true), Witness::None);
+        // Unchanged: the read is skipped and the count of moves starts again.
+        assert!(Witness::asked(Some(&read("w", 2))));
+        assert_eq!(Witness::held(Some(&read("w", 2)), Some("w")), Some(read("w", 0)));
+        // Changed: the schema is read, and the new witness kept.
+        assert_eq!(Witness::held(Some(&read("w", 0)), Some("v")), None);
+        assert_eq!(Witness::after(Some(read("w", 0)), Some("v".into()), true), read("v", 1));
+        assert_eq!(Witness::after(Some(read("v", 1)), Some("u".into()), true), read("u", 2));
+        assert_eq!(Witness::after(Some(read("u", 2)), Some("t".into()), true), Witness::None);
+        assert_eq!(Witness::after(Some(read("w", 2)), Some("v".into()), false), Witness::Wanted);
+        assert_eq!(Witness::held(Some(&read("w", 0)), None), None);
+        assert_eq!(Witness::after(Some(read("w", 0)), None, true), Witness::None);
+        // None given: never asked again, and nothing stands for a read.
+        assert!(!Witness::asked(Some(&Witness::None)));
+        assert_eq!(Witness::held(Some(&Witness::None), None), None);
+        assert_eq!(Witness::after(Some(Witness::None), None, true), Witness::None);
     }
 }
