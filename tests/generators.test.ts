@@ -2,8 +2,11 @@
 // over one-shot NDJSON JSON-RPC 2.0 on stdio, and the `reylo/generator` helper (`src/generator.ts`).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +14,7 @@ import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { build as esbuild } from "esbuild";
 import { isCompatibleVersion, REYLO_VERSION, runGenerator, type GenerateParams } from "../src/generator.ts";
-import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const GENERATOR_MOD = pathToFileURL(join(import.meta.dirname, "..", "src", "generator.ts")).href;
@@ -651,6 +654,100 @@ test("SQL Server: reylo generate marks identity and rowversion columns as defaul
     });
     assert.deepEqual(payload.queries[0]!.bind, { by: "name" });
   } finally {
+    await drop();
+  }
+});
+
+test("ClickHouse: reylo generate types each column as the catalog declares it, in one read however many tables", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  const { address, client, drop } = await clickhouseDatabase(
+    "reylo_gen",
+    `
+    create table events (id UInt64 comment 'the key', nick Nullable(String), tag LowCardinality(Nullable(String)), price Decimal(18, 2), net Decimal(18, 2) alias price / 2, total Decimal(18, 2) materialized price * 2, raw String ephemeral, upper String default upper(raw), xs Nested(a UInt8, b Nullable(String))) engine = MergeTree order by id comment 'what happened';
+    create table documents (id UInt64, doc JSON, anything Dynamic, hits AggregateFunction(count)) engine = MergeTree order by id;
+    create table source (id UInt32, n Nullable(UInt64)) engine = MergeTree order by id;
+    create view latest as select * from source;
+    alter table source modify column n Nullable(String);
+    `,
+  );
+  // Each request the generator's run makes passes through here, counted as HTTP parses it, and
+  // sent on to the server with its body, its answer streamed back with its status and headers.
+  let requests = 0;
+  const server = new URL(address);
+  const relay = createServer((incoming, answer) => {
+    requests++;
+    const upstream = request({ host: server.hostname, port: server.port, method: incoming.method, path: incoming.url, headers: incoming.headers }, (response) => {
+      answer.writeHead(response.statusCode!, response.rawHeaders);
+      response.pipe(answer);
+    });
+    upstream.on("error", () => answer.destroy());
+    incoming.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const through = new URL(address);
+  through.hostname = "127.0.0.1";
+  through.port = String((relay.address() as AddressInfo).port);
+  const root = mkdtempSync(join(tmpdir(), "reylo-gen-clickhouse-"));
+  const generate = async () => {
+    requests = 0;
+    const child = spawn(process.execPath, [CLI, "generate"], { cwd: root, env: ENV });
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const [status] = await once(child, "close");
+    assert.equal(status, 0, err);
+    return { payload: JSON.parse(readFileSync(join(root, "clickhouse-out.json"), "utf8")) as GenerateParams, requests };
+  };
+  try {
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(`clickhouse+${through.href}`)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
+    writeDumpGenerator(root, "gen.ts", "clickhouse-out.json");
+
+    const { payload, requests: few } = await generate();
+    assert.equal(payload.dialect.name, "clickhouse");
+    assert.deepEqual(payload.queries, []);
+    const events = payload.schema.tables.find((t) => t.name === "events")!;
+    assert.deepEqual([events.kind, events.engine, events.comment, events.sorting_key], ["table", "MergeTree", "what happened", "id"]);
+    const facts = (c: (typeof events.columns)[number]) => [c.name, c.type.kind, c.nullable ?? false, c.has_default ?? false, c.generated ?? null, c.readonly ?? false, c.ephemeral ?? false, c.comment ?? null];
+    assert.deepEqual(events.columns.map(facts), [
+      ["id", "integer", false, false, null, false, false, "the key"],
+      ["nick", "string", true, false, null, false, false, null],
+      ["tag", "string", true, false, null, false, false, null],
+      ["price", "decimal", false, false, null, false, false, null],
+      ["net", "decimal", false, true, "virtual", true, false, null],
+      ["total", "decimal", false, true, "stored", true, false, null],
+      ["raw", "string", false, true, null, false, true, null],
+      ["upper", "string", false, true, null, false, false, null],
+      ["xs.a", "array", false, false, null, false, false, null],
+      ["xs.b", "array", false, false, null, false, false, null],
+    ]);
+    // Types the run time does not read yet are unknown, null where the type holds one.
+    const documents = payload.schema.tables.find((t) => t.name === "documents")!;
+    assert.deepEqual(documents.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false]), [["id", "integer", false], ["doc", "unknown", false], ["anything", "unknown", true], ["hits", "unknown", false]]);
+    assert.deepEqual(
+      events.columns.filter((c) => c.generated_expression || c.default_sql).map((c) => [c.name, c.generated_expression ?? c.default_sql]),
+      [["net", "price / 2"], ["total", "price * 2"], ["raw", "defaultValueOfTypeName('String')"], ["upper", "upper(raw)"]],
+    );
+    // A view's columns are the ones it stores, which a SELECT of it is converted to, though its
+    // source has changed since.
+    const latest = payload.schema.tables.find((t) => t.name === "latest")!;
+    assert.deepEqual(latest.columns.map((c) => [c.name, c.declared_type, c.type.kind, c.nullable ?? false]), [["id", "UInt32", "integer", false], ["n", "Nullable(UInt64)", "integer", true]]);
+
+    // The schema is read with the same requests whatever the number of tables and views.
+    for (let i = 0; i < 6; i++) {
+      await client.command({ query: `create table more_${i} (id UInt64, label String alias toString(id)) engine = Memory` });
+      await client.command({ query: `create view more_view_${i} as select id from more_${i}` });
+    }
+    assert.ok(few >= 3, `the relay counted ${few} requests`);
+    const more = await generate();
+    assert.equal(more.payload.schema.tables.length, payload.schema.tables.length + 12);
+    assert.equal(more.requests, few);
+
+    // A statement's own analysis still runs in full.
+    writeFileSync(join(root, "event.sql"), "select id, net from events where id = {id:UInt64}\n");
+    const queried = (await generate()).payload;
+    assert.equal(queried.queries.length, 1);
+    assert.deepEqual(queried.queries[0]!.descriptor.result.columns.map((c) => [c.name, c.type.kind]), [["id", "integer"], ["net", "decimal"]]);
+  } finally {
+    relay.close();
     await drop();
   }
 });
