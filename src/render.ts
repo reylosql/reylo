@@ -8,7 +8,7 @@
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
 import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
-import { columnKind, holdsDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
+import { columnKind, holdsDecimal, isDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
 const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linestring: "LineString", polygon: "Polygon", multipoint: "MultiPoint", multilinestring: "MultiLineString", multipolygon: "MultiPolygon", geometrycollection: "GeometryCollection" };
@@ -253,16 +253,23 @@ function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal 
 
 /**
  * The one plan that reads each of a union's alternatives as its own plan does, null where none does:
- * objects whose keys are known key by key (`byKey`); else readings that join (`joined`), beside which
- * null reads as the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold
- * to 2^53, and on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an
- * integer or a float reads as neither, since a float's number past 2^53 is exact. A plan that reads
- * a decimal agrees only where no alternative without a plan may hold a number anywhere.
+ * objects whose keys are known key by key (`byKey`), else as their plans agree (`agreement`).
  */
 function reading(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | null {
   const keyed = byKey(alternatives, dialect, decimal, root);
   if (keyed !== false) return keyed;
-  const plans = alternatives.map((s) => schemaNumbers(s, dialect, decimal, root));
+  return agreement(alternatives, alternatives.map((s) => schemaNumbers(s, dialect, decimal, root)), dialect);
+}
+
+/**
+ * The plan alternatives' own `plans` agree on, null where they don't: readings that join
+ * (`joined`), beside which null reads as the integer, and so does a 64-bit integer beside a narrower
+ * one, whose numbers hold to 2^53, and on SQLite beside a float, as an integer column that may hold a
+ * REAL reads; elsewhere an integer or a float reads as neither, since a float's number past 2^53 is
+ * exact. A plan that reads a decimal agrees only where no alternative without a plan may hold a
+ * number anywhere.
+ */
+function agreement(alternatives: unknown[], plans: (JsonNumbers | undefined)[], dialect: Dialect): JsonNumbers | undefined | null {
   const read = alternatives.flatMap((s, i) => (plans[i] !== undefined ? [plans[i]] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined]));
   if (read.every((at) => at === undefined)) return undefined;
   const at = read.slice(1).reduce<JsonNumbers | undefined | null>(joined, read[0]);
@@ -283,10 +290,10 @@ function joined(a: JsonNumbers | undefined | null, b: JsonNumbers | undefined | 
 /**
  * The plan of a union of objects whose keys are known (`closedProperties`), beside values that are
  * neither objects nor arrays and hold nothing to read: each key, in the order the objects name them,
- * is read as the objects that name it agree to read it (`reading`), since an object that doesn't
- * name a key never holds it, and a plan of keys reads no value but an object. `false` where the
- * union isn't such a union (a union beneath it counts as its alternatives), or where the objects
- * that name a key don't agree, which leaves the union to its alternatives' whole plans.
+ * is read as the objects that name it hold it (`held`), since an object that doesn't name a key
+ * never holds it, and a plan of keys reads no value but an object. `false` where the union isn't
+ * such a union (a union beneath it counts as its alternatives), or where the objects that name a key
+ * hold it in ways no one plan reads, which leaves the union to its alternatives' whole plans.
  */
 function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
   const objects: Record<string, unknown>[] = [];
@@ -302,12 +309,28 @@ function byKey(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal |
     for (const key of Object.keys(properties)) {
       if (done.has(key)) continue;
       done.add(key);
-      const at = reading(objects.flatMap((p) => (Object.hasOwn(p, key) ? [p[key]] : [])), dialect, decimal, false);
+      const at = held(objects.flatMap((p) => (Object.hasOwn(p, key) ? [p[key]] : [])), dialect, decimal);
       if (at === null) return false;
       if (at !== undefined) keys.push([key, at]);
     }
   }
   return keys.length ? { keys } : undefined;
+}
+
+/**
+ * What the values objects hold under one key read as (`byKey`): key by key again where they are
+ * objects, else as their plans agree (`agreement`), where no value without a plan beside the
+ * reading holds an object or an array it could reach into, or, beside a decimal a codec reads, text
+ * the codec would take as NaN's or an infinity's; null where none does.
+ */
+function held(values: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined | null {
+  const keyed = byKey(values, dialect, decimal, false);
+  if (keyed !== false) return keyed;
+  const plans = values.map((s) => schemaNumbers(s, dialect, decimal));
+  const at = agreement(values, plans, dialect);
+  if (at == null) return at;
+  const codec = isDecimal(at) && at !== "decimal";
+  return values.some((s, i) => plans[i] === undefined && (holdsComposite(s) || (codec && holdsText(s)))) ? null : at;
 }
 
 /** A union's alternatives, each union among them as its own. */
@@ -329,11 +352,25 @@ function holdsComposite(schema: unknown): boolean {
   if (isFalseSchema(schema)) return false;
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
   const m = schema as Record<string, unknown>;
+  if (Array.isArray(m.anyOf)) return m.anyOf.some(holdsComposite);
   const composite = (v: unknown) => v !== null && typeof v === "object";
   if (Array.isArray(m.enum)) return m.enum.some(composite);
   if ("const" in m) return composite(m.const);
   const kinds = kindsOf(m);
   return !kinds.length || kinds.includes("object") || kinds.includes("array");
+}
+
+/** Whether a schema may hold the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
+function holdsText(schema: unknown): boolean {
+  if (isFalseSchema(schema)) return false;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
+  const m = schema as Record<string, unknown>;
+  if (Array.isArray(m.anyOf)) return m.anyOf.some(holdsText);
+  const text = (v: unknown) => typeof v === "string" && NON_FINITE_TEXT.includes(v);
+  if (Array.isArray(m.enum)) return m.enum.some(text);
+  if ("const" in m) return text(m.const);
+  const kinds = kindsOf(m);
+  return !kinds.length || kinds.includes("string");
 }
 
 /** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */

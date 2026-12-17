@@ -1744,6 +1744,202 @@
     "ts": "({ a: number } | { a: \"NaN\" | \"Infinity\" })[]"
   },
   {
+    "name": "a decimal and text under one key through a codec, beside a key apart",
+    "dialect": "postgres",
+    "codecs": {
+      "decimal": "number"
+    },
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "p": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "format": "decimal"
+                    },
+                    {
+                      "enum": [
+                        "NaN",
+                        "Infinity",
+                        "-Infinity"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "p"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "p": {
+                  "type": "string"
+                },
+                "q": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "format": "double"
+                    },
+                    {
+                      "enum": [
+                        "NaN",
+                        "Infinity",
+                        "-Infinity"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "p",
+                "q"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ p: number | \"NaN\" | \"Infinity\" | \"-Infinity\" } | { p: string; q: number | \"NaN\" | \"Infinity\" | \"-Infinity\" })[]"
+  },
+  {
+    "name": "a Postgres array and an array of any depth under one key, beside a key apart",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "k"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "type": "array"
+                },
+                "b": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "k",
+                "b"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ k: string[] } | { k: Json[]; b: number })[]"
+  },
+  {
+    "name": "an object and an open one under one key, beside a key apart",
+    "dialect": "postgres",
+    "codecs": {},
+    "type": {
+      "kind": "json",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "type": "object",
+                  "properties": {
+                    "v": {
+                      "type": "integer",
+                      "format": "int64"
+                    }
+                  },
+                  "required": [
+                    "v"
+                  ],
+                  "additionalProperties": false
+                },
+                "a": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "k",
+                "a"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                },
+                "b": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "k",
+                "b"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "items": false,
+      "flat": true
+    },
+    "ts": "({ k: { v: number }; a: number } | { k: { [key: string]: number }; b: number })[]"
+  },
+  {
     "name": "an object that may hold other keys",
     "dialect": "postgres",
     "codecs": {},

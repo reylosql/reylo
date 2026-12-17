@@ -861,7 +861,7 @@ pub(crate) fn is_decimal_schema(schema: &Value) -> bool {
 }
 
 /// The text Postgres writes inside a document for a decimal's NaN and infinities (src/values.ts, `NON_FINITE_TEXT`).
-const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+pub(crate) const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
 
 /// Whether a schema is that text, which the run time reads with the decimal beside it.
 fn non_finite_text(schema: &Value) -> bool {
