@@ -93,7 +93,7 @@ pub(crate) const TREE: &str = "EXPLAIN QUERY TREE\n";
 /// whose condition the server knows still holds both its branches.
 pub(crate) const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
-const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
+pub(crate) const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
 const AST: &str = "EXPLAIN AST\n";
 /// Asks the type the server reads a name as; the name, quoted, and `))` follow.
@@ -790,6 +790,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 
     if writes {
         return write(sql, &lexed, &parameters, body, &asked, typed, host);
+    }
+    // What checking the statement would set running past the server, refused before anything is described.
+    if let Some(why) = crate::does::runs_while_checked(std::slice::from_ref(&asked.sql), "", || Some(None), host)? {
+        return refuse(vec![whole(sql, why, 10, None)]);
     }
 
     let describe = |parameters: &Parameters, choice: &Choice| own_columns(host.query(&format!("{DESCRIBE}{}\n)", parameters.text(body, &lexed, choice).sql), Vec::new(), Scope::Statement));
@@ -1490,6 +1494,24 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         (None, Some((edits, _))) => Some(vec![edited(&checked, edits)]),
         (None, None) => None,
     };
+    // An INSERT … SELECT is built as it would run, and building a read computes what its filters,
+    // joins and groupings compute without a column, the set of an IN among them: it is built
+    // reading no row, as the server builds `SELECT * FROM (…) WHERE 0`, with the SELECT's own
+    // trailing SETTINGS, which are the INSERT's too, after it.
+    let select_settings = written.as_ref().and_then(|w| w.select).and_then(|start| {
+        top_words(body, lexed, &code).into_iter().rev().find(|(at, word)| {
+            let name = code_after(body, lexed, at + word.len());
+            *at > start && word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
+        })
+    });
+    let reading_nothing = |text: &Rewritten| -> Rewritten {
+        let Some(start) = written.as_ref().and_then(|w| w.select) else { return text.clone() };
+        let closed = match &select_settings {
+            Some((at, _)) => with_written(text, *at, "\n) WHERE 0\n"),
+            None => with_written(text, body.len(), "\n) WHERE 0"),
+        };
+        with_written(&closed, start, "SELECT * FROM (\n")
+    };
     // What the server is asked of the statement with its parameters written one way: of an
     // INSERT … VALUES, each of `rows` as the SELECT of its values, built into the table, or, where
     // `by_column` says VALUES reads a value by its column's type, described alone, and then the
@@ -1500,7 +1522,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         match (&select, values) {
             (_, Some(_)) if !rows.is_empty() && by_column => rows.iter().map(|at| format!("{DESCRIBE}SELECT {}\n)", row(at))).chain([format!("{PIPELINE}{}", text.sql)]).collect(),
             (_, Some((values, _))) if !rows.is_empty() => rows.iter().map(|at| format!("{PIPELINE}{}SELECT {}", &text.sql[..moved(&text, *values)], row(at))).collect(),
-            _ if insert => vec![format!("{PIPELINE}{}", text.sql)],
+            _ if insert => vec![format!("{PIPELINE}{}", reading_nothing(&text).sql)],
             (Some((edits, _)), _) => vec![format!("{DESCRIBE}{}\n)", edited(&text, edits))],
             (None, _) => Vec::new(),
         }
@@ -1528,6 +1550,28 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         word == "settings" && name_length(&body[name..]).is_some_and(|length| body.as_bytes().get(code_after(body, lexed, name + length)) == Some(&b'='))
     });
     let update_settings = update_settings.map(|(at, _)| at).filter(|_| lightweight);
+    // What checking the write would set running past the server, refused before anything is
+    // described or built: the SELECT it is checked as, each row of VALUES that reads as one, and
+    // the defaults of the table the parse says it writes.
+    let checks: Vec<String> = match (&written, &select) {
+        (Some(w), _) => match (&w.rows, w.select) {
+            (_, Some(start)) => vec![checked.sql[moved(&checked, start)..].to_string()],
+            (Some((_, rows)), None) => rows.iter().filter(|&&(start, end)| reads_as_select(body, lexed, &code, start, end)).map(|&(start, end)| format!("SELECT\n(\n{}\n)", &checked.sql[moved(&checked, start)..moved(&checked, end)])).collect(),
+            _ => Vec::new(),
+        },
+        (None, Some((edits, _))) => vec![edited(&checked, edits)],
+        (None, None) => Vec::new(),
+    };
+    let written_table = || -> Lazy<Option<crate::does::Written>> {
+        let Ok(rows) = parsed.as_ref()? else { return Some(None) };
+        Some(target(&node_lines(rows)).and_then(|target| match target.names.as_slice() {
+            [] => None,
+            names => Some(crate::does::Written { database: names.first().filter(|_| names.len() == 2).cloned(), table: names[names.len() - 1].clone(), defaults: typed.kind != Some(StatementKind::Delete), feeds: insert }),
+        }))
+    };
+    if let Some(why) = crate::does::runs_while_checked(&checks, body, written_table, host)? {
+        return refuse(vec![whole(sql, why, 10, None)]);
+    }
     // Whether the text reads as the SELECT it is checked as.
     let reads = select.as_ref().map(|(edits, _)| ask(format!("{AST}{}", edited(&parameters.text(body, lexed, &columns), edits))));
     // Asked with the rest, where which rows are asked does not wait on the table's columns.
@@ -1949,7 +1993,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         return refuse(vec![match rows.get(*i) {
             // A row of VALUES, at the row: its `(` to its `)`.
             Some(&(start, end)) => Diagnostic { message, start: start - 1, length: end + 2 - start, code: 6, server_code: e.code.clone() },
-            None if insert => server_error(sql, lexed, parameters, asked, PIPELINE, e),
+            None if insert => server_error(sql, lexed, parameters, &reading_nothing(asked), PIPELINE, e),
             None => whole(sql, message, 6, e.code.clone()),
         }]);
     }
@@ -2592,6 +2636,29 @@ fn as_select(body: &str, lexed: &Lexed, code: &[(usize, u8, usize)], converted: 
 /// the placeholders before it are each as long as what stands for them.
 fn moved(text: &Rewritten, at: usize) -> usize {
     text.spans.iter().take_while(|&&(_, end, _, _)| end <= at).last().map_or(at, |&(_, end, _, rewritten_end)| rewritten_end + (at - end))
+}
+
+/// `text` with `what` written into it where the author's text has the offset `at`: a diagnostic
+/// the server gives at what it adds is placed at `at`, and one after it where it was.
+fn with_written(text: &Rewritten, at: usize, what: &str) -> Rewritten {
+    let start = moved(text, at);
+    let mut out = text.clone();
+    out.sql.insert_str(start, what);
+    for span in out.spans.iter_mut().filter(|span| span.2 >= start) {
+        span.2 += what.len();
+        span.3 += what.len();
+    }
+    for token in out.tokens.iter_mut().filter(|token| token.start >= start) {
+        token.start += what.len();
+        token.end += what.len();
+    }
+    for added in out.inserted.iter_mut().filter(|added| added.1 >= start) {
+        added.1 += what.len();
+        added.2 += what.len();
+    }
+    out.inserted.push((at, start, start + what.len()));
+    out.inserted.sort_by_key(|&(_, start, _)| start);
+    out
 }
 
 /// A rewritten statement with `edits` made, each at a place of the author's text that stands in
@@ -3576,6 +3643,12 @@ mod tests {
         assert_eq!((insert.kind, insert.cardinality, insert.columns.len()), (Some(StatementKind::Insert), Cardinality::None, 0));
         assert_eq!(insert.params.iter().map(|p| p.nullable).collect::<Vec<_>>(), [false, true]);
         assert!(asked.borrow().iter().any(|s| s.starts_with(PIPELINE)) && asked.borrow().iter().any(|s| s.starts_with(AST)));
+        // An INSERT … SELECT is built reading no row, so that the server computes nothing of its
+        // filters as it builds it, with the SELECT's own trailing SETTINGS after it.
+        asked.borrow_mut().clear();
+        let copied = run("INSERT INTO orders (id) SELECT id FROM gone WHERE id > 1 SETTINGS max_threads = 1", &ok);
+        assert!(copied.diagnostics.is_empty(), "{:?}", copied.diagnostics);
+        assert!(asked.borrow().iter().any(|s| s == "EXPLAIN PIPELINE\nINSERT INTO orders (id) SELECT * FROM (\nSELECT id FROM gone WHERE id > 1 \n) WHERE 0\nSETTINGS max_threads = 1"), "{:?}", asked.borrow());
         asked.borrow_mut().clear();
         let delete = run("DELETE FROM orders WHERE id = {id:UInt64}", &ok);
         assert_eq!((delete.kind, delete.cardinality), (Some(StatementKind::Delete), Cardinality::None));

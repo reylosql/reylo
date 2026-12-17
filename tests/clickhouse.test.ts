@@ -718,6 +718,36 @@ test("ClickHouse: what cannot be typed is an error at its place", { skip: clickh
   }
 });
 
+test("ClickHouse: a statement whose check would run code past the server is refused before anything is described", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  // The script is never there: the check runs it nowhere.
+  const db = await clickhouseDatabase("reylo_clickhouse_runs", `${SCHEMA};\nCREATE TABLE ex (r String) ENGINE = Executable('reylo_missing.sh', TabSeparated);\nCREATE VIEW over_ex AS SELECT r FROM ex`);
+  try {
+    const root = project(db.url);
+    const listed = await db.client.query({ query: "SELECT count() AS n FROM system.functions WHERE name = 'aiGenerate'", format: "JSONEachRow" });
+    const ai = Number(((await listed.json()) as { n: string | number }[])[0]!.n) > 0;
+    const files = {
+      "table.sql": "SELECT r FROM ex",
+      "view.sql": "SELECT r FROM over_ex",
+      "function.sql": "SELECT * FROM executable('reylo_missing.sh', TabSeparated, 'r String')",
+      "serial.sql": "SELECT (SELECT generateSerialID('reylo_runs')) AS n",
+      ...(ai ? { "ai.sql": "SELECT aiGenerate({prompt:String}) AS answer", "materialized.sql": "SELECT aiGenerate(materialize({prompt:String})) AS answer" } : {}),
+    };
+    const found = await transform(root, files);
+    const of = (name: string) => found[name]!.diagnostics.map((d) => d.messageText).join("\n");
+    assert.match(of("table.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex as it checks a statement that reads it/);
+    assert.match(of("view.sql"), /^ClickHouse runs the command of the Executable table [\w.]+\.ex in the query of the view [\w.]+\.over_ex/);
+    assert.match(of("function.sql"), /^ClickHouse runs the command of executable\(…\)/);
+    assert.match(of("serial.sql"), /^generateSerialID\(…\) stands in a subquery that gives a value/);
+    if (ai) {
+      assert.match(of("ai.sql"), /aiGenerate calls a model's provider\. Give it an argument written as materialize\(…\), ClickHouse's own function that turns a value into a full column/);
+      // Past the check, a server with no provider's credentials refuses the call on its own.
+      assert.doesNotMatch(of("materialized.sql"), /materialize\(…\), ClickHouse's own function/);
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
 test("ClickHouse: a write returns no rows, and is checked against its table", { skip: clickhouseLive, timeout: 120_000 }, async () => {
   const db = await clickhouseDatabase("reylo_clickhouse_writes", `${SCHEMA};\nCREATE TABLE things (id UInt64, format String, d Dynamic, v Variant(UInt64, String), tags Array(UInt8), items Nested(sku String, quantity UInt32)) ENGINE = MergeTree ORDER BY id`);
   // What the type check says of a parameter written as it is to a column that keeps another type.

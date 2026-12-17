@@ -970,6 +970,173 @@ pub fn items(lines: &[&str]) -> Option<Vec<Item>> {
     Tree::read(lines, &[])?.items()
 }
 
+/// Where a node of a statement's parse stands, as far as what the server computes of it as it
+/// checks the statement, before it reads any row: in a subquery that gives a value, which it runs
+/// then, and in a lambda, which it computes then where the lambda's array is a constant.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub value: bool,
+    pub lambda: bool,
+}
+
+impl Place {
+    /// Where a node stands that stands in both places, as a view's query read in two.
+    pub fn or(self, other: Place) -> Place {
+        Place { value: self.value || other.value, lambda: self.lambda || other.lambda }
+    }
+}
+
+/// A call as a statement's parse writes it ([`parse`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// The function's name, as the statement writes it.
+    pub name: String,
+    /// Whether one of its arguments is written as `materialize(…)`, the statement's own and not
+    /// the engine's stand-in for a parameter: a full column, which the server computes the call for
+    /// only with the rows it reads.
+    pub materialized: bool,
+    pub place: Place,
+}
+
+/// What a statement's parse calls and reads, each with where it stands ([`parse`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Parse {
+    pub calls: Vec<Call>,
+    /// Each name read as a table, as the parse writes it (`db.t` or `t`): a table of a FROM or a
+    /// JOIN, and the set an `IN` reads.
+    pub tables: Vec<(String, Place)>,
+    /// Each table function's name, a parameterized view's among them.
+    pub table_functions: Vec<(String, Place)>,
+}
+
+/// The sections a subquery stands under that is a table, whose rows the server reads only as the
+/// statement runs.
+const TABLE_SECTIONS: [&str; 4] = ["JOIN TREE", "TABLE EXPRESSION", "LEFT TABLE EXPRESSION", "RIGHT TABLE EXPRESSION"];
+
+/// The functions whose second argument is a set the server builds only as the statement runs:
+/// `IN (…)`, as `= ANY (…)` is parsed too, and its kin.
+const SETS: [&str; 8] = ["in", "notIn", "nullIn", "notNullIn", "globalIn", "globalNotIn", "globalNullIn", "globalNotNullIn"];
+
+/// The table functions whose argument is a query read as a table.
+const QUERIED: [&str; 2] = ["view", "viewIfPermitted"];
+
+/// What the parse of a statement (`EXPLAIN QUERY TREE run_passes = 0`), which the server builds
+/// before it reads a name and runs nothing for, calls and reads, each with where it stands
+/// ([`Place`]). `None` where the lines are no tree.
+///
+/// A subquery gives a value but where it is a table: of a FROM or a JOIN, of `view(…)`, the set of
+/// an `IN` or the query of `EXISTS`, or one of a set operation's queries. A WITH query read as a
+/// table (`WITH s AS (…)`) stands wherever a name reads it: the server reads it in that place. A
+/// name a WITH clause gives a subquery (`WITH (…) AS w`) gives its value.
+pub fn parse(lines: &[&str]) -> Option<Parse> {
+    let tree = Tree::read(lines, &[])?;
+    let text = |i: usize| tree.nodes[i].1;
+    let named = |i: usize, key: &str| text(i).split_once(key).map(|(_, name)| name.to_string());
+    let called = |i: usize| function(text(i)).map(|(name, _)| name);
+    // Whether the node at `i` is a set read as the statement runs: the second argument of an
+    // `IN`, the query of `EXISTS`, the query `view(…)` reads.
+    let set = |i: usize| {
+        let Some(list) = tree.parent(i).filter(|&p| tree.kind(p) == "LIST") else { return false };
+        let Some(call) = tree.parent(list).filter(|&a| text(a) == "ARGUMENTS").and_then(|a| tree.parent(a)) else { return false };
+        if tree.kind(call) == "TABLE_FUNCTION" {
+            return named(call, ", table_function_name: ").is_some_and(|name| QUERIED.contains(&name.as_str()));
+        }
+        match called(call) {
+            Some(name) if SETS.contains(&name) => tree.children(list).get(1) == Some(&i),
+            Some("exists") => true,
+            _ => false,
+        }
+    };
+    let read = |q: usize| -> Read {
+        let Some(parent) = tree.parent(q) else { return Read::Table };
+        if TABLE_SECTIONS.contains(&text(parent)) || set(q) {
+            return Read::Table;
+        }
+        match tree.parent(parent).filter(|_| tree.kind(parent) == "LIST").map(text) {
+            Some("QUERIES") => Read::Table,
+            // A WITH query read as a table, which the server writes with no alias before its name.
+            Some("WITH") => match text(q).split_once(", ").and_then(|(_, rest)| rest.strip_prefix("is_subquery: 1, is_cte: 1, cte_name: ")) {
+                Some(name) => Read::With(name.to_string()),
+                None => Read::Value,
+            },
+            _ => Read::Value,
+        }
+    };
+    // Each name read as a table, by its node: under a table's section, or as a set.
+    let tables: Vec<usize> = (0..tree.nodes.len()).filter(|&j| tree.kind(j) == "IDENTIFIER" && (tree.parent(j).is_some_and(|p| TABLE_SECTIONS.contains(&text(p))) || set(j))).collect();
+    let at = |i: usize| place(&tree, i, &mut Vec::new(), &read, &tables);
+    // The engine's stand-in for a parameter, `materialize(defaultValueOfTypeName('T /*reylo k*/'))`,
+    // whose value the type check also gives as a constant.
+    let stand_in = |m: usize| {
+        let argument = tree.listed(m, "ARGUMENTS").filter(|args| args.len() == 1).map(|args| args[0]);
+        argument.is_some_and(|a| called(a) == Some("defaultValueOfTypeName") && (a + 1..tree.end(a)).any(|d| text(d).starts_with("CONSTANT id: ") && text(d).contains(" /*reylo ")))
+    };
+    let mut out = Parse::default();
+    for i in 0..tree.nodes.len() {
+        match tree.kind(i) {
+            "FUNCTION" => {
+                let materialized = tree.listed(i, "ARGUMENTS").is_some_and(|args| args.iter().any(|&a| called(a) == Some("materialize") && !stand_in(a)));
+                let place = at(i);
+                // Each name the line writes as a call's: a name of the statement's may write one too.
+                for (from, key) in text(i).match_indices("function_name: ") {
+                    let rest = &text(i)[from + key.len()..];
+                    out.calls.push(Call { name: rest.split_once(", ").map_or(rest, |(name, _)| name).to_string(), materialized, place });
+                }
+            }
+            "TABLE_FUNCTION" => out.table_functions.extend(named(i, ", table_function_name: ").map(|name| (name, at(i)))),
+            _ => {}
+        }
+    }
+    for &j in &tables {
+        if let Some(name) = named(j, ", identifier: ").filter(|name| name != "system.one") {
+            out.tables.push((name, at(j)));
+        }
+    }
+    Some(out)
+}
+
+/// How a query of a statement's parse is read ([`parse`]): as a table, as a value, or as the WITH
+/// query of its name, which stands wherever a name reads it.
+enum Read {
+    Table,
+    Value,
+    With(String),
+}
+
+/// Where the node at `i` of a parse stands ([`parse`]), through each query it stands in, `tables`
+/// being the names read as tables. `seen` holds the WITH queries whose readers are being placed,
+/// so that one a name inside it reads adds nothing more.
+fn place(tree: &Tree<'_>, i: usize, seen: &mut Vec<usize>, read: &dyn Fn(usize) -> Read, tables: &[usize]) -> Place {
+    let mut out = Place::default();
+    let mut at = tree.parent(i);
+    while let Some(k) = at {
+        match tree.kind(k) {
+            "LAMBDA" => out.lambda = true,
+            "QUERY" | "UNION" => match read(k) {
+                Read::Table => {}
+                Read::Value => out.value = true,
+                Read::With(name) => {
+                    if !seen.contains(&k) {
+                        seen.push(k);
+                        // Each name that reads it outside it: as a table, where that table is
+                        // read; anywhere else, as a value.
+                        let reads = (0..tree.nodes.len()).filter(|&j| (j < k || j >= tree.end(k)) && tree.kind(j) == "IDENTIFIER" && tree.nodes[j].1.split_once(", identifier: ").is_some_and(|(_, n)| n == name));
+                        for j in reads.collect::<Vec<_>>() {
+                            let there = place(tree, j, seen, read, tables);
+                            out = out.or(if tables.contains(&j) { there } else { Place { value: true, ..there } });
+                        }
+                        seen.pop();
+                    }
+                    return out;
+                }
+            },
+            _ => {}
+        }
+        at = tree.parent(k);
+    }
+    out
+}
+
 /// The lines of one of the engine's stand-ins of a column as the server's tree writes them,
 /// `depth` spaces in, its nodes numbered from `id`: of the placeholder numbered `k`, of the type `ty`.
 #[cfg(test)]
@@ -1822,5 +1989,342 @@ mod tests {
         // What is no tree says nothing.
         assert_eq!(read("Expression"), None);
         assert_eq!(read(&PARSED.replacen("alias: row count", "alias: row\ncount", 1)), None);
+    }
+
+    /// The parse of each statement above it, as ClickHouse 26.9 writes it (`EXPLAIN QUERY TREE run_passes = 0`).
+    const PARSES: &[(&str, &str)] = &[
+        (
+            "SELECT side_effect('x') AS r, side_effect(materialize('x')) AS m, side_effect(materialize(defaultValueOfTypeName('String /*reylo 0*/'))) AS p, side_effect(materialize(materialize(defaultValueOfTypeName('String /*reylo 0*/')))) AS q",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 4
+      FUNCTION id: 2, alias: r, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            CONSTANT id: 4, constant_value: 'x', constant_value_type: String
+      FUNCTION id: 5, alias: m, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 6, nodes: 1
+            FUNCTION id: 7, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 8, nodes: 1
+                  CONSTANT id: 9, constant_value: 'x', constant_value_type: String
+      FUNCTION id: 10, alias: p, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 11, nodes: 1
+            FUNCTION id: 12, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 13, nodes: 1
+                  FUNCTION id: 14, function_name: defaultValueOfTypeName, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 15, nodes: 1
+                        CONSTANT id: 16, constant_value: 'String /*reylo 0*/', constant_value_type: String
+      FUNCTION id: 17, alias: q, function_name: side_effect, function_type: ordinary
+        ARGUMENTS
+          LIST id: 18, nodes: 1
+            FUNCTION id: 19, function_name: materialize, function_type: ordinary
+              ARGUMENTS
+                LIST id: 20, nodes: 1
+                  FUNCTION id: 21, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 22, nodes: 1
+                        FUNCTION id: 23, function_name: defaultValueOfTypeName, function_type: ordinary
+                          ARGUMENTS
+                            LIST id: 24, nodes: 1
+                              CONSTANT id: 25, constant_value: 'String /*reylo 0*/', constant_value_type: String
+  JOIN TREE
+    IDENTIFIER id: 26, identifier: system.one"#,
+        ),
+        (
+            "SELECT (SELECT side_effect(materialize('x'))) AS c",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      QUERY id: 2, alias: c, is_subquery: 1
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: side_effect, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  FUNCTION id: 6, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: 'x', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 9, identifier: system.one
+  JOIN TREE
+    IDENTIFIER id: 10, identifier: system.one"#,
+        ),
+        (
+            "WITH s AS (SELECT side_effect(materialize('x')) AS r) SELECT r FROM s",
+            r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      QUERY id: 2, is_subquery: 1, is_cte: 1, cte_name: s
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, alias: r, function_name: side_effect, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  FUNCTION id: 6, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: 'x', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 9, identifier: system.one
+  PROJECTION
+    LIST id: 10, nodes: 1
+      IDENTIFIER id: 11, identifier: r
+  JOIN TREE
+    IDENTIFIER id: 12, identifier: s"#,
+        ),
+        (
+            "WITH s AS (SELECT side_effect(materialize('x')) AS r) SELECT (SELECT max(r) FROM s) AS x",
+            r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      QUERY id: 2, is_subquery: 1, is_cte: 1, cte_name: s
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, alias: r, function_name: side_effect, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  FUNCTION id: 6, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: 'x', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 9, identifier: system.one
+  PROJECTION
+    LIST id: 10, nodes: 1
+      QUERY id: 11, alias: x, is_subquery: 1
+        PROJECTION
+          LIST id: 12, nodes: 1
+            FUNCTION id: 13, function_name: max, function_type: ordinary
+              ARGUMENTS
+                LIST id: 14, nodes: 1
+                  IDENTIFIER id: 15, identifier: r
+        JOIN TREE
+          IDENTIFIER id: 16, identifier: s
+  JOIN TREE
+    IDENTIFIER id: 17, identifier: system.one"#,
+        ),
+        (
+            "WITH (SELECT side_effect(materialize('x'))) AS w SELECT w",
+            r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      QUERY id: 2, alias: w, is_subquery: 1
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, function_name: side_effect, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  FUNCTION id: 6, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: 'x', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 9, identifier: system.one
+  PROJECTION
+    LIST id: 10, nodes: 1
+      IDENTIFIER id: 11, identifier: w
+  JOIN TREE
+    IDENTIFIER id: 12, identifier: system.one"#,
+        ),
+        (
+            "SELECT 1 FROM t WHERE name IN (SELECT side_effect(materialize(name)) FROM t) AND EXISTS (SELECT side_effect(materialize('x')))",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8
+  JOIN TREE
+    IDENTIFIER id: 3, identifier: t
+  WHERE
+    FUNCTION id: 4, function_name: and, function_type: ordinary
+      ARGUMENTS
+        LIST id: 5, nodes: 2
+          FUNCTION id: 6, function_name: in, function_type: ordinary
+            ARGUMENTS
+              LIST id: 7, nodes: 2
+                IDENTIFIER id: 8, identifier: name
+                QUERY id: 9, is_subquery: 1
+                  PROJECTION
+                    LIST id: 10, nodes: 1
+                      FUNCTION id: 11, function_name: side_effect, function_type: ordinary
+                        ARGUMENTS
+                          LIST id: 12, nodes: 1
+                            FUNCTION id: 13, function_name: materialize, function_type: ordinary
+                              ARGUMENTS
+                                LIST id: 14, nodes: 1
+                                  IDENTIFIER id: 15, identifier: name
+                  JOIN TREE
+                    IDENTIFIER id: 16, identifier: t
+          FUNCTION id: 17, function_name: exists, function_type: ordinary
+            ARGUMENTS
+              LIST id: 18, nodes: 1
+                QUERY id: 19, is_subquery: 1
+                  PROJECTION
+                    LIST id: 20, nodes: 1
+                      FUNCTION id: 21, function_name: side_effect, function_type: ordinary
+                        ARGUMENTS
+                          LIST id: 22, nodes: 1
+                            FUNCTION id: 23, function_name: materialize, function_type: ordinary
+                              ARGUMENTS
+                                LIST id: 24, nodes: 1
+                                  CONSTANT id: 25, constant_value: 'x', constant_value_type: String
+                  JOIN TREE
+                    IDENTIFIER id: 26, identifier: system.one"#,
+        ),
+        (
+            "SELECT arrayMap(x -> side_effect(materialize(x)), tags) AS a FROM t",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      FUNCTION id: 2, alias: a, function_name: arrayMap, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 2
+            LAMBDA id: 4
+              ARGUMENTS id: 5
+                ARGUMENT id: 0, name: x
+              EXPRESSION 
+                FUNCTION id: 6, function_name: side_effect, function_type: ordinary
+                  ARGUMENTS
+                    LIST id: 7, nodes: 1
+                      FUNCTION id: 8, function_name: materialize, function_type: ordinary
+                        ARGUMENTS
+                          LIST id: 9, nodes: 1
+                            IDENTIFIER id: 10, identifier: x
+            IDENTIFIER id: 11, identifier: tags
+  JOIN TREE
+    IDENTIFIER id: 12, identifier: t"#,
+        ),
+        (
+            "SELECT side_effect(materialize('x')) AS r UNION ALL SELECT name FROM t",
+            r#"UNION id: 0, union_mode: UNION_ALL
+  QUERIES
+    LIST id: 1, nodes: 2
+      QUERY id: 2
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, alias: r, function_name: side_effect, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 1
+                  FUNCTION id: 6, function_name: materialize, function_type: ordinary
+                    ARGUMENTS
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: 'x', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 9, identifier: system.one
+      QUERY id: 10
+        PROJECTION
+          LIST id: 11, nodes: 1
+            IDENTIFIER id: 12, identifier: name
+        JOIN TREE
+          IDENTIFIER id: 13, identifier: t"#,
+        ),
+        (
+            "SELECT 1 FROM a1.ex AS e JOIN v ON 1 WHERE name IN vm",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8
+  JOIN TREE
+    JOIN id: 3, strictness: ALL, kind: INNER
+      LEFT TABLE EXPRESSION
+        IDENTIFIER id: 4, alias: e, identifier: a1.ex
+      RIGHT TABLE EXPRESSION
+        IDENTIFIER id: 5, identifier: v
+      JOIN EXPRESSION
+        CONSTANT id: 6, constant_value: UInt64_1, constant_value_type: UInt8
+  WHERE
+    FUNCTION id: 7, function_name: in, function_type: ordinary
+      ARGUMENTS
+        LIST id: 8, nodes: 2
+          IDENTIFIER id: 9, identifier: name
+          IDENTIFIER id: 10, identifier: vm"#,
+        ),
+        (
+            "SELECT * FROM executable('side.sh', TabSeparated, 'r String'), vp(p = 'x'), view(SELECT side_effect(materialize('x')) AS r), numbers((SELECT count() FROM t))",
+            r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 1
+      MATCHER id: 2, matcher_type: ASTERISK
+  JOIN TREE
+    CROSS JOIN id: 3
+      TABLE EXPRESSION
+        TABLE_FUNCTION id: 4, table_function_name: executable
+          ARGUMENTS
+            LIST id: 5, nodes: 3
+              CONSTANT id: 6, constant_value: 'side.sh', constant_value_type: String
+              IDENTIFIER id: 7, identifier: TabSeparated
+              CONSTANT id: 8, constant_value: 'r String', constant_value_type: String
+      TABLE EXPRESSION
+        TABLE_FUNCTION id: 9, table_function_name: vp
+          ARGUMENTS
+            LIST id: 10, nodes: 1
+              FUNCTION id: 11, function_name: equals, function_type: ordinary
+                ARGUMENTS
+                  LIST id: 12, nodes: 2
+                    IDENTIFIER id: 13, identifier: p
+                    CONSTANT id: 14, constant_value: 'x', constant_value_type: String
+      TABLE EXPRESSION
+        TABLE_FUNCTION id: 15, table_function_name: view
+          ARGUMENTS
+            LIST id: 16, nodes: 1
+              QUERY id: 17
+                PROJECTION
+                  LIST id: 18, nodes: 1
+                    FUNCTION id: 19, alias: r, function_name: side_effect, function_type: ordinary
+                      ARGUMENTS
+                        LIST id: 20, nodes: 1
+                          FUNCTION id: 21, function_name: materialize, function_type: ordinary
+                            ARGUMENTS
+                              LIST id: 22, nodes: 1
+                                CONSTANT id: 23, constant_value: 'x', constant_value_type: String
+                JOIN TREE
+                  IDENTIFIER id: 24, identifier: system.one
+      TABLE EXPRESSION
+        TABLE_FUNCTION id: 25, table_function_name: numbers
+          ARGUMENTS
+            LIST id: 26, nodes: 1
+              QUERY id: 27, is_subquery: 1
+                PROJECTION
+                  LIST id: 28, nodes: 1
+                    FUNCTION id: 29, function_name: count, function_type: ordinary
+                JOIN TREE
+                  IDENTIFIER id: 30, identifier: t"#,
+        ),
+    ];
+
+    #[test]
+    fn a_parse_says_where_each_call_and_table_stands() {
+        let parse = |k: usize| super::parse(&PARSES[k].1.lines().collect::<Vec<_>>()).unwrap_or_else(|| panic!("{}", PARSES[k].0));
+        let side = |k: usize| parse(k).calls.into_iter().filter(|call| call.name == "side_effect").map(|call| (call.materialized, call.place)).collect::<Vec<_>>();
+        let top = Place::default();
+        let value = Place { value: true, lambda: false };
+        // A constant; the statement's materialize(…); the engine's stand-in for a parameter, and
+        // the statement's materialize(…) around one.
+        assert_eq!(side(0), [(false, top), (true, top), (false, top), (true, top)]);
+        // A scalar subquery; a WITH query read as a table, and read in a scalar subquery; the
+        // subquery a WITH clause names.
+        assert_eq!(side(1), [(true, value)]);
+        assert_eq!(side(2), [(true, top)]);
+        assert_eq!(side(3), [(true, value)]);
+        assert_eq!(side(4), [(true, value)]);
+        // An IN's set and the query of EXISTS, which the server reads as the statement runs.
+        assert_eq!(side(5), [(true, top), (true, top)]);
+        assert_eq!(side(6), [(true, Place { value: false, lambda: true })]);
+        // A set operation's query.
+        assert_eq!(side(7), [(true, top)]);
+        // The tables of a FROM and a JOIN, and an IN's set.
+        assert_eq!(parse(8).tables, [("a1.ex".to_string(), top), ("v".to_string(), top), ("vm".to_string(), top)]);
+        // Table functions, the query of view(…) read as a table, and a subquery whose value a
+        // table function's argument is; a format's name and a parameter's are no tables.
+        let functions = parse(9);
+        assert_eq!(functions.table_functions.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["executable", "vp", "view", "numbers"]);
+        assert_eq!(side(9), [(true, top)]);
+        assert!(functions.calls.iter().any(|call| call.name == "count" && call.place == value));
+        assert_eq!(functions.tables, [("t".to_string(), value)]);
     }
 }
