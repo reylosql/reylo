@@ -121,5 +121,16 @@ object_truth_values.sql: many () -> { o: json { lit: boolean, cmp: boolean, eq: 
 object_two_same_alias.sql: many () -> { o: json { id: int32 }, o: json { name: string } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
 object_window.sql: many () -> { o: json { id: int32, rank: uint64, previous: (boolean | int32)? } }
+object_window_beside_subquery_window.sql: many () -> { ids: json int32[], other: json int32[]? }
+object_window_hidden_aggregate.sql: one () -> { doc: json { m: any, xs: int64?[]? }? }
+object_window_hidden_aggregate_case.sql: one () -> { doc: json { m: int64?, xs: int64?[]? }? }
+object_window_hidden_aggregate_leaf.sql: one () -> { doc: json { m: any, titles: string?[]? }? }
+object_window_hidden_aggregate_plain.sql: one () -> { doc: json { m: any, titles: string[]? } }
+object_window_lone_aggregate.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
+object_window_lone_aggregate_rows.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
+object_window_lone_subquery.sql: one () -> { doc: json { n: int64, xs: int64?[]? } }
+object_window_lone_subquery_aggregate.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
+object_window_lone_subquery_own.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
+object_window_lone_subquery_top.sql: one () -> { doc: json? }
 repeated_key.sql: one () -> { v: json { a: any } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 scalar_guarded_by_object.sql: one () -> { o: text? }

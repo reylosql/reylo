@@ -361,7 +361,9 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
             }
         }
         Shape::RowOrValue { row, value } => {
-            oids(&Shape::Row { probe: *row }, probes, param_oids, out);
+            if let Some(row) = row {
+                oids(&Shape::Row { probe: *row }, probes, param_oids, out);
+            }
             oids(value, probes, param_oids, out);
         }
         Shape::Guarded { shape, .. } => oids(shape, probes, param_oids, out),
@@ -775,7 +777,7 @@ impl Builder<'_> {
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
-                let shape = self.walk(&inner);
+                let shape = self.target(&inner);
                 self.in_aggregate = in_aggregate;
                 self.rows = rows;
                 self.withs.pop();
@@ -822,7 +824,7 @@ impl Builder<'_> {
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
-                let items = self.walk(&inner);
+                let items = self.target(&inner);
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
@@ -1032,7 +1034,19 @@ impl Builder<'_> {
         let whole = Node { node: Some(NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr { args: vec![star], location: -1, ..Default::default() }))) };
         // Whether a function's value is NULL is not read: it is a value the function returned.
         let value = force_nullable(self.leaf(&whole));
-        Shape::RowOrValue { row: probe, value: Box::new(value) }
+        Shape::RowOrValue { row: Some(probe), value: Box::new(value) }
+    }
+
+    /// What a query's one target reads. As a value a star (`s.*`) is its item's row
+    /// ([`Builder::whole`]), but in a select list it is the item's columns: the value of the one
+    /// column it must have there, of a type the build doesn't read. Over a function that returns no
+    /// row, that column is the value it returns, which its star reads as a value too.
+    fn target(&mut self, target: &Node) -> Shape {
+        match (self.walk(target), star_alias(target)) {
+            (shape, None) | (shape @ Shape::Unknown, _) => shape,
+            (Shape::RowOrValue { value, .. }, _) => Shape::RowOrValue { row: None, value },
+            _ => Shape::Nullable(Box::new(Shape::Unknown)),
+        }
     }
 
     /// Whether the innermost FROM with an item of this name reads it from one function with no
@@ -2077,7 +2091,11 @@ impl ResolveCtx<'_> {
                 }
             },
             Shape::Guarded { shape, .. } => self.node(shape, path, unresolved),
-            Shape::RowOrValue { row, value } => match self.whole_value(value).map(|col| (self.is_row(col), self.field_names(col))) {
+            Shape::RowOrValue { row: None, value } => match self.whole_value(value).is_some_and(|col| !self.is_row(col)) {
+                true => self.node(value, path, unresolved),
+                false => self.node(&Shape::Unknown, path, unresolved),
+            },
+            Shape::RowOrValue { row: Some(row), value } => match self.whole_value(value).map(|col| (self.is_row(col), self.field_names(col))) {
                 // A row of a named type keeps its type's names, whatever an alias calls its columns;
                 // a `record`'s are the ones its columns go by.
                 Some((true, Some(names))) => match self.node(&Shape::Row { probe: *row }, path, unresolved) {
@@ -2737,7 +2755,7 @@ mod tests {
             let p = shapes(sql);
             let row_probe = p.probes.iter().position(|probe| probe.sql.contains(".*")).expect("a probe of the star");
             let value_probe = p.probes.iter().position(|probe| probe.sql.contains("COALESCE(")).expect("a probe of the value");
-            assert_eq!(p.columns[0].1, Shape::RowOrValue { row: row_probe, value: Box::new(nullable(Shape::Column { probe: value_probe, index: 0 })) }, "{sql}");
+            assert_eq!(p.columns[0].1, Shape::RowOrValue { row: Some(row_probe), value: Box::new(nullable(Shape::Column { probe: value_probe, index: 0 })) }, "{sql}");
         }
         // WITH ORDINALITY, two functions, or any other item's whole row is a row.
         for sql in ["SELECT to_jsonb(f.*) AS o FROM many_bodies(1) WITH ORDINALITY f", "SELECT to_jsonb(f.*) AS o FROM rows from (many_bodies(1), many_bodies(2)) f", "SELECT to_jsonb(u.*) AS o FROM users u"] {
@@ -2862,6 +2880,31 @@ mod tests {
         assert!(matches!(&shapes("SELECT array_to_json(ARRAY(SELECT p.title FROM posts p)) AS t").columns[0].1, Shape::Array { non_null: true, .. }));
         assert!(matches!(&shapes("SELECT array_to_json(array_agg(p.title)) AS t FROM posts p").columns[0].1, Shape::Array { non_null: false, .. }));
         assert!(matches!(&shapes("SELECT p.user_id, array_to_json(array_agg(p.title)) AS t FROM posts p GROUP BY p.user_id").columns[0].1, Shape::Array { non_null: true, .. }));
+    }
+
+    #[test]
+    fn a_star_target_of_a_query_is_its_items_column_and_never_the_row() {
+        for sql in ["SELECT array_to_json(ARRAY(SELECT p.* FROM posts p)) AS t", "SELECT array_to_json(ARRAY(SELECT s.* FROM (SELECT p.id FROM posts p) s)) AS t"] {
+            let Shape::Array { items, non_null: true, .. } = &shapes(sql).columns[0].1 else { panic!("{sql}") };
+            assert_eq!(**items, Shape::Nullable(Box::new(Shape::Unknown)), "{sql}");
+        }
+        let field = |sql: &str| match &shapes(sql).columns[0].1 {
+            Shape::Object { fields, .. } => fields[0].1.clone(),
+            shape => panic!("{sql}: {shape:?}"),
+        };
+        assert_eq!(field("SELECT jsonb_build_object('v', (SELECT p.* FROM posts p LIMIT 1)) AS o"), Shape::Nullable(Box::new(Shape::Unknown)));
+        // Under a default the whole is one value, whose type its probe describes.
+        assert!(matches!(field("SELECT jsonb_build_object('v', coalesce((SELECT s.* FROM (SELECT p.id FROM posts p) s LIMIT 1), 0)) AS o"), Shape::Column { .. }));
+        // The one value a function returns is that value.
+        let shape = field("SELECT jsonb_build_object('v', (SELECT g.* FROM generate_series(1, 1) g)) AS o");
+        assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::RowOrValue { row: None, .. })), "{shape:?}");
+        // Its row as a value is the row all the same.
+        let shape = field("SELECT jsonb_build_object('v', (SELECT to_jsonb(p.*) FROM posts p LIMIT 1)) AS o");
+        assert!(matches!(&shape, Shape::Nullable(value) if matches!(**value, Shape::Row { .. })), "{shape:?}");
+        // A star left unread, as a grouping set leaves one, costs its default no probe.
+        let grouped = "SELECT jsonb_build_object('v', coalesce((SELECT s.* FROM (SELECT p.id FROM posts p) s LIMIT 1), 0)) AS o FROM posts q GROUP BY ROLLUP (q.title)";
+        assert_eq!(field(grouped), Shape::Unknown);
+        assert!(shapes(grouped).probes.is_empty());
     }
 
     #[test]
@@ -3141,7 +3184,7 @@ mod tests {
     fn a_renamed_row_takes_its_types_names_or_none() {
         let registry = TypeRegistry::with_builtins();
         let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new() });
-        let shape = Shape::RowOrValue { row: 0, value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) };
+        let shape = Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) };
         let row = || outcome(vec![column("a", oid::INT8, "int8", false), column("name", oid::TEXT, "text", false)]);
         // A `record` takes the names its columns go by.
         let record = resolve(&shape, &[row(), outcome(vec![column("coalesce", oid::RECORD, "record", true)])], &registry, &[]);
