@@ -1,6 +1,6 @@
 //! What a database URL names, where every frontend must read it alike: a SQLite URL's file.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The file a SQLite URL names, a relative one resolved against `root`, or `:memory:` for the
 /// in-memory database (`sqlitePath` in src/project.ts; both are held to sqlite-url-cases.json).
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 /// read as SQLite reads a URI and sqlx a `sqlite:` URL: the query and the fragment are no part of the
 /// path, which is percent-decoded (`a%3Fb.db` is `a?b.db`), and `:memory:` under any scheme, or a
 /// `mode=memory` option, is the in-memory database. A `file://` URL is read as Node's
-/// `fileURLToPath` reads it, or refused where it refuses it, with why (`sqliteUrlProblem`).
+/// `fileURLToPath` reads it, but for a `..`, which stays as written, or refused where it refuses it,
+/// with why (`sqliteUrlProblem`).
 pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
     let raw = written_path(url)?;
     let path = Path::new(&raw);
@@ -20,7 +21,8 @@ pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
 /// processes that share an entry may spell it two ways (through a link, by a Windows short name, in
 /// another drive-letter case), and the URL's path from there without its `.` segments and repeated
 /// separators. A link below the root stays as written, so that a database keeps its name where the
-/// link is pointed elsewhere or leads nowhere. An absolute path is as the URL writes it.
+/// link is pointed elsewhere or leads nowhere. An absolute path is as the URL writes it. The name is
+/// a path to the file itself, which `--url` writes out in full.
 ///
 /// A `..` is taken in the order the system takes it, so that two files opened never share a name.
 /// Where a link is followed first, it stays as written after the real directory. Windows takes it
@@ -36,7 +38,15 @@ fn name_in(url: &str, root: &Path, textual: bool) -> Result<String, String> {
     if raw == ":memory:" || Path::new(&raw).has_root() {
         return Ok(raw);
     }
-    let mut dir = root.to_path_buf();
+    let mut dir = PathBuf::new();
+    for part in root.components() {
+        match part {
+            Component::ParentDir if textual => {
+                dir.pop();
+            }
+            part => dir.push(part),
+        }
+    }
     let mut below: Vec<&str> = Vec::new();
     for part in raw.split(std::path::is_separator).filter(|part| !part.is_empty() && *part != ".") {
         if part != ".." || !textual {
@@ -211,7 +221,7 @@ mod tests {
     fn a_sqlite_database_is_named_from_its_projects_real_directory() {
         let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("reylo-sqlite-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        for dir in ["a", "b/proj", "elsewhere/v1"] {
+        for dir in ["a", "b/proj/data", "elsewhere/v1"] {
             std::fs::create_dir_all(base.join(dir)).unwrap();
         }
         for (at, to) in [("a/link", "b/proj"), ("b/proj/current", "elsewhere/v1"), ("b/proj/dangling", "nowhere"), ("b/proj/linked.db", "elsewhere/v1/app.db")] {

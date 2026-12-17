@@ -3,10 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { build } from "esbuild";
 import { Session } from "../src/analyze.ts";
 import { PLAY_USAGE } from "../src/play.ts";
@@ -447,6 +447,23 @@ test("the generators and the type check keep one entry for a SQLite statement, h
   }
 });
 
+test("a generator's --url reads the entries the project's own URL for the same SQLite file keeps, with the file there and gone", async () => {
+  const root = project({ "src/q.sql": "select id from users where id = :id\n" }, { sqlite: SQLITE });
+  const session = await Session.open(root, {});
+  const checked = await session.analyze(readSqlFile(join(root, "src", "q.sql")));
+  await session.close();
+  assert.ok(checked.ok && checked.source === "database");
+  for (const gone of [false, true]) {
+    if (gone) renameSync(join(root, "app.db"), join(root, "gone.db"));
+    for (const url of ["file:./app.db", "file:app.db"]) for (const [command, out] of GENERATORS) {
+      const run = reylo(root, [command, "src", "--out", out, "--url", url]);
+      assert.equal(run.status, 0, `${command} --url ${url}: ${run.err}`);
+      assert.equal(run.err.includes("building from reylo/.cache/"), gone, run.err);
+      assert.deepEqual(readdirSync(join(root, "reylo", ".cache", "queries")), [basename(checked.entry)], `${command} --url ${url}`);
+    }
+  }
+});
+
 test("the type check and the generators open the SQLite file the app opens, where a `..` climbs out of a linked directory", async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "reylo-climb-")));
   const real = join(base, "b", "proj");
@@ -462,6 +479,10 @@ test("the type check and the generators open the SQLite file the app opens, wher
   }
   writeFileSync(join(real, "package.json"), "{}");
   writeFileSync(join(real, "src", "q.sql"), "select * from places\n");
+  // Two absolute paths, whose `..` is as each URL below writes it.
+  const beside = join(base, "a", "shared.db");
+  const through = [base, "a", "link", "..", "shared.db"].join(sep);
+  const fileUrl = (path: string) => `file://${process.platform === "win32" ? `/${path.replaceAll("\\", "/")}` : path}`;
   // POSIX follows a link before the `..` after it, and Windows takes the `..` from the path as text.
   const [climbed, after] = process.platform === "win32" ? ["beside_link", "in_project"] : ["beside_project", "beside_target"];
   for (const [root, path, column] of [
@@ -469,12 +490,12 @@ test("the type check and the generators open the SQLite file the app opens, wher
     [real, "../shared.db", "beside_project"],
     [real, "current/../shared.db", after],
     [link, "./shared.db", "in_project"],
-    [real, `${base}/a/shared.db`, "beside_link"],
-    [real, `${base}/a/link/../shared.db`, climbed],
+    [real, beside, "beside_link"],
+    [real, through, climbed],
   ] as const) {
     const app = spawnSync(process.execPath, ["--no-warnings", "-e", `const { DatabaseSync } = require("node:sqlite"); process.stdout.write(new DatabaseSync(${JSON.stringify(path)}).prepare("select name from pragma_table_info('places')").get().name)`], { cwd: root, encoding: "utf8" });
     assert.equal(app.stdout, column, `the app on ${path} from ${root}: ${app.stderr}`);
-    for (const url of [`file:${path}`, `sqlite:${path}`, `sqlite:${path}?mode=ro`]) {
+    for (const url of [`file:${path}`, `sqlite:${path}`, `sqlite:${path}?mode=ro`, ...(isAbsolute(path) ? [fileUrl(path), `${fileUrl(path)}?mode=ro`] : [])]) {
       // A cache of its own, so that each opens the database itself.
       rmSync(join(real, "reylo"), { recursive: true, force: true });
       writeFileSync(join(real, ".env"), `DATABASE_URL=${url}\n`);
@@ -513,11 +534,11 @@ test("the type check and the generators open the SQLite file the app opens, wher
     assert.deepEqual(readdirSync(join(real, "reylo", ".cache", "queries")).sort(), [...opened.values()].sort(), `the entries after ${root}`);
   }
   assert.equal(new Set(opened.values()).size, process.platform === "win32" ? 2 : 1);
-  // Two absolute URLs that can open two databases keep an entry each, whoever writes it.
+  // Two absolute paths that can open two databases keep an entry each, whoever writes it and in whichever form of URL.
   rmSync(join(real, "reylo"), { recursive: true, force: true });
   const entries = new Set<string>();
-  for (const path of [`${base}/a/shared.db`, `${base}/a/link/../shared.db`]) {
-    writeFileSync(join(real, ".env"), `DATABASE_URL=file:${path}\n`);
+  for (const url of [beside, through].flatMap((path) => [`file:${path}`, fileUrl(path)])) {
+    writeFileSync(join(real, ".env"), `DATABASE_URL=${url}\n`);
     const session = await Session.open(real, {});
     const checked = await session.analyze("select * from places\n");
     await session.close();

@@ -105,7 +105,8 @@ fn named_url(url: &str, cwd: &Path) -> Result<String, String> {
     if dialect != Dialect::Sqlite {
         return Ok(url.to_string());
     }
-    let path = project::sqlite_path(url, cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
+    // Written out as its entries are named, so that it reads those of the project's own URL for the file.
+    let path = project::sqlite_name(url, cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
     Ok(if path == ":memory:" {
         url.to_string()
     } else {

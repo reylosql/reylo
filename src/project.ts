@@ -810,7 +810,9 @@ export function sqliteUrlProblem(url: string): string | undefined {
  */
 export function sqlitePath(url: string, baseDir: string): string {
   const raw = writtenPath(url);
-  return raw === ":memory:" || isAbsolute(raw) ? raw : under(resolve(baseDir), segments(raw));
+  if (raw === ":memory:" || isAbsolute(raw)) return raw;
+  // Windows takes a `..` from the text itself, as `resolve` does, which also reads a path that names a drive alone (`C:app.db`).
+  return process.platform === "win32" ? resolve(baseDir, raw) : under(resolve(baseDir), segments(raw));
 }
 
 /**
@@ -845,7 +847,10 @@ function writtenPath(url: string): string {
   if (query.split("&").includes("mode=memory")) return ":memory:";
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
-  return /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  if (!/^file:\/\//i.test(url)) return percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  // A URL's parser takes the `.` and `..` segments from the text, so it reads a NUL for each of their dots, which no path holds.
+  const dots = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi;
+  return fileURLToPath(url.replace(dots, (segment) => segment.replace(/\.|%2e/gi, "%00"))).replaceAll("\0", ".");
 }
 
 /** A path's segments, without its `.` ones and repeated separators. */
