@@ -1,0 +1,21 @@
+array_bare_star.sql: one () -> { vs: json any[] }
+array_derived.sql: one () -> { titles: json any[] }
+array_domain.sql: one () -> { vs: json any[] }
+array_function.sql: one () -> { vs: json ((number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?)[], ns: json int32?[] }
+array_function_row.sql: one () -> { vs: json any[] }
+array_joined.sql: one () -> { vs: json any[], us: json any[] }
+array_recordset.sql: one () -> { vs: json any[], doc: jsonb { v: any } }
+array_renamed.sql: one () -> { vs: json any[] }
+array_table.sql: one () -> { vs: json any[] }
+array_table_array.sql: one () -> { vs: json any[] }
+array_table_json.sql: one () -> { vs: json any[] }
+cast_to_json.sql: one () -> { doc: jsonb { v: any, w: any } }
+coalesced.sql: one () -> { doc: jsonb { v: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', t: string } }
+coalesced_correlated.sql: many () -> { id: int4, doc: jsonb { n: int64, ts: ({ title: string })[] } } key (id)
+coalesced_function.sql: one () -> { doc: jsonb { t: string, v: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' } }
+field_function.sql: one () -> { doc: jsonb { t: any, n: int32? } }
+field_no_from.sql: many () -> { v: numeric(12,4)?, doc: jsonb { v: any } }
+field_table.sql: many () -> { id: int4, doc: jsonb { v: any, title: string } } key (id)
+grouping_set.sql: many () -> { doc: jsonb { v: any, w: any }? }
+returning_rows.sql: many () -> { doc: jsonb { before: any, after: any } }
+row_value.sql: one () -> { doc: jsonb { p: { id: int32, title: string }? }, ps: json ({ id: int32, title: string })[] }
