@@ -33,8 +33,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// unsettled leave it.
 const MAX_PROBES: usize = 24;
 /// How many statements each query a statement writes (a SELECT, an arm or a branch of a set
-/// operation, a WITH query, a derived table, a subquery) may add to [`MAX_PROBES`]: its own probe,
-/// as an arm or an item another query reads, and the leaf probe of its expressions. The probes a
+/// operation, a WITH query, a derived table, a subquery), and each one its JSON is read through
+/// ([`Engine::shapes`]), may add to [`MAX_PROBES`]: its own probe, as an arm or an item another
+/// query reads, and the leaf probe of its expressions. The probes a
 /// statement needs grow with the queries it writes, a `UNION ALL` of fifteen WITH queries' rows
 /// some forty of them, so a fixed cap would leave a long statement's columns nullable where a
 /// short one of the same shape has them settled; this one keeps the work linear in the statement.
@@ -1893,8 +1894,11 @@ impl<'a> Engine<'a> {
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
         let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns);
         let mut pending = false;
-        // Every probe is described before the items any of them reads are followed, so those
-        // take what the probe budget leaves and never a probe the statement's own JSON needs.
+        // Each statement the JSON is read through is a query of its own, allowed what one is: a
+        // column's are never another's, nor those that settle the statement's other columns.
+        let limits = self.limits.get();
+        let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
+        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
         let mut described = Vec::with_capacity(plan.probes.len());
         for (probe, &held) in plan.probes.iter().zip(&plan.held) {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.

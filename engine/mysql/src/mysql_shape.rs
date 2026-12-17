@@ -30,10 +30,6 @@ use std::collections::{HashMap, HashSet};
 /// aggregate in a scalar subquery is ([`Builder::owns`]).
 pub type Columns = HashMap<String, HashSet<String>>;
 
-/// How many synthesized statements one statement may cost; past it the statement's shapes are
-/// abandoned rather than turning one prepare into dozens.
-const MAX_PROBES: usize = 8;
-
 #[derive(Debug, Default)]
 pub struct Plan {
     /// Each projection item's place in the select list → its shape, in that order. The item's
@@ -67,7 +63,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), windows: select.named_window.clone(), position: Position::Column };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -80,12 +76,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
         if !is_constructor(expr) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
-        let before = b.drafts.len();
         let shape = b.walk(expr);
-        if b.overflowed {
-            b.drafts.truncate(before);
-            break;
-        }
         if shape != Shape::Unknown {
             columns.push((place, shape));
         }
@@ -425,7 +416,6 @@ struct Builder<'a> {
     wanted: Vec<String>,
     next_ctx: usize,
     drafts: Vec<Draft>,
-    overflowed: bool,
     booleans: Vec<(usize, usize)>,
     either: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
@@ -640,9 +630,6 @@ impl Builder<'_> {
     }
 
     fn walk(&mut self, e: &Expr) -> Shape {
-        if self.overflowed {
-            return Shape::Unknown;
-        }
         let shape = self.build(e);
         // A query that groups WITH ROLLUP nulls each of its keys in its super-aggregate rows, and
         // any value the statement builds may be one: an object, a subquery, a fallback that is never
@@ -983,10 +970,6 @@ impl Builder<'_> {
     }
 
     fn draft(&mut self) -> Option<usize> {
-        if self.drafts.len() >= MAX_PROBES {
-            self.overflowed = true;
-            return None;
-        }
         let depth = self.stack.len() - 1;
         let Level { ctx, from, .. } = self.stack[depth].clone();
         // Without a WITH a query reads, the probe would fail to prepare, or read a table where
@@ -1527,6 +1510,22 @@ mod tests {
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");
         assert_eq!(plan.booleans, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn a_wide_statement_types_every_column() {
+        // No column takes another's probes, as a sibling column or as a sibling field of one object.
+        for aggregate in ["json_arrayagg(p.title)", "json_objectagg(p.id, p.title)"] {
+            for n in [4, 9, 40] {
+                let values: Vec<String> = (0..n).map(|i| format!("(select {aggregate} from posts p where p.id > {i})")).collect();
+                let columns: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{v} as c{i}")).collect();
+                let p = plan(&query(&format!("select {}, json_object('n', u.id) as last from users u", columns.join(", "))), &Columns::new());
+                assert_eq!(p.columns.len(), n + 1, "{aggregate} {n}");
+                let fields: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("'c{i}', {v}")).collect();
+                let p = plan(&query(&format!("select json_object('n', u.id, {}) as o from users u", fields.join(", "))), &Columns::new());
+                assert!(matches!(&p.columns[..], [(0, Shape::Object { fields, .. })] if fields.len() == n + 1), "{aggregate} {n}");
+            }
+        }
     }
 
     #[test]

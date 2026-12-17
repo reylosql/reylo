@@ -58,11 +58,6 @@ const ARRAY_AGG: &str = "array_agg";
 /// name a user has also defined may resolve to that function, which builds what it likes.
 pub const POSTGRES_FUNCTIONS: &[&str] = &["json_build_object", "jsonb_build_object", "json_object", "json_agg", "jsonb_agg", "json_group_array", "json_object_agg", "jsonb_object_agg", "to_json", "to_jsonb", "row_to_json", "json_build_array", "jsonb_build_array", "array_to_json", "array_agg"];
 
-/// How many synthesized statements one statement may cost. A nested fetch needs one; a shape
-/// with an aggregate under an object needs two. The cap keeps a pathological statement from
-/// turning one describe into dozens.
-const MAX_PROBES: usize = 8;
-
 /// How many times one statement may read what a LATERAL subquery's target builds: each read may
 /// read a LATERAL subquery inside it, so nested ones that each read the next twice would otherwise
 /// cost exponentially.
@@ -208,7 +203,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => HashSet::new(),
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
-    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, targets, statement, dialect, trust), untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -216,12 +211,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         if !is_constructor(val) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
             continue;
         }
-        let before = builder.drafts.len();
         let shape = builder.walk(val);
-        if builder.overflowed {
-            builder.drafts.truncate(before);
-            break;
-        }
         if shape != Shape::Unknown {
             columns.push((place, shape));
         }
@@ -450,8 +440,6 @@ struct Builder<'a> {
     ahead: bool,
     next_ctx: usize,
     drafts: Vec<Draft>,
-    /// Set once the probe budget is spent, which abandons the statement's inference.
-    overflowed: bool,
     /// For each query that groups or aggregates, by its context id, its GROUP BY (empty for one
     /// that only aggregates): what the probe of its own expressions outside an aggregate carries.
     /// The top statement's is context 0's, and a scalar subquery's its own ([`Builder::subquery_group`]).
@@ -549,9 +537,6 @@ struct Draft {
 
 impl Builder<'_> {
     fn walk(&mut self, expr: &Node) -> Shape {
-        if self.overflowed {
-            return Shape::Unknown;
-        }
         let shape = self.build(expr);
         // A grouping set nulls a grouping expression in its super-aggregate rows, and an object
         // or an array the statement builds may be one (`GROUP BY ROLLUP (o)`), as may one inside
@@ -988,7 +973,6 @@ impl Builder<'_> {
     fn lateral(&mut self, l: Lateral) -> Shape {
         self.laterals += 1;
         if self.laterals > MAX_LATERAL {
-            self.overflowed = true;
             return Shape::Unknown;
         }
         let nulled = l.nulled || self.nulled_by_grouping();
@@ -1112,10 +1096,7 @@ impl Builder<'_> {
         let same = |d: &Draft| d.ctx == wanted.ctx && d.row.is_none() && d.grouped == wanted.grouped && d.aggregates == wanted.aggregates && d.held == wanted.held && d.widened == wanted.widened && d.from == wanted.from && d.filter == wanted.filter && d.wider == wanted.wider;
         let probe = match self.drafts.iter().position(same) {
             Some(i) => i,
-            None => match self.push_draft(wanted) {
-                Some(i) => i,
-                None => return Shape::Unknown,
-            },
+            None => self.push_draft(wanted),
         };
         let index = self.drafts[probe].items.len();
         let in_step = self.lockstep && self.stack.len() == 1 && crate::infer::set_calls(&expr, self.trust) > 0;
@@ -1252,7 +1233,7 @@ impl Builder<'_> {
         }
         let star = star_of(alias);
         let draft = self.drafted(&self.read_over(&star).0, Some(alias.to_string()));
-        let Some(probe) = self.push_draft(draft) else { return Shape::Unknown };
+        let probe = self.push_draft(draft);
         self.drafts[probe].items.push(star);
         Shape::Row { probe }
     }
@@ -1364,14 +1345,11 @@ impl Builder<'_> {
         Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, widened: false, items: Vec::new() }
     }
 
-    /// A probe to describe, within the budget.
-    fn push_draft(&mut self, draft: Draft) -> Option<usize> {
-        if self.drafts.len() >= MAX_PROBES {
-            self.overflowed = true;
-            return None;
-        }
+    /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so
+    /// that no column's types cost another's.
+    fn push_draft(&mut self, draft: Draft) -> usize {
         self.drafts.push(draft);
-        Some(self.drafts.len() - 1)
+        self.drafts.len() - 1
     }
 }
 
@@ -3111,14 +3089,20 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_budget_is_bounded() {
-        // A whole-row constructor costs a probe each, so this is the cheapest way to overrun.
-        let keys: Vec<String> = (0..MAX_PROBES + 2).map(|i| format!("'k{i}', to_jsonb(u{i})")).collect();
-        let rels: Vec<String> = (0..MAX_PROBES + 2).map(|i| format!("users u{i}")).collect();
-        let sql = format!("SELECT jsonb_build_object({}) AS x FROM {}", keys.join(", "), rels.join(", "));
-        let p = shapes(&sql);
-        assert!(p.probes.is_empty(), "{}", p.probes.len());
-        assert!(p.columns.is_empty(), "a statement that overflows the budget claims nothing");
+    fn a_wide_statement_types_every_column() {
+        // No column takes another's probes, as a sibling column or as a sibling field of one object.
+        for context in ["jsonb_agg(u.*)", "jsonb_object_agg(u.id, u.*)", "(SELECT jsonb_agg(p.title) FROM posts p WHERE p.id > {i})", "jsonb_agg(u.name) FILTER (WHERE u.id > {i})", "(SELECT jsonb_object_agg(p.id, p.title) FROM posts p WHERE p.id > {i})", "jsonb_object_agg(u.id, u.name) FILTER (WHERE u.id > {i})"] {
+            for n in [4, 9, 40] {
+                let values: Vec<String> = (0..n).map(|i| context.replace("{i}", &i.to_string())).collect();
+                let columns: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{v} AS c{i}")).collect();
+                let p = shapes(&format!("SELECT {}, jsonb_build_object('n', max(u.id)) AS last FROM users u", columns.join(", ")));
+                assert_eq!(p.columns.len(), n + 1, "{context} {n}");
+                assert!(matches!(&p.columns[n].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Column { .. })), "{context} {n}");
+                let fields: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("'c{i}', {v}")).collect();
+                let p = shapes(&format!("SELECT jsonb_build_object('n', max(u.id), {}) AS o FROM users u", fields.join(", ")));
+                assert!(matches!(&p.columns[..], [(0, Shape::Object { fields, .. })] if fields.len() == n + 1), "{context} {n}");
+            }
+        }
     }
 
     // Resolution. The shape's types come back as reylo's `Type`; the JSON Schema spelling of each

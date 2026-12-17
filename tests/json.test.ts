@@ -402,6 +402,8 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
   const totals = `select bucket, jsonb_object_agg(tag, cost) as totals, json_object_agg(tag, jsonb_build_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
   const fallback = `select coalesce(jsonb_object_agg(tag, cost), '{}') as totals from amounts where id > :above::int\n`;
   const quantities = `select jsonb_object_agg(tag, qty) as quantities from amounts where id > :above::int\n`;
+  // Nine JSON columns, the last of which keeps its type whatever the ones before it take.
+  const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select jsonb_agg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select jsonb_object_agg(k.tag, k.cost) from amounts k) as by_tag, jsonb_build_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
   const pg = driver("pg");
   const client = new pg.Client({ connectionString: own.url });
   await client.connect();
@@ -414,6 +416,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
     const byBucket = await built(root, "totals", totals);
     const guarded = await built(root, "fallback", fallback);
     const counted = await built(root, "quantities", quantities);
+    const widest = await built(root, "wide", wide);
     for (const db of [own.sql, client]) {
       const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
@@ -426,6 +429,7 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
       assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
       assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
       await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
@@ -446,6 +450,7 @@ test("MySQL: an object aggregate's values are typed as its value is, under any k
   const totals = `select bucket, json_objectagg(tag, cost) as totals, json_objectagg(tag, json_object('note', note, 'paid', ok)) as notes from amounts group by bucket order by bucket\n`;
   const fallback = `select coalesce(json_objectagg(tag, cost), json_object()) as totals from amounts where id > :above\n`;
   const quantities = `select json_objectagg(tag, qty) as quantities from amounts where id > :above\n`;
+  const wide = `select ${Array.from({ length: 7 }, (_, i) => `(select json_arrayagg(w.cost) from amounts w where w.id > ${i}) as w${i}`).join(", ")}, (select json_objectagg(k.tag, k.cost) from amounts k) as by_tag, json_object('cost', a.cost) as doc from amounts a where a.id = 1\n`;
   try {
     const declared = await declarations(root, { "totals.sql": totals, "fallback.sql": fallback, "quantities.sql": quantities });
     assert.deepEqual(types(declared["totals.sql"]!).slice(-1), ["export type Row = { bucket: string; totals: { [key: string]: string }; notes: { [key: string]: { note: string | null; paid: number | null } } };"]);
@@ -455,6 +460,7 @@ test("MySQL: an object aggregate's values are typed as its value is, under any k
     const byBucket = await built(root, "totals", totals);
     const guarded = await built(root, "fallback", fallback);
     const counted = await built(root, "quantities", quantities);
+    const widest = await built(root, "wide", wide);
     for (const db of [own.db, mariadb]) {
       const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
@@ -466,6 +472,7 @@ test("MySQL: an object aggregate's values are typed as its value is, under any k
       assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
       assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
       assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
       await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
