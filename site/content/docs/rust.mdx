@@ -366,7 +366,7 @@ A JSON column a JSON Schema `CHECK` holds is typed by what the schema admits, in
 - An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
 
-A JSON number that may be an integer or a float becomes `serde_json::Number`, keeping whichever was written. Examples include SQLite `BIGINT` columns (which may hold a `REAL`) and `sum()`. Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal inside built JSON fails to compile because no Rust float represents it exactly. That holds even when narrowed to listed values or beside Postgres's `"NaN"` text. Cast it to text inside the JSON instead.
+A JSON number that may be an integer or a float becomes `serde_json::Number`, keeping whichever was written. Examples include SQLite `BIGINT` columns (which may hold a `REAL`) and `sum()`. Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal in JSON whose shape Reylo infers fails to compile because no Rust float represents it exactly. That holds even when read as `serde_json::Value`, narrowed to listed values, or beside Postgres's `"NaN"` text. JSON Reylo can't type compiles, and `serde_json` rounds its decimals to `f64`. Cast decimals to text inside the JSON in either case.
 
 ### Errors
 
