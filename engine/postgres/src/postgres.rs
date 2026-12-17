@@ -1127,13 +1127,13 @@ struct WrittenRows {
 
 impl WrittenRows {
     /// Every column of `described` read from such a relation as nullable, holding anything of its
-    /// type. Under an INSTEAD rule, every column of the statement itself, and of any other statement
+    /// type, and a whole row of it as no row the relation stores, whose fields are as nullable. Under an INSTEAD rule, every column of the statement itself, and of any other statement
     /// every one but a column of another relation, which reads no reference to the target.
     fn mark(&self, raw: &RawDescribe, described: &mut DescribedStatement, own: bool) {
         for (col, raw) in described.columns.iter_mut().zip(&raw.columns) {
             let others = raw.table != 0 && !self.targets.contains(&raw.table);
             if (self.taken_over && (own || !others)) || (raw.attnum > 0 && self.targets.contains(&raw.table)) {
-                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), ..col.clone() };
+                *col = DescribedColumn { nullable: true, nullable_items: None, distinct_items: false, values: None, document: None, non_finite: Default::default(), facts: Default::default(), whole_row: false, ..col.clone() };
             }
         }
     }
@@ -2293,6 +2293,9 @@ impl<'a> Engine<'a> {
         self.allow(sql);
         let raw = self.host.describe(sql);
         let prefetched = self.prefetch(relations);
+        // Which targets a write returns rows of that they need not hold, asked in the first round:
+        // every probe settled after it reads those rows so.
+        let written_rows = self.written_through(sql, parsed);
         if let Some((_, queries)) = infer::item_reads(sql) {
             for query in queries.iter().filter(|q| !q.sql.is_empty()) {
                 self.prewarm(&query.sql);
@@ -2336,6 +2339,9 @@ impl<'a> Engine<'a> {
         self.pinned.set(true);
         self.prewarmed.borrow_mut().insert(sql.to_string());
         self.prewarm_tree(sql, trust);
+        // Every statement the analysis reads of this one, its own probes first, reads the rows it
+        // returns as the write returns them.
+        *self.written_rows.borrow_mut() = written_rows?;
         // Nullability from provenance, then from the SQL.
         let settled = self.settle(sql, &raw, parsed, trust);
         let (Some(()), Some(mut described), Some(checks), Some(comments)) = (types, settled, checks, comments) else { return None };
@@ -2374,12 +2380,9 @@ impl<'a> Engine<'a> {
         with_check_items(&self.own_columns(sql, parsed, &raw), &raw, &checks, &mut described);
         self.written_values(sql, parsed, &raw, &mut described, trust)?;
         self.without_missing_rows(sql, parsed, &raw, &mut described);
-        let written = self.written_through(sql, parsed)?;
-        if let Some(written) = &written {
+        if let Some(written) = self.written_rows.borrow().as_ref() {
             written.mark(&raw, &mut described, true);
         }
-        // Every statement the analysis reads of this one reads the rows it returns so too.
-        *self.written_rows.borrow_mut() = written;
         Some(Ok((raw, described)))
     }
 
