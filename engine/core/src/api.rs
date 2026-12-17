@@ -39,10 +39,12 @@ pub enum Request<D> {
 /// What a request asks of its statement: its whole analysis, as every request of a type check, a
 /// build or a command does; or the columns of its result alone, for a host that reads the schema
 /// through a statement it never runs, as a relation's `SELECT *` or a type's `SELECT NULL::t`. Such
-/// a request reads nothing that only the rest of an analysis turns on (the errors the statement
-/// may raise, what it may do, how many rows it returns and which keys them), and is answered with
-/// [`Columns`] alone. Only a native host's replay asks for it ([`crate::replay::columns_async`]):
-/// a request of the protocol ([`call`]) always asks for the analysis.
+/// a request types the columns as the whole analysis does, and leaves out the reads only the
+/// analysis's other facts turn on: the errors the statement may raise, whether it writes nothing,
+/// its capabilities, and the keys its row count and result keys are read from. It is answered with
+/// [`Columns`], never an analysis. Only a native host's replay asks for it
+/// ([`crate::replay::columns_async`], [`crate::replay::columns_concurrent`]); a request of the
+/// protocol ([`call`]) always asks for the whole analysis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Asks {
     #[default]
@@ -51,9 +53,9 @@ pub enum Asks {
 }
 
 /// What a request for the columns alone ([`Asks::Columns`]) is answered with: the result's columns
-/// as an analysis types them, the diagnostics that keep the statement from being typed, and what it
-/// does beside its rows ([`Analysis::does`]), which a host that prepares statements on a session it
-/// keeps reads to know whether the prepare left anything there.
+/// as the whole analysis types them, the diagnostics that keep the statement from being typed, and
+/// what it does beside its rows as its parse reads it ([`Analysis::does`]), which a host that
+/// prepares statements on a session it keeps reads to know whether the prepare left anything there.
 #[derive(Debug, Clone)]
 pub struct Columns {
     pub columns: Vec<Column>,
@@ -61,9 +63,8 @@ pub struct Columns {
     pub does: Option<crate::errors::Does>,
 }
 
-impl Columns {
-    /// What the analysis of a request for the columns alone answers it with.
-    pub(crate) fn of(analysis: Analysis) -> Columns {
+impl From<Analysis> for Columns {
+    fn from(analysis: Analysis) -> Columns {
         Columns { columns: analysis.columns, diagnostics: analysis.diagnostics, does: analysis.does }
     }
 }
@@ -441,7 +442,7 @@ impl Analysis {
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
 /// none, before the database's own round. A replay hands over what its cache holds as `held`, with
 /// how many lookups may take from it, and gets back with the response how many took a held answer
-/// first ([`Host::taken`]). The round reads what `asks` asks for ([`Asks`]).
+/// first ([`Host::taken`]), for a request that asks what `asks` asks ([`Asks`]).
 pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>, asks: Asks) -> (Response, usize) {
     crate::stack::run(|| {
         let sql = unmarked(sql);

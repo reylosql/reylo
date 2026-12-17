@@ -44,14 +44,14 @@ async fn replay<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(sql: 
     watched(answers, async |answers| crate::replay::run_concurrent::<Postgres, _>(sql, answers, cache).await).await
 }
 
-/// What `replay` settles over `answers`, failing with the lock timeout wherever one stopped a round.
+/// What `run` settles over `answers`, failing with the lock timeout wherever one stopped a round.
 /// A round that stops at a lock timeout fails with an error asked before it where one has settled,
 /// such as a describe cancelled while it waited on the same lock; the session still has the round's
 /// later describes queued behind that lock, and only a [`Kind::Locked`] error tells the caller to
 /// open another.
-async fn watched<T, A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(answers: A, replay: impl AsyncFnOnce(&Watched<A>) -> Result<T, ReplayError<HostError>>) -> Result<T, ReplayError<HostError>> {
+async fn watched<T, A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(answers: A, run: impl AsyncFnOnce(&Watched<A>) -> Result<T, ReplayError<HostError>>) -> Result<T, ReplayError<HostError>> {
     let watched = Watched { answers, locked: OnceLock::new() };
-    let result = replay(&watched).await;
+    let result = run(&watched).await;
     match (result, watched.locked.into_inner()) {
         (Err(ReplayError::Host(_)), Some(locked)) => Err(ReplayError::Host(locked)),
         (result, _) => result,

@@ -1334,7 +1334,8 @@ impl<'a> Engine<'a> {
         let functions: &[String] = parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]);
         // A request for the columns alone reads no unique key, and the triggers and rules only of a
         // statement that writes, where they say which columns its rows hold a value in and which
-        // an INSERT must write.
+        // an INSERT must write: the row count and the result's keys read without them are not its
+        // answer.
         let reads = Reads { keys: whole, triggers: whole || parsed.as_ref().is_none_or(|p| !p.write_set.is_empty()) };
         let view_rows_of = |functions: &[String], relations: &[String]| catalog_rows(self.host, functions, relations, reads);
         let catalog_rows = catalog_rows(self.host, functions, &relations, reads);

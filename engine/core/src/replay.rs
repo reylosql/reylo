@@ -547,7 +547,7 @@ pub async fn run_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, 
 
 /// The columns of `sql`'s result alone ([`Asks::Columns`]), as [`run_async`] reads its analysis.
 pub async fn columns_async<Db: Database, A: AsyncAnswerer<Db::Describe>>(sql: &str, answerer: &mut A, cache: &mut AnswerCache<Db::Describe>) -> Result<Columns, ReplayError<A::Error>> {
-    replay_async::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::of)
+    replay_async::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::from)
 }
 
 /// [`run_async`] for the request `asks` names.
@@ -591,7 +591,7 @@ pub async fn run_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(s
 
 /// The columns of `sql`'s result alone ([`Asks::Columns`]), as [`run_concurrent`] reads its analysis.
 pub async fn columns_concurrent<Db: Database, A: ConcurrentAnswerer<Db::Describe>>(sql: &str, answerer: &A, cache: &mut AnswerCache<Db::Describe>) -> Result<Columns, ReplayError<A::Error>> {
-    replay_concurrent::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::of)
+    replay_concurrent::<Db, A>(sql, Asks::Columns, answerer, cache).await.map(Columns::from)
 }
 
 /// [`run_concurrent`] for the request `asks` names.
@@ -1604,9 +1604,9 @@ mod tests {
         assert_eq!((host.describes, host.queries), asked);
     }
 
-    /// A database whose analysis types its one column from the describe and, for a request of the
-    /// whole analysis alone, prefetches what its errors read; whose errors and capabilities each read
-    /// a query of their own.
+    /// A database whose analysis types its one column from the describe and prefetches what its
+    /// errors read where the request asks for the whole analysis, and whose errors and capabilities
+    /// each read a query of their own.
     struct Facts;
 
     impl Database for Facts {
