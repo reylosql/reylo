@@ -176,7 +176,12 @@ pub fn keeps(was: &Type, now: &Type) -> bool {
         (Kind::Array(was), Kind::Array(now)) => (&was.size, was.distinct) == (&now.size, now.distinct) && slot(&was.element, &now.element),
         (Kind::Struct(was), Kind::Struct(now)) => {
             let field = |(was, now): (&Field, &Field)| was.name == now.name && was.optional == now.optional && (was.nullable || !now.nullable) && keeps(&was.ty, &now.ty);
-            was.fields.len() == now.fields.len() && (&was.patterns, &was.extra) == (&now.patterns, &now.extra) && was.fields.iter().zip(&now.fields).all(field)
+            // An object of any keys keeps its values as an array keeps its elements.
+            let extra = match (&was.extra, &now.extra) {
+                (Some(was), Some(now)) => slot(&**was, &**now),
+                (was, now) => was == now,
+            };
+            was.fields.len() == now.fields.len() && was.patterns == now.patterns && extra && was.fields.iter().zip(&now.fields).all(field)
         }
         _ => was == now,
     }
@@ -3874,7 +3879,10 @@ mod tests {
         let was = structure(&[("edit", Type::json(), true), ("id", int.clone(), false), ("name", text.clone(), true)]);
         let now = structure(&[("edit", structure(&[("n", int.clone(), false)]), false), ("id", int.clone(), false), ("name", text.clone(), false)]);
         // JSON of any kind is now an object, and a field is NULL where it was or never.
-        for (was, now) in [(&was, &now), (&built(&was), &built(&now)), (&Type::array(Slot::nullable(was.clone())), &Type::array(Slot::non_null(now.clone()))), (&Type::json(), &built(&now)), (&Type::unknown(), &int)] {
+        // An object of any keys keeps its values as an array keeps its elements.
+        let record = |values: Slot| reylo_engine_core::shape::record(values);
+        let (was_values, now_values) = (record(Slot::nullable(was.clone())), record(Slot::non_null(now.clone())));
+        for (was, now) in [(&was, &now), (&built(&was), &built(&now)), (&Type::array(Slot::nullable(was.clone())), &Type::array(Slot::non_null(now.clone()))), (&was_values, &now_values), (&Type::json(), &built(&now)), (&Type::unknown(), &int)] {
             assert!(keeps(was, now) && keeps(now, now), "{was:?} {now:?}");
             assert!(*was == Type::unknown() || !keeps(now, was), "{was:?} {now:?}");
         }
@@ -3889,6 +3897,7 @@ mod tests {
         ] {
             assert!(!keeps(&was, &now), "{now:?}");
         }
+        assert!(!keeps(&record(Slot::non_null(int.clone())), &record(Slot::non_null(text.clone()))));
     }
 
     #[test]
