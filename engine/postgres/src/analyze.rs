@@ -791,9 +791,7 @@ fn reduced_by_joins(item: &protobuf::Node, rel: &str) -> Option<Vec<Witness>> {
         if (kind == JoinType::JoinLeft as i32 && *right) || (kind == JoinType::JoinRight as i32 && !*right) || kind == JoinType::JoinFull as i32 {
             nulled = true;
             witnesses.clear();
-            continue;
-        }
-        if nulled && !hidden && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
+        } else if nulled && !hidden && kind == JoinType::JoinInner as i32 && join.using_clause.is_empty() && !join.is_natural {
             let strict: Vec<Witness> = join
                 .quals
                 .as_deref()

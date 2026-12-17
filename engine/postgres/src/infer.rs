@@ -6500,6 +6500,12 @@ mod tests {
         plan(sql, Dialect::Postgres, &Trust::default())
     }
 
+    /// [`pg`] over a catalog of these tables' columns.
+    fn pg_over(sql: &str, tables: &[(&str, &[&str])]) -> Plan {
+        let columns: Columns = tables.iter().map(|(table, names)| (*table, names.to_vec())).collect();
+        super::plan(sql, Dialect::Postgres, &Trust::default(), &columns)
+    }
+
     fn lite(sql: &str) -> Plan {
         plan(sql, Dialect::Sqlite, &Trust::default())
     }
@@ -6899,7 +6905,8 @@ mod tests {
         assert!(!narrowed("SELECT b.x FROM a LEFT JOIN b USING (x) WHERE x > 0"));
         assert!(!narrowed("SELECT a.x FROM a RIGHT JOIN b USING (x) WHERE x > 0"));
         assert!(!narrowed("SELECT b.x FROM a NATURAL LEFT JOIN b WHERE x > 0"));
-        assert!(narrowed("SELECT x FROM a LEFT JOIN b USING (x) WHERE b.x > 0"));
+        let ab: &[(&str, &[&str])] = &[("a", &["x"]), ("b", &["x"])];
+        assert!(pg_over("SELECT x FROM a LEFT JOIN b USING (x) WHERE b.x > 0", ab).head[0].as_ref().is_some_and(|e| resolve(e, None).non_null));
         assert!(narrowed("SELECT x FROM a FULL JOIN b USING (x) WHERE x > 0"));
         for sql in [
             "SELECT nickname FROM users WHERE lower(nickname) = $1",
@@ -7897,11 +7904,18 @@ mod tests {
 
     #[test]
     fn a_strict_where_proves_the_column_it_tests() {
-        let p = pg("SELECT id, email, p.title, body FROM users u JOIN posts p ON p.user_id = u.uid WHERE email IS NOT NULL AND title > $1 AND (body IS NOT NULL OR id = 1)");
+        let sql = "SELECT id, email, p.title, body FROM users u JOIN posts p ON p.user_id = u.uid WHERE email IS NOT NULL AND title > $1 AND (body IS NOT NULL OR id = 1)";
+        let p = pg_over(sql, &[("users", &["id", "uid", "email"]), ("posts", &["user_id", "title", "body"])]);
         assert_eq!(p.head[0], None);
         assert_eq!(p.head[1], Some(Expr::NonNull(None)));
-        // `title` in the WHERE and `p.title` in the list are one column: `p` is a FROM item here.
+        // `title` in the WHERE and `p.title` in the list are one column: `p` is a FROM item here
+        // with a column `title`.
         assert_eq!(p.head[2], Some(Expr::NonNull(None)));
+        // Where `p` has no column `title`, `p.title` is the call `title(p)`, and `title` is `u`'s.
+        let p = pg_over(sql, &[("users", &["id", "uid", "email", "title"]), ("posts", &["user_id", "body"])]);
+        assert_eq!(p.head[2], None);
+        // And where the catalog does not say, neither is known to be the other.
+        assert_eq!(pg(sql).head[2], None);
         // Under an OR the test may not have run.
         assert_eq!(p.head[3], None);
         // A qualifier that is no FROM item of this SELECT is some other column.
