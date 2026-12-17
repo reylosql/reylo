@@ -116,6 +116,9 @@ fn inline_errors(id: i64) {
     let _ = reylo::sql!("select name from users where id = $1", id + 1);
     let _ = reylo::sql!("select name from users where id = :id", id = id + 2);
     let _ = reylo::sql!("select name from users where id = :id", id);
+    let _ = reylo::sql!("select name from users where id = $1 or id = :other", 1, other = 2);
+    let _ = reylo::sql!("select name from users where id = $1 or id = $3", 1, 2, 3);
+    let _ = reylo::sql!("select name from users where id = $1 or id = $2", 1, other = 2);
 }
 EOF
 refused=0
@@ -125,10 +128,12 @@ mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
 [ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with invalid inline queries'; exit 1; }
 jq -r 'select(.reason == "compiler-message") | .message.rendered' "$report"
 jq -es '
-  [.[] | select(.reason == "compiler-message") | .message | select(.level == "error") |
-   select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument"))) |
-   .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
-  sort == ["\"select nme from users\"", "id", "id + 1", "id + 2"]
+  [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
+  any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
+  any($errors[]; .message | contains("could not determine data type of parameter $2")) and
+  ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |
+    .spans[] | select(.is_primary) | .text[] | .text[.highlight_start - 1:.highlight_end - 1]] |
+   sort == ["\"select nme from users\"", "id", "id + 1", "id + 2", "other = 2"])
 ' "$report"
 # An unresolved local can stop rustc before it checks any argument's type.
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
