@@ -141,7 +141,7 @@ impl Connection {
     /// ([`unplanned`]); a trigger, a stored function and a loadable one don't run as MySQL plans.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
         if let Some(why) = unplanned(analysis) {
-            return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()) });
+            return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(why.to_string()), reads: None });
         }
         self.fresh().await?;
         self.results.hold(self.conn.as_mut().expect(OPEN)).await;
