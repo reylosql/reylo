@@ -27,8 +27,8 @@ array_agg_truth_buffered.sql: one () -> { l: json (boolean | int64)[]? }
 array_agg_truth_cast.sql: many () -> { l: json boolean[] }
 array_agg_truth_join.sql: many () -> { l: json (boolean | int64)[] }
 array_agg_truth_object.sql: many () -> { l: json ({ t: boolean })[] }
-array_agg_truth_window.sql: many () -> { l: json ((boolean | int64)?)[] }
-array_agg_window.sql: many () -> { ids: json int32?[] }
+array_agg_truth_window.sql: many () -> { l: json (boolean | int64)[] }
+array_agg_window.sql: many () -> { ids: json int32[] }
 cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
 cast_guarded_binary.sql: many () -> { o: json any?, d: json { k: any, t: { id: int32 } } }
 json_array_literal.sql: many () -> { a: json?, none: json? }
@@ -82,7 +82,7 @@ object_guarded_nested.sql: many () -> { o: json { k: int32[], t: string }, top: 
 object_guarded_same_shape.sql: many () -> { first: json? }
 object_guarded_string.sql: many () -> { first: text }
 object_guarded_subquery.sql: many () -> { o: json { posts: int32[]?, author: { id: int32 }? }, top: json { id: int32 }? }
-object_guarded_window.sql: many () -> { o: json { id: int32?, ids: int32?[], text: string } }
+object_guarded_window.sql: many () -> { o: json { id: int32?, ids: int32[], text: string } }
 object_if.sql: many () -> { o: json? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }
@@ -121,6 +121,11 @@ object_truth_values.sql: many () -> { o: json { lit: boolean, cmp: boolean, eq: 
 object_two_same_alias.sql: many () -> { o: json { id: int32 }, o: json { name: string } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
 object_window.sql: many () -> { o: json { id: int32, rank: uint64, previous: (boolean | int32)? } }
+object_window_beside_subquery_window.sql: many () -> { ids: json int32[], other: json int32[]? }
+object_window_hidden_aggregate.sql: one () -> { doc: json { m: any, xs: int64?[]? }? }
+object_window_hidden_aggregate_case.sql: one () -> { doc: json { m: int64?, xs: int64?[]? }? }
+object_window_hidden_aggregate_leaf.sql: one () -> { doc: json { m: any, titles: string?[]? }? }
+object_window_hidden_aggregate_plain.sql: one () -> { doc: json { m: any, titles: string[]? } }
 object_window_lone_aggregate.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
 object_window_lone_aggregate_rows.sql: one () -> { doc: json { names: string?[], all: string[]?, n: int64 } }
 object_window_lone_subquery.sql: one () -> { doc: json { n: int64, xs: int64?[]? } }

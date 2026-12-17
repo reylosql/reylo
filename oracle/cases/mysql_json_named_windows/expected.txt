@@ -9,7 +9,7 @@ grouped.sql: many () -> { doc: json { region: string, total: number(decimal), ra
 grouped_definition.sql: many () -> { region: varchar(≤20), doc: json { rank: uint64, sales: int64 } }
 in_case.sql: many () -> { doc: json { rank: uint64?, price: number(decimal) } }
 inline.sql: many () -> { doc: json { rank: uint64, price: number(decimal), qty: int64? } }
-list.sql: many () -> { doc: json { prices: ({ price: number(decimal)? })[], qty: int64? } }
+list.sql: many () -> { doc: json { prices: ({ price: number(decimal) })[], qty: int64? } }
 one_object.sql: many () -> { doc: json { rank: uint64, price: number(decimal), qty: int64? } }
 outer_aggregate_definition.sql: many () -> { doc: json { region: string? }, n: bigint? }
 outer_join.sql: many () -> { doc: json { rank: uint64, manager: string?, price: number(decimal) } }
