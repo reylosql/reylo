@@ -202,6 +202,8 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
       "pending.sql": "select x from pending where x=:x",
       "shared.sql": "select id from shared where id=:x",
       "members.sql": "insert into members values (:a,:p) returning *",
+      "members_union.sql": "with added as (insert into members values (:a,:p) on conflict do nothing returning author) select author from added union all select id from posts",
+      "members_except.sql": "with edited as (update members set author=:a, post=:p returning author) select author from edited except select id from posts where id=:a",
       "update.sql": "update posts set writer=:a where id=:p returning writer",
       "same.sql": "select id from authors where id=:x or id=:x",
       "derived.sql": "select id from (select id::int from authors) t where id=:x",
@@ -292,7 +294,11 @@ test("Postgres: direct inputs and outputs share a primary key identity, never a 
     assert.ok(files["read.sql"]!.includes(`export type Params = { author: ${author}; post: ${post} };`), files["read.sql"]!);
     assert.ok(files["write.sql"]!.includes(`export type Row = { id: ${post}; writer: ${author} | null };`), files["write.sql"]!);
     assert.ok(files["write.sql"]!.includes(`export type Params = { author?: ${author} | null; post: ${post} };`), files["write.sql"]!);
-    assert.ok(files["members.sql"]!.includes(`export type Params = { a: ${author}; p: ${post} };`), files["members.sql"]!);
+    for (const file of ["members.sql", "members_union.sql"]) {
+      assert.ok(files[file]!.includes(`export type Params = { a: ${author}; p: ${post} };`), files[file]!);
+    }
+    assert.doesNotMatch(files["members_union.sql"]!, /export type Row = .*Id</);
+    assert.ok(files["members_except.sql"]!.includes(`export type Params = { a: number; p: ${post} };`), files["members_except.sql"]!);
     assert.ok(files["update.sql"]!.includes(`export type Params = { a?: ${author} | null; p: ${post} };`), files["update.sql"]!);
     assert.ok(files["same.sql"]!.includes(`export type Params = { x: ${author} };`), files["same.sql"]!);
     assert.ok(files["after.sql"]!.includes(`post_id: ${post}`), files["after.sql"]!);

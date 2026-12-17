@@ -1769,8 +1769,6 @@ impl<'a> Engine<'a> {
             NodeEnum::MergeStmt(s) => s.join_condition.as_deref(),
             _ => return None,
         };
-        let (targets, from, with) = jsonshape::top_context(top)?;
-        let withs = Withs::default().with(with, columns);
         let names = self.columns_by_name.borrow();
         let oids = self.oids_by_name.borrow();
         let types = self.column_types.borrow();
@@ -1827,10 +1825,16 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let level = Level::with_joins(&from, &withs, columns, Some(top), &mut equalities);
-        if let Some(clause) = predicate {
-            equalities(&level, clause);
-        }
+        // A set operation has no single result scope. Its WITH queries still
+        // have assignment destinations, resolved separately from that scope.
+        let scope = jsonshape::top_context(top).map(|(targets, from, with)| {
+            let withs = Withs::default().with(with, columns);
+            let level = Level::with_joins(&from, &withs, columns, Some(top), &mut equalities);
+            if let Some(clause) = predicate {
+                equalities(&level, clause);
+            }
+            (targets, level)
+        });
         // An INSTEAD rule can redirect a bare assignment and substitute an
         // expression for RETURNING even when Describe names the original key.
         let written = self.written_rows.borrow();
@@ -1851,6 +1855,7 @@ impl<'a> Engine<'a> {
             }
         }
 
+        let Some((targets, level)) = scope else { return Some(()) };
         if written.as_ref().is_some_and(|rows| rows.taken_over) {
             return Some(());
         }
